@@ -198,7 +198,8 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 	origModalities := q.Modalities
 	q.Profile, q.Limit = local, c.Profile.Limit
 	if c.Profile.Query != "" {
-		q.Query = c.Profile.Query
+		// A composed profile asked with a query text searches by text.
+		q.Query, q.QueryBlobID = c.Profile.Query, ""
 	}
 	if c.Profile.Mode != "" {
 		q.Mode = c.Profile.Mode

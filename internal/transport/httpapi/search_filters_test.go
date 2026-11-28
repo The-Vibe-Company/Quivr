@@ -215,3 +215,7 @@ func TestSearchIdentityFilterWireContract(t *testing.T) {
 		}
 	}
 }
+
+func (m *unavailableQueryModel) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
+	return nil, content.ErrInvalid
+}

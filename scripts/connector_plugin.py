@@ -61,7 +61,7 @@ FIRST_PARTY = [
     {'id': 'core-ingest', 'configuration': lambda stack: {'tei_url': stack.state['tei_url'], 'tokenizer': prepare_tokenizer()}},
     # Today's search, answered from the candidates the engine serves. The api refuses to start without
     # a retrieval plugin; scripts/retrieval_plugin.py swaps it for the Go SDK sample.
-    {'id': 'core-retrieve', 'configuration': lambda stack: {}},
+    {'id': 'core-retrieve', 'signing_id': 'core.retrieve', 'configuration': lambda stack: {}},
 ]
 
 # The first-party plugins without which the api and worker refuse to start: the engine segments,

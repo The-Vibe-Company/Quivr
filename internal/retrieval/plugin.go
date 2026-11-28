@@ -360,8 +360,14 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 	spend := &profileSpend{max: profile.MaxCostCents, usage: ProfileUsage{Profile: m.ID + "/" + q.Profile, PluginVersion: m.Version}}
 	chain.addProfile(spend)
 	frames := append(slices.Clone(ancestors), spend)
-	query, err := normalizeQuery(q.Query)
-	if err != nil {
+	var query string
+	if q.QueryBlobID == "" {
+		var err error
+		if query, err = normalizeQuery(q.Query); err != nil {
+			return out, ErrUnsupported
+		}
+	} else if !m.SupportsMultimodalRetrieval() {
+		// Older request schemas carry no image query.
 		return out, ErrUnsupported
 	}
 	phase := time.Now()
@@ -403,6 +409,12 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 			q.Mode = "lexical"
 		}
 	}
+	// An image query ranks only in served spaces whose owner encodes images.
+	if q.QueryBlobID != "" && !slices.ContainsFunc(spaces, func(sp plugins.SearchSpace) bool {
+		return sp.Role == content.SpaceServed && slices.Contains(sp.QueryModalities, plugins.QueryModalityImage)
+	}) {
+		return out, ErrUnsupported
+	}
 	if q.Mode == "semantic" && s.Registry != nil && q.EvaluationPlugin == "" && (len(plan.fallback) > 0 || !slices.ContainsFunc(spaces, func(sp plugins.SearchSpace) bool { return sp.Role == content.SpaceServed })) {
 		return out, ErrUnsupported
 	}
@@ -412,9 +424,13 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 		// modality scope on every candidate request either way.
 		searchScope.Modalities = q.Modalities
 	}
+	searchQuery := plugins.SearchQuery{Text: query, Mode: q.Mode}
+	if q.QueryBlobID != "" {
+		searchQuery.Modality, searchQuery.BlobID = plugins.QueryModalityImage, q.QueryBlobID
+	}
 	session := plugins.NewRetrievalSession(m, plugins.SearchRequest{
 		InvocationID: invocationID(), OrganizationID: scope.Organization, Configuration: s.Ranker.Configuration(),
-		Profile: q.Profile, Query: plugins.SearchQuery{Text: query, Mode: q.Mode}, Limit: q.Limit,
+		Profile: q.Profile, Query: searchQuery, Limit: q.Limit,
 		Scope: searchScope, Spaces: spaces,
 	})
 	// Narrow hydration to the requested scope as well as the caller's grants.
@@ -1041,6 +1057,15 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 	if pq.Mode != "lexical" && len(routes) > 0 {
 		if c.Vector != nil {
 			pq.Vector = plugins.Float32s(c.Vector)
+		} else if c.QueryBlobID != "" {
+			// The session admits only the search's own query Blob, which
+			// Search verified before the first round.
+			vector, elapsed, err := sv.encodeImage(ctx, c.Space, c.QueryBlobID)
+			fc.phases.QueryEncoding += elapsed
+			if err != nil {
+				return fc, err
+			}
+			pq.Vector = vector
 		} else {
 			vector, elapsed, err := sv.encode(ctx, c.Space, text)
 			fc.phases.QueryEncoding += elapsed

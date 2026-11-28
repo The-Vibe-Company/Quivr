@@ -2175,7 +2175,7 @@ Resolve the requested profile, compile mandatory Corpus/Organization prefilters 
 | Status | Body | Description |
 | --- | --- | --- |
 | `200` | `application/json` [`SearchResponse`](#searchresponse)<br><br>Header `Server-Timing`: string. Time spent in each search phase, in milliseconds (routing, coverage, plugin, encode, index, hydrate).<br><br>Header `X-Correlation-ID`: string. The caller's valid X-Correlation-ID, or the request ID when none was sent; carried into logs, audit events and traces.<br><br>Header `X-Quivr-Degraded`: string. Present and set to "true" when the response degraded (for example, reranker fallback or lexical fallback for unavailable vectors).<br><br>Header `X-Quivr-Degraded-Reason`: string. Comma-separated degradation reasons matching retrieval_profile.degraded when X-Quivr-Degraded is set. | Successful response |
-| `default` | `application/json` [`Error`](#error)<br><br>Header `Retry-After`: integer. Present when search capacity is full; minimum delay in seconds before retrying.<br><br>Header `Server-Timing`: string. Phase timing in milliseconds accumulated before the search error, when available. | Structured error; 400 malformed, 401 unauthenticated, 403 unauthorized scope/action, 404 absent/inaccessible, 409 idempotency conflict, 422 unsupported_profile, query_too_long (the query is over the profile's or the vector space owner's length limit; the message names it), unsupported_search or source_filter_unavailable, 502 retrieval_plugin_invalid (the retrieval plugin broke its contract, for example ranked a segment the engine never served it), 503 model_unavailable (the query encoding model could not answer) or search_unavailable (another search dependency is unavailable), 504 search_deadline_exceeded (the retrieval plugin's rounds outran the profile's hard bound, four times max_latency_ms; a dependency that does not answer in time is 503). At search capacity, 503 search_unavailable includes Retry-After; retry only after that delay. |
+| `default` | `application/json` [`Error`](#error)<br><br>Header `Retry-After`: integer. Present when search capacity is full; minimum delay in seconds before retrying.<br><br>Header `Server-Timing`: string. Phase timing in milliseconds accumulated before the search error, when available. | Structured error; 400 malformed, 401 unauthenticated, 403 unauthorized scope/action, 404 absent/inaccessible, 409 idempotency conflict, 422 unsupported_profile, query_too_long (the query is over the profile's or the vector space owner's length limit; the message names it), unsupported_search, source_filter_unavailable, modality_filter_unavailable, unverified_blob or invalid_query (query_blob_id is not a verified image Blob), 502 retrieval_plugin_invalid (the retrieval plugin broke its contract, for example ranked a segment the engine never served it), 503 model_unavailable (the query encoding model could not answer) or search_unavailable (another search dependency is unavailable), 504 search_deadline_exceeded (the retrieval plugin's rounds outran the profile's hard bound, four times max_latency_ms; a dependency that does not answer in time is 503). At search capacity, 503 search_unavailable includes Retry-After; retry only after that delay. |
 
 #### `GET /v0/search/profiles`
 
@@ -10670,11 +10670,13 @@ properties:
 
 ### `SearchRequest`
 
-Text-only top-k query. Resolve all Corpora in the authenticated Organization and require read/search permission for every requested Corpus before querying. Never silently drop an unauthorized Corpus. Unknown/unsupported profile or mode returns 422; a dependency outage is an error, not an empty successful result. Query token limits are checked against the resolved profile; no silent truncation. An optional filter narrows candidates inside the engine query, before ranking and the limit, in every mode. The first-party retrieval plugin returns each Record once, with its best matching passage; custom plugins can request individual passages. Pagination is outside this surface.
+Top-k query by text (query) or by image (query_blob_id). Resolve all Corpora in the authenticated Organization and require read/search permission for every requested Corpus before querying. Never silently drop an unauthorized Corpus. Unknown/unsupported profile or mode returns 422; a dependency outage is an error, not an empty successful result. Query token limits are checked against the resolved profile; no silent truncation. An optional filter narrows candidates inside the engine query, before ranking and the limit, in every mode. The first-party retrieval plugin returns each Record once, with its best matching passage; custom plugins can request individual passages. Pagination is outside this surface.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `query` | string | yes | At most 8192 code points on the wire. A semantic or hybrid query is also limited by the owner of the searched vector space (the first-party core.ingest plugin accepts at most 256 tokens of its model's tokenizer); a longer query is refused with 422 query_too_long, whose message names the limit, never truncated. Minimum length `1`. Maximum length `8192`. |
+| `query` | string |  | At most 8192 code points on the wire. A semantic or hybrid query is also limited by the owner of the searched vector space (the first-party core.ingest plugin accepts at most 256 tokens of its model's tokenizer); a longer query is refused with 422 query_too_long, whose message names the limit, never truncated. Required unless query_blob_id is given; a request never carries both. Minimum length `1`. Maximum length `8192`. |
+| `query_blob_id` | string |  | Search by an image instead of text. A verified Blob of the authenticated Organization (createUpload, then confirmUpload) with an image/* media type, encoded as an image query by the owner of each served vector space that declares the image query modality. Replaces query; a request never carries both. An unknown or unverified Blob returns 422 unverified_blob, a Blob that is not an image 422 invalid_query, and a search whose Corpora serve no image-capable vector space or whose retrieval plugin cannot rank an image query 422 unsupported_search. Lexical mode is refused (422 unsupported_search). Minimum length `1`. Maximum length `200`. |
+| `include_media` | boolean |  | Opts into a short-lived signed media.thumbnail_url on hits whose Record Version has a thumbnail. The URL is minted only after the final access and currentness recheck of the hit and is never cached; it stays valid for media.thumbnail_expires_at even if the Record is withdrawn meanwhile. Callers needing immediate revocation omit it and read the Record-scoped part content route instead. Default `false`. |
 | `corpus_ids` | array of string | yes | At least `1` items. At most `16` items. Items are unique. Each item: Minimum length `1`. |
 | `mode` | string |  | One of `lexical`, `semantic`, `hybrid`. Default `hybrid`. |
 | `profile` | string |  | A configured short name or a full plugin/profile name this deployment answers (listSearchProfiles). retrieval.profiles maps short names, including default, to full names. An unknown profile returns 422 unsupported_profile. Default `default`. Minimum length `1`. |
@@ -10682,6 +10684,8 @@ Text-only top-k query. Resolve all Corpora in the authenticated Organization and
 | `evaluation_plugin` | string |  | Ingestion plugin whose independent projection to measure. Requires evaluation_space; omitted searches follow served routing. Minimum length `1`. |
 | `evaluation_space` | string |  | Vector space owned by evaluation_plugin. Both fields are required together; invalid selections return 422 unsupported_search. Minimum length `1`. |
 | `filter` | [`SearchFilter`](#searchfilter) |  |  |
+
+Further rules (conditional requirements or combinations) are in the full schema below.
 
 Example `text_search`:
 
@@ -10708,7 +10712,16 @@ properties:
     type: string
     minLength: 1
     maxLength: 8192
-    description: At most 8192 code points on the wire. A semantic or hybrid query is also limited by the owner of the searched vector space (the first-party core.ingest plugin accepts at most 256 tokens of its model's tokenizer); a longer query is refused with 422 query_too_long, whose message names the limit, never truncated.
+    description: At most 8192 code points on the wire. A semantic or hybrid query is also limited by the owner of the searched vector space (the first-party core.ingest plugin accepts at most 256 tokens of its model's tokenizer); a longer query is refused with 422 query_too_long, whose message names the limit, never truncated. Required unless query_blob_id is given; a request never carries both.
+  query_blob_id:
+    type: string
+    minLength: 1
+    maxLength: 200
+    description: Search by an image instead of text. A verified Blob of the authenticated Organization (createUpload, then confirmUpload) with an image/* media type, encoded as an image query by the owner of each served vector space that declares the image query modality. Replaces query; a request never carries both. An unknown or unverified Blob returns 422 unverified_blob, a Blob that is not an image 422 invalid_query, and a search whose Corpora serve no image-capable vector space or whose retrieval plugin cannot rank an image query 422 unsupported_search. Lexical mode is refused (422 unsupported_search).
+  include_media:
+    type: boolean
+    default: false
+    description: Opts into a short-lived signed media.thumbnail_url on hits whose Record Version has a thumbnail. The URL is minted only after the final access and currentness recheck of the hit and is never cached; it stays valid for media.thumbnail_expires_at even if the Record is withdrawn meanwhile. Callers needing immediate revocation omit it and read the Record-scoped part content route instead.
   corpus_ids:
     type: array
     items:
@@ -10745,9 +10758,18 @@ properties:
   filter:
     $ref: '#/components/schemas/SearchFilter'
 required:
-  - query
   - corpus_ids
-description: Text-only top-k query. Resolve all Corpora in the authenticated Organization and require read/search permission for every requested Corpus before querying. Never silently drop an unauthorized Corpus. Unknown/unsupported profile or mode returns 422; a dependency outage is an error, not an empty successful result. Query token limits are checked against the resolved profile; no silent truncation. An optional filter narrows candidates inside the engine query, before ranking and the limit, in every mode. The first-party retrieval plugin returns each Record once, with its best matching passage; custom plugins can request individual passages. Pagination is outside this surface.
+if:
+  required:
+    - query_blob_id
+then:
+  not:
+    required:
+      - query
+else:
+  required:
+    - query
+description: Top-k query by text (query) or by image (query_blob_id). Resolve all Corpora in the authenticated Organization and require read/search permission for every requested Corpus before querying. Never silently drop an unauthorized Corpus. Unknown/unsupported profile or mode returns 422; a dependency outage is an error, not an empty successful result. Query token limits are checked against the resolved profile; no silent truncation. An optional filter narrows candidates inside the engine query, before ranking and the limit, in every mode. The first-party retrieval plugin returns each Record once, with its best matching passage; custom plugins can request individual passages. Pagination is outside this surface.
 ```
 
 </details>
@@ -10800,6 +10822,7 @@ Candidate filter applied before ranking. Every present condition must hold. A re
 | `source_namespaces` | array of string |  | Keep only Records whose Source Namespace is one of these values. Ranking and the limit apply within the filtered set, so a source's best matches are returned even when other sources outrank them. At least `1` items. At most `50` items. Items are unique. Each item: Minimum length `1`. Maximum length `200`. |
 | `record_ids` | array of string |  | Exact canonical Record identities. Requires an item-keyword generation; rebuild older Corpora first (422 metadata_filter_unavailable). At least `1` items. At most `50` items. Items are unique. Each item: Minimum length `1`. Maximum length `200`. |
 | `version_ids` | array of string |  | Exact canonical Version identities; currentness and authorization still apply. At least `1` items. At most `50` items. Items are unique. Each item: Minimum length `1`. Maximum length `200`. |
+| `modalities` | array of [`Modality`](#modality) |  | Keep only passages of these modalities, before ranking and the limit. A requested Corpus served by a Projection Generation built before modalities were projected returns 422 modality_filter_unavailable; rebuild that Corpus once (rebuildCorpusProjection) to enable it. At least `1` items. At most `4` items. Items are unique. |
 | `metadata` | array of [`MetadataFilter`](#metadatafilter) |  | ANDed typed filters. Common fields use metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country and metadata.place. Other names require the filter role in the Corpus's effective retrieval mapping. Corpora missing a requested filter field are excluded and reported. A metadata-capable generation is required; rebuild older Corpora first (422 metadata_filter_unavailable). At least `1` items. At most `16` items. |
 
 <details>
@@ -10834,6 +10857,14 @@ properties:
     uniqueItems: true
     items: {type: string, minLength: 1, maxLength: 200}
     description: Exact canonical Version identities; currentness and authorization still apply.
+  modalities:
+    type: array
+    minItems: 1
+    maxItems: 4
+    uniqueItems: true
+    items:
+      $ref: '#/components/schemas/Modality'
+    description: Keep only passages of these modalities, before ranking and the limit. A requested Corpus served by a Projection Generation built before modalities were projected returns 422 modality_filter_unavailable; rebuild that Corpus once (rebuildCorpusProjection) to enable it.
   metadata:
     type: array
     minItems: 1
@@ -11325,6 +11356,8 @@ One authorized segment hit. Rehydrate from canonical storage and recheck Organiz
 | `source_excerpts[].coordinate_system` | string | yes | One of `unicode_codepoint`. |
 | `availability` | [`Availability`](#availability) | yes |  |
 | `region` | [`ImageRegion`](#imageregion) |  |  |
+| `modality` | [`Modality`](#modality) |  |  |
+| `media` | [`SearchHitMedia`](#searchhitmedia) |  |  |
 | `explanation` | string |  | Why the retrieval plugin ranked this hit here, when it says so. Minimum length `1`. Maximum length `1024`. |
 
 Further rules (conditional requirements or combinations) are in the full schema below.
@@ -11402,6 +11435,10 @@ properties:
     $ref: '#/components/schemas/Availability'
   region:
     $ref: '#/components/schemas/ImageRegion'
+  modality:
+    $ref: '#/components/schemas/Modality'
+  media:
+    $ref: '#/components/schemas/SearchHitMedia'
   explanation:
     type: string
     minLength: 1
@@ -11428,6 +11465,88 @@ else:
   not:
     required:
       - vector_space_id
+```
+
+</details>
+
+### `Modality`
+
+What a passage addresses. A passage of an image region is image; one recorded before modalities existed is text unless it has a region.
+
+Type: string. One of `text`, `image`, `audio`, `video`.
+
+<details>
+<summary>Full schema</summary>
+
+```yaml
+type: string
+enum:
+  - text
+  - image
+  - audio
+  - video
+x-enum-varnames:
+  - ModalityText
+  - ModalityImage
+  - ModalityAudio
+  - ModalityVideo
+description: What a passage addresses. A passage of an image region is image; one recorded before modalities existed is text unless it has a region.
+```
+
+</details>
+
+### `SearchHitMedia`
+
+The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `part_key` | string | yes | The image Blob Part of the hit's Version, the hit's own Part when it is one. Minimum length `1`. |
+| `media_type` | string | yes | Minimum length `1`. |
+| `blob_id` | string | yes | Minimum length `1`. |
+| `width` | integer |  | Pixel width the normalizer reported, when known. Minimum `1`. |
+| `height` | integer |  | Pixel height the normalizer reported, when known. Minimum `1`. |
+| `thumbnail_url` | string (uri) |  | Short-lived signed GET of the Part's thumbnail. Present only when the search set include_media and the Version has a thumbnail; minted after the hit's final access recheck. |
+| `thumbnail_expires_at` | string (date-time) |  | When thumbnail_url stops working. Present exactly when thumbnail_url is. |
+
+<details>
+<summary>Full schema</summary>
+
+```yaml
+type: object
+additionalProperties: false
+properties:
+  part_key:
+    type: string
+    minLength: 1
+    description: The image Blob Part of the hit's Version, the hit's own Part when it is one.
+  media_type:
+    type: string
+    minLength: 1
+  blob_id:
+    type: string
+    minLength: 1
+  width:
+    type: integer
+    minimum: 1
+    description: Pixel width the normalizer reported, when known.
+  height:
+    type: integer
+    minimum: 1
+    description: Pixel height the normalizer reported, when known.
+  thumbnail_url:
+    type: string
+    format: uri
+    description: Short-lived signed GET of the Part's thumbnail. Present only when the search set include_media and the Version has a thumbnail; minted after the hit's final access recheck.
+  thumbnail_expires_at:
+    type: string
+    format: date-time
+    description: When thumbnail_url stops working. Present exactly when thumbnail_url is.
+required:
+  - part_key
+  - media_type
+  - blob_id
+description: The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
 ```
 
 </details>

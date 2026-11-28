@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -319,6 +320,48 @@ func (i Ingestor) EncodeQuery(ctx context.Context, org, key, text string) ([]flo
 		return nil, fmt.Errorf("%w: space %s is not declared by the pinned ingestion plugin", ErrUnavailable, key)
 	}
 	return i.encode(ctx, org, id, plugins.EmbedQuery{Modality: plugins.QueryModalityText, Text: text})
+}
+
+// EncodeImageQuery asks the plugin that owns a space for the vector of an
+// image query: a verified image Blob of the Organization, passed by a
+// short-lived signed reference (Plugin API 0.23, multimodal_query). Only a
+// manifest whose plugin_api range admits only 0.23 or later and a space that
+// declares the image query modality encode one; otherwise, or for a Blob that
+// is not an image, it is content.ErrInvalid. An unknown or unverified Blob is
+// content.ErrUnverifiedBlob. The plugin's answer maps as for EncodeQuery.
+func (i Ingestor) EncodeImageQuery(ctx context.Context, org, key, blobID string) ([]float32, error) {
+	i = i.serving()
+	id, space, ok := i.declared(key)
+	if !ok {
+		return nil, fmt.Errorf("%w: space %s is not declared by the pinned ingestion plugin", ErrUnavailable, key)
+	}
+	if !i.Pin.Manifest.SupportsMultimodalQuery() || !slices.Contains(space.QueryModalities, plugins.QueryModalityImage) {
+		return nil, fmt.Errorf("%w: space %s encodes no image query", content.ErrInvalid, key)
+	}
+	if i.BlobSource == nil || i.Signer == nil {
+		return nil, fmt.Errorf("%w: blob storage signer is not configured for image queries", ErrUnavailable)
+	}
+	blob, err := i.BlobSource.VerifiedBlob(ctx, org, blobID)
+	switch {
+	case errors.Is(err, content.ErrUnverifiedBlob):
+		return nil, err
+	case err != nil:
+		return nil, fmt.Errorf("%w: verify query blob: %v", ErrUnavailable, err)
+	case !strings.HasPrefix(strings.ToLower(blob.MediaType), "image/"):
+		return nil, fmt.Errorf("%w: query blob is %s, not an image", content.ErrInvalid, blob.MediaType)
+	}
+	ttl := time.Duration(i.contribution().QueryTimeoutMS)*time.Millisecond + time.Minute
+	if ttl < 2*time.Minute {
+		ttl = 2 * time.Minute
+	}
+	signed, expiresAt, err := i.Signer.PresignGet(ctx, blob.Blob.Key, ttl)
+	if err != nil {
+		return nil, fmt.Errorf("%w: presign query blob: %v", ErrUnavailable, err)
+	}
+	return i.encode(ctx, org, id, plugins.NewImageQuery(plugins.NormalizerInput{
+		BlobID: blobID, MediaType: blob.MediaType, SizeBytes: blob.Blob.Size, SHA256: blob.Blob.SHA256,
+		Reference: plugins.NormalizerReference{Kind: "signed_url", URL: signed, ExpiresAt: expiresAt.UTC().Format(time.RFC3339)},
+	}))
 }
 
 // encode posts one observed embed_query and reads its checked vector.

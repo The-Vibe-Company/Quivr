@@ -30,17 +30,27 @@ type configuration struct {
 type retriever struct{}
 
 func (retriever) Search(_ context.Context, req *quivrplugin.SearchRequest) (*quivrplugin.SearchAnswer, error) {
+	// An image query (Plugin API 0.23) has no text: it ranks only by vectors,
+	// in the served spaces whose owner encodes images.
+	image := req.Query.Modality == "image"
 	pending := []quivrplugin.SearchSpace{}
-	if req.Query.Mode != "lexical" {
+	if req.Query.Mode != "lexical" || image {
 		requested := map[string]bool{}
 		for _, served := range req.Served {
 			requested[served.Request.Space] = true
 		}
 		for _, space := range req.Spaces {
-			if space.Role == "served" && !requested[space.ID] {
+			if space.Role == "served" && !requested[space.ID] && (!image || slices.Contains(space.QueryModalities, "image")) {
 				pending = append(pending, space)
 			}
 		}
+	}
+	if image && (req.Round == 1 || (req.Round < 3 && len(pending) > 0)) {
+		requests, err := imageRequests(req, pending)
+		if err != nil {
+			return nil, err
+		}
+		return quivrplugin.Ask(requests...), nil
 	}
 	if req.Round == 1 || (req.Round < 3 && len(pending) > 0) {
 		c, err := request(req)
@@ -101,14 +111,41 @@ func (retriever) Search(_ context.Context, req *quivrplugin.SearchRequest) (*qui
 	return quivrplugin.Rank(unique[:min(len(unique), req.Limit)]...), nil
 }
 
-// request is the one candidate request of a search: keywords on the title
-// and body for lexical, the served space for semantic, both for hybrid.
-func request(req *quivrplugin.SearchRequest) (quivrplugin.CandidateRequest, error) {
+// configure reads the pin's configuration over its defaults.
+func configure(req *quivrplugin.SearchRequest) (configuration, error) {
 	config := configuration{DenseWeight: alpha, CandidateCount: req.Limit, HybridFusion: "relative_score"}
 	if len(req.Configuration) > 0 {
 		if err := json.Unmarshal(req.Configuration, &config); err != nil {
-			return quivrplugin.CandidateRequest{}, quivrplugin.TerminalSearchError("invalid_configuration", err.Error())
+			return config, quivrplugin.TerminalSearchError("invalid_configuration", err.Error())
 		}
+	}
+	return config, nil
+}
+
+// imageRequests ranks an image query by near_vector with the search's query
+// Blob in each pending image space, at most eight per round. No keywords:
+// an image query has no text.
+func imageRequests(req *quivrplugin.SearchRequest, pending []quivrplugin.SearchSpace) ([]quivrplugin.CandidateRequest, error) {
+	config, err := configure(req)
+	if err != nil {
+		return nil, err
+	}
+	if len(pending) == 0 {
+		return nil, quivrplugin.TerminalSearchError("no_image_space", "no served vector space of the searched Corpora encodes image queries")
+	}
+	requests := []quivrplugin.CandidateRequest{}
+	for _, space := range pending[:min(8, len(pending))] {
+		requests = append(requests, quivrplugin.CandidateRequest{Primitive: quivrplugin.PrimitiveNearVector, QueryBlobID: req.Query.BlobID, Space: space.ID, K: config.CandidateCount, GroupBy: "record"})
+	}
+	return requests, nil
+}
+
+// request is the one candidate request of a search: keywords on the title
+// and body for lexical, the served space for semantic, both for hybrid.
+func request(req *quivrplugin.SearchRequest) (quivrplugin.CandidateRequest, error) {
+	config, err := configure(req)
+	if err != nil {
+		return quivrplugin.CandidateRequest{}, err
 	}
 	c := quivrplugin.CandidateRequest{QueryText: req.Query.Text, K: config.CandidateCount, GroupBy: "record"}
 	if req.Query.Mode == "lexical" {

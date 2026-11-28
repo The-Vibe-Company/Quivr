@@ -411,3 +411,7 @@ func testCancelledSearchesDoNotLeakGoroutinesOrFDs(t *testing.T) {
 		}
 	}
 }
+
+func (cancelAwareEncoder) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
+	return nil, content.ErrInvalid
+}

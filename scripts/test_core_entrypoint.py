@@ -649,6 +649,12 @@ class CoreEntrypointTest(unittest.TestCase):
             children = {name: child for name, _, _, child in core_entrypoint.sidecar_commands({**env, 'TYPESAFE_API_KEY': value})}
             self.assertNotIn('TYPESAFE_API_KEY', children['alerts'])
 
+    def test_core_retrieve_receives_the_engine_ring_on_the_api(self):
+        # core.retrieve speaks Plugin API 0.23, so the engine signs every search round.
+        engine = json.loads(core_entrypoint.engine_signing_environment(ENV)['QUIVR_ENGINE_PLUGIN_KEYS'])
+        children = {name: child for name, _, _, child in core_entrypoint.sidecar_commands(ENV, role='api')}
+        self.assertEqual(json.loads(children['core-retrieve']['QUIVR_PLUGIN_SIGNING_KEYS']), engine['core.retrieve'])
+
     def test_archive_signing_ring_is_shared_only_with_its_sidecar(self):
         plugin_id = 'connector.object_storage_archive'
         # Literal external key-ring fields protect deployment compatibility.

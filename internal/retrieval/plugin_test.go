@@ -558,3 +558,7 @@ func (e testQueryEmbedder) Embed(ctx context.Context, text string) ([]float32, e
 }
 
 func (testQueryEmbedder) Space() content.VectorSpace { return content.VectorSpace{ID: "space"} }
+
+func (b barrierSpaceEncoder) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
+	return nil, content.ErrInvalid
+}

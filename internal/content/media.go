@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 )
@@ -153,6 +154,23 @@ func blobParts(m Manifest) []BlobPart {
 		}
 	}
 	return out
+}
+
+// HitMedia is the image Blob Part a search hit's Version carries, as
+// version_blob_parts and version_derivatives record it. Width and Height are
+// zero when unknown.
+type HitMedia struct {
+	PartKey, MediaType, BlobID string
+	Width, Height              int
+	// ThumbnailObjectKey locates the Part's thumbnail derivative in the
+	// Organization's storage, empty without one. It is never returned.
+	ThumbnailObjectKey string
+	// ThumbnailURL and ThumbnailExpiresAt are a short-lived signed GET of the
+	// thumbnail. Only retrieval sets them, for a search that asked, after the
+	// hit passed its final access and currentness recheck. They are never
+	// cached nor shared with another search.
+	ThumbnailURL       string
+	ThumbnailExpiresAt time.Time
 }
 
 // PartObject locates the verified bytes one Record-scoped content read

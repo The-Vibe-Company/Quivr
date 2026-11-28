@@ -57,7 +57,21 @@ func referenceDecodeSearchRequest(t *testing.T, raw []byte) (retrieval.Request, 
 	if err := json.Unmarshal(b, &wire); err != nil {
 		return retrieval.Request{}, publicerr.InvalidSchema
 	}
-	q := retrieval.Request{Query: wire.Query, CorpusIDs: wire.CorpusIds, Mode: "hybrid", Limit: 10}
+	q := retrieval.Request{CorpusIDs: wire.CorpusIds, Mode: "hybrid", Limit: 10}
+	if wire.Query != nil {
+		q.Query = *wire.Query
+	}
+	if wire.QueryBlobId != nil {
+		q.QueryBlobID = *wire.QueryBlobId
+	}
+	if wire.IncludeMedia != nil {
+		q.IncludeMedia = *wire.IncludeMedia
+	}
+	if wire.Filter != nil && wire.Filter.Modalities != nil {
+		for _, m := range *wire.Filter.Modalities {
+			q.Modalities = append(q.Modalities, string(m))
+		}
+	}
 	if wire.Mode != nil {
 		q.Mode = string(*wire.Mode)
 	}
@@ -273,6 +287,28 @@ func TestDecodeSearchRequestMatchesJSONSchemaAndWireMapping(t *testing.T) {
 			name: "duplicate metadata filter field invalid before valid",
 			raw:  `{"query":"q","corpus_ids":["c1"],"filter":{"metadata":[{"field":"BAD","field":"good","any_of":[],"any_of":["ok"]}]}}`,
 		},
+
+		// Image queries, media opt-in and modality filters (ADR 0010).
+		{name: "image query without query", raw: `{"query_blob_id":"blob_1","corpus_ids":["c1"],"include_media":true,"filter":{"modalities":["image","text"]}}`},
+		{name: "include_media false", raw: `{"query":"q","corpus_ids":["c1"],"include_media":false}`},
+		{name: "every modality", raw: `{"query":"q","corpus_ids":["c1"],"filter":{"modalities":["text","image","audio","video"]}}`},
+		{name: "query_blob_id 200 codepoints", raw: `{"query_blob_id":"` + strings.Repeat("é", 200) + `","corpus_ids":["c1"]}`},
+		{name: "query_blob_id 201 codepoints", raw: `{"query_blob_id":"` + strings.Repeat("é", 201) + `","corpus_ids":["c1"]}`},
+		{name: "query and query_blob_id", raw: `{"query":"q","query_blob_id":"blob_1","corpus_ids":["c1"]}`},
+		{name: "neither query nor query_blob_id", raw: `{"corpus_ids":["c1"],"include_media":true}`},
+		{name: "empty query_blob_id", raw: `{"query_blob_id":"","corpus_ids":["c1"]}`},
+		{name: "empty query with query_blob_id", raw: `{"query":"","query_blob_id":"blob_1","corpus_ids":["c1"]}`},
+		{name: "query_blob_id not a string", raw: `{"query_blob_id":7,"corpus_ids":["c1"]}`},
+		{name: "include_media not a boolean", raw: `{"query":"q","corpus_ids":["c1"],"include_media":"true"}`},
+		{name: "include_media null", raw: `{"query":"q","corpus_ids":["c1"],"include_media":null}`},
+		{name: "unknown modality", raw: `{"query":"q","corpus_ids":["c1"],"filter":{"modalities":["hologram"]}}`},
+		{name: "duplicate modality", raw: `{"query":"q","corpus_ids":["c1"],"filter":{"modalities":["image","image"]}}`},
+		{name: "empty modalities", raw: `{"query":"q","corpus_ids":["c1"],"filter":{"modalities":[]}}`},
+		{name: "five modalities", raw: `{"query":"q","corpus_ids":["c1"],"filter":{"modalities":["text","image","audio","video","text"]}}`},
+		{name: "modality not a string", raw: `{"query":"q","corpus_ids":["c1"],"filter":{"modalities":[1]}}`},
+		{name: "unknown filter key beside modalities", raw: `{"query":"q","corpus_ids":["c1"],"filter":{"modalities":["text"],"modality":"text"}}`},
+		{name: "truncated include_media literal", raw: `{"query":"q","corpus_ids":["c1"],"include_media":tru}`},
+		{name: "invalid include_media before syntax error", raw: `{"query":"q","corpus_ids":["c1"],"include_media":1, broken`},
 
 		// Malformed JSON syntax (must return MalformedJson even after schema errors).
 		{name: "empty body", raw: ``},

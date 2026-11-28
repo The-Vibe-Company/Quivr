@@ -214,6 +214,37 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 		t.Fatalf("missing content:read: %v", err)
 	}
 
+	// Search hydration of the caption carries its Version's image Blob Part
+	// and the thumbnail's storage locator, never a signed URL, under the same
+	// fences as the hit.
+	v, err := contents.TrustedVersion(ctx, org, c.ID, recordID, versionID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg, err := wholeParts(org, v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.SaveSegmentation(ctx, org, seg); err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.Generation(ctx, org, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = store.Promote(ctx, org, seg, g); err != nil {
+		t.Fatal(err)
+	}
+	caption := content.Candidate{SegmentID: seg.Segments[0].ID, GenerationID: g.ID}
+	hit, err := hydrateOne(editor, store, scope, caption)
+	want := content.HitMedia{PartKey: "image", MediaType: "image/png", BlobID: blob.ID, Width: 64, Height: 48, ThumbnailObjectKey: objectKey}
+	if err != nil || hit.Media == nil || *hit.Media != want {
+		t.Fatalf("hydrated media %+v %v, want %+v", hit.Media, err, want)
+	}
+	if _, err := hydrateOne(visibility.WithPrincipals(ctx, []string{"group:visitors"}), store, scope, caption); !errors.Is(err, corpus.ErrNotFound) {
+		t.Fatalf("hydration outside the ACL: %v", err)
+	}
+
 	// A quarantined Version and a withdrawn Record serve nothing.
 	if _, err := pool.Exec(ctx, `UPDATE record_versions SET quarantined=true WHERE organization=$1 AND id=$2`, org, versionID); err != nil {
 		t.Fatal(err)

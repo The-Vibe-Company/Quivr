@@ -60,7 +60,7 @@ CONNECTORS = [
     {'id': 'core-ingest', 'port': 9950, 'api': True,
      'configuration': lambda env: {'tei_url': config_url(env, 'TEI_URL'), 'tokenizer': TOKENIZER}},
     # Today's search: keywords, vectors or both, from the candidates the engine serves (plugins/core-retrieve).
-    {'id': 'core-retrieve', 'port': 9960, 'api': True, 'worker': False},
+    {'id': 'core-retrieve', 'port': 9960, 'api': True, 'worker': False, 'signing_id': 'core.retrieve'},
 ]
 # The configure command emits a model-locked manifest without a provider call.
 # /app is read-only to the runtime user; both files belong in private /tmp.

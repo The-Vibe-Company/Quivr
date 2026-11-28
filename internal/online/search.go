@@ -68,7 +68,7 @@ func search(ctx context.Context, env Env, args []string) int {
 	if err != nil {
 		return report(env, err)
 	}
-	body := client.SearchRecordsJSONRequestBody{Query: query, CorpusIds: corpora}
+	body := client.SearchRecordsJSONRequestBody{Query: &query, CorpusIds: corpora}
 	if *mode != "" {
 		m := client.SearchRequestMode(*mode)
 		body.Mode = &m

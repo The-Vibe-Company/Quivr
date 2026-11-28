@@ -928,7 +928,9 @@ func Run(command string, args ...string) error {
 	// retrieval share snapshots; one count at a time bounds background load.
 	spaceSnapshots := retrieval.NewSpaceSnapshots(lifecycle.WorkContext(ctx), spaces, coverageRefresh)
 	metadataProjection := retrieval.MetadataProjection{Projection: projection, Metadata: records}
-	search := retrieval.Service{Embedder: embedding, Routing: baseline, Registry: spaceSnapshots, Projection: metadataProjection, Content: contents}
+	// Thumbnail URLs of a search that asks for them are signed by the same
+	// storage, after the hits' final recheck.
+	search := retrieval.Service{Embedder: embedding, Routing: baseline, Registry: spaceSnapshots, Projection: metadataProjection, Content: contents, Thumbnails: blobs}
 	if command == "api" {
 		search.QueryVectors = retrieval.NewQueryVectorCache()
 	}

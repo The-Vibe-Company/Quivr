@@ -95,7 +95,7 @@ func TestManifestFeatureGatesOnlyForStrictNewRanges(t *testing.T) {
 		{"0.21 retrieval", ">=0.21.0 <0.22.0", ">=0.7.0 <0.21.0", ">=0.7.0 <0.22.0",
 			[]func(*plugins.Manifest) bool{(*plugins.Manifest).SupportsRichRetrievalCandidates, (*plugins.Manifest).SupportsDeepCandidatePools}},
 		{"multimodal retrieval", ">=0.23.0 <0.24.0", ">=0.7.0 <0.23.0", ">=0.22.0 <0.24.0",
-			[]func(*plugins.Manifest) bool{(*plugins.Manifest).SupportsMultimodalRetrieval}},
+			[]func(*plugins.Manifest) bool{(*plugins.Manifest).SupportsMultimodalRetrieval, (*plugins.Manifest).SupportsMultimodalQuery}},
 	} {
 		for apiRange, want := range map[string]bool{gate.newRange: true, gate.old: false, gate.wide: false, "not-a-range": false} {
 			m := &plugins.Manifest{Compatibility: plugins.Compatibility{PluginAPI: apiRange}}

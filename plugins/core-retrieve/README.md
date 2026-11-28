@@ -13,6 +13,8 @@ Up to two rounds of candidates, then the ranking:
   Without a served space, hybrid asks for `bm25`; explicit semantic returns `422 unsupported_search`.
   The engine keeps affected Corpora's keywords alongside hybrid candidates,
   reporting their ids in `retrieval_profile.degraded` (`vectors_unavailable`).
+- **Image queries** (`query_blob_id`, Plugin API 0.23) ask only `near_vector` with `query_blob_id` in every served
+  space whose owner declares the `image` query modality, whatever the mode; without one, `no_image_space`.
 - **Ranking** merges candidates by descending index score and keeps each
   Record once across served spaces, with its best available passage and an explanation
   naming the primitive and space. Equal scores rank by segment id.

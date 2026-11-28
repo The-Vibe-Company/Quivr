@@ -127,6 +127,13 @@ func (e *recordingEncoder) EncodeQuery(_ context.Context, _, space, _ string) ([
 	return []float32{0.6, 0.8}, nil
 }
 
+func (e *recordingEncoder) EncodeImageQuery(_ context.Context, _, space, _ string) ([]float32, error) {
+	e.mu.Lock()
+	e.called = append(e.called, "image:"+space)
+	e.mu.Unlock()
+	return []float32{0.8, 0.6}, nil
+}
+
 type multimodalRanker struct {
 	apiRange string
 	served   []plugins.ServedRequest
