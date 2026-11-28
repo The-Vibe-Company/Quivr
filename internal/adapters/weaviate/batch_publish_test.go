@@ -1,0 +1,805 @@
+package weaviate
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+
+	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
+	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
+)
+
+// fakeWeaviate keeps the objects written through gRPC batches and serves the
+// filtered reads, object reads and deletes the projection issues, so a test
+// can compare the objects two publication paths leave behind and count the
+// requests each needs. Schema calls are answered and not counted.
+type fakeWeaviate struct {
+	pb.WeaviateClient
+	mu       sync.Mutex
+	objects  map[string]*fakeObject
+	clock    int64
+	searches int
+	batches  int
+	rest     map[string]int
+}
+
+type fakeObject struct {
+	message *pb.BatchObject
+	props   map[string]*pb.Value
+	created int64
+}
+
+func newFakeWeaviate() *fakeWeaviate {
+	return &fakeWeaviate{objects: map[string]*fakeObject{}, rest: map[string]int{}}
+}
+
+func (f *fakeWeaviate) store() *Store {
+	s := newStore("http://weaviate.invalid", f, nil)
+	s.grpc = f
+	return s
+}
+
+func (f *fakeWeaviate) reset() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.searches, f.batches = 0, 0
+	clear(f.rest)
+}
+
+func (f *fakeWeaviate) grpcCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.searches + f.batches
+}
+
+func (f *fakeWeaviate) restCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, count := range f.rest {
+		n += count
+	}
+	return n
+}
+
+func fakeKey(tenant, id string) string { return tenant + "/" + id }
+
+func textValue(v string) *pb.Value { return &pb.Value{Kind: &pb.Value_TextValue{TextValue: v}} }
+
+func textList(values []string) *pb.Value {
+	return &pb.Value{Kind: &pb.Value_ListValue{ListValue: &pb.ListValue{Kind: &pb.ListValue_TextValues{TextValues: &pb.TextValues{Values: values}}}}}
+}
+
+// storedProperties converts written properties to the typed values a read
+// returns: integer properties as integers, text arrays as text lists.
+func storedProperties(object *pb.BatchObject) map[string]*pb.Value {
+	props := map[string]*pb.Value{}
+	for name, value := range object.GetProperties().GetNonRefProperties().GetFields() {
+		switch kind := value.GetKind().(type) {
+		case *structpb.Value_StringValue:
+			props[name] = textValue(kind.StringValue)
+		case *structpb.Value_BoolValue:
+			props[name] = &pb.Value{Kind: &pb.Value_BoolValue{BoolValue: kind.BoolValue}}
+		case *structpb.Value_NumberValue:
+			if name == embeddingRevision {
+				props[name] = &pb.Value{Kind: &pb.Value_IntValue{IntValue: int64(kind.NumberValue)}}
+			} else {
+				props[name] = &pb.Value{Kind: &pb.Value_NumberValue{NumberValue: kind.NumberValue}}
+			}
+		}
+	}
+	for _, list := range object.GetProperties().GetTextArrayProperties() {
+		props[list.GetPropName()] = textList(list.GetValues())
+	}
+	return props
+}
+
+func (f *fakeWeaviate) BatchObjects(_ context.Context, req *pb.BatchObjectsRequest, _ ...grpc.CallOption) (*pb.BatchObjectsReply, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.batches++
+	for _, object := range req.GetObjects() {
+		key := fakeKey(object.GetTenant(), object.GetUuid())
+		f.clock++
+		created := f.clock
+		if old, ok := f.objects[key]; ok {
+			created = old.created
+		}
+		f.objects[key] = &fakeObject{message: proto.Clone(object).(*pb.BatchObject), props: storedProperties(object), created: created}
+	}
+	return &pb.BatchObjectsReply{}, nil
+}
+
+func propertyText(value *pb.Value) []string {
+	if text, ok := value.GetKind().(*pb.Value_TextValue); ok {
+		return []string{text.TextValue}
+	}
+	return value.GetListValue().GetTextValues().GetValues()
+}
+
+func (o *fakeObject) matches(where *pb.Filters) bool {
+	if where == nil {
+		return true
+	}
+	switch where.GetOperator() {
+	case pb.Filters_OPERATOR_AND:
+		for _, child := range where.GetFilters() {
+			if !o.matches(child) {
+				return false
+			}
+		}
+		return true
+	case pb.Filters_OPERATOR_OR:
+		for _, child := range where.GetFilters() {
+			if o.matches(child) {
+				return true
+			}
+		}
+		return false
+	}
+	field := where.GetTarget().GetProperty()
+	values := propertyText(o.props[field])
+	if field == "_id" {
+		values = []string{o.message.GetUuid()}
+	}
+	switch where.GetOperator() {
+	case pb.Filters_OPERATOR_EQUAL:
+		return slices.Contains(values, where.GetValueText())
+	case pb.Filters_OPERATOR_NOT_EQUAL:
+		return !slices.Contains(values, where.GetValueText())
+	case pb.Filters_OPERATOR_CONTAINS_ANY:
+		return slices.ContainsFunc(values, func(v string) bool { return slices.Contains(where.GetValueTextArray().GetValues(), v) })
+	}
+	panic("fake weaviate: unsupported filter " + where.GetOperator().String())
+}
+
+func (f *fakeWeaviate) Search(_ context.Context, req *pb.SearchRequest, _ ...grpc.CallOption) (*pb.SearchReply, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.searches++
+	prefix := fakeKey(req.GetTenant(), "")
+	var hits []*fakeObject
+	for key, object := range f.objects {
+		if strings.HasPrefix(key, prefix) && object.message.GetCollection() == req.GetCollection() && object.matches(req.GetFilters()) {
+			hits = append(hits, object)
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool { return hits[i].message.GetUuid() < hits[j].message.GetUuid() })
+	if sorts := req.GetSortBy(); len(sorts) > 0 {
+		field, ascending := sorts[0].GetPath()[0], sorts[0].GetAscending()
+		sort.SliceStable(hits, func(i, j int) bool {
+			a, b := hits[i].props[field].GetIntValue(), hits[j].props[field].GetIntValue()
+			return (a < b) == ascending && a != b
+		})
+	}
+	if limit := int(req.GetLimit()); len(hits) > limit {
+		hits = hits[:limit]
+	}
+	reply := &pb.SearchReply{}
+	for _, object := range hits {
+		props := map[string]*pb.Value{}
+		if req.GetProperties().GetReturnAllNonrefProperties() {
+			props = object.props
+		} else {
+			for _, name := range req.GetProperties().GetNonRefProperties() {
+				if value, ok := object.props[name]; ok {
+					props[name] = value
+				}
+			}
+		}
+		reply.Results = append(reply.Results, &pb.SearchResult{
+			Metadata:   &pb.MetadataResult{Id: object.message.GetUuid(), CreationTimeUnix: object.created},
+			Properties: &pb.PropertiesResult{NonRefProps: &pb.Properties{Fields: props}},
+		})
+	}
+	return reply, nil
+}
+
+func jsonValue(value *pb.Value) any {
+	converted, _ := protoValue(value)
+	return converted
+}
+
+func (f *fakeWeaviate) RoundTrip(r *http.Request) (*http.Response, error) {
+	reply := func(code int, body any) (*http.Response, error) {
+		raw, _ := json.Marshal(body)
+		return &http.Response{StatusCode: code, Body: io.NopCloser(bytes.NewReader(raw)), Header: make(http.Header), Request: r}, nil
+	}
+	if strings.HasPrefix(r.URL.Path, "/v1/schema") {
+		return reply(http.StatusOK, map[string]any{"properties": []any{}, "vectorConfig": map[string]any{}})
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	tenant := r.URL.Query().Get("tenant")
+	switch {
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/objects/"):
+		f.rest["get"]++
+		id := r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:]
+		object, ok := f.objects[fakeKey(tenant, id)]
+		if !ok {
+			return reply(http.StatusNotFound, nil)
+		}
+		props := map[string]any{}
+		for name, value := range object.props {
+			props[name] = jsonValue(value)
+		}
+		vectors := map[string][]float32{}
+		for _, vector := range object.message.GetVectors() {
+			raw := vector.GetVectorBytes()
+			decoded := make([]float32, len(raw)/4)
+			for i := range decoded {
+				decoded[i] = math.Float32frombits(binary.LittleEndian.Uint32(raw[4*i:]))
+			}
+			vectors[vector.GetName()] = decoded
+		}
+		return reply(http.StatusOK, map[string]any{"properties": props, "vectors": vectors})
+	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/objects/"):
+		f.rest["delete"]++
+		key := fakeKey(tenant, r.URL.Path[strings.LastIndexByte(r.URL.Path, '/')+1:])
+		if _, ok := f.objects[key]; !ok {
+			return reply(http.StatusNotFound, nil)
+		}
+		delete(f.objects, key)
+		return reply(http.StatusNoContent, nil)
+	case r.Method == http.MethodDelete && r.URL.Path == "/v1/batch/objects":
+		f.rest["batch-delete"]++
+		var body struct {
+			Match struct {
+				Where struct {
+					Operands []struct {
+						ValueText string `json:"valueText"`
+					} `json:"operands"`
+				} `json:"where"`
+			} `json:"match"`
+		}
+		raw, _ := io.ReadAll(r.Body)
+		if err := json.Unmarshal(raw, &body); err != nil {
+			return reply(http.StatusBadRequest, nil)
+		}
+		matched := 0
+		for _, operand := range body.Match.Where.Operands {
+			if _, ok := f.objects[fakeKey(tenant, operand.ValueText)]; ok {
+				delete(f.objects, fakeKey(tenant, operand.ValueText))
+				matched++
+			}
+		}
+		return reply(http.StatusOK, map[string]any{"results": map[string]any{"matches": matched, "limit": 10000, "successful": matched, "failed": 0}})
+	}
+	f.rest[r.Method+" "+r.URL.Path]++
+	return reply(http.StatusOK, map[string]any{})
+}
+
+// snapshot encodes every stored object deterministically, by identity.
+// Repeated fields built from map iteration are sorted first.
+func (f *fakeWeaviate) snapshot(t testing.TB) map[string]string {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make(map[string]string, len(f.objects))
+	for key, object := range f.objects {
+		message := proto.Clone(object.message).(*pb.BatchObject)
+		props := message.GetProperties()
+		sort.Slice(props.TextArrayProperties, func(i, j int) bool {
+			return props.TextArrayProperties[i].GetPropName() < props.TextArrayProperties[j].GetPropName()
+		})
+		sort.Strings(props.EmptyListProps)
+		sort.Slice(message.Vectors, func(i, j int) bool { return message.Vectors[i].GetName() < message.Vectors[j].GetName() })
+		raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(message)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out[key] = string(raw)
+	}
+	return out
+}
+
+func sameSnapshots(t *testing.T, got, want map[string]string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("stored objects=%d, want %d", len(got), len(want))
+	}
+	for key, raw := range want {
+		if got[key] != raw {
+			t.Fatalf("object %s differs from per-document publication", key)
+		}
+	}
+}
+
+func (f *fakeWeaviate) kinds() map[string]int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]int{}
+	for _, object := range f.objects {
+		kind := object.props[itemKind].GetTextValue()
+		if len(object.message.GetVectors()) > 0 {
+			kind += "+vectors"
+		}
+		out[kind]++
+	}
+	return out
+}
+
+const batchOrg = "organization"
+
+func batchGeneration(unified bool) content.Generation {
+	return content.Generation{ID: "generation", Collection: "BatchDocuments", SpaceID: "space", ItemKeywordsProjected: unified}
+}
+
+// batchDocuments builds n documents of the given number of segments, every
+// segment with a vector scaled by shift, and record ACLs on every other one.
+func batchDocuments(tb testing.TB, g content.Generation, n, segments, dims int, shift float32) []retrieval.DocumentProjection {
+	tb.Helper()
+	docs := make([]retrieval.DocumentProjection, n)
+	for i := range docs {
+		v := content.Version{ID: fmt.Sprintf("version-%03d", i), RecordID: fmt.Sprintf("record-%03d", i)}
+		if i%2 == 0 {
+			v.RecordACL = []string{"principal-a", "principal-b"}
+		}
+		seg := content.Segmentation{ID: fmt.Sprintf("segmentation-%03d", i), VersionID: v.ID, Recipe: "fixed"}
+		d := retrieval.DocumentProjection{Namespace: "namespace", Version: v}
+		for j := range segments {
+			id := fmt.Sprintf("segment-%03d-%d", i, j)
+			seg.Segments = append(seg.Segments, content.Segment{ID: id, Text: fmt.Sprintf("passage %d of document %d", j, i), Title: "Title"})
+			vector := make([]float32, dims)
+			for k := range vector {
+				vector[k] = shift * float32(i*segments+j+1) / float32(k+1)
+			}
+			raw, err := content.VectorBytes(vector)
+			if err != nil {
+				tb.Fatal(err)
+			}
+			d.Embeddings = append(d.Embeddings, content.EmbeddingData{Vector: vector, Artifact: content.Embedding{
+				Organization: batchOrg, CorpusID: "corpus", SpaceID: g.SpaceID, SegmentID: id, Payload: content.Blob{SHA256: content.Hash(raw)},
+			}})
+		}
+		d.Segmentation = seg
+		docs[i] = d
+	}
+	return docs
+}
+
+// publishEach is the per-document path rebuild takes today.
+func publishEach(ctx context.Context, s *Store, g content.Generation, docs []retrieval.DocumentProjection) error {
+	for _, d := range docs {
+		if err := s.Publish(ctx, g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation); err != nil {
+			return err
+		}
+		if len(d.Embeddings) > 0 {
+			if err := s.PublishEmbeddings(ctx, g, batchOrg, d.Embeddings); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// Fifty documents of two segments land in one identity lookup and two
+// inserts, leave exactly the objects the per-document path leaves, and never
+// write, read back or retire a seed.
+func TestPublishDocumentsMatchesPerDocumentPublication(t *testing.T) {
+	ctx := context.Background()
+	g := batchGeneration(true)
+	docs := batchDocuments(t, g, 50, 2, 8, 1)
+
+	reference := newFakeWeaviate()
+	if err := publishEach(ctx, reference.store(), g, docs); err != nil {
+		t.Fatal(err)
+	}
+	batched := newFakeWeaviate()
+	if err := batched.store().PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
+		t.Fatal(err)
+	}
+	if got := batched.grpcCalls(); got > 3 {
+		t.Fatalf("batched gRPC calls=%d, want at most 3", got)
+	}
+	if batched.searches != 1 || batched.batches != 2 || batched.restCalls() != 0 {
+		t.Fatalf("batched searches=%d batches=%d rest=%v, want 1 lookup, 2 inserts and no object request", batched.searches, batched.batches, batched.rest)
+	}
+	if got := reference.grpcCalls() + reference.restCalls(); got < 300 {
+		t.Fatalf("per-document requests=%d, want the ~7 per document this replaces", got)
+	}
+	sameSnapshots(t, batched.snapshot(t), reference.snapshot(t))
+	if kinds := batched.kinds(); kinds["segment+vectors"] != 100 || kinds["item"] != 50 || len(kinds) != 2 {
+		t.Fatalf("stored kinds=%v, want 100 enriched segments and 50 items", kinds)
+	}
+}
+
+// A replay over either path's result verifies the objects in place and writes
+// nothing; a replay over seeds or an older snapshot reconciles through the
+// per-document path, which retires them under the revision rules.
+func TestPublishDocumentsReplayReconciles(t *testing.T) {
+	ctx := context.Background()
+	g := batchGeneration(true)
+	docs := batchDocuments(t, g, 6, 2, 4, 1)
+
+	t.Run("exact replay", func(t *testing.T) {
+		for name, first := range map[string]func(*Store) error{
+			"batched":      func(s *Store) error { return s.PublishDocuments(ctx, g, batchOrg, "corpus", docs) },
+			"per-document": func(s *Store) error { return publishEach(ctx, s, g, docs) },
+		} {
+			f := newFakeWeaviate()
+			s := f.store()
+			if err := first(s); err != nil {
+				t.Fatal(err)
+			}
+			before := f.snapshot(t)
+			f.reset()
+			if err := s.PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
+				t.Fatal(err)
+			}
+			if f.searches != 1 || f.batches != 0 || f.rest["get"] != 18 || len(f.rest) != 1 {
+				t.Fatalf("%s replay: searches=%d batches=%d rest=%v, want one lookup and one verification read per object", name, f.searches, f.batches, f.rest)
+			}
+			sameSnapshots(t, f.snapshot(t), before)
+		}
+	})
+
+	t.Run("seeds and older snapshots", func(t *testing.T) {
+		reembedded := batchDocuments(t, g, 6, 2, 4, 2)
+		reference, batched := newFakeWeaviate(), newFakeWeaviate()
+		rs, bs := reference.store(), batched.store()
+		// Documents 0-1 hold only seeds, as Publish leaves them before its
+		// embeddings; documents 2-3 hold an older embedding snapshot.
+		for _, s := range []*Store{rs, bs} {
+			for _, d := range docs[:2] {
+				if err := s.Publish(ctx, g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := publishEach(ctx, rs, g, docs[2:4]); err != nil {
+			t.Fatal(err)
+		}
+		if err := bs.PublishDocuments(ctx, g, batchOrg, "corpus", docs[2:4]); err != nil {
+			t.Fatal(err)
+		}
+		if err := publishEach(ctx, rs, g, reembedded); err != nil {
+			t.Fatal(err)
+		}
+		if err := bs.PublishDocuments(ctx, g, batchOrg, "corpus", reembedded); err != nil {
+			t.Fatal(err)
+		}
+		sameSnapshots(t, batched.snapshot(t), reference.snapshot(t))
+		if kinds := batched.kinds(); kinds["segment+vectors"] != 12 || kinds["item"] != 6 || len(kinds) != 2 {
+			t.Fatalf("stored kinds=%v, want no seed or superseded snapshot left", kinds)
+		}
+		// Only documents 2-3 replaced a snapshot; the others were enriched once.
+		for key, object := range batched.objects {
+			want := int64(0)
+			if segment := object.props["segmentId"].GetTextValue(); strings.HasPrefix(segment, "segment-002-") || strings.HasPrefix(segment, "segment-003-") {
+				want = 1
+			}
+			if revision := object.props[embeddingRevision].GetIntValue(); revision != want {
+				t.Fatalf("object %s revision=%d, want %d", key, revision, want)
+			}
+		}
+	})
+}
+
+// A generation without item keywords keeps immutable passage anchors beside
+// separate embedding objects; the batch writes the same objects.
+func TestPublishDocumentsLegacyGeneration(t *testing.T) {
+	ctx := context.Background()
+	g := batchGeneration(false)
+	docs := batchDocuments(t, g, 50, 2, 8, 1)
+	reference, batched := newFakeWeaviate(), newFakeWeaviate()
+	if err := publishEach(ctx, reference.store(), g, docs); err != nil {
+		t.Fatal(err)
+	}
+	s := batched.store()
+	if err := s.PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
+		t.Fatal(err)
+	}
+	sameSnapshots(t, batched.snapshot(t), reference.snapshot(t))
+	if kinds := batched.kinds(); kinds[""] != 100 || kinds["+vectors"] != 100 {
+		t.Fatalf("stored kinds=%v, want 100 anchors and 100 embedding objects", kinds)
+	}
+	if calls, per := batched.grpcCalls()+batched.restCalls(), reference.grpcCalls()+reference.restCalls(); calls*10 > per {
+		t.Fatalf("batched requests=%d, per-document=%d, want a tenth or less", calls, per)
+	}
+	before := batched.snapshot(t)
+	if err := s.PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
+		t.Fatal(err)
+	}
+	sameSnapshots(t, batched.snapshot(t), before)
+}
+
+// Backfill embeddings of many documents share one inventory, anchor read,
+// insert and seed retirement per chunk, and a document whose objects are gone
+// fails alone.
+func TestPublishEmbeddingsBatchCoalescesDocuments(t *testing.T) {
+	ctx := context.Background()
+	g := batchGeneration(true)
+	docs := batchDocuments(t, g, 50, 2, 8, 1)
+	data := make([][]content.EmbeddingData, len(docs))
+	for i, d := range docs {
+		data[i] = d.Embeddings
+	}
+	reference, batched := newFakeWeaviate(), newFakeWeaviate()
+	rs, bs := reference.store(), batched.store()
+	for _, s := range []*Store{rs, bs} {
+		for _, d := range docs[1:] {
+			if err := s.Publish(ctx, g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	reference.reset()
+	batched.reset()
+	for _, d := range data[1:] {
+		if err := rs.PublishEmbeddings(ctx, g, batchOrg, d); err != nil {
+			t.Fatal(err)
+		}
+	}
+	errs := bs.PublishEmbeddingsBatch(ctx, g, batchOrg, data)
+	if !errors.Is(errs[0], retrieval.ErrProjectionMissing) {
+		t.Fatalf("unpublished document error=%v, want ErrProjectionMissing", errs[0])
+	}
+	for i, err := range errs[1:] {
+		if err != nil {
+			t.Fatalf("document %d: %v", i+1, err)
+		}
+	}
+	sameSnapshots(t, batched.snapshot(t), reference.snapshot(t))
+	if kinds := batched.kinds(); kinds["segment+vectors"] != 98 || kinds["item"] != 49 || len(kinds) != 2 {
+		t.Fatalf("stored kinds=%v, want every seed retired", kinds)
+	}
+	// The chunk that met the missing document is attributed per document;
+	// the rest is shared.
+	if per, got := reference.grpcCalls()+reference.restCalls(), batched.grpcCalls()+batched.restCalls(); got*2 > per {
+		t.Fatalf("batched requests=%d, per-document=%d, want half or less", got, per)
+	}
+	reference.reset()
+	batched.reset()
+	if errs := bs.PublishEmbeddingsBatch(ctx, g, batchOrg, data[1:]); slices.ContainsFunc(errs, func(err error) bool { return err != nil }) {
+		t.Fatalf("replay errors=%v", errs)
+	}
+	if batched.batches != 0 || batched.restCalls() != 98 {
+		t.Fatalf("replay batches=%d rest=%v, want only verification reads", batched.batches, batched.rest)
+	}
+}
+
+// blockingWrites holds every batch write until released and records how many
+// of each work class are in flight.
+type blockingWrites struct {
+	pb.WeaviateClient
+	release  chan struct{}
+	mu       sync.Mutex
+	inFlight map[string]int
+	peak     map[string]int
+	sent     int
+}
+
+func (f *blockingWrites) BatchObjects(ctx context.Context, _ *pb.BatchObjectsRequest, _ ...grpc.CallOption) (*pb.BatchObjectsReply, error) {
+	class := workqueue.Class(ctx)
+	f.mu.Lock()
+	f.sent++
+	f.inFlight[class]++
+	f.peak[class] = max(f.peak[class], f.inFlight[class])
+	f.mu.Unlock()
+	<-f.release
+	f.mu.Lock()
+	f.inFlight[class]--
+	f.mu.Unlock()
+	return &pb.BatchObjectsReply{}, nil
+}
+
+func (f *blockingWrites) Search(context.Context, *pb.SearchRequest, ...grpc.CallOption) (*pb.SearchReply, error) {
+	return &pb.SearchReply{}, nil
+}
+
+func (f *blockingWrites) count(class string) (inFlight, sent int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.inFlight[class], f.sent
+}
+
+// Bulk writes beyond the cap wait without sending, and give up with their
+// context; live writes and reads pass a saturated bulk class.
+func TestBulkWritesAreAdmittedSeparatelyFromLive(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &blockingWrites{release: make(chan struct{}), inFlight: map[string]int{}, peak: map[string]int{}}
+		s := writeStore(&objectREST{}, nil)
+		s.grpc = client
+		s.Client.Timeout = 0
+		objects := writeObjects(1, 4)
+		bulk := workqueue.WithClass(context.Background(), workqueue.Bulk)
+		var wg sync.WaitGroup
+		errs := make(chan error, 3*bulkWriteConcurrency)
+		for range 2 * bulkWriteConcurrency {
+			wg.Go(func() { errs <- s.insertBatch(bulk, slices.Clone(objects)) })
+		}
+		synctest.Wait()
+		if inFlight, _ := client.count(workqueue.Bulk); inFlight != bulkWriteConcurrency {
+			t.Fatalf("bulk writes in flight=%d, want %d", inFlight, bulkWriteConcurrency)
+		}
+
+		wg.Go(func() { errs <- s.insertBatch(context.Background(), slices.Clone(objects)) })
+		synctest.Wait()
+		if inFlight, _ := client.count(workqueue.Live); inFlight != 1 {
+			t.Fatalf("live writes in flight=%d, want 1 beside saturated bulk writes", inFlight)
+		}
+		if _, err := s.projectionRows(context.Background(), "WriteObjects", filter{}, 1, searchOrder{}, nil, false); err != nil {
+			t.Fatalf("live read during saturated bulk writes: %v", err)
+		}
+
+		waiting, cancel := context.WithCancel(bulk)
+		wg.Go(func() { errs <- s.insertBatch(waiting, slices.Clone(objects)) })
+		synctest.Wait()
+		_, sent := client.count(workqueue.Bulk)
+		cancel()
+		synctest.Wait()
+		if _, after := client.count(workqueue.Bulk); after != sent {
+			t.Fatalf("a cancelled bulk write was sent")
+		}
+		if err := <-errs; !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled bulk write error=%v, want context.Canceled", err)
+		}
+
+		close(client.release)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		if client.peak[workqueue.Bulk] != bulkWriteConcurrency || client.sent != 2*bulkWriteConcurrency+1 {
+			t.Fatalf("bulk peak=%d sent=%d, want peak %d and every admitted write sent", client.peak[workqueue.Bulk], client.sent, bulkWriteConcurrency)
+		}
+	})
+}
+
+// BenchmarkPublishDocuments compares rebuild publication of 50 documents of
+// two 768-dimension segments one document at a time and batched. The fake
+// answers in memory, so requests/op carries the network cost.
+func BenchmarkPublishDocuments(b *testing.B) {
+	ctx := context.Background()
+	g := batchGeneration(true)
+	docs := batchDocuments(b, g, 50, 2, 768, 1)
+	for _, bench := range []struct {
+		name    string
+		publish func(*Store) error
+	}{
+		{"per-document", func(s *Store) error { return publishEach(ctx, s, g, docs) }},
+		{"batched", func(s *Store) error { return s.PublishDocuments(ctx, g, batchOrg, "corpus", docs) }},
+	} {
+		b.Run(bench.name, func(b *testing.B) {
+			f := newFakeWeaviate()
+			s := f.store()
+			var grpcCalls, restCalls int
+			b.ReportAllocs()
+			for b.Loop() {
+				f.mu.Lock()
+				clear(f.objects)
+				f.mu.Unlock()
+				f.reset()
+				if err := bench.publish(s); err != nil {
+					b.Fatal(err)
+				}
+				grpcCalls += f.grpcCalls()
+				restCalls += f.restCalls()
+			}
+			b.ReportMetric(float64(grpcCalls)/float64(b.N), "grpc-calls/op")
+			b.ReportMetric(float64(restCalls)/float64(b.N), "rest-calls/op")
+		})
+	}
+}
+
+type savedMetadata struct {
+	mu       sync.Mutex
+	versions []string
+}
+
+func (m *savedMetadata) SaveProjectionMetadata(_ context.Context, _, versionID, _ string, _ map[string]any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.versions = append(m.versions, versionID)
+	return nil
+}
+
+// projectionOnly hides the Store's batch capabilities.
+type projectionOnly struct{ retrieval.Projection }
+
+// The metadata wrapper batches through a capable projection, falls back to
+// one document at a time otherwise, and records catalog metadata per document
+// on both paths.
+func TestMetadataProjectionPublishesDocuments(t *testing.T) {
+	ctx := context.Background()
+	g := batchGeneration(true)
+	g.MetadataProjected = true
+	docs := batchDocuments(t, g, 4, 2, 4, 1)
+	reference := newFakeWeaviate()
+	if err := publishEach(ctx, reference.store(), g, docs); err != nil {
+		t.Fatal(err)
+	}
+	for name, wrap := range map[string]func(*Store) retrieval.Projection{
+		"batched":      func(s *Store) retrieval.Projection { return s },
+		"per-document": func(s *Store) retrieval.Projection { return projectionOnly{s} },
+	} {
+		f := newFakeWeaviate()
+		saved := &savedMetadata{}
+		p := retrieval.MetadataProjection{Projection: wrap(f.store()), Metadata: saved}
+		if err := retrieval.PublishDocuments(ctx, p, g, batchOrg, "corpus", docs); err != nil {
+			t.Fatal(err)
+		}
+		if want := []string{"version-000", "version-001", "version-002", "version-003"}; !slices.Equal(saved.versions, want) {
+			t.Fatalf("%s: saved metadata for %v, want %v", name, saved.versions, want)
+		}
+		if batched := f.batches == 1; batched != (name == "batched") {
+			t.Fatalf("%s: inserts=%d", name, f.batches)
+		}
+		sameSnapshots(t, f.snapshot(t), reference.snapshot(t))
+	}
+}
+
+// BenchmarkPublishEmbeddingsBatch compares backfill enrichment of 50 seeded
+// documents of two 768-dimension segments one document at a time and batched.
+func BenchmarkPublishEmbeddingsBatch(b *testing.B) {
+	ctx := context.Background()
+	g := batchGeneration(true)
+	docs := batchDocuments(b, g, 50, 2, 768, 1)
+	data := make([][]content.EmbeddingData, len(docs))
+	for i, d := range docs {
+		data[i] = d.Embeddings
+	}
+	for _, bench := range []struct {
+		name    string
+		publish func(*Store) error
+	}{
+		{"per-document", func(s *Store) error {
+			for _, d := range data {
+				if err := s.PublishEmbeddings(ctx, g, batchOrg, d); err != nil {
+					return err
+				}
+			}
+			return nil
+		}},
+		{"batched", func(s *Store) error { return errors.Join(s.PublishEmbeddingsBatch(ctx, g, batchOrg, data)...) }},
+	} {
+		b.Run(bench.name, func(b *testing.B) {
+			f := newFakeWeaviate()
+			s := f.store()
+			var grpcCalls, restCalls int
+			b.ReportAllocs()
+			for b.Loop() {
+				b.StopTimer()
+				f.mu.Lock()
+				clear(f.objects)
+				f.mu.Unlock()
+				for _, d := range docs {
+					if err := s.Publish(ctx, g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation); err != nil {
+						b.Fatal(err)
+					}
+				}
+				f.reset()
+				b.StartTimer()
+				if err := bench.publish(s); err != nil {
+					b.Fatal(err)
+				}
+				grpcCalls += f.grpcCalls()
+				restCalls += f.restCalls()
+			}
+			b.ReportMetric(float64(grpcCalls)/float64(b.N), "grpc-calls/op")
+			b.ReportMetric(float64(restCalls)/float64(b.N), "rest-calls/op")
+		})
+	}
+}
