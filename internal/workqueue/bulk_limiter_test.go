@@ -228,6 +228,16 @@ func TestBulkLimiterRespectsContextCancellation(t *testing.T) {
 	lim := NewBulkLimiter(AIMDConfig{Min: 1, Initial: 1, Max: 2, RecoveryWindow: 2})
 	bulkCtx := WithClass(context.Background(), Bulk)
 
+	// Case 0: already-cancelled context never acquires a slot or updates AIMD.
+	preCanceled, cancelPre := context.WithCancel(bulkCtx)
+	cancelPre()
+	if _, err := lim.Acquire(preCanceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("already-cancelled Acquire error = %v, want context.Canceled", err)
+	}
+	if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.Limit != 1 {
+		t.Fatalf("already-cancelled Acquire mutated state: %+v", st)
+	}
+
 	// Case 1: cancelled while waiting on capacity.
 	held, err := lim.Acquire(bulkCtx)
 	if err != nil {

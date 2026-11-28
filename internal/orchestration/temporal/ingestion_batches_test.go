@@ -300,12 +300,16 @@ func TestIngestionBatchConvergesAfterWorkerKill(t *testing.T) {
 // Cancelling a batch stops each lane within its current step: a step that
 // still completes after the cancellation is not followed by another one.
 func TestIngestionBatchCancellationStopsWithinOneStep(t *testing.T) {
-	r := simulateStages(t, stageScenario{receipts: 32, cancelAt: stageRunLatency / 2})
-	if r.steps.runCalls["0"] == 0 {
-		t.Fatal("no step was running when the batch was cancelled")
-	}
-	if len(r.steps.enriched) != 0 {
-		t.Fatalf("receipts enriched after cancellation: %v", r.steps.enriched)
+	for _, queue := range []string{workqueue.Live, workqueue.Bulk} {
+		t.Run(queue, func(t *testing.T) {
+			r := simulateStages(t, stageScenario{receipts: 32, workQueue: queue, cancelAt: stageRunLatency / 2})
+			if r.steps.runCalls["0"] == 0 {
+				t.Fatal("no step was running when the batch was cancelled")
+			}
+			if len(r.steps.enriched) != 0 {
+				t.Fatalf("receipts enriched after cancellation: %v", r.steps.enriched)
+			}
+		})
 	}
 }
 
@@ -324,9 +328,10 @@ func BenchmarkIngestionBatchStages(b *testing.B) {
 }
 
 type stageScenario struct {
-	receipts int
-	kill     killPoint
-	cancelAt time.Duration // cancels the activity context at this virtual time
+	receipts  int
+	workQueue string
+	kill      killPoint
+	cancelAt  time.Duration // cancels the activity context at this virtual time
 }
 
 type stageResult struct {
@@ -353,6 +358,9 @@ func simulateStages(tb testing.TB, sc stageScenario) stageResult {
 	if sc.cancelAt > 0 {
 		background, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		if sc.workQueue == workqueue.Bulk {
+			background = workqueue.WithBulkLimiter(background, workqueue.NewBulkLimiter(workqueue.AIMDConfig{Min: 1, Initial: 8, Max: 16, RecoveryWindow: 4}))
+		}
 		env.SetWorkerOptions(worker.Options{BackgroundActivityContext: background})
 		clock.At(sc.cancelAt, cancel)
 	}
@@ -396,7 +404,11 @@ func simulateStages(tb testing.TB, sc stageScenario) stageResult {
 		payload += size(out)
 		s.mu.Unlock()
 	})
-	in := content.DispatchBatch{ID: "batch", WorkQueue: workqueue.Live}
+	queue := sc.workQueue
+	if queue == "" {
+		queue = workqueue.Live
+	}
+	in := content.DispatchBatch{ID: "batch", WorkQueue: queue}
 	for i := range sc.receipts {
 		in.Receipts = append(in.Receipts, content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)})
 	}

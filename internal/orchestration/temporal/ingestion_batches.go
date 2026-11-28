@@ -132,6 +132,9 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 			if done[i] {
 				continue
 			}
+			if ctx.Err() != nil {
+				break admit
+			}
 			var releaseBulk func(error)
 			if isBulk {
 				var err error
@@ -140,8 +143,8 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 					break admit
 				}
 				if ctx.Err() != nil {
-					releaseBulk(ctx.Err())
-					break
+					releaseBulk(context.Canceled)
+					break admit
 				}
 			} else {
 				select {
@@ -153,7 +156,7 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 				// both ready; a cancelled batch admits no further receipt.
 				if ctx.Err() != nil {
 					<-stage1
-					break
+					break admit
 				}
 			}
 			wg.Go(func() {
@@ -162,7 +165,10 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 					lanes = receiptLanes{retrievalReady: sync.OnceFunc(func() { <-stage1 }), enrich: enrich}
 					defer lanes.retrievalReady()
 				}
-				err := processBatchedReceipt(ctx, steps, pins, in.Receipts[i], lanes)
+				var err error
+				if err = ctx.Err(); err == nil {
+					err = processBatchedReceipt(ctx, steps, pins, in.Receipts[i], lanes)
+				}
 				if releaseBulk != nil {
 					releaseBulk(err)
 				}
@@ -216,6 +222,9 @@ func processBatchedReceipt(ctx context.Context, steps Steps, pins Pinner, in con
 // processReceipt runs both stages under one trace, pin and lease. A cancelled
 // batch stops after the current step instead of starting another one.
 func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Dispatch, lanes receiptLanes) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	parent := trace.SpanContextFromContext(ctx)
 	ctx, span := telemetry.Start(telemetry.Restore(ctx, in.TraceContext), "ingestion.receipt", trace.WithLinks(trace.Link{SpanContext: parent}))
 	defer span.End()
@@ -224,6 +233,9 @@ func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Di
 		return err
 	}
 	for round := 0; ; round++ {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
 		attempt, cancel := context.WithTimeout(pinned, 30*time.Second)
 		err = steps.Run(attempt, in.Organization, in.ReceiptID)
 		cancel()

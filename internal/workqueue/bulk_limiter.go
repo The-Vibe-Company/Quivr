@@ -111,6 +111,10 @@ func (l *BulkLimiter) Acquire(ctx context.Context) (func(error), error) {
 	}
 
 	l.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		l.mu.Unlock()
+		return nil, err
+	}
 	if l.liveActive == 0 && l.bulkInUse < l.aimd.limit && len(l.waiters) == 0 {
 		l.bulkInUse++
 		epoch := l.aimd.epoch
