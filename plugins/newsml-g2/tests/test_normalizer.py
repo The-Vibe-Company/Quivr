@@ -4,6 +4,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import jsonschema
+import yaml
 from quivr_plugin.testing import build_request, expect_response, invoke_fixture
 from newsml_g2.normalizer import plugin
 
@@ -171,3 +173,180 @@ class Normalizer(unittest.TestCase):
             with self.subTest(path=path):
                 reply = self.invoke(xml, {'header_paths': [path]})
                 self.assertEqual(reply.body['code'], 'invalid_configuration')
+
+    def _validate_document_and_common_schemas(self, response):
+        manifest = yaml.safe_load((ROOT / 'quivr-plugin.yaml').read_text(encoding='utf-8'))
+        doc_schema = manifest['extensions']['newsml-g2.document']['1']
+        jsonschema.validate(response.extensions['newsml-g2.document'].data, doc_schema)
+        common_schema = json.loads((ROOT.parent.parent / 'contracts' / 'shared' / 'v0' / 'common-metadata.schema.json').read_text(encoding='utf-8'))
+        jsonschema.validate(response.extensions['quivr.metadata'].data, common_schema)
+
+    def test_photo_item_extracts_caption_source_type_and_remote_content(self):
+        response = expect_response(invoke_fixture(plugin, ROOT / 'fixtures' / 'photo.json'))
+        self.assertIsNone(response.warnings)
+        self.assertEqual(response.language, 'en')
+        self.assertEqual(
+            [(p.key, p.role, p.content.text if p.content.kind == 'text' else None) for p in response.manifest.parts],
+            [
+                ('headline-1', 'title', 'Harbour lighthouse at sunrise'),
+                ('slugline-1', 'body', 'HARBOUR-LIGHTHOUSE'),
+                ('caption-1', 'body', 'Fishing boats pass the eastern breakwater beneath the harbour lighthouse at dawn.'),
+                ('source', 'source', None),
+            ],
+        )
+        self.assertEqual(response.manifest.parts[2].extensions['newsml-g2.text'].data, {'language': 'en'})
+        self.assertEqual(response.extensions['quivr.metadata'].data, {
+            'source_type': 'photo',
+            'language': 'en',
+            'published_at': '2026-02-14T08:00:00Z',
+            'source': 'https://example.com/photos',
+            'author': ['urn:example:photographer:1'],
+            'tags': ['lighthouse', 'harbour'],
+            'place': ['East Pier'],
+            'country': ['FR'],
+        })
+        self.assertEqual(response.extensions['newsml-g2.document'].data['remote_content'], [
+            {
+                'href': 'https://example.com/media/lighthouse-preview.jpg',
+                'rendition': 'rnd:preview',
+                'contenttype': 'image/jpeg',
+                'width': 640,
+                'height': 426,
+                'size': 48210,
+                'residref': 'urn:example:media:lighthouse:preview',
+            },
+            {
+                'href': 'https://example.com/media/lighthouse-highres.jpg',
+                'rendition': 'rnd:highRes',
+                'contenttype': 'image/jpeg',
+                'width': 2400,
+                'height': 1600,
+                'size': 894120,
+                'residref': 'urn:example:media:lighthouse:highres',
+            },
+        ])
+        self._validate_document_and_common_schemas(response)
+
+    def test_caption_role_preference_deduplication_and_text_article_guard(self):
+        # Caption roles take priority over summaries/unroled descriptions, duplicate
+        # texts collapse, and a caption-only photo infers language without no_text_parts.
+        xml = (
+            f'<newsItem xmlns="{NAR}">'
+            '<itemMeta><itemClass uri="http://cv.iptc.org/newscodes/ninature/picture"/></itemMeta>'
+            '<contentMeta>'
+            '<description role="drol:summary">Short summary omitted when caption exists.</description>'
+            '<description>Unroled note omitted when caption exists.</description>'
+            '<description role="drol:caption" xml:lang="fr">  Bateaux amarrés au quai nord.  </description>'
+            '<description role="descRole:caption" xml:lang="fr">Bateaux   amarrés au quai nord.</description>'
+            '<description role="caption" xml:lang="en">Boats moored along the northern quay.</description>'
+            '</contentMeta></newsItem>'
+        )
+        response = expect_response(self.invoke(xml))
+        self.assertIsNone(response.warnings)
+        self.assertEqual(response.language, 'fr')
+        self.assertEqual(response.extensions['quivr.metadata'].data['source_type'], 'photo')
+        self.assertEqual(
+            [(p.key, p.role, p.content.text, p.extensions['newsml-g2.text'].data)
+             for p in response.manifest.parts if p.content.kind == 'text'],
+            [
+                ('caption-1', 'body', 'Bateaux amarrés au quai nord.', {'language': 'fr'}),
+                ('caption-2', 'body', 'Boats moored along the northern quay.', {'language': 'en'}),
+            ],
+        )
+
+        # Fallback tiers: roleuri and QCode-list role are recognized as caption roles;
+        # unroled description wins next, otherwise any non-empty description.
+        for desc_xml, expected_text in [
+            ('<description>Unroled note.</description><description roleuri="http://cv.iptc.org/newscodes/descriptionrole/caption">URI caption.</description>', 'URI caption.'),
+            ('<description>Unroled note.</description><description role="drol:main drol:caption">List role caption.</description>', 'List role caption.'),
+            ('<description role="drol:abstract">Ignored abstract</description><description>Generic photo caption.</description>', 'Generic photo caption.'),
+            ('<description role="drol:abstract">Fallback abstract caption.</description>', 'Fallback abstract caption.'),
+        ]:
+            with self.subTest(expected=expected_text):
+                reply = expect_response(self.invoke(f'<newsItem xmlns="{NAR}"><contentMeta>{desc_xml}</contentMeta></newsItem>'))
+                self.assertIsNone(reply.warnings)
+                self.assertEqual([(p.key, p.role, p.content.text) for p in reply.manifest.parts if p.content.kind == 'text'],
+                                 [('caption-1', 'body', expected_text)])
+
+        # Picture with both description and inlineXML keeps XML source order (caption
+        # before paragraph) and skips captions repeating headline or paragraph text.
+        mixed_photo_xml = (
+            f'<newsItem xmlns="{NAR}" xml:lang="en">'
+            '<itemMeta><itemClass qcode="ninat:picture"/></itemMeta>'
+            '<contentMeta>'
+            '<headline>Harbour beacon</headline>'
+            '<description role="drol:caption">Harbour beacon</description>'
+            '<description role="drol:caption">Beacon glowing at dusk.</description>'
+            '<description role="drol:caption">Extended photo note.</description>'
+            '</contentMeta>'
+            '<contentSet><inlineXML><p xmlns="">Extended photo note.</p><p xmlns="">Second paragraph.</p></inlineXML></contentSet>'
+            '</newsItem>'
+        )
+        mixed_photo = expect_response(self.invoke(mixed_photo_xml))
+        self.assertEqual(
+            [(p.key, p.role, p.content.text) for p in mixed_photo.manifest.parts if p.content.kind == 'text'],
+            [
+                ('headline-1', 'title', 'Harbour beacon'),
+                ('caption-1', 'body', 'Beacon glowing at dusk.'),
+                ('paragraph-1', 'body', 'Extended photo note.'),
+                ('paragraph-2', 'body', 'Second paragraph.'),
+            ],
+        )
+
+        # Non-picture text articles with inlineXML paragraphs keep source_type news_item
+        # and do not emit contentMeta/description as duplicate body Parts.
+        article_xml = (
+            f'<newsItem xmlns="{NAR}" xml:lang="en">'
+            '<itemMeta><itemClass qcode="ninat:text"/></itemMeta>'
+            '<contentMeta><headline>Ferry schedule</headline><description role="drol:summary">Brief summary</description></contentMeta>'
+            '<contentSet><inlineXML><p xmlns="">The morning ferry departs at eight.</p></inlineXML></contentSet>'
+            '</newsItem>'
+        )
+        article = expect_response(self.invoke(article_xml))
+        self.assertEqual(article.extensions['quivr.metadata'].data['source_type'], 'news_item')
+        self.assertEqual([p.key for p in article.manifest.parts], ['headline-1', 'paragraph-1', 'source'])
+
+        # Multi-item message prefixes photo caption keys by item position.
+        msg_xml = (
+            f'<newsMessage xmlns="{NAR}" xml:lang="en"><itemSet>'
+            '<newsItem guid="urn:example:text:1"><contentMeta><headline>Report</headline></contentMeta><contentSet><inlineXML><p xmlns="">Body text.</p></inlineXML></contentSet></newsItem>'
+            '<newsItem guid="urn:example:photo:2"><itemMeta><itemClass qcode="ninat:picture"/></itemMeta><contentMeta><description role="drol:caption">Second item photo caption.</description></contentMeta></newsItem>'
+            '</itemSet></newsMessage>'
+        )
+        msg = expect_response(self.invoke(msg_xml))
+        self.assertEqual(
+            [(p.key, p.role, p.content.text) for p in msg.manifest.parts if p.content.kind == 'text'],
+            [('item-1-headline-1', 'title', 'Report'), ('item-1-paragraph-1', 'body', 'Body text.'), ('item-2-caption-1', 'body', 'Second item photo caption.')],
+        )
+
+    def test_remote_content_metadata_sanitization_and_bounding(self):
+        renditions = [
+            '<remoteContent/>',
+            f'<remoteContent unknown="secret" href="javascript:alert(1)" rendition="rnd:thumb" contenttype="image/jpeg" width="-10" height="abc" size="99999999999999999999" residref="{"r" * 257}"/>',
+            f'<remoteContent href="https://example.com/{"a" * 2040}" rendition="rnd:inline&#10;break" residref="res:0"/>',
+            '<remoteContent href="file:///etc/passwd" contenttype="image/jpeg" width="800" height="600" size="0"/>',
+        ] + [
+            f'<remoteContent href="photos/harbour-{i:02d}.jpg" rendition="rnd:r{i:02d}" contenttype="image/jpeg" width="{100 + i}" height="{80 + i}" size="{1000 + i}" residref="res:{i:02d}"/>'
+            for i in range(1, 16)
+        ]
+        xml = f'<newsItem xmlns="{NAR}"><itemMeta><itemClass qcode="ninat:picture"/></itemMeta><contentMeta><description role="drol:caption">Harbour photo.</description></contentMeta><contentSet>{"".join(renditions)}</contentSet></newsItem>'
+        response = expect_response(self.invoke(xml))
+        remote = response.extensions['newsml-g2.document'].data['remote_content']
+        self.assertEqual(len(remote), 16)
+        self.assertEqual(remote[0], {'rendition': 'rnd:thumb', 'contenttype': 'image/jpeg'})
+        self.assertEqual(remote[1], {'residref': 'res:0'})
+        self.assertEqual(remote[2], {'contenttype': 'image/jpeg', 'width': 800, 'height': 600, 'size': 0})
+        self.assertEqual(remote[3]['href'], 'photos/harbour-01.jpg')
+        self.assertEqual(remote[-1]['residref'], 'res:13')
+        self._validate_document_and_common_schemas(response)
+
+        # Aggregate byte cap retains renditions that fit instead of losing all of them.
+        large_href = 'https://example.com/' + 'x' * 1500
+        many_large = ''.join(f'<remoteContent href="{large_href}" residref="res:{i}"/>' for i in range(10))
+        large_xml = f'<newsItem xmlns="{NAR}"><itemMeta><itemClass qcode="ninat:picture"/></itemMeta><contentMeta><description role="drol:caption">Harbour photo.</description></contentMeta><contentSet>{many_large}</contentSet></newsItem>'
+        large_resp = expect_response(self.invoke(large_xml))
+        large_remote = large_resp.extensions['newsml-g2.document'].data['remote_content']
+        self.assertEqual(len(large_remote), 2)
+        self.assertEqual(large_remote[0]['residref'], 'res:0')
+        self.assertEqual(large_remote[1]['residref'], 'res:1')
+        self._validate_document_and_common_schemas(large_resp)

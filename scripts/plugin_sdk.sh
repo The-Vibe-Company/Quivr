@@ -172,7 +172,7 @@ cd "$root/plugins/newsml-g2"
 install_plugin "$PWD"
 python3 -W error::ResourceWarning "$root/scripts/check.py" --unittest tests
 "$quivr" plugin inspect . > "$work/newsml-g2-inspect.log"
-"$quivr" plugin test --fixture fixtures/sample.json --fixture fixtures/message.json --fixture fixtures/multi-item.json --fixture fixtures/oversized-header.json --report "$work/newsml-g2-contract-report.json" . > "$work/newsml-g2-contract.log" 2>&1 || { cat "$work/newsml-g2-contract.log"; exit 1; }
+"$quivr" plugin test --fixture fixtures/sample.json --fixture fixtures/message.json --fixture fixtures/multi-item.json --fixture fixtures/oversized-header.json --fixture fixtures/photo.json --report "$work/newsml-g2-contract-report.json" . > "$work/newsml-g2-contract.log" 2>&1 || { cat "$work/newsml-g2-contract.log"; exit 1; }
 grep -q "^CERTIFIED" "$work/newsml-g2-contract.log" || { cat "$work/newsml-g2-contract.log"; exit 1; }
 echo "quivr plugin test certified plugins/newsml-g2: $work/newsml-g2-contract-report.json"
 # Exercise normalizer output through the real ingestion segmentation recipe.

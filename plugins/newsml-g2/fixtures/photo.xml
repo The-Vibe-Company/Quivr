@@ -1,0 +1,22 @@
+<newsItem xmlns="http://iptc.org/std/nar/2006-10-01/" guid="urn:example:photo:lighthouse" version="1" standard="NewsML-G2" standardversion="2.34" xml:lang="en">
+  <itemMeta>
+    <itemClass qcode="ninat:picture"/>
+    <provider uri="https://example.com/photos"><name>Example Photo Desk</name></provider>
+    <versionCreated>2026-02-14T08:15:00Z</versionCreated>
+    <firstCreated>2026-02-14T08:00:00Z</firstCreated>
+    <pubStatus qcode="stat:usable"/>
+  </itemMeta>
+  <contentMeta>
+    <headline>Harbour lighthouse at sunrise</headline>
+    <slugline>HARBOUR-LIGHTHOUSE</slugline>
+    <description role="drol:caption">Fishing boats pass the eastern breakwater beneath the harbour lighthouse at dawn.</description>
+    <creator uri="urn:example:photographer:1"><name>Example Photographer</name></creator>
+    <located type="cpnat:geoArea" uri="urn:example:place:east-pier"><name>East Pier</name><broader qcode="iso3166-1a2:FR"/></located>
+    <keyword>lighthouse</keyword>
+    <keyword>harbour</keyword>
+  </contentMeta>
+  <contentSet>
+    <remoteContent href="https://example.com/media/lighthouse-preview.jpg" rendition="rnd:preview" contenttype="image/jpeg" width="640" height="426" size="48210" residref="urn:example:media:lighthouse:preview"/>
+    <remoteContent href="https://example.com/media/lighthouse-highres.jpg" rendition="rnd:highRes" contenttype="image/jpeg" width="2400" height="1600" size="894120" residref="urn:example:media:lighthouse:highres"/>
+  </contentSet>
+</newsItem>

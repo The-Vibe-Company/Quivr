@@ -22,12 +22,11 @@ python3 -m unittest discover -s plugins/newsml-g2/tests
   --fixture plugins/newsml-g2/fixtures/message.json \
   --fixture plugins/newsml-g2/fixtures/multi-item.json \
   --fixture plugins/newsml-g2/fixtures/oversized-header.json \
+  --fixture plugins/newsml-g2/fixtures/photo.json \
   --report .scratch/newsml-g2/contract-report.json plugins/newsml-g2
 ```
 
-Certification prints `CERTIFIED`. `sample.json` exercises the news-item media type;
-`message.json` exercises NITF text; `multi-item.json` and `oversized-header.json`
-exercise multiple items and extension truncation. Fixtures are synthetic and MIT licensed.
+Certification prints `CERTIFIED`. `sample.json`, `message.json`, `multi-item.json`, `oversized-header.json` and `photo.json` are synthetic MIT-licensed fixtures.
 
 Run `python3 -m newsml_g2` as a separate service with required routes for both types;
 [Pin a plugin](https://docs.quivr.thevibecompany.co/run-quivr/pin) explains installation.
@@ -46,9 +45,10 @@ The normalizer cannot change the submitted identity.
 
 | NewsML-G2 value | Output |
 | --- | --- |
-| `contentMeta/headline` | First nonblank headline is the sole `title`; all later headlines become `body` text |
-| `contentMeta/slugline` | `body` Parts keyed `slugline-1`, … |
+| `contentMeta/headline`, `slugline` | First nonblank headline is the sole `title`; later headlines and sluglines become `body` Parts |
 | `contentSet/inlineXML` paragraphs | `body` Parts keyed `paragraph-1`, …; XHTML and NITF mixed text in reading order |
+| `contentMeta/description` captions | `body` Parts keyed `caption-1`, … when no paragraphs exist or `itemClass` is `ninat:picture` (prefers caption roles, deduplicated) |
+| `contentSet/remoteContent` | `newsml-g2.document.remote_content` (up to 16 entries: safe `href`, `rendition`, `contenttype`, `width`, `height`, `size`, `residref`) |
 | `xml:lang`, inherited from ancestors | Version language and each Part's `newsml-g2.text.language` |
 | `dir`, inherited from ancestors | Each Part's `newsml-g2.text.dir`; Unicode stays in logical order |
 | `contentMeta/language/@tag` | Fallback language when the item has no `xml:lang`; otherwise the first tagged text Part |
@@ -61,7 +61,7 @@ The normalizer cannot change the submitted identity.
 | Configured header paths | `newsml-g2.headers.paths`, arrays of matching element trees |
 | Original XML | `source` Blob Part, referencing the input without rewriting it |
 
-Only XHTML, NITF and unqualified paragraphs become body text. Span overrides
+Inside `inlineXML`, only XHTML, NITF and unqualified paragraphs become body text. Span overrides
 and foreign elements stay in the XML tree. Multi-item Part keys start with `item-1-`, `item-2-`, …; single-item keys
 stay unchanged. Each item supplies its own fallback language. All extensions use
 schema version `1`. Subject QCodes, catalogs and scheme declarations stay as supplied.
@@ -69,7 +69,7 @@ schema version `1`. Subject QCodes, catalogs and scheme declarations stay as sup
 ## Common metadata
 
 `quivr.metadata` schema `1` carries string `language`, `published_at`,
-`source_type` (`news_item`), `source`, and string arrays `author`, `subjects`,
+`source_type` (`photo` for `ninat:picture`, otherwise `news_item`), `source`, and string arrays `author`, `subjects`,
 `tags`, `country`, `place`. These fields answer `metadata.<field>` filters in
 [search and document lists](https://docs.quivr.thevibecompany.co/guides/search#filter-by-document-metadata)
 across sources and corpora. The reserved namespace needs no manifest ownership.
