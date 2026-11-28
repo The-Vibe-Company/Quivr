@@ -3,6 +3,8 @@ import http from "node:http";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import { readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { dirname, extname, resolve, sep } from "node:path";
@@ -307,6 +309,26 @@ async function upstreamCall(path, method, body, timeout, signal) {
     serverTiming: response.headers.get("server-timing"),
   };
 }
+const CONTENT_VARIANTS = new Set(["original", "thumbnail", "preview"]);
+const SAFE_INLINE_IMAGES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+const CONTENT_CSP =
+  "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+async function upstreamStream(path, { ifNoneMatch, signal } = {}) {
+  const timeout = AbortSignal.timeout(30000);
+  return fetch(core + path, {
+    headers: {
+      Authorization: `Bearer ${key}`,
+      ...(ifNoneMatch ? { "If-None-Match": ifNoneMatch } : {}),
+    },
+    redirect: "error",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+  });
+}
 function authenticated(req) {
   if (!password) return true;
   const cookie =
@@ -433,8 +455,14 @@ readdir(resolve(root, "assets"))
   ])
   .catch(() => [])
   .then((paths) => paths.forEach((path) => builtFile(path).catch(() => {})));
-async function authorizeRecord(id) {
-  const record = await upstream(`/v0/records/${id}`);
+async function authorizeRecord(id, signal) {
+  const record = await upstream(
+    `/v0/records/${encodeURIComponent(id)}`,
+    "GET",
+    undefined,
+    8000,
+    signal,
+  );
   if (record.status >= 500) return record;
   if (
     record.status !== 200 ||
@@ -693,6 +721,95 @@ async function handle(req, res) {
       const explored = path.match(/^\/demo\/explore\/records\/([\w-]+)$/);
       if (explored && req.method === "GET") {
         await send(res, 200, await explorer.record(explored[1]));
+        return;
+      }
+      const partContent = path.match(
+        /^\/demo\/explore\/records\/([\w-]+)\/versions\/([\w-]+)\/parts\/([\w.-]+)\/content$/,
+      );
+      if (partContent && req.method === "GET") {
+        const [, recordId, versionId, partKey] = partContent;
+        if (partKey === "." || partKey === "..")
+          throw fail(400, "Identifiant de partie invalide.");
+        const rawVariant = url.searchParams.get("variant");
+        const variant = rawVariant === null ? "thumbnail" : rawVariant;
+        if (!CONTENT_VARIANTS.has(variant))
+          throw fail(422, "Variante de contenu invalide.");
+        const left = new AbortController();
+        res.on("close", () => {
+          if (!res.writableEnded) left.abort();
+        });
+        if (res.destroyed) left.abort();
+        const authorized = await authorizeRecord(recordId, left.signal);
+        if (authorized.status >= 500) {
+          await send(res, authorized.status, authorized.data);
+          return;
+        }
+        const upstreamPath = `/v0/records/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}/parts/${encodeURIComponent(partKey)}/content?variant=${encodeURIComponent(variant)}`;
+        const ifNoneMatch =
+          typeof req.headers["if-none-match"] === "string"
+            ? req.headers["if-none-match"]
+            : undefined;
+        const upstreamRes = await upstreamStream(upstreamPath, {
+          ifNoneMatch,
+          signal: left.signal,
+        });
+        if (upstreamRes.status === 304) {
+          await upstreamRes.body?.cancel();
+          const head = {
+            "Cache-Control": "private, no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": CONTENT_CSP,
+          };
+          const etag = upstreamRes.headers.get("etag");
+          if (etag) head.ETag = etag;
+          res.writeHead(304, head);
+          res.end();
+          return;
+        }
+        if (upstreamRes.status !== 200) {
+          await upstreamRes.body?.cancel();
+          if (upstreamRes.status === 404 || upstreamRes.status === 403)
+            throw fail(404, "Contenu introuvable.");
+          if (upstreamRes.status === 400 || upstreamRes.status === 422)
+            throw fail(upstreamRes.status, "Requête de contenu invalide.");
+          if (upstreamRes.status === 429)
+            throw fail(429, "Trop de requêtes. Réessayez.");
+          throw fail(
+            503,
+            "Ce contenu est momentanément indisponible. Réessayez.",
+          );
+        }
+        const rawType = (upstreamRes.headers.get("content-type") || "").trim();
+        const mediaType = rawType.split(";", 1)[0].trim().toLowerCase();
+        const contentType = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(
+          mediaType,
+        )
+          ? mediaType
+          : "application/octet-stream";
+        const head = {
+          "Content-Type": contentType,
+          "Content-Disposition": SAFE_INLINE_IMAGES.has(contentType)
+            ? "inline"
+            : "attachment",
+          "Cache-Control": "private, no-cache",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": CONTENT_CSP,
+        };
+        const etag = upstreamRes.headers.get("etag");
+        if (etag) head.ETag = etag;
+        const length = upstreamRes.headers.get("content-length");
+        if (
+          length &&
+          /^\d+$/.test(length) &&
+          !upstreamRes.headers.get("content-encoding")
+        )
+          head["Content-Length"] = length;
+        res.writeHead(200, head);
+        if (!upstreamRes.body) {
+          res.end();
+          return;
+        }
+        await pipeline(Readable.fromWeb(upstreamRes.body), res);
         return;
       }
       if (path === "/demo/sources/stats" && req.method === "GET") {

@@ -367,3 +367,92 @@ test("Explorer facets propagates abort signal across multiple corpora without pa
   assert.equal(corpusCalls.length, 2);
   assert.ok(corpusCalls.every((c) => c.signal === controller.signal));
 });
+
+test("Explorer search propagates image media descriptor on rows and parsed Server-Timing when present", async () => {
+  const run = (serverTiming) => {
+    const explorer = createExplorer({
+      upstream: async (path) => {
+        if (path === "/v0/search") {
+          return {
+            status: 200,
+            serverTiming,
+            data: {
+              items: [{ record_id: "rec-img", version_id: "ver-img", rank: 1 }],
+              retrieval_profile: { name: "default", version: "v1" },
+            },
+          };
+        }
+        if (path === "/v0/records/rec-img") {
+          return {
+            status: 200,
+            data: {
+              record_id: "rec-img",
+              source: { corpus_id: "c1", namespace: "photos", record_key: "2026/harbor.jpg" },
+            },
+          };
+        }
+        if (path === "/v0/records/rec-img/versions/ver-img") {
+          return {
+            status: 200,
+            data: {
+              version_id: "ver-img",
+              accepted_at: "2026-10-05T08:00:00Z",
+              manifest: {
+                parts: [
+                  {
+                    key: "image",
+                    role: "image",
+                    content: { kind: "blob", blob_id: "blob-1", media_type: "image/jpeg" },
+                  },
+                  {
+                    key: "title",
+                    role: "title",
+                    parent_key: "image",
+                    content: { kind: "text", text: "Harbor lights" },
+                  },
+                  {
+                    key: "caption",
+                    role: "caption",
+                    parent_key: "image",
+                    content: { kind: "text", text: "Evening reflection on the water" },
+                  },
+                ],
+              },
+              extensions: {
+                "image-metadata.image": {
+                  schema_version: "1",
+                  data: { width: 1200, height: 800 },
+                },
+              },
+            },
+          };
+        }
+        return { status: 200, data: { name: "Photos", effective_retrieval: { fields: [] } } };
+      },
+      picked: async () => ["c1"],
+      demo: () => "c1",
+      history: { note() {}, of: () => [] },
+    });
+    return explorer.page(new URLSearchParams({ q: "harbor" }));
+  };
+
+  const withTiming = await run("routing;dur=1.5, encode;dur=4.25, fuse;dur=0.8");
+  assert.equal(withTiming.items.length, 1);
+  assert.equal(withTiming.items[0].title, "Harbor lights");
+  assert.equal(withTiming.items[0].excerpt, "Evening reflection on the water");
+  assert.deepEqual(withTiming.items[0].media, {
+    part_key: "image",
+    media_type: "image/jpeg",
+    blob_id: "blob-1",
+    width: 1200,
+    height: 800,
+  });
+  assert.deepEqual(
+    withTiming.timing,
+    Object.assign(Object.create(null), { routing: 1.5, encode: 4.25, fuse: 0.8 }),
+  );
+
+  // Absent Server-Timing omits the timing property completely.
+  const withoutTiming = await run(null);
+  assert.equal("timing" in withoutTiming, false);
+});
