@@ -54,7 +54,9 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 	}
 	if !strings.Contains(hydrateSQL, "(gap.epoch,gap.organization,gap.record_id)=(gaps.epoch,c.organization,v.record_id)") ||
 		!strings.Contains(hydrateSQL, "ORDER BY sg.organization,sg.segmentation_id,coalesce((sg.derivation->>'ordinal')::integer,0),sg.id LIMIT 1) lead") ||
-		!strings.Contains(hydrateSQL, "FROM hits h WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0\n  ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) h\n CROSS JOIN LATERAL") ||
+		!strings.Contains(hydrateSQL, "FROM hits h WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0") ||
+		!strings.Contains(hydrateSQL, "ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) h") ||
+		!strings.Contains(hydrateSQL, "CROSS JOIN LATERAL (SELECT sg.id,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation FROM segments sg") ||
 		!strings.Contains(hydrateSQL, "WHERE NOT c.lead AND ec.generation_id=c.generation_id AND ec.space_id=c.embedding_space") {
 		t.Fatal("hydrateSQL must probe gaps by primary key, seek leads in segments_lead order from authorized hits and skip embedding coverage for leads")
 	}
