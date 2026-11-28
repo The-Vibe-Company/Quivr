@@ -102,6 +102,9 @@ function KindPicker({
   );
 }
 
+const S3_IMAGE_PATTERNS = ["**/*.jpg", "**/*.jpeg", "**/*.png", "**/*.webp"];
+const S3_IMAGE_MEDIA_TYPES = ["image/jpeg", "image/png", "image/webp"];
+
 function ConnectorForm({
   kind,
   catalog,
@@ -121,14 +124,30 @@ function ConnectorForm({
   const [withCredential, setWithCredential] = useState(
     kind.credential === "required",
   );
+  const [presetApplied, setPresetApplied] = useState(false);
+  const formRef = useRef<HTMLFormElement>(null);
   const key = useRef(randomKey());
   const { busy, failure, summary, run } = useSubmit(
     catalog.min_interval_seconds,
   );
   const errors = failure?.fields || {};
   const credentialShown = offersCredential && withCredential;
+  const isObjectStoragePrefix = kind.kind === "object_storage_prefix";
+  function applyS3ImagesPreset() {
+    const form = formRef.current;
+    if (!form) return;
+    const setList = (name: string, values: string[]) => {
+      const el = form.elements.namedItem(name);
+      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement)
+        el.value = values.join("\n");
+    };
+    setList("config/object_patterns", S3_IMAGE_PATTERNS);
+    setList("config/allowed_media_types", S3_IMAGE_MEDIA_TYPES);
+    setPresetApplied(true);
+  }
   return (
     <form
+      ref={formRef}
       className="add-content connector-form"
       noValidate
       onSubmit={(event) =>
@@ -226,6 +245,23 @@ function ConnectorForm({
           <p className="error-text">{errors.source_namespace}</p>
         )}
       </div>
+      {isObjectStoragePrefix && (
+        <div className="connector-preset">
+          <span className="schema-help">Préréglage rapide :</span>
+          <button
+            type="button"
+            className="button"
+            onClick={applyS3ImagesPreset}
+          >
+            Images S3
+          </button>
+          {presetApplied && (
+            <span className="schema-help" role="status">
+              Motifs et types MIME d’images préremplis.
+            </span>
+          )}
+        </div>
+      )}
       <SchemaFields
         schema={kind.config_schema}
         name="config"

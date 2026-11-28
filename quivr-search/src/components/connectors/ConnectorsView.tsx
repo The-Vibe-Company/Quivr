@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { Key } from "@phosphor-icons/react";
 import { APIError } from "../../lib/search";
 import {
@@ -35,6 +35,10 @@ const LIVE_INTERVAL = 5000;
 // How often a retried source is read until its check is recorded.
 const RETRY_POLL = 2000;
 
+const UploadImage = lazy(() =>
+  import("../UploadImage").then((m) => ({ default: m.UploadImage })),
+);
+
 type Status = "loading" | "ready" | "unavailable" | "error";
 
 /**
@@ -57,6 +61,7 @@ export function ConnectorsView({
   initialSelected,
   onChanged,
   onAdd,
+  onOpen,
   notify,
   onUnauthorized,
 }: {
@@ -69,6 +74,7 @@ export function ConnectorsView({
   initialSelected: string | null;
   onChanged: () => void;
   onAdd: () => void;
+  onOpen?: (record: string, version: string) => void;
   notify: (text: string) => void;
   onUnauthorized: () => void;
 }) {
@@ -79,6 +85,7 @@ export function ConnectorsView({
   const [connectors, setConnectors] = useState<Connector[]>(seen?.connectors ?? []);
   const [selected, setSelected] = useState<string | null>(initialSelected);
   const [creating, setCreating] = useState(false);
+  const [uploadingImage, setUploadingImage] = useState(false);
   const [announcement, setAnnouncement] = useState("");
   const [now, setNow] = useState(Date.now());
   const [attempt, setAttempt] = useState(0);
@@ -389,7 +396,16 @@ export function ConnectorsView({
               title="Les connecteurs ne sont pas activés sur ce déploiement."
             >
               L’administrateur peut les activer côté serveur. Le fil, la
-              recherche et l’ajout de textes restent disponibles.
+              recherche et l’ajout de textes restent disponibles. Vous pouvez
+              aussi{" "}
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => setUploadingImage(true)}
+              >
+                importer une image
+              </button>
+              .
             </Notice>
           )}
           {status === "error" && (
@@ -422,10 +438,15 @@ export function ConnectorsView({
             )}
           </InBar>
           <InBar to={bar.actions}>
-            {catalog.items.length > 0 && (
+            {catalog.items.length > 0 ? (
               <button type="button" className="button alerts-new" ref={addButton} onClick={openAdd}>
                 <PlusIcon size={16} />
                 <span className="bar-action-label">Ajouter une source</span>
+              </button>
+            ) : (
+              <button type="button" className="button alerts-new" onClick={() => setUploadingImage(true)}>
+                <PlusIcon size={16} />
+                <span className="bar-action-label">Importer une image</span>
               </button>
             )}
           </InBar>
@@ -435,7 +456,17 @@ export function ConnectorsView({
             </Notice>
           )}
           {sources.length === 0 && !catalog.items.length ? (
-            <p className="list-empty">Aucun type de source n’est disponible sur ce déploiement.</p>
+            <p className="list-empty">
+              Aucun type de source n’est disponible sur ce déploiement. Vous pouvez tout de même{" "}
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => setUploadingImage(true)}
+              >
+                importer une image
+              </button>
+              .
+            </p>
           ) : (
             <SourceList
               sources={sources}
@@ -505,7 +536,18 @@ export function ConnectorsView({
                 >
                   ajouter un texte à la main
                 </button>
-                , par exemple une note ou un communiqué : il apparaîtra dans le fil sous « Ajouté à la main ».
+                {" "}ou{" "}
+                <button
+                  type="button"
+                  className="link-button"
+                  onClick={() => {
+                    setAdding(false);
+                    setUploadingImage(true);
+                  }}
+                >
+                  importer une image
+                </button>
+                , par exemple une note, un communiqué ou une photo : il apparaîtra dans le fil sous « Ajouté à la main ».
               </p>
               {catalog.items.length > 0 && (
                 <p>
@@ -543,6 +585,30 @@ export function ConnectorsView({
             onChanged();
           }}
         />
+      )}
+      {uploadingImage && (
+        <Suspense
+          fallback={
+            <div className="toast-region" role="status">
+              <p className="toast">Chargement…</p>
+            </div>
+          }
+        >
+          <UploadImage
+            corpus={corpus}
+            onClose={() => setUploadingImage(false)}
+            onAdded={onChanged}
+            onOpen={
+              onOpen
+                ? (record, version) => {
+                    setUploadingImage(false);
+                    onOpen(record, version);
+                  }
+                : undefined
+            }
+            onUnauthorized={onUnauthorized}
+          />
+        </Suspense>
       )}
       {current && catalog && (
         <ConnectorDetail

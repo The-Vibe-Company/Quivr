@@ -1206,6 +1206,16 @@ code {
 .connector-form h2 {
   margin-top: 4px;
 }
+.connector-preset {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 16px;
+}
+.connector-preset .schema-help {
+  margin-top: 0;
+}
 .back-button {
   min-height: 36px;
   padding: 0;
