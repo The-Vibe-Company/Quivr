@@ -40,6 +40,11 @@ export interface Article {
   /** Its common metadata (quivr.metadata) and its corpus's own extension. */
   metadata?: Record<string, unknown>;
   own?: Record<string, unknown>;
+  /** Optional image media descriptor and EXIF/IPTC fixture data. */
+  media?: { part_key: string; media_type: string; blob_id: string; width?: number; height?: number };
+  caption?: string;
+  metadataText?: string;
+  imageMetadata?: Record<string, unknown>;
 }
 
 const article = (
@@ -172,6 +177,52 @@ export function workspace() {
   const wireIncoming: Article[] = [
     wire("wflash", 0, "Flash : le tunnel rouvre à la circulation", "Le tunnel rouvre à la circulation ce soir.", { language: "fr", subjects: ["transport"] }, "economy"),
   ];
+  // Synthetic image fixture for Explorer image thumbnail, EXIF/IPTC preview, and modality specs.
+  const photos: Article[] = [
+    article(
+      "photo",
+      "Banque photo exemple",
+      15,
+      "Harbor at dawn",
+      "Fishing boats moored beside the northern pier.",
+      ["maritime"],
+      {
+        corpus_id: "wires",
+        metadata: {
+          language: "en",
+          subjects: ["maritime"],
+          source_type: "image",
+          published_at: daysAgo(0, 8),
+        },
+        media: {
+          part_key: "image",
+          media_type: "image/png",
+          blob_id: "blob_rec_photo",
+          width: 1600,
+          height: 1200,
+        },
+        caption: "Fishing boats moored beside the northern pier.",
+        metadataText: "RAW_TECH_META: Camera=ExampleCam M5; ISO=400; 1600x1200",
+        imageMetadata: {
+          width: 1600,
+          height: 1200,
+          format: "png",
+          exif_orientation: 1,
+          camera: { make: "ExampleCam", model: "ExampleCam M5", lens: "50mm f/1.8" },
+          exposure: { focal_length_mm: 50, f_number: 2.8, exposure_time_s: 0.004, iso: 400 },
+          location: { sublocation: "Old Pier", city: "Harborville", country: "Exampleland" },
+          captured_at: "2026-05-01T08:30:00Z",
+          headline: "Harbor at dawn",
+          caption: "Fishing boats moored beside the northern pier.",
+          keywords: ["harbor", "boats"],
+          creator: ["Alex Photographer"],
+          credit: "Example Photo Pool",
+          source: "Example Archive",
+          copyright: "CC-BY Example",
+        },
+      },
+    ),
+  ];
   // The common fields these articles carry, as the facade declares them.
   const common = ["language", "published_at", "subjects"].map((name) => ({
     name: `metadata.${name}`,
@@ -188,10 +239,16 @@ export function workspace() {
       own: [{ name: "desk", type: "string", source_pointer: "/extensions/wire.item/data/desk" }],
     },
   ];
-  return { articles, incoming, alerts, connectors, archive, wires, wireIncoming, corpora };
+  return { articles, incoming, alerts, connectors, archive, wires, wireIncoming, photos, corpora };
 }
 
 export type Workspace = ReturnType<typeof workspace>;
+
+// Minimal valid 1x1 PNG served on synthetic part content routes.
+const TINY_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b0AAAAASUVORK5CYII=",
+  "base64",
+);
 
 const feedItem = (a: Article) => {
   const item: Record<string, unknown> = {
@@ -202,6 +259,7 @@ const feedItem = (a: Article) => {
     title: a.title,
     excerpt: a.body.slice(0, 200),
   };
+  if (a.media) item.media = a.media;
   for (const key of ["received_at", "published_at", "link", "updated_at"] as const)
     if (a[key]) item[key] = a[key];
   if (a.previous) item.previous_version_id = a.previous.version_id;
@@ -275,6 +333,8 @@ export interface Engine {
     fast?: (field: string) => Omit<Facets, "excluded_corpora"> | undefined;
     hold?: Map<string, Promise<void>>;
     fail?: Set<string>;
+    timing?: Record<string, number>;
+    failPreview?: boolean;
   };
   /** Sends the next incoming article on the live stream. */
   arrive: () => Article;
@@ -320,12 +380,28 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
     ...(corpora.includes("demo") ? [...ws.articles, ...ws.archive] : []),
     ...(corpora.includes("wires") ? ws.wires : []),
   ];
-  const find = (id: string) => stored(["demo", "wires"]).find((a) => a.record_id === id);
+  const find = (id: string) => [...stored(["demo", "wires"]), ...ws.photos].find((a) => a.record_id === id);
   // A Version as the engine returns it: its text, metadata and own fields.
   const versionOf = (a: Article, version_id = a.version_id) => {
     const shown = a.previous?.version_id === version_id ? a.previous : a;
-    const parts =
-      a.namespace === "web-demo"
+    const parts = a.media
+      ? [
+          {
+            key: a.media.part_key,
+            role: "image",
+            content: { kind: "blob", blob_id: a.media.blob_id, media_type: a.media.media_type },
+          },
+          ...(shown.title
+            ? [{ key: "title", role: "title", parent_key: a.media.part_key, content: { kind: "text", text: shown.title } }]
+            : []),
+          ...(a.caption
+            ? [{ key: "caption", role: "caption", parent_key: a.media.part_key, content: { kind: "text", text: a.caption } }]
+            : []),
+          ...(a.metadataText
+            ? [{ key: "metadata", role: "metadata", parent_key: a.media.part_key, content: { kind: "text", text: a.metadataText } }]
+            : []),
+        ]
+      : a.namespace === "web-demo"
         ? [{ key: "text", role: "body", content: { kind: "text", text: shown.body } }]
         : [
             { key: "title", role: "title", content: { kind: "text", text: shown.title } },
@@ -335,13 +411,17 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
       "quivr.metadata": { schema_version: "1", data: { language: "fr", ...a.metadata } },
     };
     if (a.own) extensions["wire.item"] = { schema_version: "1", data: a.own };
+    if (a.imageMetadata) extensions["image-metadata.image"] = { schema_version: "1", data: a.imageMetadata };
     return {
       record_id: a.record_id,
       version_id: shown.version_id,
       accepted_at: shown === a ? a.received_at : minutes(24 * 60),
       manifest: { parts },
       extensions,
-      provenance: { source_blob_ids: a.corpus_id ? [`blob_${a.record_id}`] : [], producer: a.corpus_id ? "wire-normalizer" : "rss" },
+      provenance: {
+        source_blob_ids: a.media ? [a.media.blob_id] : a.corpus_id ? [`blob_${a.record_id}`] : [],
+        producer: a.media ? "image-metadata" : a.corpus_id ? "wire-normalizer" : "rss",
+      },
       availability: { state: "retrieval_ready", searchable: true, is_current: shown === a },
     };
   };
@@ -398,6 +478,7 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
       return json(route, {
         items: listed.slice(start, start + 3).map(exploreItem),
         next_cursor: start + 3 < listed.length ? String(start + 3) : undefined,
+        ...(url.searchParams.has("q") && explorer.timing ? { timing: explorer.timing } : {}),
         ...excluded,
       });
     }
@@ -413,6 +494,27 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
         fields: [fields.find((f) => f.field === field) || { field, type: "string", values: [] }],
         ...(field === "metadata.published_at" && total !== undefined ? { total } : {}),
         ...excluded,
+      });
+    }
+    const partContent = path.match(/^\/demo\/explore\/records\/([\w-]+)\/versions\/([\w-]+)\/parts\/([\w-]+)\/content$/);
+    if (partContent) {
+      const a = find(partContent[1]);
+      const variant = url.searchParams.get("variant") || "thumbnail";
+      if (!a?.media || a.version_id !== partContent[2] || a.media.part_key !== partContent[3])
+        return json(route, { message: "Contenu introuvable." }, 404);
+      if (variant === "preview" && explorer.failPreview)
+        return json(route, { message: "Aperçu indisponible." }, 404);
+      if (!["thumbnail", "preview", "original"].includes(variant))
+        return json(route, { message: "Variante de contenu invalide." }, 422);
+      return route.fulfill({
+        status: 200,
+        contentType: "image/png",
+        headers: {
+          "Cache-Control": "no-store",
+          "Content-Disposition": "inline",
+          "X-Content-Type-Options": "nosniff",
+        },
+        body: TINY_PNG,
       });
     }
     const explored = path.match(/^\/demo\/explore\/records\/([\w-]+)$/);
@@ -433,9 +535,11 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
           ...(a.previous ? [{ version_id: a.previous.version_id, accepted_at: minutes(24 * 60) }] : []),
         ],
         corpus,
-        blobs: a.corpus_id
-          ? [{ blob_id: `blob_${a.record_id}`, size_bytes: 3172, sha256: "c0ffee".repeat(10) + "abcd", media_type: "application/vnd.iptc.g2.newsitem+xml" }]
-          : [],
+        blobs: a.media
+          ? [{ blob_id: a.media.blob_id, size_bytes: 245760, sha256: "deadbeef".repeat(8), media_type: a.media.media_type }]
+          : a.corpus_id
+            ? [{ blob_id: `blob_${a.record_id}`, size_bytes: 3172, sha256: "c0ffee".repeat(10) + "abcd", media_type: "application/vnd.iptc.g2.newsitem+xml" }]
+            : [],
       });
     }
     // Like the facade: Quivr's counts per period, and a day newest first,

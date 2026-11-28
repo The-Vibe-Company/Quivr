@@ -1,6 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rangeLabel, readState, writeState } from "../src/lib/explore.ts";
+import {
+  formatTimingDetail,
+  imageFactRows,
+  imageMetadataOf,
+  imagePartOf,
+  partContentUrl,
+  predicatesOf,
+  rangeLabel,
+  readState,
+  searchTimingMs,
+  textsOf,
+  wordCount,
+  writeState,
+} from "../src/lib/explore.ts";
 
 // The Explorer's address (THE-1204): what a shared or reloaded link restores.
 test("l’adresse de l’Explorer se relit à l’identique, et une date impossible n’est pas une période", () => {
@@ -18,4 +31,125 @@ test("l’adresse de l’Explorer se relit à l’identique, et une date impossi
   for (const range of ["2026-02-31..2026-03-01", "2026-10-05..2026-10-03", "2026-10..2026-10-05"])
     assert.equal(readState(new URLSearchParams({ range })).range, undefined, range);
   assert.equal(rangeLabel({ from: "2026-10-03", to: "2026-10-05" }), "3 – 5 oct. 2026");
+});
+
+test("modality round-trips in URL state (omitted for all/invalid) and adds source_type predicate for image", () => {
+  const imgState = readState(new URLSearchParams("modality=image&q=harbor"));
+  assert.equal(imgState.modality, "image");
+  assert.equal(writeState(imgState).toString(), "q=harbor&modality=image");
+
+  const textState = readState(new URLSearchParams("modality=text"));
+  assert.equal(textState.modality, "text");
+  assert.equal(writeState(textState).toString(), "modality=text");
+
+  for (const raw of ["all", "audio", ""]) {
+    const state = readState(new URLSearchParams(raw ? { modality: raw } : {}));
+    assert.equal("modality" in state, false);
+    assert.equal(writeState({ ...state, modality: "all" }).has("modality"), false);
+  }
+
+  const types = new Map([
+    ["metadata.language", "string"],
+    ["metadata.source_type", "string"],
+  ]);
+  assert.deepEqual(predicatesOf({}, types, undefined, "image"), [
+    { field: "metadata.source_type", any_of: ["image", "photo"] },
+  ]);
+  assert.deepEqual(
+    predicatesOf({ "metadata.source_type": ["photo"] }, types, undefined, "image"),
+    [{ field: "metadata.source_type", any_of: ["photo"] }],
+  );
+  assert.deepEqual(predicatesOf({}, types, undefined, "text"), []);
+  assert.deepEqual(predicatesOf({}, types, undefined, "all"), []);
+});
+
+test("partContentUrl encodes segments and defaults to thumbnail variant", () => {
+  assert.equal(
+    partContentUrl("rec/1", "ver 2", "img#0"),
+    "/demo/explore/records/rec%2F1/versions/ver%202/parts/img%230/content?variant=thumbnail",
+  );
+  assert.equal(
+    partContentUrl("rec_1", "ver_1", "image", "preview"),
+    "/demo/explore/records/rec_1/versions/ver_1/parts/image/content?variant=preview",
+  );
+  assert.equal(
+    partContentUrl("rec_1", "ver_1", "image", "original"),
+    "/demo/explore/records/rec_1/versions/ver_1/parts/image/content?variant=original",
+  );
+});
+
+test("imageMetadataOf, imagePartOf, imageFactRows, textsOf, and searchTimingMs handle image versions cleanly", () => {
+  const version = {
+    record_id: "rec_photo",
+    version_id: "ver_photo",
+    manifest: {
+      parts: [
+        { key: "image", role: "image", content: { kind: "blob", blob_id: "blob_1", media_type: "image/jpeg" } },
+        { key: "title", role: "title", parent_key: "image", content: { kind: "text", text: "Harbor lights" } },
+        { key: "caption", role: "caption", parent_key: "image", content: { kind: "text", text: "Boats moored at dusk." } },
+        { key: "meta", role: "metadata", parent_key: "image", content: { kind: "text", text: "Camera: ExampleCam\nImage: JPEG, 1600 x 1200" } },
+        { key: "raw", role: "source_html", content: { kind: "text", text: "<p>ignored</p>" } },
+      ],
+    },
+    extensions: {
+      "image-metadata.image": {
+        schema_version: "1",
+        data: {
+          width: 1600,
+          height: 1200,
+          format: "jpeg",
+          exif_orientation: 1,
+          camera: { make: "ExampleCam", model: "ExampleCam M5", lens: "50mm f/1.8" },
+          exposure: { focal_length_mm: 50, f_number: 2.8, exposure_time_s: 0.004, iso: 400 },
+          location: { sublocation: "Old Pier", city: "Harborville", country: "Exampleland" },
+          captured_at: "2026-05-01T18:30:00Z",
+          headline: "Harbor lights",
+          caption: "Boats moored at dusk.",
+          keywords: ["harbor", "dusk"],
+          creator: ["Alex Photographer"],
+          credit: "Example Photo Pool",
+          source: "Example Archive",
+          copyright: "CC-BY Example",
+        },
+      },
+    },
+    availability: { state: "retrieval_ready", searchable: true, is_current: true },
+  };
+
+  assert.equal(imagePartOf(version)?.key, "image");
+  const meta = imageMetadataOf(version);
+  assert.ok(meta);
+  assert.equal(meta.width, 1600);
+  assert.equal(meta.height, 1200);
+  assert.equal(meta.format, "jpeg");
+  assert.deepEqual(meta.camera, { make: "ExampleCam", model: "ExampleCam M5", lens: "50mm f/1.8" });
+  assert.equal(meta.credit, "Example Photo Pool");
+  assert.deepEqual(meta.creator, ["Alex Photographer"]);
+  assert.equal(imageMetadataOf({ ...version, extensions: {} }), null);
+
+  const facts = Object.fromEntries(imageFactRows(meta, { includeKeywords: true }));
+  assert.equal(facts.Dimensions, "1\u202f600 × 1\u202f200 px");
+  assert.equal(facts.Format, "JPEG");
+  assert.equal(facts.Appareil, "ExampleCam M5 · 50mm f/1.8");
+  assert.equal(facts.Exposition, "50 mm · f/2,8 · 1/250 s · ISO 400");
+  assert.equal(facts.Lieu, "Old Pier, Harborville, Exampleland");
+  assert.equal(facts.Auteur, "Alex Photographer");
+  assert.equal(facts.Crédit, "Example Photo Pool");
+  assert.equal(facts.Source, "Example Archive");
+  assert.equal(facts.Droits, "CC-BY Example");
+  assert.equal(facts["Mots-clés"], "harbor, dusk");
+
+  const split = textsOf(version);
+  assert.equal(split.title, "Harbor lights");
+  assert.deepEqual(split.captions, [{ key: "caption", role: "caption", text: "Boats moored at dusk." }]);
+  assert.deepEqual(split.metadata, [{ key: "meta", role: "metadata", text: "Camera: ExampleCam\nImage: JPEG, 1600 x 1200" }]);
+  assert.deepEqual(split.texts, []);
+  // wordCount includes title + caption, excludes raw technical metadata blob.
+  assert.equal(wordCount(version), 6);
+
+  assert.equal(searchTimingMs({ routing: 1.5, encode: 4.25, fuse: 0.8 }), 7);
+  assert.equal(searchTimingMs({ total: 42.3, encode: 10 }), 42);
+  assert.equal(searchTimingMs({}), undefined);
+  assert.equal(searchTimingMs(undefined), undefined);
+  assert.match(formatTimingDetail({ routing: 1.5, encode: 4.2 }), /routing : 1,5 ms · encode : 4,2 ms/);
 });

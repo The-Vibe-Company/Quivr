@@ -1,5 +1,5 @@
 import { useEffect, useRef, type KeyboardEvent } from "react";
-import type { ExploreItem } from "../../lib/explore";
+import { partContentUrl, type ExploreItem } from "../../lib/explore";
 
 /** When a document dates from: its publication, else its arrival. */
 export const dateOf = (item: ExploreItem) =>
@@ -144,12 +144,17 @@ export function WireList({
               .map(String);
             const corpus = corpusOf(item);
             const on = item.record_id === current;
+            const thumb =
+              item.media?.part_key && item.version_id
+                ? partContentUrl(item.record_id, item.version_id, item.media.part_key, "thumbnail")
+                : undefined;
             return (
               <div
                 key={item.record_id}
                 role="option"
                 className="wire-row"
                 data-record={item.record_id}
+                data-media={thumb ? "true" : undefined}
                 aria-selected={on}
                 tabIndex={item.record_id === stop ? 0 : -1}
                 onClick={() => onSelect(item.record_id, "click")}
@@ -180,6 +185,21 @@ export function WireList({
                     </span>
                   )}
                 </span>
+                {thumb && (
+                  <span className="wire-thumb" aria-hidden="true">
+                    <img
+                      src={thumb}
+                      alt=""
+                      width={52}
+                      height={36}
+                      loading="lazy"
+                      decoding="async"
+                      onError={(event) => {
+                        event.currentTarget.dataset.failed = "true";
+                      }}
+                    />
+                  </span>
+                )}
               </div>
             );
           })}

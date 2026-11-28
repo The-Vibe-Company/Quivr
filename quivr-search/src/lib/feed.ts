@@ -6,7 +6,7 @@ import { request } from "./search";
 export interface FeedMedia {
   part_key: string;
   media_type: string;
-  blob_id: string;
+  blob_id?: string;
   width?: number;
   height?: number;
 }
