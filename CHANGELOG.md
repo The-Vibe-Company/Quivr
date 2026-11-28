@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.4.0](https://github.com/The-Vibe-Company/quivr/compare/v2.3.1...v2.4.0) (2026-11-28)
+
+
+### Features
+
+* **multimodal:** add image blob parts, engine-owned derivatives, rich image normalizer, and ACL content endpoint ([#4084](https://github.com/The-Vibe-Company/quivr/issues/4084)) ([bd61fd8](https://github.com/The-Vibe-Company/quivr/commit/bd61fd8259d8abdeeb1dff7a4ae22048f60861b9))
+
+
+### Performance Improvements
+
+* **backfill,workqueue:** batch backfill coverage/publish and add process-wide AIMD BulkLimiter ([#4082](https://github.com/The-Vibe-Company/quivr/issues/4082)) ([ab9635b](https://github.com/The-Vibe-Company/quivr/commit/ab9635b31d26bb3f49a6a6c71f6d94ab55e41474))
+* **content:** eliminate vector file S3 readback and add batched canonical version reader ([#4078](https://github.com/The-Vibe-Company/quivr/issues/4078)) ([50fba15](https://github.com/The-Vibe-Company/quivr/commit/50fba1524f1818399238952043ab02c03b0f58d8))
+* **modal,eval:** add dynamic rerank batching, fast multilingual rerankers, and Pareto sweep harness ([#4081](https://github.com/The-Vibe-Company/quivr/issues/4081)) ([294cb0b](https://github.com/The-Vibe-Company/quivr/commit/294cb0b5a79ff7a6bf2a5ed44170cc21ee0f49ba))
+* **newsroom-retrieve:** gate recall band by limit, add 3-tier adaptive cascade, and bound rerank fallback ([#4074](https://github.com/The-Vibe-Company/quivr/issues/4074)) ([46dd94a](https://github.com/The-Vibe-Company/quivr/commit/46dd94a70505dc21e1c603ef2280fef97a4e1234))
+* **rebuild:** pipeline fetch-embed-publish, batch rebuild cover/metadata, and remove 200ms step sleep ([#4083](https://github.com/The-Vibe-Company/quivr/issues/4083)) ([364781d](https://github.com/The-Vibe-Company/quivr/commit/364781dce82a34a11de47042a597344ffb740129))
+* **text-embed:** batch paged segments, deduplicate tokenization, reuse HTTP pool, and add query-first AIMD ([#4075](https://github.com/The-Vibe-Company/quivr/issues/4075)) ([d10d8ac](https://github.com/The-Vibe-Company/quivr/commit/d10d8acc6cbf63de7f9e1e3e33c83405aa2cfb6a))
+* **weaviate:** add unified PublishDocuments batching and bulk-class gRPC write isolation ([#4076](https://github.com/The-Vibe-Company/quivr/issues/4076)) ([56ce0d9](https://github.com/The-Vibe-Company/quivr/commit/56ce0d9ac400614fe677339f81704a613ef1eb5e))
+
 ## [2.3.1](https://github.com/The-Vibe-Company/quivr/compare/v2.3.0...v2.3.1) (2026-11-28)
 
 
