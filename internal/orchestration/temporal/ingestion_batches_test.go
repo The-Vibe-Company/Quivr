@@ -704,7 +704,19 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 		env.SetWorkerOptions(worker.Options{BackgroundActivityContext: workqueue.WithBulkLimiter(context.Background(), lim)})
 
 		started := make(chan string, 16)
+		// Receipt 0 is released alone so its 503 lands before any other
+		// receipt completes: only admissions after the backoff feed recovery,
+		// so letting the scheduler order the 503 made the outcome a race.
+		releaseFirst := make(chan struct{})
 		release := make(chan struct{})
+		releaseAll := func() {
+			select {
+			case <-releaseFirst:
+			default:
+				close(releaseFirst)
+			}
+			close(release)
+		}
 		var active, peak atomic.Int32
 		var failOnce atomic.Bool
 		steps := &bulkLimiterSteps{
@@ -714,10 +726,11 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 				for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
 				}
 				started <- id
-				<-release
 				if id == "0" && failOnce.CompareAndSwap(false, true) {
+					<-releaseFirst
 					return errors.New("plugin error provider_unavailable (HTTP 503, retryable=true): overloaded")
 				}
+				<-release
 				return nil
 			},
 		}
@@ -735,21 +748,36 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 			select {
 			case <-started:
 			case <-time.After(time.Second):
-				close(release)
+				releaseAll()
 				<-done
 				t.Fatalf("only %d of 2 initial bulk receipts started", i)
 			}
 		}
 		select {
 		case id := <-started:
-			close(release)
+			releaseAll()
 			<-done
 			t.Fatalf("bulk receipt %s exceeded AIMD initial limit 2", id)
 		default:
 		}
 
-		// Release all receipts: receipt 0 triggers 503 backoff (2 -> 1), then
-		// healthy completions ramp limit back up additively.
+		// Receipt 0 fails with a retryable 503 while receipt 1 still holds its
+		// slot: the limit halves (2 -> 1) and opens a new congestion epoch.
+		close(releaseFirst)
+		deadline := time.Now().Add(5 * time.Second)
+		for lim.Limit() != 1 {
+			if time.Now().After(deadline) {
+				got := lim.Limit()
+				releaseAll()
+				<-done
+				t.Fatalf("expected 503 to halve AIMD limit 2 -> 1, got limit=%d", got)
+			}
+			runtime.Gosched()
+		}
+
+		// Receipt 1 was admitted before the backoff, so its success is ignored;
+		// receipts 2-11 are admitted in the new epoch and their 10 healthy
+		// completions ramp the limit additively: 1 + 10/RecoveryWindow(4) = 3.
 		close(release)
 		select {
 		case <-done:
@@ -762,8 +790,8 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 		if got := peak.Load(); got > 4 {
 			t.Fatalf("peak bulk concurrency = %d, exceeded Max=4", got)
 		}
-		if got := lim.Limit(); got < 2 {
-			t.Fatalf("expected AIMD to recover after healthy completions, got limit=%d", got)
+		if got := lim.Limit(); got != 3 {
+			t.Fatalf("expected AIMD to recover 1 -> 3 after 10 healthy post-backoff completions, got limit=%d", got)
 		}
 		if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
 			t.Fatalf("leaked BulkLimiter accounting: %+v", st)
