@@ -3,6 +3,7 @@ package postgres
 import (
 	"context"
 	"encoding/json"
+	"slices"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -49,6 +50,58 @@ func (s VersionStore) Version(ctx context.Context, org, recordID, id string) (co
 		v.Diagnostics, err = s.versionDiagnostics(ctx, org, id, v.Availability.State == "quarantined", enrichmentBlocked(v.Processing), code)
 	}
 	return v, notFound(err)
+}
+
+// canonicalVersionsSQL reads the canonical columns of many Versions of one
+// Organization in a single statement. Unlike Version it skips the normalized
+// text Blob, availability, processing and diagnostics, which derivation does
+// not read. Versions that are absent or not visible produce no row.
+const canonicalVersionsSQL = `SELECT v.record_id,v.id,r.corpus_id,m.object_key,m.sha256,m.byte_length,v.provenance,v.extensions,rc.accepted_at,v.materialized_at,v.segmented_at,v.retrieval_ready_at,v.enriched_at,v.evaluated_at,v.quarantined_at,r.withdrawn_at,COALESCE(ar.source_media_type,'text/plain'),r.record_acl
+ FROM unnest($2::text[]) AS x(id)
+ JOIN record_versions v ON v.organization=$1 AND v.id=x.id
+ JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
+ JOIN content_blobs m ON (m.organization,m.blob_id)=(v.organization,v.manifest_blob_id)
+ LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
+ LEFT JOIN ingestion_receipts rc ON rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order
+ WHERE true`
+
+// CanonicalVersions reads the canonical content metadata of many Versions in
+// one query, in no particular order. A Version that is absent or not visible
+// is omitted. TextBlob, Availability, Processing and Diagnostics stay zero:
+// callers needing them read Version.
+func (s VersionStore) CanonicalVersions(ctx context.Context, org string, versionIDs []string) ([]content.StoredVersion, error) {
+	ids := slices.Clone(versionIDs)
+	slices.Sort(ids)
+	ids = slices.Compact(ids)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	args := []any{org, ids}
+	acl := visibilityPredicate(ctx, &args, "r")
+	rows, err := s.Pool.Query(ctx, canonicalVersionsSQL+acl, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]content.StoredVersion, 0, len(ids))
+	for rows.Next() {
+		var v content.StoredVersion
+		var provenance, extensions []byte
+		if err = rows.Scan(&v.RecordID, &v.ID, &v.CorpusID, &v.ManifestBlob.Key, &v.ManifestBlob.SHA256, &v.ManifestBlob.Size, &provenance, &extensions, &v.AcceptedAt, &v.Steps.Materialized, &v.Steps.Segmented, &v.Steps.RetrievalReady, &v.Steps.Enriched, &v.Steps.Evaluated, &v.Steps.Quarantined, &v.Steps.Withdrawn, &v.SourceMediaType, &v.RecordACL); err != nil {
+			return nil, err
+		}
+		v.Steps.Accepted = v.AcceptedAt
+		v.Steps = utcSteps(v.Steps)
+		v.AcceptedAt = v.Steps.Accepted
+		if err = json.Unmarshal(provenance, &v.Provenance); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(extensions, &v.Extensions); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
 }
 
 // versionDiagnostics explains a Version: its structured quarantine reason

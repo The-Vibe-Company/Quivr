@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/migrations"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 func TestPackedVectorsReuseCanonicalPartialOutput(t *testing.T) {
@@ -296,4 +300,201 @@ func (b *concurrentVectorBlobs) Put(ctx context.Context, org string, raw []byte)
 		}
 	}
 	return blob, err
+}
+
+// countedEmbeddingGroups counts group reads of the real store, which still
+// reports the saved file ID.
+type countedEmbeddingGroups struct {
+	postgres.EmbeddingStore
+	groupReads *atomic.Int64
+}
+
+func (c countedEmbeddingGroups) EmbeddingGroup(ctx context.Context, org, segmentation, space string) (content.EmbeddingFile, []content.Embedding, error) {
+	c.groupReads.Add(1)
+	return c.EmbeddingStore.EmbeddingGroup(ctx, org, segmentation, space)
+}
+
+// readbackEmbeddings hides SaveEmbeddingGroupID, as before it existed.
+type readbackEmbeddings struct{ content.EmbeddingRepository }
+
+type embeddingGroupFixture struct {
+	org     string
+	corpus  string
+	stores  fixtureContentStores
+	service content.Service
+	space   content.VectorSpace
+	version content.Version
+}
+
+// newEmbeddingGroupFixture publishes one Version of the given number of words.
+func newEmbeddingGroupFixture(tb testing.TB, ctx context.Context, pool *pgxpool.Pool, words int) embeddingGroupFixture {
+	tb.Helper()
+	org := fmt.Sprintf("zero-readback-%d", time.Now().UnixNano())
+	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
+	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "vectors", Name: "Vectors"})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	stores := contentStores(pool)
+	service := content.Service{Submissions: stores, Materialization: stores, Versions: stores, RecordStore: stores, Receipts: stores, Baseline: stores, Embeddings: stores, Blobs: stores.objects}
+	text := make([]string, words)
+	for i := range text {
+		text[i] = "w" + strconv.Itoa(i)
+	}
+	receipt, err := service.Accept(ctx, scope, content.Command{Key: "v", Source: content.Source{CorpusID: c.ID, Namespace: "example", RecordKey: "v"}, Content: content.Text{Kind: "text", Text: strings.Join(text, " ")}})
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if err = service.Materialize(ctx, org, receipt.ID); err != nil {
+		tb.Fatal(err)
+	}
+	v, err := service.ProcessingVersion(ctx, org, receipt.ID)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	g, err := stores.Generation(ctx, org, c.ID)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	space := content.VectorSpace{ID: g.SpaceID, Dimensions: 2}
+	if err = pool.QueryRow(ctx, `SELECT manifest FROM vector_spaces WHERE id=$1`, space.ID).Scan(&space.Manifest); err != nil {
+		tb.Fatal(err)
+	}
+	return embeddingGroupFixture{org: org, corpus: c.ID, stores: stores, service: service, space: space, version: v}
+}
+
+// segment saves one segmentation of every word under a recipe and returns
+// its vectors.
+func (f embeddingGroupFixture) segment(tb testing.TB, ctx context.Context, recipe string) (content.Segmentation, []content.EmbeddingData) {
+	tb.Helper()
+	text := f.version.Manifest.Parts[0].Content.Text
+	var inputs []content.SegmentInput
+	for start := 0; start < len(text); {
+		end := strings.IndexByte(text[start:], ' ')
+		if end < 0 {
+			end = len(text) - start
+		}
+		inputs = append(inputs, content.SegmentInput{PartKey: "body", Start: start, End: start + end})
+		start += end + 1
+	}
+	seg, err := content.PluginSegmentation(f.org, f.version, recipe, json.RawMessage(`{"producer":"example"}`), inputs)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	if err = f.service.SaveSegmentation(ctx, f.org, f.version, seg); err != nil {
+		tb.Fatal(err)
+	}
+	data := make([]content.EmbeddingData, len(seg.Segments))
+	for i, p := range seg.Segments {
+		data[i] = content.EmbeddingData{Artifact: content.EmbeddingInput(f.org, f.corpus, f.version, seg, p, f.space, recipe), Vector: []float32{float32(i) + 0.5, -float32(i)}}
+	}
+	return seg, data
+}
+
+// SaveEmbeddingGroup no longer reads the group or its vector file back after
+// committing: what it returns equals the stored group as EmbeddingGroup and
+// LoadEmbeddingData read it, including the durable file ID, and it sends the
+// two readback statements fewer.
+func TestSaveEmbeddingGroupZeroReadbackMatchesStoredGroup(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	pool, statements := countedPool(t, ctx)
+	f := newEmbeddingGroupFixture(t, ctx, pool, 5)
+	var groupReads atomic.Int64
+	objects := &readCounter{Blobs: f.stores.objects}
+	fast := content.Service{Embeddings: countedEmbeddingGroups{f.stores.EmbeddingStore, &groupReads}, Blobs: objects}
+	seg, data := f.segment(t, ctx, "plugin:core.ingest@1.0.0")
+	for _, tc := range []struct {
+		name  string
+		data  []content.EmbeddingData
+		reads int64 // reads of the stored group being adopted
+	}{{"fresh", data[1:3], 0}, {"adopting a partial group", data, 1}} {
+		groups, reads := groupReads.Load(), objects.reads.Load()
+		got, err := fast.SaveEmbeddingGroup(ctx, seg, f.space, tc.data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g, r := groupReads.Load()-groups, objects.reads.Load()-reads; g != 1 || r != tc.reads {
+			t.Fatalf("%s: %d group reads and %d object reads, want 1 and %d", tc.name, g, r, tc.reads)
+		}
+		_, stored, err := f.stores.EmbeddingGroup(ctx, f.org, seg.ID, f.space.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := f.service.LoadEmbeddingData(ctx, stored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s: returned rows differ from the stored group:\n got %+v\nwant %+v", tc.name, got, want)
+		}
+		var fileID int64
+		if err = pool.QueryRow(ctx, `SELECT f.id FROM embedding_files f JOIN storage_organizations o ON o.id=f.organization_id WHERE o.organization=$1 AND f.segmentation_id=$2`, f.org, seg.ID).Scan(&fileID); err != nil {
+			t.Fatal(err)
+		}
+		if fileID == 0 || got[0].Artifact.File.ID != fileID {
+			t.Fatalf("%s: file ID %d, want %d", tc.name, got[0].Artifact.File.ID, fileID)
+		}
+	}
+
+	// A stale expected digest saves nothing and reports no ID.
+	file, artifacts, err := f.stores.EmbeddingGroup(ctx, f.org, seg.ID, f.space.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, saved, err := f.stores.SaveEmbeddingGroupID(ctx, file, f.space, artifacts, "stale"); id != 0 || saved || err != nil {
+		t.Fatalf("stale save: id=%d saved=%v err=%v", id, saved, err)
+	}
+
+	// The same fresh save through the readback sends two statements more.
+	cost := func(svc content.Service, recipe string) int64 {
+		seg, data := f.segment(t, ctx, recipe)
+		before := statements.n.Load()
+		if _, err := svc.SaveEmbeddingGroup(ctx, seg, f.space, data); err != nil {
+			t.Fatal(err)
+		}
+		return statements.n.Load() - before
+	}
+	zero := cost(fast, "plugin:core.ingest@1.0.1")
+	readback := cost(content.Service{Embeddings: readbackEmbeddings{f.stores}, Blobs: objects}, "plugin:core.ingest@1.0.2")
+	if readback-zero != 2 {
+		t.Fatalf("readback save sent %d statements, zero-readback %d; want 2 fewer", readback, zero)
+	}
+}
+
+// BenchmarkSaveEmbeddingGroup saves fresh 32-row groups through the readback a
+// repository without SaveEmbeddingGroupID needs and through the zero-readback
+// save. Objects are in memory: each object read saved is an object storage GET
+// saved on top of the measured time.
+func BenchmarkSaveEmbeddingGroup(b *testing.B) {
+	ctx := context.Background()
+	pool, statements := countedPool(b, ctx)
+	f := newEmbeddingGroupFixture(b, ctx, pool, 32)
+	objects := &readCounter{Blobs: f.stores.objects}
+	var recipes atomic.Int64 // every save is of a fresh group
+	for _, mode := range []string{"readback", "zero-readback"} {
+		b.Run(mode+"/rows=32", func(b *testing.B) {
+			var repo content.EmbeddingRepository = f.stores.EmbeddingStore
+			if mode == "readback" {
+				repo = readbackEmbeddings{repo}
+			}
+			svc := content.Service{Embeddings: repo, Blobs: objects}
+			segs := make([]content.Segmentation, b.N)
+			data := make([][]content.EmbeddingData, b.N)
+			for i := range b.N {
+				segs[i], data[i] = f.segment(b, ctx, fmt.Sprintf("plugin:bench.%d@1.0.0", recipes.Add(1)))
+			}
+			b.ReportAllocs()
+			before, reads := statements.n.Load(), objects.reads.Load()
+			b.ResetTimer()
+			for i := range b.N {
+				if _, err := svc.SaveEmbeddingGroup(ctx, segs[i], f.space, data[i]); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(statements.n.Load()-before)/float64(b.N), "pg-stmts/op")
+			b.ReportMetric(float64(objects.reads.Load()-reads)/float64(b.N), "object-reads/op")
+		})
+	}
 }

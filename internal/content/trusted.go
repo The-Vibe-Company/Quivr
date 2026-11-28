@@ -2,8 +2,17 @@ package content
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+
+	"golang.org/x/sync/errgroup"
+
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 )
+
+// trustedVersionsReadConcurrency bounds the Manifest objects one batch reads
+// at once; each is at most maxCanonicalBlobBytes.
+const trustedVersionsReadConcurrency = 8
 
 // TrustedRecord reads within an Organization established by durable worker
 // input. HTTP callers must use Record with their authenticated Scope instead.
@@ -15,6 +24,64 @@ func (s Service) TrustedRecord(ctx context.Context, org, id string) (Record, err
 // established by durable work. Relations retain that same Corpus visibility.
 func (s Service) TrustedVersion(ctx context.Context, org, corpusID, recordID, id string) (Version, error) {
 	return s.version(ctx, corpus.Scope{Organization: org, Corpora: []string{corpusID}}, recordID, id)
+}
+
+// TrustedVersionsContent reads the canonical content of many Versions within
+// the Organization and Corpus established by durable work, keyed by Version
+// ID: one metadata read, then the Manifest objects read concurrently, each
+// verified against its SHA-256 by Blobs.Read.
+//
+// It is the derivation fast path of TrustedVersion. It does not read the
+// normalized text object, which is a function of the verified Manifest, nor
+// resolve Relations or read availability, processing and diagnostics: those
+// fields stay zero. A requested Version absent from the result is missing,
+// outside the Corpus, or has a Manifest object that is missing, corrupt or
+// undecodable; callers read it with TrustedVersion, which classifies it. A
+// VersionReader without batched reads yields an empty result.
+func (s Service) TrustedVersionsContent(ctx context.Context, org, corpusID string, ids []string) (map[string]Version, error) {
+	out := map[string]Version{}
+	reader, ok := s.Versions.(canonicalVersionReader)
+	if !ok || len(ids) == 0 {
+		return out, nil
+	}
+	stored, err := reader.CanonicalVersions(ctx, org, ids)
+	if err != nil {
+		return nil, err
+	}
+	scope := corpus.Scope{Organization: org, Corpora: []string{corpusID}}
+	versions := make([]Version, len(stored))
+	read := make([]bool, len(stored))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(trustedVersionsReadConcurrency)
+	for i, v := range stored {
+		if !scope.Contains(v.CorpusID) {
+			continue
+		}
+		g.Go(func() error {
+			data, err := s.Blobs.Read(gctx, v.ManifestBlob)
+			if errors.Is(err, ErrArtifactMissing) || errors.Is(err, ErrArtifactCorrupt) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			var manifest Manifest
+			if json.Unmarshal(data, &manifest) != nil {
+				return nil
+			}
+			versions[i], read[i] = canonicalVersion(v.RecordID, v.ID, v, manifest), true
+			return nil
+		})
+	}
+	if err = g.Wait(); err != nil {
+		return nil, err
+	}
+	for i, v := range versions {
+		if read[i] {
+			out[v.ID] = v
+		}
+	}
+	return out, nil
 }
 
 // TrustedAccept ingests from an already authorized connector target. It keeps

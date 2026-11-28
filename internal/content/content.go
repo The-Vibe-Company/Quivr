@@ -296,6 +296,14 @@ type VersionReader interface {
 	Version(context.Context, string, string, string) (StoredVersion, error)
 }
 
+// canonicalVersionReader is a VersionReader that also reads the canonical
+// metadata of many Versions of one Organization at once. It omits absent or
+// invisible Versions and leaves TextBlob, Availability, Processing and
+// Diagnostics zero.
+type canonicalVersionReader interface {
+	CanonicalVersions(ctx context.Context, org string, versionIDs []string) ([]StoredVersion, error)
+}
+
 // MaterializationStore runs the durable publication step for accepted work.
 type MaterializationStore interface {
 	Work(context.Context, string, string) (Work, bool, error)
@@ -767,11 +775,18 @@ func (s Service) versionFromStored(ctx context.Context, scope corpus.Scope, reco
 	if err != nil {
 		return Version{}, err
 	}
-	diagnostics := stored.Diagnostics
-	if diagnostics == nil {
-		diagnostics = []Diagnostic{}
+	v := canonicalVersion(recordID, id, stored, manifest)
+	v.Relations = relations
+	if v.Diagnostics == nil {
+		v.Diagnostics = []Diagnostic{}
 	}
-	return Version{RecordACL: stored.RecordACL, SourceMediaType: stored.SourceMediaType, RecordID: recordID, ID: id, AcceptedAt: stored.AcceptedAt, Steps: stored.Steps, Manifest: manifest, Extensions: stored.Extensions, Provenance: stored.Provenance, Availability: stored.Availability, Relations: relations, Processing: stored.Processing, Diagnostics: diagnostics}, nil
+	return v, nil
+}
+
+// canonicalVersion maps stored metadata and its verified Manifest to a
+// Version, leaving Relations unresolved.
+func canonicalVersion(recordID, id string, stored StoredVersion, manifest Manifest) Version {
+	return Version{RecordACL: stored.RecordACL, SourceMediaType: stored.SourceMediaType, RecordID: recordID, ID: id, AcceptedAt: stored.AcceptedAt, Steps: stored.Steps, Manifest: manifest, Extensions: stored.Extensions, Provenance: stored.Provenance, Availability: stored.Availability, Processing: stored.Processing, Diagnostics: stored.Diagnostics}
 }
 
 // resolveRelations expands source Relations independently of the immutable
