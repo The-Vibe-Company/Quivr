@@ -449,12 +449,19 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // The best documents for a text under the predicates, as listing rows
   // would carry them: one per Record, in rank order.
   async function search(ids, predicates, query, signal) {
-    const response = await upstream("/v0/search", "POST", {
+    const body = {
       query,
       corpus_ids: ids,
       limit: SEARCH_LIMIT,
       ...(predicates.length ? { filter: { metadata: predicates } } : {}),
-    }, 8000, signal);
+    };
+    let response = await upstream("/v0/search", "POST", body, 8000, signal);
+    // A corpus mid-rebuild may have no query encoder for its serving vectors:
+    // retry once by keywords and mark the answer degraded, as the engine would.
+    if (response.status === 503 && response.data?.code === "model_unavailable") {
+      response = await upstream("/v0/search", "POST", { ...body, mode: "lexical" }, 10000, signal);
+      if (response.status === 200) response = { ...response, data: vectorsUnavailable(response.data, ids) };
+    }
     if (response.status === 422 && response.data?.code === "metadata_filter_unavailable")
       throw failure(
         422,
@@ -489,6 +496,25 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       retrieval_profile: response.data.retrieval_profile,
       // As many passages as asked: more documents may match.
       bounded: (response.data.items || []).length >= SEARCH_LIMIT,
+    };
+  }
+
+  // A lexical answer marked as missing vectors for the corpora searched,
+  // leaving out those a filter excluded.
+  function vectorsUnavailable(data, requested) {
+    const excluded = new Set((data?.excluded_corpora || []).map((e) => e.corpus_id));
+    const ids = requested.filter((id) => !excluded.has(id));
+    const profile = data?.retrieval_profile || {};
+    const degraded = profile.degraded || [];
+    if (!ids.length) return data;
+    return {
+      ...data,
+      retrieval_profile: {
+        ...profile,
+        degraded: degraded.some((d) => d.reason === "vectors_unavailable")
+          ? degraded
+          : [...degraded, { reason: "vectors_unavailable", corpus_ids: ids }],
+      },
     };
   }
 
