@@ -45,7 +45,10 @@ CREATE TABLE version_derivatives (
  height integer NOT NULL CHECK(height>0),
  producer text NOT NULL,
  created_at timestamptz NOT NULL DEFAULT now(),
- PRIMARY KEY(organization,version_id,part_key,kind,variant)
+ PRIMARY KEY(organization,version_id,part_key,kind,variant),
+ -- A derivative never exists without the Blob Part it renders. Both tables
+ -- are new here, so the reference reaches no existing table.
+ FOREIGN KEY(organization,version_id,part_key) REFERENCES version_blob_parts(organization,version_id,part_key)
 );
 -- Lifecycle sweeps retain a shared derivative object while any row names it.
 CREATE INDEX version_derivatives_object ON version_derivatives(organization,sha256);

@@ -1,6 +1,7 @@
 package quivrplugin
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -172,7 +173,10 @@ type NormalizerDerivative struct {
 
 // ImageRendition builds an image_rendition derivative of a Blob Part, such as
 // its "thumbnail", with the checksum the engine verifies.
+// It keeps its own copy of data, so a later change to the caller's slice
+// cannot break the checksum.
 func ImageRendition(partKey, variant, mediaType string, width, height int, data []byte) NormalizerDerivative {
+	data = bytes.Clone(data)
 	sum := sha256.Sum256(data)
 	return NormalizerDerivative{PartKey: partKey, Kind: "image_rendition", Variant: variant, MediaType: mediaType, Width: width, Height: height, SHA256: hex.EncodeToString(sum[:]), Data: data}
 }
@@ -216,6 +220,12 @@ func (p *Plugin) serveNormalize(w http.ResponseWriter, r *http.Request) {
 	}
 	if out != nil && len(out.Manifest.Parts) > p.m.Normalizer.Limits.MaxParts {
 		refuse(w, 500, "invalid_response", "parts exceed max_parts", Credential{})
+		return
+	}
+	// The engine refuses media from a plugin that did not negotiate it; say
+	// so here rather than after the call.
+	if out != nil && (len(out.PartMedia) > 0 || len(out.Derivatives) > 0) && !resolveAPIFeatures(p.m.pluginAPI).speaks("normalizer_derivatives") {
+		refuse(w, 500, "invalid_response", "part_media and derivatives require Plugin API "+FeatureSince["normalizer_derivatives"], Credential{})
 		return
 	}
 	p.contributionResponse(w, out, "normalizer-response.schema.json", p.m.Normalizer.Limits.MaxResponseBytes)

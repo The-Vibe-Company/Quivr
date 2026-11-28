@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/binary"
 	"encoding/json"
+	"encoding/xml"
 	"image/color"
 	"strconv"
 	"strings"
@@ -266,7 +267,8 @@ func hostileInputs(t testing.TB) map[string][]byte {
 		return le.AppendUint32(b, 0)
 	}
 	full := makeJPEG(t, img, exifSegment(sampleEXIF(le, 6)), iptcSegment(sampleIPTC()), xmpSegment(xmpPacket(sampleXMPElements)))
-	deep := strings.Repeat("<a>", 10_000) + strings.Repeat("</a>", 10_000)
+	// Past the depth guard, yet small enough for one JPEG segment.
+	deep := strings.Repeat("<a>", maxXMPDepth+36) + strings.Repeat("</a>", maxXMPDepth+36)
 	entities := `<!DOCTYPE x [<!ENTITY a "aaaaaaaaaa"><!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">]>` +
 		string(xmpPacket(`<rdf:Description xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:rights>&b;&b;&b;</dc:rights></rdf:Description>`))
 	inputs := map[string][]byte{
@@ -313,6 +315,13 @@ func checkMetadata(t testing.TB, m imageMeta) {
 	if utf8.RuneCountInString(m.caption) > maxCaptionRunes || !utf8.ValidString(m.caption) || len(m.keywords) > maxKeywords || len(m.creators) > maxCreators {
 		t.Fatalf("unbounded metadata %+v", m)
 	}
+	for list, limit := range map[*[]string]int{&m.keywords: maxKeywordRunes, &m.creators: maxFieldRunes} {
+		for _, v := range *list {
+			if v == "" || v != clean(v, limit) || strings.ContainsRune(v, 0) {
+				t.Fatalf("unsafe list value %q", v)
+			}
+		}
+	}
 	if m.orientation < 1 || m.orientation > 8 {
 		t.Fatalf("orientation %d", m.orientation)
 	}
@@ -335,4 +344,44 @@ func FuzzMetadata(f *testing.F) {
 		_ = parseIPTC(data)
 		_ = parseXMP(data)
 	})
+}
+
+// TestFirstRealValueWins owns the rules that keep one damaged or repeated
+// metadata entry from hiding or replacing a real one, and how odd values read.
+func TestFirstRealValueWins(t *testing.T) {
+	// A blank XMP attribute does not hide the element form of the property.
+	x := parseXMP(xmpPacket(`<rdf:Description xmlns:photoshop="` + nsPhotoshop + `" photoshop:Headline=" "><photoshop:Headline>Harbour at dusk</photoshop:Headline></rdf:Description>`))
+	if got := x[xml.Name{Space: nsPhotoshop, Local: "Headline"}]; len(got) != 1 || got[0] != "Harbour at dusk" {
+		t.Fatalf("XMP headline %q", got)
+	}
+	// A blank IIM dataset (NULs and spaces) does not block a later one.
+	photo := makeJPEG(t, fillImage(4, 4, gray), iptcSegment(photoshopIRB(iimDataset{2, 105, " \x00 "}, iimDataset{2, 105, "Harbour at dusk"})))
+	if m := extractMetadata(photo, imageHeader{format: "jpeg", width: 4, height: 4}); m.headline != "Harbour at dusk" {
+		t.Fatalf("IPTC headline %q", m.headline)
+	}
+	// A repeated EXIF tag is skipped: the first entry is the value.
+	if ex := parseEXIF(buildTIFF(binary.LittleEndian, []tiffEntry{asciiTag(tagMake, "Example Optics"), asciiTag(tagMake, "Other")}, nil)); ex.make != "Example Optics" {
+		t.Fatalf("EXIF make %q", ex.make)
+	}
+	// A malformed offset keeps the bare EXIF date instead of dropping it.
+	if got := normalizeDate(exifDate("2026:05:04 18:30:00", "+25:99")); got != "2026-05-04T18:30:00" {
+		t.Fatalf("date with malformed offset %q", got)
+	}
+	if got := normalizeDate(exifDate("2026:05:04 18:30:00", "+02:00")); got != "2026-05-04T18:30:00+02:00" {
+		t.Fatalf("date with offset %q", got)
+	}
+	// Only unit numerators read as 1/n shutter speeds.
+	for _, tc := range []struct {
+		r    rational
+		want string
+	}{{rational{1, 250}, "1/250 s"}, {rational{9, 10}, "0.9 s"}, {rational{3, 5}, "0.6 s"}, {rational{5, 2}, "2.5 s"}} {
+		seconds, _ := tc.r.value()
+		if got := exposureText(tc.r, seconds); got != tc.want {
+			t.Fatalf("exposure %d/%d = %q, want %q", tc.r.num, tc.r.den, got, tc.want)
+		}
+	}
+	// Format characters such as a bidi override never reach published text.
+	if got := clean("Harbour\u202eat\u200b dusk\ufeff", maxFieldRunes); got != "Harbour at dusk" {
+		t.Fatalf("cleaned %q", got)
+	}
 }

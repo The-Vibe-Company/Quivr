@@ -152,6 +152,30 @@
             "maxLength": 2796204,
             "description": "Standard base64 of the image bytes."
           }
+        },
+        "if": {
+          "properties": {
+            "variant": {
+              "const": "thumbnail"
+            }
+          },
+          "required": [
+            "variant"
+          ]
+        },
+        "then": {
+          "description": "A thumbnail is at most 1024 pixels per edge and 512 KiB (699052 base64 characters).",
+          "properties": {
+            "width": {
+              "maximum": 1024
+            },
+            "height": {
+              "maximum": 1024
+            },
+            "data": {
+              "maxLength": 699052
+            }
+          }
         }
       }
     }

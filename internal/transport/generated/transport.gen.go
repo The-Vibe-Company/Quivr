@@ -4202,6 +4202,9 @@ type CountRecordsParams struct {
 type GetVersionPartContentParams struct {
 	// Variant original (default) serves the Blob Part's verified Blob; thumbnail and preview serve the engine-verified derivative a normalizer produced for it.
 	Variant *GetVersionPartContentParamsVariant `form:"variant,omitempty" json:"variant,omitempty"`
+
+	// IfNoneMatch ETags of bytes the caller already holds, comma-separated or repeated; a match on the strong ETag of this content answers 304 after the same access checks, without reading storage.
+	IfNoneMatch *string `json:"If-None-Match,omitempty"`
 }
 
 // GetVersionPartContentParamsVariant defines parameters for GetVersionPartContent.
@@ -10706,12 +10709,29 @@ func (response GetVersionPartContent304Response) VisitGetVersionPartContentRespo
 	return nil
 }
 
-type GetVersionPartContentdefaultJSONResponse struct {
+type GetVersionPartContent4XXJSONResponse struct {
 	Body       Error
 	StatusCode int
 }
 
-func (response GetVersionPartContentdefaultJSONResponse) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
+func (response GetVersionPartContent4XXJSONResponse) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(response.StatusCode)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetVersionPartContent5XXJSONResponse struct {
+	Body       Error
+	StatusCode int
+}
+
+func (response GetVersionPartContent5XXJSONResponse) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
 
 	var buf bytes.Buffer
 	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {

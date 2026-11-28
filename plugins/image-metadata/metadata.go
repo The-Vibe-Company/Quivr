@@ -140,7 +140,8 @@ func indexByte(b []byte, c byte) int {
 func clean(s string, limit int) string {
 	s = strings.ToValidUTF8(s, "")
 	s = strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) || r == '\uFEFF' || r == '\u2028' || r == '\u2029' {
+		// Cf covers bidi overrides (U+202E), zero-width and BOM characters.
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
 			return ' '
 		}
 		return r
@@ -245,10 +246,11 @@ func normalizeDate(s string) string {
 	return out
 }
 
-// exifDate joins an EXIF date and its OffsetTime* companion.
+// exifDate joins an EXIF date and its OffsetTime* companion; a malformed
+// offset leaves the bare date rather than losing it.
 func exifDate(dateTime, offset string) string {
 	dateTime = strings.TrimSpace(dateTime)
-	if offset = strings.TrimSpace(offset); dateTime != "" && len(offset) == 6 {
+	if offset = strings.TrimSpace(offset); dateTime != "" && len(offset) == 6 && normalizeDate(dateTime+offset) != "" {
 		return dateTime + offset
 	}
 	return dateTime
@@ -303,10 +305,11 @@ func exposureText(r rational, seconds float64) string {
 	if seconds >= 1 {
 		return strconv.FormatFloat(round(seconds, 1), 'f', -1, 64) + " s"
 	}
+	// Only a unit numerator is a true 1/n shutter speed; 9/10 reads 0.9 s.
 	if r.num == 1 {
 		return fmt.Sprintf("1/%d s", r.den)
 	}
-	return fmt.Sprintf("1/%d s", int(math.Round(1/seconds)))
+	return strconv.FormatFloat(round(seconds, 4), 'f', -1, 64) + " s"
 }
 
 func round(v float64, places int) float64 {

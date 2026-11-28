@@ -2,6 +2,7 @@ package content
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"testing"
@@ -101,9 +102,29 @@ func TestPluginSegmentationAnchors(t *testing.T) {
 			if d.Modality != tc.input.Modality || (d.Temporal == nil) != (tc.input.Temporal == nil) {
 				t.Fatalf("%s: derivation %+v", tc.name, d)
 			}
+			// The save boundary accepts what construction accepts,
+			// including a temporal-only window without a region.
+			if err := (Service{Baseline: savedSegmentations{}}).SaveSegmentation(context.Background(), "org_media", v, seg); err != nil {
+				t.Fatalf("%s: save refused: %v", tc.name, err)
+			}
 		}
 	}
+	// A stored text segment that gained a temporal anchor is refused on save.
+	seg, err := PluginSegmentation("org_media", v, "recipe", nil, []SegmentInput{{PartKey: "caption", End: 7}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg.Segments[0].Derivation.Temporal = instant
+	seg.Segments[0].ID = SegmentID("org_media", seg.ID, seg.Segments[0])
+	if err := (Service{Baseline: savedSegmentations{}}).SaveSegmentation(context.Background(), "org_media", v, seg); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("temporal text segment saved: %v", err)
+	}
 }
+
+// savedSegmentations accepts every Segmentation the engine boundary forwards.
+type savedSegmentations struct{ BaselineRepository }
+
+func (savedSegmentations) SaveSegmentation(context.Context, string, Segmentation) error { return nil }
 
 // TestVerifiedReaderWithholdsCorruptEnds owns the streaming integrity rule:
 // the exact bytes end in io.EOF; a short, long or altered object ends in
@@ -126,4 +147,15 @@ func TestVerifiedReaderWithholdsCorruptEnds(t *testing.T) {
 			t.Fatalf("%s: read %d bytes", tc.name, len(got))
 		}
 	}
+	// A transport failure while proving the end is kept and still withholds
+	// the final bytes, even though the checksum already matches.
+	reset := errors.New("connection reset")
+	got, err := io.ReadAll(VerifiedReader(io.NopCloser(io.MultiReader(bytes.NewReader(data), failingReader{reset})), b))
+	if !errors.Is(err, reset) || len(got) >= len(data) {
+		t.Fatalf("failed end probe: %d bytes, %v", len(got), err)
+	}
 }
+
+type failingReader struct{ err error }
+
+func (f failingReader) Read([]byte) (int, error) { return 0, f.err }

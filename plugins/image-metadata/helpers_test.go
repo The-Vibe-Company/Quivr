@@ -151,6 +151,11 @@ func makeJPEG(t testing.TB, img image.Image, segments ...segment) []byte {
 	raw := buf.Bytes()
 	out := append([]byte{}, raw[:2]...)
 	for _, s := range segments {
+		// A JPEG segment length is 16 bits and counts itself: a larger
+		// payload would wrap and test a different file than intended.
+		if len(s.payload) > 65533 {
+			t.Fatalf("APP%x payload of %d bytes exceeds a JPEG segment", s.marker-0xe0, len(s.payload))
+		}
 		out = append(out, 0xff, s.marker)
 		out = binary.BigEndian.AppendUint16(out, uint16(len(s.payload)+2))
 		out = append(out, s.payload...)

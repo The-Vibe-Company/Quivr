@@ -10,18 +10,22 @@ import (
 
 // insertVersionMediaSQL records the Blob Parts and derivatives of one Version.
 // A Blob Part takes its media type, length and checksum from the verified Blob
-// it references, never from the Manifest. Rows are immutable facts, so a
-// replay inserts nothing.
+// it references, never from the Manifest. A derivative is written only with
+// the Blob Part row this statement wrote (the foreign key also requires it),
+// so a part dropped for an unverified Blob drops its derivatives too. Rows are
+// immutable facts, so a replay inserts nothing.
 const insertVersionMediaSQL = `WITH blob_parts AS (
  INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256,width,height,exif_orientation,orientation_normalized,parent_key)
  SELECT $1,$2,p.part_key,p.blob_id,p.role,b.media_type,b.byte_length,b.sha256,nullif(p.width,0),nullif(p.height,0),nullif(p.orientation,0)::smallint,p.normalized,nullif(p.parent_key,'')
  FROM unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::int[],$8::int[],$9::int[],$10::bool[]) p(part_key,blob_id,role,parent_key,width,height,orientation,normalized)
  JOIN verified_blobs b ON b.organization=$1 AND b.blob_id=p.blob_id
  ON CONFLICT DO NOTHING
+ RETURNING part_key
 ), derivatives AS (
  INSERT INTO version_derivatives(organization,version_id,part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer)
  SELECT $1,$2,d.part_key,d.kind,d.variant,d.object_key,d.media_type,d.byte_length,d.sha256,d.width,d.height,d.producer
  FROM unnest($11::text[],$12::text[],$13::text[],$14::text[],$15::text[],$16::bigint[],$17::text[],$18::int[],$19::int[],$20::text[]) d(part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer)
+ JOIN blob_parts p ON p.part_key=d.part_key
  ON CONFLICT DO NOTHING
 ) SELECT 1`
 

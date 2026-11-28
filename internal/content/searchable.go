@@ -472,7 +472,7 @@ func (s Service) SaveSegmentation(ctx context.Context, org string, v Version, re
 	for i := range result.Segments {
 		p := &result.Segments[i]
 		if blobSHA, isBlob := blobParts[p.PartKey]; isBlob {
-			if p.Start != 0 || p.End != 0 || p.Text != "" || len(p.Derivation.SourceRanges) > 0 || !p.Derivation.Region.Valid() {
+			if p.Start != 0 || p.End != 0 || p.Text != "" || len(p.Derivation.SourceRanges) > 0 || !validBlobAnchors(p.Derivation.Region, p.Derivation.Temporal, p.Derivation.Modality) {
 				return ErrInvalid
 			}
 			if p.TitleKey != "" {
@@ -491,7 +491,7 @@ func (s Service) SaveSegmentation(ctx context.Context, org string, v Version, re
 			}
 			continue
 		}
-		if p.Derivation.Region != nil {
+		if !validTextAnchors(p.Derivation.Region, p.Derivation.Temporal, p.Derivation.Modality) {
 			return ErrInvalid
 		}
 		text, ok := parts[p.PartKey]
@@ -1160,7 +1160,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 	total := 0
 	for i, l := range located {
 		switch {
-		case len(l.Sources) == 0 && l.Blob.Key == "" && l.ManifestBlob.Key == "" && l.Segment.Derivation.Region != nil && l.Segment.Start == 0 && l.Segment.End == 0:
+		case len(l.Sources) == 0 && l.Blob.Key == "" && l.ManifestBlob.Key == "" && (l.Segment.Derivation.Region != nil || l.Segment.Derivation.Temporal != nil) && l.Segment.Start == 0 && l.Segment.End == 0:
 			if regionOnly == nil {
 				regionOnly = map[int]bool{}
 			}

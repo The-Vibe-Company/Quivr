@@ -4202,6 +4202,9 @@ type CountRecordsParams struct {
 type GetVersionPartContentParams struct {
 	// Variant original (default) serves the Blob Part's verified Blob; thumbnail and preview serve the engine-verified derivative a normalizer produced for it.
 	Variant *GetVersionPartContentParamsVariant `form:"variant,omitempty" json:"variant,omitempty"`
+
+	// IfNoneMatch ETags of bytes the caller already holds, comma-separated or repeated; a match on the strong ETag of this content answers 304 after the same access checks, without reading storage.
+	IfNoneMatch *string `json:"If-None-Match,omitempty"`
 }
 
 // GetVersionPartContentParamsVariant defines parameters for GetVersionPartContent.
@@ -12267,6 +12270,21 @@ func NewGetVersionPartContentRequest(server string, recordId string, versionId s
 		return nil, err
 	}
 
+	if params != nil {
+
+		if params.IfNoneMatch != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "If-None-Match", *params.IfNoneMatch, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("If-None-Match", headerParam0)
+		}
+
+	}
+
 	return req, nil
 }
 
@@ -18246,15 +18264,22 @@ type GetVersionPartContentResponse200Headers struct {
 type GetVersionPartContentResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
-	// JSONDefault the response for an HTTP default `application/json` response
-	JSONDefault *Error
+	// JSON4XX the response for an HTTP 4XX `application/json` response
+	JSON4XX *Error
+	// JSON5XX the response for an HTTP 5XX `application/json` response
+	JSON5XX *Error
 	// Headers200 the parsed response headers for an HTTP 200 response
 	Headers200 *GetVersionPartContentResponse200Headers
 }
 
-// GetJSONDefault returns the response for an HTTP default `application/json` response
-func (r GetVersionPartContentResponse) GetJSONDefault() *Error {
-	return r.JSONDefault
+// GetJSON4XX returns the response for an HTTP 4XX `application/json` response
+func (r GetVersionPartContentResponse) GetJSON4XX() *Error {
+	return r.JSON4XX
+}
+
+// GetJSON5XX returns the response for an HTTP 5XX `application/json` response
+func (r GetVersionPartContentResponse) GetJSON5XX() *Error {
+	return r.JSON5XX
 }
 
 // GetBody returns the raw response body bytes
@@ -24123,12 +24148,19 @@ func ParseGetVersionPartContentResponse(rsp *http.Response) (*GetVersionPartCont
 	case rsp.StatusCode == 304:
 		break // No content-type
 
-	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && true:
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode/100 == 4:
 		var dest Error
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}
-		response.JSONDefault = &dest
+		response.JSON4XX = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode/100 == 5:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON5XX = &dest
 
 	}
 

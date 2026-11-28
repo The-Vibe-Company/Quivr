@@ -69,7 +69,7 @@ func TestPartContentServesProtectedBytes(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, path, nil)
 		r.Header.Set("Authorization", "Bearer "+key)
 		for i := 0; i+1 < len(header); i += 2 {
-			r.Header.Set(header[i], header[i+1])
+			r.Header.Add(header[i], header[i+1])
 		}
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
@@ -93,8 +93,17 @@ func TestPartContentServesProtectedBytes(t *testing.T) {
 	}
 
 	opened := objects.opened
-	if w := get("reader", base+"image/content?variant=thumbnail", "If-None-Match", `W/"other", `+etag); w.Code != http.StatusNotModified || w.Body.Len() != 0 || w.Header().Get("ETag") != etag || objects.opened != opened {
-		t.Fatalf("conditional: %d %v opened %d", w.Code, w.Header(), objects.opened-opened)
+	for name, lines := range map[string][]string{"one list": {`W/"other", ` + etag}, "repeated lines": {`"other"`, `W/` + etag}} {
+		header := []string{}
+		for _, line := range lines {
+			header = append(header, "If-None-Match", line)
+		}
+		if w := get("reader", base+"image/content?variant=thumbnail", header...); w.Code != http.StatusNotModified || w.Body.Len() != 0 || w.Header().Get("ETag") != etag || objects.opened != opened {
+			t.Fatalf("conditional %s: %d %v opened %d", name, w.Code, w.Header(), objects.opened-opened)
+		}
+	}
+	if w := get("reader", base+"image/content?variant=thumbnail", "If-None-Match", `"other"`); w.Code != http.StatusOK || objects.opened != opened+1 {
+		t.Fatalf("non-matching conditional: %d", w.Code)
 	}
 
 	// A corrupt object never completes: the body stops short of its length.

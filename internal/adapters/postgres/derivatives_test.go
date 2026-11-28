@@ -24,6 +24,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/normalization"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // OpenVerified streams a stored object like the S3 adapter does.
@@ -155,6 +156,13 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 	}
 	if objectKey != content.Hash([]byte(org))+"/sha256/"+content.Hash(thumbnail) || producer != "example.photo@1.0.0" {
 		t.Fatalf("derivative %s by %s", objectKey, producer)
+	}
+	// The schema itself refuses a derivative without its Blob Part.
+	var pgErr *pgconn.PgError
+	_, err = pool.Exec(ctx, `INSERT INTO version_derivatives(organization,version_id,part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer) VALUES($1,$2,'caption','image_rendition','thumbnail',$3,'image/png',$4,$5,16,12,'example.photo@1.0.0')`,
+		org, versionID, objectKey, len(thumbnail), content.Hash(thumbnail))
+	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+		t.Fatalf("orphan derivative: %v", err)
 	}
 
 	editor := visibility.WithPrincipals(ctx, []string{"group:editors"})

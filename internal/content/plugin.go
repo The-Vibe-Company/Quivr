@@ -79,11 +79,8 @@ func PluginSegmentation(org string, v Version, recipe string, provenance json.Ra
 	sources := newSourceParts(v)
 	empty := Hash(nil)
 	for i, s := range in {
-		if !ValidModality(s.Modality) {
-			return out, ErrInvalid
-		}
 		if blobSHA, isBlob := blobParts[s.PartKey]; isBlob {
-			if s.Start != 0 || s.End != 0 || len(s.SourceRanges) > 0 || !validBlobAnchors(s) {
+			if s.Start != 0 || s.End != 0 || len(s.SourceRanges) > 0 || !validBlobAnchors(s.Region, s.Temporal, s.Modality) {
 				return out, ErrInvalid
 			}
 			d := SegmentDerivation{Ordinal: i, NormalizedSHA256: blobSHA, ModelInputSHA256: empty,
@@ -101,7 +98,7 @@ func PluginSegmentation(org string, v Version, recipe string, provenance json.Ra
 			out.Segments = append(out.Segments, segment)
 			continue
 		}
-		if s.Region != nil || s.Temporal != nil || s.Modality != "" && s.Modality != ModalityText {
+		if !validTextAnchors(s.Region, s.Temporal, s.Modality) {
 			return out, ErrInvalid
 		}
 		text, ok := parts[s.PartKey]
@@ -172,18 +169,25 @@ func (s Service) PluginSegmentationOf(ctx context.Context, org string, v Version
 
 // validBlobAnchors checks the anchors of a segment on a Blob Part: a valid
 // region (an image or crop), or a valid temporal anchor of a video or audio
-// segment, optionally with a region for a localized keyframe.
-func validBlobAnchors(s SegmentInput) bool {
-	if s.Modality == ModalityText {
+// segment, optionally with a region for a localized keyframe. Construction
+// and the save boundary share it.
+func validBlobAnchors(region *ImageRegion, temporal *TemporalAnchor, modality string) bool {
+	if !ValidModality(modality) || modality == ModalityText {
 		return false
 	}
-	if s.Temporal == nil {
-		return s.Region.Valid() && (s.Modality == "" || s.Modality == ModalityImage)
+	if temporal == nil {
+		return region.Valid() && (modality == "" || modality == ModalityImage)
 	}
-	if !s.Temporal.Valid() || s.Region != nil && !s.Region.Valid() {
+	if !temporal.Valid() || region != nil && !region.Valid() {
 		return false
 	}
-	return s.Modality == ModalityVideo || s.Modality == ModalityAudio && s.Region == nil
+	return modality == ModalityVideo || modality == ModalityAudio && region == nil
+}
+
+// validTextAnchors checks a segment on a text Part: no spatial or temporal
+// anchor, and no modality but text.
+func validTextAnchors(region *ImageRegion, temporal *TemporalAnchor, modality string) bool {
+	return region == nil && temporal == nil && (modality == "" || modality == ModalityText)
 }
 
 // canonical re-encodes a JSON value with sorted keys and no spaces, so a

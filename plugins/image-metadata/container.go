@@ -145,7 +145,7 @@ func pngMetadata(data []byte) rawMetadata {
 				raw.addPNGText(string(key), value)
 			}
 		case "zTXt":
-			if key, rest, ok := bytes.Cut(payload, []byte{0}); ok && len(rest) > 0 && rest[0] == 0 {
+			if key, rest, ok := bytes.Cut(payload, []byte{0}); ok && len(rest) > 0 && rest[0] == 0 && raw.wantsPNGText(string(key)) {
 				if value, ok := inflate(rest[1:], maxPNGTextBytes); ok {
 					raw.addPNGText(string(key), value)
 				}
@@ -155,6 +155,13 @@ func pngMetadata(data []byte) rawMetadata {
 		}
 	}
 	return raw
+}
+
+// wantsPNGText reports whether a text chunk of key would be kept: a known
+// key not seen yet. Checked before any decompression.
+func (raw *rawMetadata) wantsPNGText(key string) bool {
+	_, seen := raw.pngText[key]
+	return pngTextKeys[key] && !seen
 }
 
 func (raw *rawMetadata) addPNGText(key string, value []byte) {
@@ -179,8 +186,10 @@ func (raw *rawMetadata) addITXt(payload []byte) {
 	if !ok {
 		return
 	}
+	// Only the first chunk of each key is kept: decide before inflating, so
+	// repeated compressed chunks cannot each cost a full decompression.
 	isXMP := string(key) == "XML:com.adobe.xmp"
-	if !isXMP && !pngTextKeys[string(key)] {
+	if isXMP && raw.xmp != nil || !isXMP && !raw.wantsPNGText(string(key)) {
 		return
 	}
 	limit := int64(maxPNGTextBytes)

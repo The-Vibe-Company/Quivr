@@ -135,9 +135,20 @@ func parseXMP(packet []byte) xmpData {
 	return out
 }
 
+// add records the first non-blank values of a property: a blank attribute or
+// empty item never hides a later real value of the same property.
 func (x xmpData) add(name xml.Name, values []string) {
-	if _, seen := x[name]; !seen && len(values) > 0 {
-		x[name] = values
+	if _, seen := x[name]; seen {
+		return
+	}
+	kept := make([]string, 0, len(values))
+	for _, v := range values {
+		if strings.TrimSpace(v) != "" {
+			kept = append(kept, v)
+		}
+	}
+	if len(kept) > 0 {
+		x[name] = kept
 	}
 }
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/binary"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -95,8 +96,11 @@ func parseIPTC(b []byte) iptcData {
 	return out
 }
 
+// setOnce keeps the first real value of a dataset: emptiness is judged
+// after NULs and white space are trimmed, so a blank dataset never blocks a
+// later one.
 func setOnce(field *string, value string) {
-	if *field == "" {
+	if value = strings.TrimSpace(strings.Trim(value, "\x00")); *field == "" && value != "" {
 		*field = value
 	}
 }

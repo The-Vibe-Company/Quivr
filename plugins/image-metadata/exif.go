@@ -150,6 +150,9 @@ func (t tiffReader) walk(offset uint32, visit func(tag, typ uint16, value []byte
 	}
 	count := int(t.order.Uint16(t.b[offset:]))
 	count = min(count, maxIFDEntries)
+	// Only the first entry of a tag is visited: a repeated tag is skipped
+	// before its value is read, so duplicates cannot multiply decoding work.
+	seen := make(map[uint16]bool, count)
 	for i := 0; i < count; i++ {
 		entry := uint64(offset) + 2 + uint64(i)*12
 		if entry+12 > size {
@@ -157,6 +160,10 @@ func (t tiffReader) walk(offset uint32, visit func(tag, typ uint16, value []byte
 		}
 		e := t.b[entry : entry+12]
 		tag, typ := t.order.Uint16(e[0:]), t.order.Uint16(e[2:])
+		if seen[tag] {
+			continue
+		}
+		seen[tag] = true
 		n := typeSize(typ)
 		total := n * uint64(t.order.Uint32(e[4:]))
 		if n == 0 || total == 0 || total > maxEXIFValueBytes {

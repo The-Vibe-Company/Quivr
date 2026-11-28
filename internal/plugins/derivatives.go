@@ -150,12 +150,25 @@ func ImageConfig(data []byte) (mediaType string, width, height int, err error) {
 }
 
 // webpConfig reads the canvas size of a simple (VP8, VP8L) or extended (VP8X)
-// WebP file.
+// WebP file. The RIFF container must span exactly the bytes, and the first
+// chunk must lie inside it and be long enough for the header it carries,
+// before any offset or dimension is trusted.
 func webpConfig(data []byte) (int, int, error) {
-	if len(data) < 30 {
+	if len(data) < 20 {
 		return 0, 0, errors.New("truncated WebP header")
 	}
-	chunk := data[20:]
+	if riff := binary.LittleEndian.Uint32(data[4:8]); uint64(riff)+8 != uint64(len(data)) {
+		return 0, 0, errors.New("WebP RIFF length differs from the bytes")
+	}
+	size := uint64(binary.LittleEndian.Uint32(data[16:20]))
+	need := map[string]uint64{"VP8X": 10, "VP8L": 5, "VP8 ": 10}[string(data[12:16])]
+	if need == 0 {
+		return 0, 0, errors.New("unknown WebP chunk")
+	}
+	if size < need || 20+size > uint64(len(data)) {
+		return 0, 0, errors.New("WebP chunk length is invalid")
+	}
+	chunk := data[20 : 20+size]
 	switch string(data[12:16]) {
 	case "VP8X":
 		w := int(chunk[4]) | int(chunk[5])<<8 | int(chunk[6])<<16
@@ -167,11 +180,14 @@ func webpConfig(data []byte) (int, int, error) {
 		}
 		bits := binary.LittleEndian.Uint32(chunk[1:5])
 		return int(bits&0x3fff) + 1, int(bits>>14&0x3fff) + 1, nil
-	case "VP8 ":
-		if chunk[3] != 0x9d || chunk[4] != 0x01 || chunk[5] != 0x2a {
-			return 0, 0, errors.New("invalid lossy WebP start code")
-		}
-		return int(binary.LittleEndian.Uint16(chunk[6:8]) & 0x3fff), int(binary.LittleEndian.Uint16(chunk[8:10]) & 0x3fff), nil
 	}
-	return 0, 0, errors.New("unknown WebP chunk")
+	// A lossy key frame: frame tag, start code, then 14-bit dimensions.
+	if chunk[0]&1 != 0 || chunk[3] != 0x9d || chunk[4] != 0x01 || chunk[5] != 0x2a {
+		return 0, 0, errors.New("invalid lossy WebP key frame")
+	}
+	w, h := int(binary.LittleEndian.Uint16(chunk[6:8])&0x3fff), int(binary.LittleEndian.Uint16(chunk[8:10])&0x3fff)
+	if w == 0 || h == 0 {
+		return 0, 0, errors.New("lossy WebP has no pixels")
+	}
+	return w, h, nil
 }

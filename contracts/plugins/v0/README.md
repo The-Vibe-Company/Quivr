@@ -372,8 +372,10 @@ recorded.
 4. **Derivatives are engine-owned (Plugin API 0.22.0).** A normalizer that
    negotiated `normalizer_derivatives` may add `part_media` (intrinsic width,
    height and EXIF orientation of its Blob Parts) and `derivatives` (inline
-   base64 renditions, such as a `thumbnail`, of a Blob Part). Each entry names
-   a distinct Blob Part of the response Manifest. Each derivative's bytes must
+   base64 renditions, such as a `thumbnail`, of a Blob Part). Every entry
+   names a Blob Part of the response Manifest. `part_media` has at most one
+   entry per Part. Derivatives are unique per `(part_key, kind, variant)`, so
+   one Part may carry both a `thumbnail` and a `preview`. Each derivative's bytes must
    hash to its `sha256`, and its JPEG, PNG or WebP header must give its
    declared media type and dimensions. Each must fit the engine bounds: at
    most 4 derivatives and 4 MiB per response, a thumbnail at most 512 KiB and

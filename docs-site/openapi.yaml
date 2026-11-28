@@ -1827,9 +1827,16 @@ paths:
                 format: binary
         '304':
           description: If-None-Match named the ETag of these bytes; no body.
-        default:
+        4XX:
           description: Structured error. 400 malformed; 401 unauthenticated; 403 forbidden action; 404 absent or inaccessible;
-            409 conflict; 413 oversized; 422 invalid input; 429 throttled; 503 temporary failure.
+            429 throttled. A JSON 200 body is a Blob Part's own bytes, never an Error, so errors are declared by status class
+            rather than as the default response.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        5XX:
+          description: Structured error. 503 temporary failure.
           content:
             application/json:
               schema:
@@ -1865,6 +1872,13 @@ paths:
           - thumbnail
           - preview
           default: original
+      - name: If-None-Match
+        in: header
+        required: false
+        description: ETags of bytes the caller already holds, comma-separated or repeated; a match on the strong ETag of this
+          content answers 304 after the same access checks, without reading storage.
+        schema:
+          type: string
       x-required-permissions:
       - content:read
       tags:

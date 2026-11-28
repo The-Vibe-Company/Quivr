@@ -34,7 +34,7 @@ func (a *API) handlePartContent(w http.ResponseWriter, r *http.Request, scope co
 		return
 	}
 	etag := `"` + object.Blob.SHA256 + `"`
-	if inm := r.Header.Get("If-None-Match"); inm != "" && etagMatches(inm, etag) {
+	if etagMatches(r.Header.Values("If-None-Match"), etag) {
 		protectContent(w.Header(), etag)
 		w.WriteHeader(http.StatusNotModified)
 		return
@@ -72,12 +72,15 @@ func protectContent(h http.Header, etag string) {
 	h.Set("Content-Security-Policy", "sandbox; default-src 'none'")
 }
 
-// etagMatches reports whether an If-None-Match header names etag (or *).
-func etagMatches(header, etag string) bool {
-	for _, candidate := range strings.Split(header, ",") {
-		candidate = strings.TrimPrefix(strings.TrimSpace(candidate), "W/")
-		if candidate == "*" || candidate == etag {
-			return true
+// etagMatches reports whether any If-None-Match field line, each a
+// comma-separated list, names etag (or *). Weak comparison applies, as for GET.
+func etagMatches(lines []string, etag string) bool {
+	for _, line := range lines {
+		for _, candidate := range strings.Split(line, ",") {
+			candidate = strings.TrimPrefix(strings.TrimSpace(candidate), "W/")
+			if candidate == "*" || candidate == etag {
+				return true
+			}
 		}
 	}
 	return false

@@ -15,8 +15,10 @@ const (
 	imageSchemaVersion = "1"
 )
 
-// Configuration bounds. The defaults keep a full decode of the largest
-// accepted image well under the memory of a small worker.
+// Configuration bounds. A full decode holds every pixel in memory: at the
+// default 40 megapixels that is about 160 MB for 8-bit RGBA and about 320 MB
+// for a 16-bit PNG (8 bytes per pixel), plus the thumbnail. Size workers for
+// the configured max_pixels, or lower it.
 const (
 	defaultMaxInputBytes     = int64(32 << 20)
 	maxMaxInputBytes         = int64(100 << 20)

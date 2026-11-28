@@ -181,6 +181,7 @@ func TestNormalizerReadsVerifiedInputAndChecksRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	withMedia := false
 	if err := p.Normalizer(normalizerFunc(func(ctx context.Context, r *NormalizerRequest) (*NormalizerResponse, error) {
 		if _, ok := ctx.Deadline(); !ok {
 			t.Fatal("missing manifest deadline")
@@ -189,7 +190,11 @@ func TestNormalizerReadsVerifiedInputAndChecksRequests(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		return &NormalizerResponse{Manifest: NormalizedManifest{Kind: "manifest", Parts: []NormalizedPart{{Key: "body", Role: "body", Content: NormalizedContent{Kind: "text", Text: string(b)}}}}}, nil
+		out := &NormalizerResponse{Manifest: NormalizedManifest{Kind: "manifest", Parts: []NormalizedPart{{Key: "body", Role: "body", Content: NormalizedContent{Kind: "text", Text: string(b)}}}}}
+		if withMedia {
+			out.PartMedia = []NormalizerPartMedia{{PartKey: "body", Width: 1, Height: 1}}
+		}
+		return out, nil
 	})); err != nil {
 		t.Fatal(err)
 	}
@@ -207,8 +212,11 @@ func TestNormalizerReadsVerifiedInputAndChecksRequests(t *testing.T) {
 		{"size", func(r *NormalizerRequest) { r.Input.SizeBytes++ }, 422, "input_integrity"},
 		{"checksum", func(r *NormalizerRequest) { r.Input.SHA256 = strings.Repeat("0", 64) }, 422, "input_integrity"},
 		{"media", func(r *NormalizerRequest) { r.Input.MediaType = "image/png" }, 400, "unsupported_media_type"},
+		// This plugin declares Plugin API 0.1.0: media needs 0.22.0.
+		{"part media", func(*NormalizerRequest) { withMedia = true }, 500, "invalid_response"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			defer func() { withMedia = false }()
 			r := req
 			tc.edit(&r)
 			body, _ := json.Marshal(r)
@@ -220,5 +228,17 @@ func TestNormalizerReadsVerifiedInputAndChecksRequests(t *testing.T) {
 				t.Fatalf("input missing: %s", got)
 			}
 		})
+	}
+}
+
+// ImageRendition keeps its own bytes: changing the caller's slice afterwards
+// cannot make the declared checksum lie.
+func TestImageRenditionOwnsItsBytes(t *testing.T) {
+	data := []byte("\xff\xd8\xff thumbnail")
+	d := ImageRendition("image", "thumbnail", "image/jpeg", 4, 3, data)
+	data[0] = 0
+	sum := sha256.Sum256(d.Data)
+	if hex.EncodeToString(sum[:]) != d.SHA256 || d.Kind != "image_rendition" || d.Data[0] != 0xff {
+		t.Fatalf("derivative %+v", d)
 	}
 }

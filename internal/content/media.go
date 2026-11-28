@@ -210,9 +210,16 @@ func (v *verifiedReader) Read(p []byte) (int, error) {
 		}
 		return n, err
 	}
+	// The end must be proven, not assumed: a failed probe withholds the
+	// final bytes and keeps its own error.
 	var extra [1]byte
-	if m, _ := io.ReadFull(v.body, extra[:]); m > 0 || hex.EncodeToString(v.hash.Sum(nil)) != v.want {
+	m, probe := io.ReadFull(v.body, extra[:])
+	switch {
+	case m > 0 || hex.EncodeToString(v.hash.Sum(nil)) != v.want:
 		v.err = fmt.Errorf("object differs from its identity: %w", ErrArtifactCorrupt)
+		return 0, v.err
+	case probe != nil && !errors.Is(probe, io.EOF):
+		v.err = fmt.Errorf("object end unreadable: %w", probe)
 		return 0, v.err
 	}
 	v.err = io.EOF
