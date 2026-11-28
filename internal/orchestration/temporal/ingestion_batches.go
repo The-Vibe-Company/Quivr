@@ -165,12 +165,15 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 					lanes = receiptLanes{retrievalReady: sync.OnceFunc(func() { <-stage1 }), enrich: enrich}
 					defer lanes.retrievalReady()
 				}
-				var err error
+				var err, limiterErr error
 				if err = ctx.Err(); err == nil {
 					err = processBatchedReceipt(ctx, steps, pins, in.Receipts[i], lanes)
+					limiterErr = err
+				} else {
+					limiterErr = context.Canceled
 				}
 				if releaseBulk != nil {
-					releaseBulk(err)
+					releaseBulk(limiterErr)
 				}
 				mu.Lock()
 				if err == nil {
