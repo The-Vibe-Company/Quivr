@@ -5,12 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"slices"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/backfill"
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/operations"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -591,6 +592,423 @@ func runningBackfill(ctx context.Context, tx pgx.Tx, org, id string) (operations
 	return op, nil
 }
 
+// runningBackfillForUpdate locks a backfill Operation exclusively so a batch
+// commit fences against concurrent pause/cancel and updates progress counters
+// without a FOR SHARE -> UPDATE lock upgrade.
+func runningBackfillForUpdate(ctx context.Context, tx pgx.Tx, org, id string) (operations.Operation, error) {
+	op, err := scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE organization=$1 AND id=$2 FOR UPDATE`, org, id))
+	if err != nil {
+		return op, err
+	}
+	if op.State != operations.StateRunning || op.Backfill == nil {
+		return op, operations.ErrNotRunning
+	}
+	return op, nil
+}
+
+const validateCompactCoverageBatchSQL = `SELECT req.ord,
+ encode(e.artifact_sha256,'hex'),
+ f.producer,
+ coalesce(sg.derivation->>'model_input_sha256','')
+FROM unnest($1::bigint[],$2::integer[],$3::text[],$4::text[],$5::text[],$6::text[])
+ WITH ORDINALITY AS req(file_id,ordinal,segment_id,space_id,version_id,segmentation_id,ord)
+JOIN storage_organizations o ON o.organization=$7
+JOIN storage_segments k ON k.organization_id=o.id AND k.segment_id=req.segment_id
+JOIN storage_spaces sp ON sp.space_id=req.space_id
+JOIN compact_embeddings e ON e.organization_id=o.id AND e.file_id=req.file_id AND e.ordinal=req.ordinal AND e.segment_id=k.id AND e.space_id=sp.id
+JOIN embedding_files f ON f.id=e.file_id AND f.version_id=req.version_id AND f.segmentation_id=req.segmentation_id
+JOIN segments sg ON (sg.organization,sg.id)=(o.organization,k.segment_id)
+ORDER BY req.ord`
+
+const markRoutingVersionsSQL = `WITH rebuild_dirty AS (
+ INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id,version_id)
+ SELECT DISTINCT v.organization,s.operation_id,v.record_id,COALESCE(r.current_version_id,'')
+ FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
+ JOIN projection_rebuild_validation s ON (s.organization,s.corpus_id)=(r.organization,r.corpus_id)
+ JOIN operations o ON (o.organization,o.id)=(s.organization,s.operation_id) AND o.state='running'
+ WHERE v.organization=$1 AND v.id=ANY($2::text[])
+ ORDER BY v.organization,s.operation_id,v.record_id
+ ON CONFLICT(organization,operation_id,record_id) DO UPDATE SET version_id=EXCLUDED.version_id,revision=projection_rebuild_dirty_records.revision+1,checked=false
+)
+INSERT INTO routing_dirty_records(epoch,organization,record_id)
+SELECT DISTINCT o.id,v.organization,v.record_id FROM routing_operations o,record_versions v
+WHERE o.observing AND v.organization=$1 AND v.id=ANY($2::text[])
+ORDER BY o.id,v.organization,v.record_id
+ON CONFLICT(epoch,organization,record_id) DO UPDATE SET revision=routing_dirty_records.revision+1`
+
+// CoverBackfillBatch records the target vectors, independent owner
+// projections, skips, checkpoint advancement and progress counters for a batch
+// of Versions in one transaction: ONE operations FOR UPDATE check, ONE unnest
+// bulk upsert into projection_coverage (when independent items are present),
+// ONE batched compact_embedding_coverage merge, and ONE progress counter
+// increment per batch.
+func (s BackfillStore) CoverBackfillBatch(ctx context.Context, org, id string, g content.Generation, items []backfill.BatchCoverItem) error {
+	if len(items) == 0 {
+		return nil
+	}
+	tx, err := database(ctx, s.Pool).Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+
+	checkSet := make(map[string]struct{}, len(items))
+	var checkIDs []string
+	for _, item := range items {
+		if item.SkipCode != "" {
+			continue
+		}
+		if _, seen := checkSet[item.VersionID]; !seen {
+			checkSet[item.VersionID] = struct{}{}
+			checkIDs = append(checkIDs, item.VersionID)
+		}
+	}
+	if len(checkIDs) > 0 {
+		if err = lockProjectionRouting(ctx, tx); err != nil {
+			return err
+		}
+	}
+	op, err := runningBackfillForUpdate(ctx, tx, org, id)
+	if err != nil {
+		return err
+	}
+
+	eligibleByVersion := make(map[string]bool, len(checkIDs))
+	if len(checkIDs) > 0 {
+		slices.Sort(checkIDs)
+		rows, err := tx.Query(ctx, `SELECT v.id,`+eligibleVersionSQL+` AND r.corpus_id=$3 AND r.current_version_id=v.id,`+routedGenerationSQL("r.organization", "r.corpus_id")+`=$4
+FROM unnest($2::text[]) AS req(version_id)
+JOIN record_versions v ON v.organization=$1 AND v.id=req.version_id
+JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
+ORDER BY v.id
+FOR SHARE OF r,v`, org, checkIDs, op.CorpusID, g.ID)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var vid string
+			var eligible, routed bool
+			if err = rows.Scan(&vid, &eligible, &routed); err != nil {
+				rows.Close()
+				return err
+			}
+			if !routed {
+				rows.Close()
+				return ErrGenerationChanged
+			}
+			eligibleByVersion[vid] = eligible
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if len(eligibleByVersion) != len(checkIDs) {
+			return notFound(pgx.ErrNoRows)
+		}
+	}
+
+	targets := make(map[string]bool, len(op.Backfill.Spaces))
+	for _, space := range op.Backfill.Spaces {
+		targets[space] = true
+	}
+
+	var evalItems []backfill.BatchCoverItem
+	evalSeen := make(map[string]struct{}, len(checkIDs))
+	var allArtifacts []content.Embedding
+	touchedVersionSet := make(map[string]struct{}, len(checkIDs))
+	var touchedVersions []string
+
+	for _, item := range items {
+		if item.SkipCode != "" || !eligibleByVersion[item.VersionID] {
+			continue
+		}
+		if item.Independent {
+			if _, dup := evalSeen[item.VersionID]; dup {
+				return content.ErrInvalid
+			}
+			evalSeen[item.VersionID] = struct{}{}
+			if item.Segmentation.VersionID != item.VersionID || len(item.Artifacts) == 0 || len(op.Backfill.Spaces) == 0 || len(item.Segmentation.Segments) == 0 {
+				return content.ErrInvalid
+			}
+			if content.PluginOfRecipe(item.Segmentation.Recipe) == "" {
+				return content.ErrInvalid
+			}
+			segmentTargets := make(map[string]map[string]bool, len(item.Segmentation.Segments))
+			for _, p := range item.Segmentation.Segments {
+				segmentTargets[p.ID] = map[string]bool{}
+			}
+			for _, e := range item.Artifacts {
+				covered, ok := segmentTargets[e.SegmentID]
+				if e.Organization != org || e.VersionID != item.VersionID || e.SegmentationID != item.Segmentation.ID || !targets[e.SpaceID] || !g.Carries(e.SpaceID) || !ok {
+					return content.ErrInvalid
+				}
+				covered[e.SpaceID] = true
+			}
+			for _, covered := range segmentTargets {
+				for target := range targets {
+					if !covered[target] {
+						return content.ErrInvalid
+					}
+				}
+			}
+			evalItems = append(evalItems, item)
+		} else {
+			for _, e := range item.Artifacts {
+				if e.Organization != org || e.VersionID != item.VersionID || !g.Carries(e.SpaceID) {
+					return content.ErrInvalid
+				}
+			}
+		}
+		if len(item.Artifacts) > 0 {
+			allArtifacts = append(allArtifacts, item.Artifacts...)
+			if _, seen := touchedVersionSet[item.VersionID]; !seen {
+				touchedVersionSet[item.VersionID] = struct{}{}
+				touchedVersions = append(touchedVersions, item.VersionID)
+			}
+		}
+	}
+
+	if len(evalItems) > 0 {
+		if err = coverBackfillEvaluationsBatch(ctx, tx, org, op, g, evalItems); err != nil {
+			return err
+		}
+	}
+
+	if len(allArtifacts) > 0 {
+		if err = insertCompactCoverageBatch(ctx, tx, org, g, allArtifacts); err != nil {
+			return err
+		}
+		slices.Sort(touchedVersions)
+		if _, err = tx.Exec(ctx, markRoutingVersionsSQL, org, touchedVersions); err != nil {
+			return err
+		}
+	}
+
+	counters := map[string]int64{}
+	maxVersionID := op.Backfill.Checkpoint
+	countedVersions := make(map[string]struct{}, len(items))
+	for _, item := range items {
+		if item.VersionID <= op.Backfill.Checkpoint {
+			continue
+		}
+		if _, seen := countedVersions[item.VersionID]; seen {
+			continue
+		}
+		countedVersions[item.VersionID] = struct{}{}
+		if item.VersionID > maxVersionID {
+			maxVersionID = item.VersionID
+		}
+		switch {
+		case item.SkipCode != "":
+			counters["versions_skipped"]++
+			counters["skipped_"+item.SkipCode]++
+		case !eligibleByVersion[item.VersionID]:
+			counters["versions_skipped"]++
+			counters["skipped_"+backfill.SkipUnavailable]++
+		default:
+			counters["versions_done"]++
+			if item.Independent {
+				counters["segments"] += int64(len(item.Segmentation.Segments))
+			} else {
+				segs := make(map[string]struct{}, len(item.Artifacts))
+				for _, e := range item.Artifacts {
+					segs[e.SegmentID] = struct{}{}
+				}
+				counters["segments"] += int64(len(segs))
+			}
+		}
+	}
+	if len(counters) > 0 {
+		if err = advance(ctx, tx, org, id, maxVersionID, counters); err != nil {
+			return err
+		}
+	}
+	return tx.Commit(ctx)
+}
+
+func coverBackfillEvaluationsBatch(ctx context.Context, tx pgx.Tx, org string, op operations.Operation, g content.Generation, evalItems []backfill.BatchCoverItem) error {
+	evalVersionIDs := make([]string, len(evalItems))
+	evalSegIDs := make([]string, len(evalItems))
+	for i, item := range evalItems {
+		evalVersionIDs[i] = item.VersionID
+		evalSegIDs[i] = item.Segmentation.ID
+	}
+
+	// Validate scope ownership for every independent Version in one query.
+	scopeRows, err := tx.Query(ctx, `SELECT scope.version_id,scope.plugin_id
+FROM `+backfillScopeSQL("AND v.id=ANY($11::text[])")+` scope
+WHERE scope.version_id=ANY($11::text[])`,
+		org, op.CorpusID, g.ID, op.Backfill.AcceptedAfter, op.Backfill.AcceptedBefore, g.SpaceID, op.Backfill.Spaces, op.Backfill.RegistrationID, op.Backfill.PlanID, true, evalVersionIDs)
+	if err != nil {
+		return err
+	}
+	ownerByVersion := make(map[string]string, len(evalItems))
+	for scopeRows.Next() {
+		var vid, owner string
+		if err = scopeRows.Scan(&vid, &owner); err != nil {
+			scopeRows.Close()
+			return err
+		}
+		ownerByVersion[vid] = owner
+	}
+	if err = scopeRows.Err(); err != nil {
+		scopeRows.Close()
+		return err
+	}
+	scopeRows.Close()
+	for _, item := range evalItems {
+		owner := ownerByVersion[item.VersionID]
+		if owner == "" || owner != content.PluginOfRecipe(item.Segmentation.Recipe) {
+			return backfill.ErrInvalid
+		}
+	}
+
+	// Verify stored segmentation digests in one query.
+	digestRows, err := tx.Query(ctx, `SELECT s.id,s.version_id,s.digest
+FROM unnest($2::text[],$3::text[]) AS req(id,version_id)
+JOIN segmentations s ON s.organization=$1 AND s.id=req.id AND s.version_id=req.version_id`, org, evalSegIDs, evalVersionIDs)
+	if err != nil {
+		return err
+	}
+	type segKey struct{ id, versionID string }
+	digests := make(map[segKey]string, len(evalItems))
+	for digestRows.Next() {
+		var sid, vid, digest string
+		if err = digestRows.Scan(&sid, &vid, &digest); err != nil {
+			digestRows.Close()
+			return err
+		}
+		digests[segKey{sid, vid}] = digest
+	}
+	if err = digestRows.Err(); err != nil {
+		digestRows.Close()
+		return err
+	}
+	digestRows.Close()
+	type spaceOwner struct{ space, owner string }
+	spaceOwnerSeen := map[spaceOwner]struct{}{}
+	var spaceIDs, ownerIDs []string
+	for _, item := range evalItems {
+		digest, ok := digests[segKey{item.Segmentation.ID, item.VersionID}]
+		if !ok {
+			return pgx.ErrNoRows
+		}
+		if digest != content.SegmentationDigest(item.Segmentation) {
+			return content.ErrConflict
+		}
+		owner := content.PluginOfRecipe(item.Segmentation.Recipe)
+		for _, e := range item.Artifacts {
+			pair := spaceOwner{e.SpaceID, owner}
+			if _, seen := spaceOwnerSeen[pair]; !seen {
+				spaceOwnerSeen[pair] = struct{}{}
+				spaceIDs = append(spaceIDs, e.SpaceID)
+				ownerIDs = append(ownerIDs, owner)
+			}
+		}
+	}
+
+	// Verify vector_spaces ownership in one query.
+	var ownedCount int
+	if err = tx.QueryRow(ctx, `SELECT count(*) FROM unnest($1::text[],$2::text[]) AS req(space_id,owner_plugin_id)
+JOIN vector_spaces vs ON vs.id=req.space_id AND vs.owner_plugin_id=req.owner_plugin_id`, spaceIDs, ownerIDs).Scan(&ownedCount); err != nil {
+		return err
+	}
+	if ownedCount != len(spaceIDs) {
+		return content.ErrConflict
+	}
+
+	// ONE unnest bulk upsert into projection_coverage for all independent items.
+	tag, err := tx.Exec(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role)
+SELECT $1,req.version_id,$2,req.segmentation_id,'evaluation'
+FROM unnest($3::text[],$4::text[]) AS req(version_id,segmentation_id)
+ORDER BY req.version_id
+ON CONFLICT(organization,version_id,generation_id,plugin_id) DO UPDATE
+SET segmentation_id=EXCLUDED.segmentation_id
+WHERE NOT `+effectiveCoverageSQL("projection_coverage")+` OR projection_coverage.segmentation_id=EXCLUDED.segmentation_id`,
+		org, g.ID, evalVersionIDs, evalSegIDs)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != int64(len(evalItems)) {
+		return content.ErrConflict
+	}
+	return nil
+}
+
+func insertCompactCoverageBatch(ctx context.Context, tx pgx.Tx, org string, g content.Generation, artifacts []content.Embedding) error {
+	n := len(artifacts)
+	fileIDs := make([]int64, n)
+	ordinals := make([]int, n)
+	segmentIDs := make([]string, n)
+	spaceIDs := make([]string, n)
+	versionIDs := make([]string, n)
+	segmentationIDs := make([]string, n)
+	byFile := make(map[int64][]byte)
+	rowCounts := make(map[int64]int)
+	for i, e := range artifacts {
+		if e.File == nil || e.File.ID == 0 || e.Organization != org || !g.Carries(e.SpaceID) || e.Ordinal < 0 || e.Ordinal >= e.File.RowCount {
+			return content.ErrInvalid
+		}
+		if prev, ok := rowCounts[e.File.ID]; ok && prev != e.File.RowCount {
+			return content.ErrInvalid
+		}
+		rowCounts[e.File.ID] = e.File.RowCount
+		mask := byFile[e.File.ID]
+		if mask == nil {
+			mask = make([]byte, (e.File.RowCount+7)/8)
+			byFile[e.File.ID] = mask
+		}
+		content.MarkPresent(mask, e.Ordinal)
+		fileIDs[i] = e.File.ID
+		ordinals[i] = e.Ordinal
+		segmentIDs[i] = e.SegmentID
+		spaceIDs[i] = e.SpaceID
+		versionIDs[i] = e.VersionID
+		segmentationIDs[i] = e.SegmentationID
+	}
+
+	rows, err := tx.Query(ctx, validateCompactCoverageBatchSQL, fileIDs, ordinals, segmentIDs, spaceIDs, versionIDs, segmentationIDs, org)
+	if err != nil {
+		return err
+	}
+	expectedOrd := 1
+	for rows.Next() {
+		var ord int
+		var artifactID, producer, inputSHA string
+		if err = rows.Scan(&ord, &artifactID, &producer, &inputSHA); err != nil {
+			rows.Close()
+			return err
+		}
+		if ord != expectedOrd {
+			rows.Close()
+			return pgx.ErrNoRows
+		}
+		e := artifacts[ord-1]
+		if artifactID != e.ID || producer != e.Producer || inputSHA != e.InputSHA || e.DerivationID != content.StableID("embedding-derivation", org, e.SegmentID, e.SpaceID, inputSHA, producer) {
+			rows.Close()
+			return content.ErrConflict
+		}
+		expectedOrd++
+	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	rows.Close()
+	if expectedOrd != len(artifacts)+1 {
+		return pgx.ErrNoRows
+	}
+
+	sortedFiles := sortedFileIDs(byFile)
+	if len(sortedFiles) == 1 {
+		_, err = mergeSingleFileCompactCoverage(ctx, tx, sortedFiles[0], g.ID, byFile[sortedFiles[0]])
+		return err
+	}
+	_, err = mergeMultiFileCompactCoverage(ctx, tx, sortedFiles, g.ID, byFile)
+	return err
+}
+
 // CoverBackfill records the target vectors of one Version, with no journal
 // event, and moves the checkpoint past it.
 func (s BackfillStore) CoverBackfill(ctx context.Context, org, id string, g content.Generation, versionID string, artifacts []content.Embedding) error {
@@ -856,8 +1274,9 @@ func backfillOf(raw []byte) (*operations.Backfill, error) {
 }
 
 var (
-	_ backfill.Store    = BackfillStore{}
-	_ backfill.RunStore = BackfillStore{}
+	_ backfill.Store         = BackfillStore{}
+	_ backfill.RunStore      = BackfillStore{}
+	_ backfill.BatchRunStore = BackfillStore{}
 )
 
 // BackfillStore persists backfill checkpoints, coverage and space promotion.

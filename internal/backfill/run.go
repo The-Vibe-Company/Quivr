@@ -67,6 +67,29 @@ type RunStore interface {
 	FailBackfill(ctx context.Context, org, id string, failure operations.Error) error
 }
 
+// BatchCoverItem is one ordered candidate outcome to commit in a single
+// backfill batch transaction: a skip, a standard target-vector cover, or an
+// independent owner's projection and target-vector cover.
+type BatchCoverItem struct {
+	VersionID    string
+	Segmentation content.Segmentation
+	Artifacts    []content.Embedding
+	Independent  bool
+	SkipCode     string
+}
+
+// BatchRunStore is an optional RunStore capability that records coverage,
+// skips, checkpoint advancement and progress counters for a batch of Versions
+// in one transaction.
+type BatchRunStore interface {
+	CoverBackfillBatch(ctx context.Context, org, id string, g content.Generation, items []BatchCoverItem) error
+}
+
+// batchVersionReader is the optional batched canonical reader (content.Service).
+type batchVersionReader interface {
+	TrustedVersionsContent(ctx context.Context, org, corpusID string, ids []string) (map[string]content.Version, error)
+}
+
 // Content reads canonical Versions, their segmentations and their stored
 // vectors.
 type Content interface {
@@ -107,7 +130,7 @@ const StepName = "backfill"
 
 // maxBatch bounds one step, so its heartbeats stay frequent and a pause
 // takes effect quickly.
-const maxBatch = 25
+const maxBatch = 200
 
 // Skip codes, counted on the Operation.
 const (
@@ -197,46 +220,150 @@ func (b Backfiller) Step(ctx context.Context, org, id string) (Progress, error) 
 		return Progress{Done: true}, err
 	}
 	started := time.Now()
+	var prefetched map[string]content.Version
+	if reader, ok := b.Content.(batchVersionReader); ok {
+		ids := make([]string, len(candidates))
+		for i, c := range candidates {
+			ids[i] = c.VersionID
+		}
+		prefetched, err = reader.TrustedVersionsContent(ctx, org, op.CorpusID, ids)
+		if err != nil {
+			return Progress{}, err
+		}
+	}
+
+	outcomes := make([]candidateOutcome, len(candidates))
+	bulkLimit := workqueue.Class(ctx) == workqueue.Bulk
+	var limiter *workqueue.BulkLimiter
+	if bulkLimit {
+		limiter = workqueue.BulkLimiterFrom(ctx)
+	}
 	group, work := errgroup.WithContext(ctx)
 	group.SetLimit(settings.Concurrency)
-	completed := 0
-	previous := make(chan struct{})
-	close(previous)
-	for _, c := range candidates {
+	for i, c := range candidates {
 		if work.Err() != nil {
 			break
 		}
-		turn, next := previous, make(chan struct{})
-		previous = next
 		group.Go(func() error {
 			return workqueue.Track(work, org, "operation", id, c.VersionID, func(work context.Context) error {
 				if err := work.Err(); err != nil {
 					return err
 				}
-				commit, err := b.prepare(work, org, t, c)
+				var release func(error)
+				if bulkLimit {
+					var acqErr error
+					release, acqErr = limiter.Acquire(work)
+					if acqErr != nil {
+						return acqErr
+					}
+				}
+				outcome, err := b.derive(work, org, t, c, prefetched)
+				if release != nil {
+					release(err)
+				}
 				if err != nil {
+					outcomes[i] = candidateOutcome{versionID: c.VersionID, err: err}
 					return err
 				}
-				// Preparation may finish out of order, but the checkpoint is a
-				// high-water mark. Commit only after every preceding Version.
-				select {
-				case <-work.Done():
-					return work.Err()
-				case <-turn:
-				}
-				if err := commit(work); err != nil {
-					return err
-				}
-				// The turn chain serializes this counter as well as checkpoints.
-				completed++
-				close(next)
+				outcomes[i] = outcome
 				return nil
 			})
 		})
 	}
-	// Join all effects before retrying, failing or returning a pause. The
-	// store's running-state fences and ordered checkpoints remain final.
-	err = group.Wait()
+	// Join all in-flight derivation work before publishing, committing, retrying,
+	// failing or returning a pause.
+	deriveErr := group.Wait()
+
+	// Find the longest contiguous derived prefix before any derivation failure.
+	prefixEnd := 0
+	for prefixEnd < len(outcomes) && outcomes[prefixEnd].done && outcomes[prefixEnd].err == nil {
+		prefixEnd++
+	}
+	var stepErr error
+	if prefixEnd < len(outcomes) && outcomes[prefixEnd].err != nil {
+		stepErr = outcomes[prefixEnd].err
+	} else if deriveErr != nil {
+		stepErr = deriveErr
+	}
+
+	// Publish embeddings for the derived prefix in one batch, preserving
+	// per-document error isolation: ErrProjectionMissing becomes a clean skip
+	// without aborting healthy documents in the batch.
+	commitEnd := prefixEnd
+	if prefixEnd > 0 && ctx.Err() == nil {
+		publishIdx := make([]int, 0, prefixEnd)
+		publishDocs := make([][]content.EmbeddingData, 0, prefixEnd)
+		for i := 0; i < prefixEnd; i++ {
+			if outcomes[i].skipCode == "" && len(outcomes[i].allData) > 0 {
+				publishIdx = append(publishIdx, i)
+				publishDocs = append(publishDocs, outcomes[i].allData)
+			}
+		}
+		if len(publishDocs) > 0 {
+			pubErrs := publishEmbeddingsBatch(ctx, b.Projection, t.Generation, org, publishDocs)
+			for j, idx := range publishIdx {
+				if j >= len(pubErrs) || pubErrs[j] == nil {
+					continue
+				}
+				if errors.Is(pubErrs[j], retrieval.ErrProjectionMissing) {
+					// Withdrawn or superseded meanwhile: its objects are gone.
+					outcomes[idx].skipCode = SkipUnavailable
+					outcomes[idx].artifacts = nil
+					continue
+				}
+				outcomes[idx].err = pubErrs[j]
+				if idx < commitEnd {
+					commitEnd = idx
+					stepErr = pubErrs[j]
+				}
+			}
+		}
+	} else if ctx.Err() != nil {
+		commitEnd = 0
+		if stepErr == nil {
+			stepErr = ctx.Err()
+		}
+	}
+
+	completed := 0
+	var commitErr error
+	if commitEnd > 0 {
+		items := make([]BatchCoverItem, commitEnd)
+		for i := 0; i < commitEnd; i++ {
+			o := outcomes[i]
+			items[i] = BatchCoverItem{
+				VersionID:    o.versionID,
+				Segmentation: o.seg,
+				Artifacts:    o.artifacts,
+				Independent:  o.independent,
+				SkipCode:     o.skipCode,
+			}
+		}
+		if batchStore, ok := b.Store.(BatchRunStore); ok {
+			if err := batchStore.CoverBackfillBatch(ctx, org, op.ID, t.Generation, items); err != nil {
+				commitErr = err
+			} else {
+				completed = commitEnd
+			}
+		} else {
+			for _, item := range items {
+				var cerr error
+				switch {
+				case item.SkipCode != "":
+					cerr = b.Store.SkipBackfill(ctx, org, op.ID, item.VersionID, item.SkipCode)
+				case item.Independent:
+					cerr = b.Store.CoverBackfillEvaluation(ctx, org, op.ID, t.Generation, item.VersionID, item.Segmentation, item.Artifacts)
+				default:
+					cerr = b.Store.CoverBackfill(ctx, org, op.ID, t.Generation, item.VersionID, item.Artifacts)
+				}
+				if cerr != nil {
+					commitErr = cerr
+					break
+				}
+				completed++
+			}
+		}
+	}
 	if b.Steps != nil && completed > 0 {
 		// A duration per concurrent task counts ordered waiting repeatedly.
 		// Batch wall time / completions is the effective throughput dry
@@ -245,6 +372,10 @@ func (b Backfiller) Step(ctx context.Context, org, id string) (Progress, error) 
 		for i := 0; i < completed; i++ {
 			b.Steps.Step(org, StepName, perVersion, "")
 		}
+	}
+	err = commitErr
+	if err == nil {
+		err = stepErr
 	}
 	var failure terminal
 	switch {
@@ -290,32 +421,64 @@ func (b Backfiller) fail(ctx context.Context, org, id string, failure operations
 	return Progress{Done: true}, nil
 }
 
-// prepare derives and publishes one Version, returning its ordered coverage
-// or skip commit. Only the segments the generation projects are filled: a plugin
-// whose segments differ would need a rebuild.
-func (b Backfiller) prepare(ctx context.Context, org string, t Target, c Candidate) (func(context.Context) error, error) {
+type candidateOutcome struct {
+	done        bool
+	versionID   string
+	independent bool
+	seg         content.Segmentation
+	allData     []content.EmbeddingData
+	artifacts   []content.Embedding
+	skipCode    string
+	err         error
+}
+
+type projectionAdapter struct{ Projection }
+
+func (projectionAdapter) Search(context.Context, []retrieval.Route, corpus.Scope, retrieval.Request) ([]content.Candidate, error) {
+	return nil, errors.New("search unsupported in backfill")
+}
+
+func publishEmbeddingsBatch(ctx context.Context, p Projection, g content.Generation, org string, docs [][]content.EmbeddingData) []error {
+	if rp, ok := p.(retrieval.Projection); ok {
+		return retrieval.PublishEmbeddingsBatch(ctx, rp, g, org, docs)
+	}
+	if bp, ok := p.(retrieval.EmbeddingBatchProjection); ok {
+		return bp.PublishEmbeddingsBatch(ctx, g, org, docs)
+	}
+	return retrieval.PublishEmbeddingsBatch(ctx, projectionAdapter{p}, g, org, docs)
+}
+
+// derive derives target vectors and loads existing covered vectors for one
+// Version, publishing the lexical anchor for independent owners. Embeddings are
+// published together across the batch via retrieval.PublishEmbeddingsBatch.
+func (b Backfiller) derive(ctx context.Context, org string, t Target, c Candidate, prefetched map[string]content.Version) (candidateOutcome, error) {
 	op, g := t.Operation, t.Generation
-	skip := func(code string) (func(context.Context) error, error) {
-		return func(ctx context.Context) error { return b.Store.SkipBackfill(ctx, org, op.ID, c.VersionID, code) }, nil
+	skip := func(code string) (candidateOutcome, error) {
+		return candidateOutcome{done: true, versionID: c.VersionID, skipCode: code}, nil
 	}
-	v, err := b.Content.TrustedVersion(ctx, org, op.CorpusID, c.RecordID, c.VersionID)
-	if errors.Is(err, corpus.ErrNotFound) || errors.Is(err, content.ErrArtifactMissing) || errors.Is(err, content.ErrArtifactCorrupt) {
-		return skip(SkipUnavailable)
-	}
-	if err != nil {
-		return nil, err
+	v, ok := prefetched[c.VersionID]
+	if !ok || v.RecordID != c.RecordID {
+		var err error
+		v, err = b.Content.TrustedVersion(ctx, org, op.CorpusID, c.RecordID, c.VersionID)
+		if errors.Is(err, corpus.ErrNotFound) || errors.Is(err, content.ErrArtifactMissing) || errors.Is(err, content.ErrArtifactCorrupt) {
+			return skip(SkipUnavailable)
+		}
+		if err != nil {
+			return candidateOutcome{}, err
+		}
 	}
 	var seg content.Segmentation
 	var data []content.EmbeddingData
+	var err error
 	if c.Independent {
 		seg, data, err = b.Plugin.FillIndependent(ctx, org, op.CorpusID, v, op.Backfill.Spaces)
 		if err != nil {
 			reason, goneErr := b.Plugin.Gone(ctx, err)
 			if goneErr != nil {
-				return nil, goneErr
+				return candidateOutcome{}, goneErr
 			}
 			if reason != nil {
-				return nil, terminal{failure: operations.Error{Code: reason.Code, Message: reason.Message}}
+				return candidateOutcome{}, terminal{failure: operations.Error{Code: reason.Code, Message: reason.Message}}
 			}
 			switch {
 			case errors.Is(err, processing.ErrSegmentsDiffer):
@@ -327,7 +490,7 @@ func (b Backfiller) prepare(ctx context.Context, org string, t Target, c Candida
 			case errors.Is(err, processing.ErrPluginDeadline):
 				return skip(SkipPluginDeadline)
 			default:
-				return nil, err
+				return candidateOutcome{}, err
 			}
 		}
 	} else {
@@ -336,7 +499,7 @@ func (b Backfiller) prepare(ctx context.Context, org string, t Target, c Candida
 			return skip(SkipUnavailable)
 		}
 		if err != nil {
-			return nil, err
+			return candidateOutcome{}, err
 		}
 		counter, _ := b.Content.(processing.DeadlineCounter)
 		out := processing.Derive(ctx, org, b.Plugin, counter, processing.DerivationRequest{CorpusID: op.CorpusID, Version: v, Target: g, Kind: processing.FillVectors, Segmentation: seg, Spaces: op.Backfill.Spaces})
@@ -351,11 +514,11 @@ func (b Backfiller) prepare(ctx context.Context, org string, t Target, c Candida
 			case "plugin_deadline":
 				return skip(SkipPluginDeadline)
 			default:
-				return nil, terminal{failure: operations.Error{Code: out.Terminal.Code, Message: out.Terminal.Message}}
+				return candidateOutcome{}, terminal{failure: operations.Error{Code: out.Terminal.Code, Message: out.Terminal.Message}}
 			}
 		}
 		if out.Retry != nil {
-			return nil, out.Retry
+			return candidateOutcome{}, out.Retry
 		}
 		data = out.Data
 	}
@@ -366,7 +529,7 @@ func (b Backfiller) prepare(ctx context.Context, org string, t Target, c Candida
 
 	covered, err := b.Store.CoveredEmbeddings(ctx, org, g.ID, seg)
 	if err != nil {
-		return nil, err
+		return candidateOutcome{}, err
 	}
 	var reuse []content.Embedding
 	for _, e := range covered {
@@ -379,32 +542,26 @@ func (b Backfiller) prepare(ctx context.Context, org string, t Target, c Candida
 		return skip(SkipArtifactUnavailable)
 	}
 	if err != nil {
-		return nil, err
+		return candidateOutcome{}, err
 	}
 	all = append(all, data...)
 	if c.Independent {
 		if err = b.Projection.Publish(ctx, g, org, op.CorpusID, c.Namespace, v, seg); errors.Is(err, retrieval.ErrProjectionMissing) {
 			return skip(SkipUnavailable)
 		} else if err != nil {
-			return nil, err
+			return candidateOutcome{}, err
 		}
-	}
-	if err = b.Projection.PublishEmbeddings(ctx, g, org, all); errors.Is(err, retrieval.ErrProjectionMissing) {
-		// Withdrawn or superseded meanwhile: its objects are gone.
-		return skip(SkipUnavailable)
-	} else if err != nil {
-		return nil, err
 	}
 	artifacts := make([]content.Embedding, len(data))
 	for i, d := range data {
 		artifacts[i] = d.Artifact
 	}
-	if c.Independent {
-		return func(ctx context.Context) error {
-			return b.Store.CoverBackfillEvaluation(ctx, org, op.ID, g, c.VersionID, seg, artifacts)
-		}, nil
-	}
-	return func(ctx context.Context) error {
-		return b.Store.CoverBackfill(ctx, org, op.ID, g, c.VersionID, artifacts)
+	return candidateOutcome{
+		done:        true,
+		versionID:   c.VersionID,
+		independent: c.Independent,
+		seg:         seg,
+		allData:     all,
+		artifacts:   artifacts,
 	}, nil
 }

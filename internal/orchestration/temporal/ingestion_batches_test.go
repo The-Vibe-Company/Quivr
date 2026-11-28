@@ -672,3 +672,186 @@ func allBlocked(goroutines []string) bool {
 	}
 	return true
 }
+
+// Owns dynamic AIMD BulkLimiter fan-out control and strict live-over-bulk
+// priority in ingestion batches: bulk batches stay bounded by the dynamic AIMD
+// limit (instead of static 32-goroutine burst), halve on retryable saturation,
+// ramp up on healthy completions, and immediately yield to active live batches.
+func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
+	t.Run("bulk batch adapts dynamically via AIMD and never bursts statically", func(t *testing.T) {
+		lim := workqueue.NewBulkLimiter(workqueue.AIMDConfig{
+			Min:            1,
+			Initial:        2,
+			Max:            4,
+			RecoveryWindow: 4,
+			AdditiveStep:   1,
+		})
+		var suite testsuite.WorkflowTestSuite
+		suite.SetLogger(sdklog.NewStructuredLogger(slog.New(slog.DiscardHandler)))
+		env := suite.NewTestWorkflowEnvironment()
+		env.SetWorkerOptions(worker.Options{BackgroundActivityContext: workqueue.WithBulkLimiter(context.Background(), lim)})
+
+		started := make(chan string, 16)
+		release := make(chan struct{})
+		var active, peak atomic.Int32
+		var failOnce atomic.Bool
+		steps := &bulkLimiterSteps{
+			run: func(ctx context.Context, _, id string) error {
+				n := active.Add(1)
+				defer active.Add(-1)
+				for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+				}
+				started <- id
+				<-release
+				if id == "0" && failOnce.CompareAndSwap(false, true) {
+					return errors.New("plugin error provider_unavailable (HTTP 503, retryable=true): overloaded")
+				}
+				return nil
+			},
+		}
+		registerIngestionBatches(env, steps, unpinned{})
+
+		in := content.DispatchBatch{ID: "bulk-aimd", WorkQueue: workqueue.Bulk}
+		for i := 0; i < 12; i++ {
+			in.Receipts = append(in.Receipts, content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)})
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); env.ExecuteWorkflow(ingestionBatchWorkflow, in) }()
+
+		// Only Initial=2 receipts may enter concurrently (NOT static 16/32 burst).
+		for i := 0; i < 2; i++ {
+			select {
+			case <-started:
+			case <-time.After(time.Second):
+				close(release)
+				<-done
+				t.Fatalf("only %d of 2 initial bulk receipts started", i)
+			}
+		}
+		select {
+		case id := <-started:
+			close(release)
+			<-done
+			t.Fatalf("bulk receipt %s exceeded AIMD initial limit 2", id)
+		default:
+		}
+
+		// Release all receipts: receipt 0 triggers 503 backoff (2 -> 1), then
+		// healthy completions ramp limit back up additively.
+		close(release)
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("bulk workflow did not finish")
+		}
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatalf("workflow error: %v", err)
+		}
+		if got := peak.Load(); got > 4 {
+			t.Fatalf("peak bulk concurrency = %d, exceeded Max=4", got)
+		}
+		if got := lim.Limit(); got < 2 {
+			t.Fatalf("expected AIMD to recover after healthy completions, got limit=%d", got)
+		}
+		if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
+			t.Fatalf("leaked BulkLimiter accounting: %+v", st)
+		}
+	})
+
+	t.Run("bulk batch yields while live batch is active and resumes on live drain", func(t *testing.T) {
+		lim := workqueue.NewBulkLimiter(workqueue.AIMDConfig{Min: 1, Initial: 4, Max: 4, RecoveryWindow: 4})
+		bg := workqueue.WithBulkLimiter(context.Background(), lim)
+
+		liveEntered := make(chan struct{}, 1)
+		liveRelease := make(chan struct{})
+		liveSteps := &bulkLimiterSteps{
+			run: func(context.Context, string, string) error {
+				select {
+				case liveEntered <- struct{}{}:
+				default:
+				}
+				<-liveRelease
+				return nil
+			},
+		}
+		bulkEntered := make(chan string, 4)
+		bulkSteps := &bulkLimiterSteps{
+			run: func(_ context.Context, _, id string) error {
+				bulkEntered <- id
+				return nil
+			},
+		}
+
+		var liveSuite, bulkSuite testsuite.WorkflowTestSuite
+		liveSuite.SetLogger(sdklog.NewStructuredLogger(slog.New(slog.DiscardHandler)))
+		bulkSuite.SetLogger(sdklog.NewStructuredLogger(slog.New(slog.DiscardHandler)))
+		liveEnv := liveSuite.NewTestWorkflowEnvironment()
+		bulkEnv := bulkSuite.NewTestWorkflowEnvironment()
+		liveEnv.SetWorkerOptions(worker.Options{BackgroundActivityContext: bg})
+		bulkEnv.SetWorkerOptions(worker.Options{BackgroundActivityContext: bg})
+		registerIngestionBatches(liveEnv, liveSteps, unpinned{})
+		registerIngestionBatches(bulkEnv, bulkSteps, unpinned{})
+
+		liveIn := content.DispatchBatch{ID: "live-batch", WorkQueue: workqueue.Live, Receipts: []content.Dispatch{{Organization: "org_a", ReceiptID: "live-0"}}}
+		bulkIn := content.DispatchBatch{ID: "bulk-batch", WorkQueue: workqueue.Bulk, Receipts: []content.Dispatch{{Organization: "org_a", ReceiptID: "bulk-0"}, {Organization: "org_a", ReceiptID: "bulk-1"}}}
+
+		liveDone := make(chan struct{})
+		go func() { defer close(liveDone); liveEnv.ExecuteWorkflow(ingestionBatchWorkflow, liveIn) }()
+		select {
+		case <-liveEntered:
+		case <-time.After(time.Second):
+			close(liveRelease)
+			<-liveDone
+			t.Fatal("live batch never started")
+		}
+
+		// Start bulk batch while live batch is active: bulk must wait on lim.
+		bulkDone := make(chan struct{})
+		go func() { defer close(bulkDone); bulkEnv.ExecuteWorkflow(ingestionBatchWorkflow, bulkIn) }()
+		for lim.Stats().BulkWaiting == 0 {
+		}
+		select {
+		case id := <-bulkEntered:
+			close(liveRelease)
+			<-liveDone
+			<-bulkDone
+			t.Fatalf("bulk receipt %s ran while live batch was active", id)
+		default:
+		}
+
+		// Release live batch; bulk batch must finish cleanly.
+		close(liveRelease)
+		select {
+		case <-liveDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("live batch did not finish")
+		}
+		select {
+		case <-bulkDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("bulk batch did not resume after live batch finished")
+		}
+		if err := liveEnv.GetWorkflowError(); err != nil {
+			t.Fatalf("live workflow error: %v", err)
+		}
+		if err := bulkEnv.GetWorkflowError(); err != nil {
+			t.Fatalf("bulk workflow error: %v", err)
+		}
+		if len(bulkEntered) != 2 {
+			t.Fatalf("bulk receipts processed = %d, want 2", len(bulkEntered))
+		}
+		if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
+			t.Fatalf("leaked BulkLimiter accounting: %+v", st)
+		}
+	})
+}
+
+type bulkLimiterSteps struct {
+	run func(ctx context.Context, org, id string) error
+}
+
+func (s *bulkLimiterSteps) Run(ctx context.Context, org, id string) error {
+	return s.run(ctx, org, id)
+}
+func (*bulkLimiterSteps) Normalize(context.Context, string, string) error { return nil }
+func (*bulkLimiterSteps) Enrich(context.Context, string, string) error    { return nil }

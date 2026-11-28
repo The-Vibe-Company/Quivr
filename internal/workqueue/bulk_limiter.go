@@ -1,0 +1,233 @@
+package workqueue
+
+import (
+	"context"
+	"sync"
+)
+
+type bulkWaiter struct {
+	ch chan struct{}
+}
+
+// BulkLimiterStats snapshots the state of a BulkLimiter.
+type BulkLimiterStats struct {
+	Limit       int
+	Min         int
+	Max         int
+	BulkInUse   int
+	BulkWaiting int
+	LiveActive  int
+}
+
+// BulkLimiter is a process-wide AIMD concurrency controller for bulk workloads
+// with strict live-over-bulk priority.
+//
+// Active workqueue.Live traffic never blocks behind bulk work: calling
+// EnterLive (or Acquire with a Live context) increments the active live count
+// immediately and pauses new bulk acquisitions until all live work completes.
+// Already running bulk work finishes cleanly without deadlock, and waiting bulk
+// callers honor ctx.Done() without leaking slots or goroutines.
+type BulkLimiter struct {
+	mu         sync.Mutex
+	aimd       aimdController
+	bulkInUse  int
+	liveActive int
+	waiters    []*bulkWaiter
+}
+
+// NewBulkLimiter constructs an AIMD BulkLimiter with normalized bounds.
+func NewBulkLimiter(cfg AIMDConfig) *BulkLimiter {
+	return &BulkLimiter{aimd: newAIMDController(cfg)}
+}
+
+var defaultBulkLimiter = NewBulkLimiter(AIMDConfig{})
+
+// DefaultBulkLimiter returns the process-wide BulkLimiter shared across bulk
+// ingestion and backfill workers.
+func DefaultBulkLimiter() *BulkLimiter {
+	return defaultBulkLimiter
+}
+
+type bulkLimiterKey struct{}
+
+// WithBulkLimiter attaches a BulkLimiter to ctx, overriding DefaultBulkLimiter
+// for callers reading BulkLimiterFrom(ctx).
+func WithBulkLimiter(ctx context.Context, l *BulkLimiter) context.Context {
+	return context.WithValue(ctx, bulkLimiterKey{}, l)
+}
+
+// BulkLimiterFrom returns the BulkLimiter attached to ctx, or
+// DefaultBulkLimiter when none is attached.
+func BulkLimiterFrom(ctx context.Context) *BulkLimiter {
+	if l, ok := ctx.Value(bulkLimiterKey{}).(*BulkLimiter); ok && l != nil {
+		return l
+	}
+	return DefaultBulkLimiter()
+}
+
+// EnterLive marks a workqueue.Live request or batch as active. While any live
+// work is active, new bulk acquisitions yield until LeaveLive brings the active
+// live count back to zero.
+func (l *BulkLimiter) EnterLive() {
+	l.mu.Lock()
+	l.liveActive++
+	l.mu.Unlock()
+}
+
+// LeaveLive marks a workqueue.Live request or batch as finished and wakes
+// waiting bulk callers once no live work remains active.
+func (l *BulkLimiter) LeaveLive() {
+	l.mu.Lock()
+	if l.liveActive > 0 {
+		l.liveActive--
+	}
+	l.wakeLocked()
+	l.mu.Unlock()
+}
+
+// Acquire claims admission according to workqueue.Class(ctx).
+//
+// For workqueue.Live contexts, Acquire succeeds immediately (subject to
+// ctx.Err()), calls EnterLive, and returns an idempotent release function that
+// calls LeaveLive.
+//
+// For workqueue.Bulk contexts, Acquire waits until no live work is active and
+// an AIMD bulk slot is available, or until ctx is done. The returned release
+// function is idempotent and feeds its err argument into the AIMD controller
+// (nil ramps up additively; IsSaturationError(err) halves the limit down to the
+// floor; other errors leave the limit unchanged).
+func (l *BulkLimiter) Acquire(ctx context.Context) (func(error), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if Class(ctx) != Bulk {
+		l.EnterLive()
+		var once sync.Once
+		return func(error) {
+			once.Do(l.LeaveLive)
+		}, nil
+	}
+
+	l.mu.Lock()
+	if l.liveActive == 0 && l.bulkInUse < l.aimd.limit && len(l.waiters) == 0 {
+		l.bulkInUse++
+		l.mu.Unlock()
+		return l.bulkReleaser(), nil
+	}
+	w := &bulkWaiter{ch: make(chan struct{}, 1)}
+	l.waiters = append(l.waiters, w)
+	l.mu.Unlock()
+
+	select {
+	case <-w.ch:
+		if err := ctx.Err(); err != nil {
+			l.releaseBulk(nil, false)
+			return nil, err
+		}
+		return l.bulkReleaser(), nil
+	case <-ctx.Done():
+		l.mu.Lock()
+		if !l.removeWaiterLocked(w) {
+			// A concurrent releaser or LeaveLive already popped w and
+			// transferred a slot into w.ch; return that slot immediately.
+			l.releaseBulkLocked()
+		}
+		l.mu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (l *BulkLimiter) bulkReleaser() func(error) {
+	var once sync.Once
+	return func(err error) {
+		once.Do(func() {
+			l.releaseBulk(err, true)
+		})
+	}
+}
+
+func (l *BulkLimiter) releaseBulk(err error, recordOutcome bool) {
+	l.mu.Lock()
+	if recordOutcome {
+		l.recordOutcomeLocked(err)
+	}
+	l.releaseBulkLocked()
+	l.mu.Unlock()
+}
+
+func (l *BulkLimiter) releaseBulkLocked() {
+	if l.bulkInUse > 0 {
+		l.bulkInUse--
+	}
+	l.wakeLocked()
+}
+
+func (l *BulkLimiter) recordOutcomeLocked(err error) {
+	switch {
+	case err == nil:
+		l.aimd.onSuccess()
+	case IsSaturationError(err):
+		l.aimd.onBackoff()
+	}
+}
+
+// RecordOutcome feeds an explicit bulk completion outcome into the AIMD
+// controller without releasing a slot.
+func (l *BulkLimiter) RecordOutcome(err error) {
+	l.mu.Lock()
+	l.recordOutcomeLocked(err)
+	l.wakeLocked()
+	l.mu.Unlock()
+}
+
+// Limit returns the current AIMD bulk concurrency limit.
+func (l *BulkLimiter) Limit() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.aimd.limit
+}
+
+// Stats returns a point-in-time snapshot of limiter state.
+func (l *BulkLimiter) Stats() BulkLimiterStats {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return BulkLimiterStats{
+		Limit:       l.aimd.limit,
+		Min:         l.aimd.min,
+		Max:         l.aimd.max,
+		BulkInUse:   l.bulkInUse,
+		BulkWaiting: len(l.waiters),
+		LiveActive:  l.liveActive,
+	}
+}
+
+func (l *BulkLimiter) removeWaiterLocked(target *bulkWaiter) bool {
+	for i, w := range l.waiters {
+		if w == target {
+			copy(l.waiters[i:], l.waiters[i+1:])
+			l.waiters[len(l.waiters)-1] = nil
+			l.waiters = l.waiters[:len(l.waiters)-1]
+			if len(l.waiters) == 0 {
+				l.waiters = nil
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (l *BulkLimiter) wakeLocked() {
+	if l.liveActive > 0 {
+		return
+	}
+	for l.bulkInUse < l.aimd.limit && len(l.waiters) > 0 {
+		w := l.waiters[0]
+		l.waiters[0] = nil
+		l.waiters = l.waiters[1:]
+		if len(l.waiters) == 0 {
+			l.waiters = nil
+		}
+		l.bulkInUse++
+		w.ch <- struct{}{}
+	}
+}

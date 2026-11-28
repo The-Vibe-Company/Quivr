@@ -1,0 +1,299 @@
+package workqueue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+)
+
+type httpStatusErr struct {
+	code int
+	msg  string
+}
+
+func (e httpStatusErr) Error() string   { return e.msg }
+func (e httpStatusErr) HTTPStatus() int { return e.code }
+
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string { return "i/o timeout" }
+func (timeoutErr) Timeout() bool { return true }
+
+// Owns AIMD ramp-up, multiplicative backoff down to floor >= 1, and saturation
+// error classification.
+func TestBulkLimiterAIMDRampUpAndBackoff(t *testing.T) {
+	lim := NewBulkLimiter(AIMDConfig{
+		Min:            1,
+		Initial:        4,
+		Max:            6,
+		RecoveryWindow: 3,
+		AdditiveStep:   1,
+	})
+	bulkCtx := WithClass(context.Background(), Bulk)
+	if got := lim.Limit(); got != 4 {
+		t.Fatalf("initial limit = %d, want 4", got)
+	}
+
+	// Non-saturation errors and caller cancellations neither ramp up nor back off.
+	for _, neutral := range []error{
+		context.Canceled,
+		errors.New("validation failed"),
+		errors.New("plugin error bad_input (HTTP 400, retryable=false): malformed"),
+		errors.New("plugin error provider_unavailable (HTTP 503, retryable=false): disabled"),
+	} {
+		if IsSaturationError(neutral) {
+			t.Fatalf("IsSaturationError(%v) = true, want false", neutral)
+		}
+		rel, err := lim.Acquire(bulkCtx)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		rel(neutral)
+		if got := lim.Limit(); got != 4 {
+			t.Fatalf("neutral error %v changed limit to %d, want 4", neutral, got)
+		}
+	}
+
+	// Consecutive healthy completions ramp additively up to Max.
+	for step := 1; step <= 2; step++ {
+		wantBefore := 4 + step - 1
+		for i := 0; i < 2; i++ {
+			rel, err := lim.Acquire(bulkCtx)
+			if err != nil {
+				t.Fatalf("Acquire: %v", err)
+			}
+			rel(nil)
+			if got := lim.Limit(); got != wantBefore {
+				t.Fatalf("step %d completion %d: limit = %d, want %d", step, i+1, got, wantBefore)
+			}
+		}
+		rel, err := lim.Acquire(bulkCtx)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		rel(nil)
+		if got := lim.Limit(); got != wantBefore+1 {
+			t.Fatalf("after recovery window %d: limit = %d, want %d", step, got, wantBefore+1)
+		}
+	}
+	// Additional healthy completions clamp at Max=6.
+	for i := 0; i < 6; i++ {
+		rel, err := lim.Acquire(bulkCtx)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		rel(nil)
+	}
+	if got := lim.Limit(); got != 6 {
+		t.Fatalf("clamped limit = %d, want 6", got)
+	}
+
+	// Retryable saturation errors halve multiplicatively down to floor 1.
+	saturationCases := []struct {
+		err       error
+		wantLimit int
+	}{
+		{httpStatusErr{code: 429, msg: "rate limited"}, 3},
+		{errors.New("plugin error provider_unavailable (HTTP 503, retryable=true): overloaded"), 1},
+		{context.DeadlineExceeded, 1},
+		{timeoutErr{}, 1},
+	}
+	for _, tc := range saturationCases {
+		if !IsSaturationError(tc.err) {
+			t.Fatalf("IsSaturationError(%v) = false, want true", tc.err)
+		}
+		rel, err := lim.Acquire(bulkCtx)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		rel(tc.err)
+		// Calling release a second time must be a no-op.
+		rel(tc.err)
+		if got := lim.Limit(); got != tc.wantLimit {
+			t.Fatalf("after saturation %v: limit = %d, want %d", tc.err, got, tc.wantLimit)
+		}
+	}
+	if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
+		t.Fatalf("leaked accounting after releases: %+v", st)
+	}
+}
+
+// Owns strict live-over-bulk priority: active workqueue.Live work never waits
+// behind bulk work, pauses new bulk acquisitions while live is active, and
+// immediately resumes waiting bulk callers in FIFO order when live finishes.
+func TestBulkLimiterLiveOverBulkPriority(t *testing.T) {
+	lim := NewBulkLimiter(AIMDConfig{Min: 1, Initial: 2, Max: 4, RecoveryWindow: 4})
+	bulkCtx := WithClass(context.Background(), Bulk)
+	liveCtx := WithClass(context.Background(), Live)
+
+	// Fill all bulk slots first.
+	b1, err := lim.Acquire(bulkCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2, err := lim.Acquire(bulkCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// A Live caller must acquire immediately even while bulk slots are full.
+	liveRelease, err := lim.Acquire(liveCtx)
+	if err != nil {
+		t.Fatalf("live Acquire blocked or failed: %v", err)
+	}
+	if st := lim.Stats(); st.LiveActive != 1 || st.BulkInUse != 2 {
+		t.Fatalf("unexpected stats with active live and bulk: %+v", st)
+	}
+
+	// Releasing both bulk slots while live is active must NOT admit a new bulk caller.
+	b1(nil)
+	b2(nil)
+
+	order := make(chan int, 2)
+	started := make(chan struct{}, 2)
+	var wg sync.WaitGroup
+	for i := 1; i <= 2; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			started <- struct{}{}
+			rel, err := lim.Acquire(bulkCtx)
+			if err != nil {
+				t.Errorf("bulk waiter %d: %v", id, err)
+				return
+			}
+			order <- id
+			rel(nil)
+		}(i)
+	}
+	<-started
+	<-started
+	// Wait until both goroutines are queued in lim.waiters.
+	for lim.Stats().BulkWaiting < 2 {
+		// Spin deterministically on mutex-guarded waiter registration.
+	}
+	select {
+	case id := <-order:
+		t.Fatalf("bulk waiter %d acquired while live traffic was active", id)
+	default:
+	}
+
+	// Releasing live immediately unblocks waiting bulk callers.
+	liveRelease(nil)
+	wg.Wait()
+	close(order)
+	got := 0
+	for range order {
+		got++
+	}
+	if got != 2 {
+		t.Fatalf("resumed %d bulk waiters after live drain, want 2", got)
+	}
+	if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
+		t.Fatalf("leaked accounting after live drain: %+v", st)
+	}
+}
+
+// Owns ctx.Done() cancellation while waiting on BulkLimiter (both under slot
+// exhaustion and under active live traffic) with zero slot or waiter leaks.
+func TestBulkLimiterRespectsContextCancellation(t *testing.T) {
+	lim := NewBulkLimiter(AIMDConfig{Min: 1, Initial: 1, Max: 2, RecoveryWindow: 2})
+	bulkCtx := WithClass(context.Background(), Bulk)
+
+	// Case 1: cancelled while waiting on capacity.
+	held, err := lim.Acquire(bulkCtx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cancelCtx, cancel := context.WithCancel(bulkCtx)
+	waitErr := make(chan error, 1)
+	go func() {
+		_, err := lim.Acquire(cancelCtx)
+		waitErr <- err
+	}()
+	for lim.Stats().BulkWaiting != 1 {
+	}
+	cancel()
+	if err := <-waitErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter error = %v, want context.Canceled", err)
+	}
+	if st := lim.Stats(); st.BulkWaiting != 0 || st.BulkInUse != 1 {
+		t.Fatalf("waiter leaked after cancellation: %+v", st)
+	}
+	held(nil)
+
+	// Case 2: cancelled while waiting on active live traffic.
+	lim.EnterLive()
+	cancelLiveCtx, cancelLive := context.WithCancel(bulkCtx)
+	liveWaitErr := make(chan error, 1)
+	go func() {
+		_, err := lim.Acquire(cancelLiveCtx)
+		liveWaitErr <- err
+	}()
+	for lim.Stats().BulkWaiting != 1 {
+	}
+	cancelLive()
+	if err := <-liveWaitErr; !errors.Is(err, context.Canceled) {
+		t.Fatalf("live-blocked waiter error = %v, want context.Canceled", err)
+	}
+	lim.LeaveLive()
+
+	// Next bulk caller acquires cleanly, proving no slot leaked.
+	rel, err := lim.Acquire(bulkCtx)
+	if err != nil {
+		t.Fatalf("subsequent Acquire after cancellations failed: %v", err)
+	}
+	rel(nil)
+	if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
+		t.Fatalf("accounting leaked: %+v", st)
+	}
+}
+
+// Owns race-freedom and concurrency invariants under concurrent bulk/live
+// traffic, cancellations, and AIMD backoff/recovery transitions.
+func TestBulkLimiterConcurrentStress(t *testing.T) {
+	lim := NewBulkLimiter(AIMDConfig{Min: 1, Initial: 4, Max: 8, RecoveryWindow: 4})
+	ctx := WithBulkLimiter(context.Background(), lim)
+	if BulkLimiterFrom(ctx) != lim {
+		t.Fatal("BulkLimiterFrom did not return attached limiter")
+	}
+
+	var inFlight, peak atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 32; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			wctx := WithClass(ctx, Bulk)
+			if id%7 == 0 {
+				wctx = WithClass(ctx, Live)
+			}
+			rel, err := BulkLimiterFrom(wctx).Acquire(wctx)
+			if err != nil {
+				t.Errorf("worker %d Acquire: %v", id, err)
+				return
+			}
+			if Class(wctx) == Bulk {
+				n := inFlight.Add(1)
+				for old := peak.Load(); n > old && !peak.CompareAndSwap(old, n); old = peak.Load() {
+				}
+				inFlight.Add(-1)
+			}
+			var outcome error
+			if Class(wctx) == Bulk && id%11 == 0 {
+				outcome = fmt.Errorf("HTTP 429 too many requests")
+			}
+			rel(outcome)
+		}(i)
+	}
+	wg.Wait()
+	if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
+		t.Fatalf("leaked state after stress test: %+v", st)
+	}
+	if peak.Load() > 8 {
+		t.Fatalf("peak bulk concurrency %d exceeded Max=8", peak.Load())
+	}
+}

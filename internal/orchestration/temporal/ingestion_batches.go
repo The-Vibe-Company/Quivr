@@ -71,6 +71,17 @@ func ingestionBatch(ctx workflow.Context, in content.DispatchBatch) error {
 func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 	w.RegisterWorkflowWithOptions(ingestionBatch, workflow.RegisterOptions{Name: ingestionBatchWorkflow})
 	w.RegisterActivityWithOptions(func(ctx context.Context, in content.DispatchBatch) (ingestionBatchResult, error) {
+		batchClass := in.WorkQueue
+		if !workqueue.Valid(batchClass) {
+			batchClass = workqueue.Class(ctx)
+		}
+		ctx = workqueue.WithClass(ctx, batchClass)
+		limiter := workqueue.BulkLimiterFrom(ctx)
+		isBulk := batchClass == workqueue.Bulk
+		if !isBulk {
+			limiter.EnterLive()
+			defer limiter.LeaveLive()
+		}
 		if batches, ok := steps.(interface {
 			BeginIngestionBatch(context.Context) (context.Context, func())
 		}); ok {
@@ -109,8 +120,11 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 				}
 			}
 		}()
-		stage1 := make(chan struct{}, ingestionReceiptConcurrency)
-		enrich := make(chan struct{}, ingestionEnrichConcurrency)
+		var stage1, enrich chan struct{}
+		if !isBulk {
+			stage1 = make(chan struct{}, ingestionReceiptConcurrency)
+			enrich = make(chan struct{}, ingestionEnrichConcurrency)
+		}
 		var wg sync.WaitGroup
 		var failures []error
 	admit:
@@ -118,21 +132,40 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 			if done[i] {
 				continue
 			}
-			select {
-			case stage1 <- struct{}{}:
-			case <-ctx.Done():
-				break admit
-			}
-			// select picks at random when cancellation and a free slot are
-			// both ready; a cancelled batch admits no further receipt.
-			if ctx.Err() != nil {
-				<-stage1
-				break
+			var releaseBulk func(error)
+			if isBulk {
+				var err error
+				releaseBulk, err = limiter.Acquire(ctx)
+				if err != nil {
+					break admit
+				}
+				if ctx.Err() != nil {
+					releaseBulk(ctx.Err())
+					break
+				}
+			} else {
+				select {
+				case stage1 <- struct{}{}:
+				case <-ctx.Done():
+					break admit
+				}
+				// select picks at random when cancellation and a free slot are
+				// both ready; a cancelled batch admits no further receipt.
+				if ctx.Err() != nil {
+					<-stage1
+					break
+				}
 			}
 			wg.Go(func() {
-				lanes := receiptLanes{retrievalReady: sync.OnceFunc(func() { <-stage1 }), enrich: enrich}
-				defer lanes.retrievalReady()
+				var lanes receiptLanes
+				if !isBulk {
+					lanes = receiptLanes{retrievalReady: sync.OnceFunc(func() { <-stage1 }), enrich: enrich}
+					defer lanes.retrievalReady()
+				}
 				err := processBatchedReceipt(ctx, steps, pins, in.Receipts[i], lanes)
+				if releaseBulk != nil {
+					releaseBulk(err)
+				}
 				mu.Lock()
 				if err == nil {
 					done[i] = true
@@ -215,13 +248,17 @@ func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Di
 	}
 	// The receipt is retrieval_ready: a sibling takes its Stage-1 slot while it
 	// waits for an enrichment slot.
-	lanes.retrievalReady()
-	select {
-	case lanes.enrich <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+	if lanes.retrievalReady != nil {
+		lanes.retrievalReady()
 	}
-	defer func() { <-lanes.enrich }()
+	if lanes.enrich != nil {
+		select {
+		case lanes.enrich <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		defer func() { <-lanes.enrich }()
+	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/operations"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/plugins/registry"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -772,4 +774,273 @@ VALUES($1,$2,$3,$4,'evaluation')`, f.org, existing.VersionID, f.generation.ID, e
 	if target.Operation.State != operations.StateRunning {
 		t.Fatalf("target operation state %+v", target.Operation)
 	}
+}
+
+type backfillQueryCounter struct {
+	mu  sync.Mutex
+	sql []string
+}
+
+func (q *backfillQueryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	q.mu.Lock()
+	q.sql = append(q.sql, d.SQL)
+	q.mu.Unlock()
+	return ctx
+}
+
+func (*backfillQueryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (q *backfillQueryCounter) take() []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := q.sql
+	q.sql = nil
+	return out
+}
+
+func countMatchingSQL(queries []string, substr string) int {
+	n := 0
+	for _, s := range queries {
+		if strings.Contains(s, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// Owns CoverBackfillBatch: constant O(1) PostgreSQL statements per batch
+// (1 operations FOR UPDATE check, 1 unnest projection_coverage upsert, 1
+// compact_embedding_coverage upsert, 1 progress counter increment), exact
+// mixed standard/independent/skip/withdrawn accounting, idempotent replay,
+// and pause/generation fencing.
+func TestCoverBackfillBatchStatementsAndSemantics(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	basePool := rebuildAdapterPool(t, ctx)
+	tracer := &backfillQueryCounter{}
+	cfg := basePool.Config()
+	cfg.ConnConfig.Tracer = tracer
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(traced.Close)
+
+	f := newBackfillFixtureWithPool(t, ctx, basePool, 14, 0, "example.fill")
+	tracedStore := postgres.BackfillStore{Pool: traced}
+
+	op, err := f.store.AcceptBackfill(ctx, f.org, f.corpusID, "batch-test", []byte("batch-test"), f.spec(nil))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.BeginBackfill(ctx, f.org, op.ID, f.plan); err != nil {
+		t.Fatal(err)
+	}
+	g, err := f.store.CarryBackfillSpaces(ctx, f.org, op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	candidates, err := f.store.BackfillCandidates(ctx, f.org, op.ID, g, 20)
+	if err != nil || len(candidates) != 14 {
+		t.Fatalf("candidates len=%d err=%v, want 14", len(candidates), err)
+	}
+
+	// Build a batch of 10 standard covers + 1 explicit skip + 1 withdrawn version.
+	// Withdraw through content.Service so maintained queue observations stay exact.
+	withdrawnVersion := candidates[11].VersionID
+	withdrawnRecord := f.recordOf[withdrawnVersion]
+	var withdrawnKey string
+	if err = f.pool.QueryRow(ctx, `SELECT record_key FROM records WHERE organization=$1 AND id=$2`, f.org, withdrawnRecord).Scan(&withdrawnKey); err != nil {
+		t.Fatal(err)
+	}
+	withdrawSvc := content.Service{Submissions: f.store, Receipts: f.store, RecordStore: f.store, Versions: f.store, Materialization: f.store, Baseline: f.store}
+	withdrawScope := corpus.Scope{Organization: f.org, Actions: []string{"content:write"}, Corpora: []string{f.corpusID}}
+	if _, err = withdrawSvc.Withdraw(ctx, withdrawScope, content.Withdrawal{Key: "withdraw-batch-test", Source: content.Source{CorpusID: f.corpusID, Namespace: "fill", RecordKey: withdrawnKey}}); err != nil {
+		t.Fatal(err)
+	}
+
+	buildStandardItem := func(vid string) backfill.BatchCoverItem {
+		var artifacts []content.Embedding
+		for _, p := range f.segments[vid].Segments {
+			e := content.Embedding{
+				ID:           "batch-art-" + p.ID + "-" + f.target,
+				DerivationID: "batch-deriv-" + p.ID + "-" + f.target,
+				Organization: f.org,
+				CorpusID:     f.corpusID,
+				VersionID:    vid,
+				SegmentID:    p.ID,
+				SpaceID:      f.target,
+				Producer:     "plugin:example.fill@0.2.0",
+			}
+			if err := saveFixtureEmbedding(ctx, f.store, &e, content.VectorSpace{ID: f.target, Manifest: []byte(`{}`)}); err != nil {
+				t.Fatal(err)
+			}
+			artifacts = append(artifacts, e)
+		}
+		return backfill.BatchCoverItem{VersionID: vid, Artifacts: artifacts}
+	}
+
+	items := make([]backfill.BatchCoverItem, 0, 12)
+	for i := 0; i < 10; i++ {
+		items = append(items, buildStandardItem(candidates[i].VersionID))
+	}
+	items = append(items, backfill.BatchCoverItem{VersionID: candidates[10].VersionID, SkipCode: backfill.SkipSegmentationDiffers})
+	items = append(items, buildStandardItem(withdrawnVersion))
+
+	// Wrong generation must fail without advancing checkpoint.
+	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, content.Generation{ID: "wrong-gen"}, items); !errors.Is(err, postgres.ErrGenerationChanged) {
+		t.Fatalf("wrong generation: %v, want ErrGenerationChanged", err)
+	}
+
+	tracer.take()
+	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, g, items); err != nil {
+		t.Fatalf("CoverBackfillBatch: %v", err)
+	}
+	batchSQL := tracer.take()
+
+	// Verify O(1) statement counts per batch (1 FOR UPDATE, 1 compact upsert, 1 counter update).
+	if got := countMatchingSQL(batchSQL, "FROM operations WHERE organization=$1 AND id=$2 FOR UPDATE"); got != 1 {
+		t.Fatalf("operations FOR UPDATE statements = %d, want 1 (sql=%v)", got, batchSQL)
+	}
+	if got := countMatchingSQL(batchSQL, "INSERT INTO compact_embedding_coverage"); got != 1 {
+		t.Fatalf("compact_embedding_coverage upsert statements = %d, want 1", got)
+	}
+	if got := countMatchingSQL(batchSQL, "UPDATE operations SET counters="); got != 1 {
+		t.Fatalf("progress counter increment statements = %d, want 1", got)
+	}
+	if got := countMatchingSQL(batchSQL, "UPDATE backfills SET checkpoint="); got != 1 {
+		t.Fatalf("checkpoint update statements = %d, want 1", got)
+	}
+
+	// Verify counters, checkpoint, and coverage in PostgreSQL.
+	read, err := f.store.Operation(ctx, f.org, op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if read.Counters["versions_done"] != 10 || read.Counters["segments"] != 20 ||
+		read.Counters["versions_skipped"] != 2 || read.Counters["skipped_"+backfill.SkipSegmentationDiffers] != 1 ||
+		read.Counters["skipped_"+backfill.SkipUnavailable] != 1 || read.Backfill.Checkpoint != withdrawnVersion {
+		t.Fatalf("unexpected progress after batch: counters=%+v checkpoint=%q want=%q", read.Counters, read.Backfill.Checkpoint, withdrawnVersion)
+	}
+
+	// Replaying the same batch must be idempotent without double-counting counters.
+	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, g, items); err != nil {
+		t.Fatalf("replay CoverBackfillBatch: %v", err)
+	}
+	replayed, err := f.store.Operation(ctx, f.org, op.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if replayed.Counters["versions_done"] != 10 || replayed.Counters["versions_skipped"] != 2 || replayed.Counters["segments"] != 20 {
+		t.Fatalf("replay changed counters: %+v", replayed.Counters)
+	}
+
+	// Compare with single-doc CoverBackfill on remaining 2 items: batch stays constant O(1).
+	tracer.take()
+	for _, c := range candidates[12:] {
+		item := buildStandardItem(c.VersionID)
+		if err = tracedStore.CoverBackfill(ctx, f.org, op.ID, g, item.VersionID, item.Artifacts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	twoSingleSQL := tracer.take()
+	if got := countMatchingSQL(twoSingleSQL, "UPDATE operations SET counters="); got != 2 {
+		t.Fatalf("2 single CoverBackfill counter updates = %d, want 2", got)
+	}
+	if len(batchSQL) >= len(twoSingleSQL) {
+		t.Fatalf("12-doc CoverBackfillBatch sent %d statements, expected fewer than 2 single CoverBackfill calls (%d)", len(batchSQL), len(twoSingleSQL))
+	}
+
+	// Paused backfill refuses CoverBackfillBatch with ErrNotRunning.
+	if _, err = f.store.PauseOperation(ctx, f.org, op.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = tracedStore.CoverBackfillBatch(ctx, f.org, op.ID, g, items[:1]); !errors.Is(err, operations.ErrNotRunning) {
+		t.Fatalf("paused CoverBackfillBatch: %v, want ErrNotRunning", err)
+	}
+
+	// Independent evaluation batch: verify ONE unnest projection_coverage upsert for 3 versions.
+	t.Run("independent evaluation batch uses one projection_coverage unnest upsert", func(t *testing.T) {
+		ef := newBackfillFixtureWithPool(t, ctx, basePool, 3, 0, "example.fill")
+		secondaryRegistration, secondarySpace, _ := addSecondaryOwner(t, ctx, ef)
+		const secondaryPlugin = "example.secondary_fill"
+		if _, err := ef.pool.Exec(ctx, `INSERT INTO pipeline_plan_roles(plan_id,role,registration_id) VALUES($1,$2,$3) ON CONFLICT DO NOTHING`, ef.plan, "ingestion-evaluation:text/plain:"+secondaryPlugin, secondaryRegistration); err != nil {
+			t.Fatal(err)
+		}
+		spec := operations.Backfill{RegistrationID: secondaryRegistration, Spaces: []string{secondarySpace}}
+		eop, err := ef.store.AcceptBackfill(ctx, ef.org, ef.corpusID, "eval-batch", []byte("eval-batch"), spec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = ef.store.BeginBackfill(ctx, ef.org, eop.ID, ef.plan); err != nil {
+			t.Fatal(err)
+		}
+		eg, err := ef.store.CarryBackfillSpaces(ctx, ef.org, eop.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cands, err := ef.store.BackfillCandidates(ctx, ef.org, eop.ID, eg, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var evalBatch []backfill.BatchCoverItem
+		for _, c := range cands {
+			if !c.Independent {
+				continue
+			}
+			ver := content.Version{ID: c.VersionID, RecordID: c.RecordID, Manifest: content.Manifest{Parts: []content.Part{{Key: "body", Role: "body", Content: content.Text{Kind: "text", Text: "Article about the harbour."}}}}}
+			seg, err := content.PluginSegmentation(ef.org, ver, "plugin:"+secondaryPlugin+"@0.1.0", json.RawMessage(`{}`), []content.SegmentInput{{PartKey: "body", Start: 0, End: 7}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = ef.store.SaveSegmentation(ctx, ef.org, seg); err != nil {
+				t.Fatal(err)
+			}
+			var arts []content.Embedding
+			for _, p := range seg.Segments {
+				art := content.Embedding{
+					ID: "eval-batch-" + p.ID, DerivationID: "eval-batch-deriv-" + p.ID,
+					Organization: ef.org, CorpusID: ef.corpusID, VersionID: seg.VersionID,
+					SegmentID: p.ID, SegmentationID: seg.ID, SpaceID: secondarySpace,
+					Producer: "plugin:" + secondaryPlugin + "@0.1.0",
+				}
+				if err = saveFixtureEmbedding(ctx, ef.store, &art, content.VectorSpace{ID: secondarySpace, Manifest: []byte(`{}`)}); err != nil {
+					t.Fatal(err)
+				}
+				arts = append(arts, art)
+			}
+			evalBatch = append(evalBatch, backfill.BatchCoverItem{
+				VersionID:    seg.VersionID,
+				Segmentation: seg,
+				Artifacts:    arts,
+				Independent:  true,
+			})
+		}
+		if len(evalBatch) != 3 {
+			t.Fatalf("got %d independent eval items, want 3", len(evalBatch))
+		}
+		tracer.take()
+		if err = tracedStore.CoverBackfillBatch(ctx, ef.org, eop.ID, eg, evalBatch); err != nil {
+			t.Fatalf("CoverBackfillBatch independent: %v", err)
+		}
+		evalSQL := tracer.take()
+		if got := countMatchingSQL(evalSQL, "FROM operations WHERE organization=$1 AND id=$2 FOR UPDATE"); got != 1 {
+			t.Fatalf("eval batch operations FOR UPDATE = %d, want 1", got)
+		}
+		if got := countMatchingSQL(evalSQL, "INSERT INTO projection_coverage"); got != 1 {
+			t.Fatalf("eval batch projection_coverage unnest upsert = %d, want 1", got)
+		}
+		if got := countMatchingSQL(evalSQL, "UPDATE operations SET counters="); got != 1 {
+			t.Fatalf("eval batch counter increment = %d, want 1", got)
+		}
+		var projRows int
+		if err = ef.pool.QueryRow(ctx, `SELECT count(*) FROM projection_coverage WHERE organization=$1 AND generation_id=$2 AND plugin_id=$3 AND role='evaluation'`, ef.org, eg.ID, secondaryPlugin).Scan(&projRows); err != nil || projRows != 3 {
+			t.Fatalf("projection_coverage evaluation rows = %d err=%v, want 3", projRows, err)
+		}
+		doneOp, err := ef.store.Operation(ctx, ef.org, eop.ID)
+		if err != nil || doneOp.Counters["versions_done"] != 3 || doneOp.Counters["segments"] != 3 {
+			t.Fatalf("eval batch progress = %+v err=%v", doneOp.Counters, err)
+		}
+	})
 }
