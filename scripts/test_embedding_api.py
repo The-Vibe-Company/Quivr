@@ -16,9 +16,10 @@ spec = importlib.util.spec_from_file_location('embedding_api', PATH)
 api = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(api)
 
-JPEG_BYTES = b'\xff\xd8\xff\xe0' + b'\x00' * 16
-PNG_BYTES = b'\x89PNG\r\n\x1a\n' + b'\x00' * 16
-WEBP_BYTES = b'RIFF\x14\x00\x00\x00WEBP' + b'\x00' * 12
+# Real minimal decodable fixtures: checked-in JPEG/PNG plus a canonical 1x1 lossless WebP (VP8L).
+JPEG_BYTES = (ROOT / 'plugins/image-metadata/fixtures/harbour.jpg').read_bytes()
+PNG_BYTES = (ROOT / 'plugins/crossmodal-image/fixtures/sample-red.png').read_bytes()
+WEBP_BYTES = base64.b64decode('UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=')
 JPEG_B64 = base64.b64encode(JPEG_BYTES).decode('ascii')
 PNG_B64 = base64.b64encode(PNG_BYTES).decode('ascii')
 WEBP_B64 = base64.b64encode(WEBP_BYTES).decode('ascii')
@@ -347,6 +348,15 @@ class EmbeddingAPITest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response['error']['code'], 'encoding_failed')
         self.assertNotIn('private image detail', json.dumps(response))
 
+        # Client-controlled decode/pixel-bound InvalidRequest propagates as HTTP 400.
+        status, response, _, _, _ = await self.request(
+            {'model': api.MODEL, 'input': [_image_item()]},
+            multimodal=True, multimodal_error=api.InvalidRequest('input'),
+        )
+        self.assertEqual(status, 400)
+        self.assertEqual(response['error']['code'], 'invalid_request')
+        self.assertEqual(response['error']['param'], 'input')
+
 
 class _FakePILImage:
     def __init__(self, size, mode='RGBA', *, tag='raw'):
@@ -389,6 +399,8 @@ def _fake_pil_modules(size_by_payload):
     def open_image(buf):
         payload = buf.read()
         size = size_by_payload[payload]
+        if isinstance(size, Exception):
+            raise size
         img = _FakePILImage(size, mode='RGBA', tag=f'open({size})')
         opened_images.append(img)
         return img
@@ -458,37 +470,43 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
     def test_prepare_image_bounds_exif_rgb_and_bicubic_downscale(self):
         module, _ = _load_modal_embeddinggemma()
         payloads = {
-            b'landscape': (1024, 512),
-            b'portrait': (400, 1000),
-            b'small': (300, 200),
+            JPEG_BYTES: (1024, 512),
+            PNG_BYTES: (400, 1000),
+            WEBP_BYTES: (300, 200),
             b'bomb': (8000, 6000),  # 48M pixels > 40M limit
+            b'corrupt': OSError('cannot identify image file'),
         }
         fake_mods, pil_image, opened = _fake_pil_modules(payloads)
-        with patch.dict(sys.modules, fake_mods):
-            land = module._prepare_image(b'landscape')
+        with patch.dict(sys.modules, {**fake_mods, 'embedding_api': api}):
+            land = module._prepare_image(JPEG_BYTES)
             self.assertEqual(pil_image.MAX_IMAGE_PIXELS, 40_000_000)
             self.assertEqual((land.size, land.mode), ((512, 256), 'RGB'))
             self.assertEqual(land.events, [
                 ('exif_transpose',), ('convert', 'RGB'), ('resize', (512, 256), 'BICUBIC'),
             ])
 
-            port = module._prepare_image(b'portrait', max_edge=256)
+            port = module._prepare_image(PNG_BYTES, max_edge=256)
             self.assertEqual((port.size, port.mode), ((102, 256), 'RGB'))
 
-            small = module._prepare_image(b'small')
+            small = module._prepare_image(WEBP_BYTES)
             self.assertEqual((small.size, small.mode), ((300, 200), 'RGB'))
             self.assertEqual(small.events, [('exif_transpose',), ('convert', 'RGB')])
 
-            with self.assertRaises(ValueError):
-                module._prepare_image(b'bomb')
-            with self.assertRaises(ValueError):
-                module._prepare_image(b'small', max_edge=32)
+            for bad_payload, bad_edge in ((b'bomb', 512), (b'corrupt', 512), (WEBP_BYTES, 32)):
+                with self.assertRaises(api.InvalidRequest) as ctx:
+                    module._prepare_image(bad_payload, max_edge=bad_edge)
+                self.assertEqual(ctx.exception.param, 'input')
 
         self.assertTrue(all(img.closed for img in opened))
 
     def test_encode_image_handles_pure_joint_and_mixed_batches_in_order(self):
         module, _ = _load_modal_embeddinggemma()
-        payloads = {b'img0': (800, 400), b'img1': (600, 600), b'img2': (300, 200)}
+        payloads = {
+            JPEG_BYTES: (800, 400),
+            PNG_BYTES: (600, 600),
+            WEBP_BYTES: (300, 200),
+            b'corrupt': OSError('truncated image'),
+        }
         fake_mods, _, _ = _fake_pil_modules(payloads)
 
         encode_calls = []
@@ -507,9 +525,10 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
         encoder = module.Encoder()
         encoder.model = FakeModel()
         items = [
-            {'bytes': b'img0', 'max_edge': 512},
-            {'bytes': b'img1', 'max_edge': 256, 'text': 'hello'},
-            {'bytes': b'img2', 'max_edge': 512},
+            {'bytes': JPEG_BYTES, 'max_edge': 512},
+            {'bytes': PNG_BYTES, 'max_edge': 256, 'text': 'hello'},
+            {'bytes': b'corrupt', 'max_edge': 512},
+            {'bytes': WEBP_BYTES, 'max_edge': 512},
         ]
         with patch.dict(sys.modules, {**fake_mods, 'embedding_api': api}):
             vectors = encoder.encode_image(items)
@@ -532,8 +551,8 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(pure_kwargs, expected_kwargs)
         self.assertEqual(joint_kwargs, expected_kwargs)
-        # Exact input order preserved: [img0 (512px), img1 joint ('hello' len 5), img2 (300px)].
-        self.assertEqual(vectors, [_vec(512.0), _vec(105.0), _vec(300.0)])
+        # Exact input order preserved; corrupt item isolated as None without failing siblings.
+        self.assertEqual(vectors, [_vec(512.0), _vec(105.0), None, _vec(300.0)])
         # Every prepared PIL image is closed after encode_image completes.
         self.assertTrue(pure_batch[0].closed and pure_batch[1].closed and joint_batch[0]['image'].closed)
 
@@ -542,6 +561,7 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
         text_calls = []
         image_calls = []
         image_done = asyncio.Event()
+        bad_jpeg = b'\xff\xd8\xff\x00truncated'
 
         async def encode_text_aio(text):
             text_calls.append(text)
@@ -550,6 +570,8 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
             return _vec(10.0 if text == 'first text' else 40.0)
 
         async def encode_image_aio(item):
+            if item['bytes'] == bad_jpeg:
+                return None
             image_calls.append(item)
             if len(image_calls) == 2:
                 image_done.set()
@@ -598,6 +620,15 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
             [row['embedding'] for row in response['data']],
             [_vec(10.0), _vec(20.0), _vec(30.0), _vec(40.0)],
         )
+
+        # Malformed image bytes that pass magic-byte prefix checks return HTTP 400, not 503.
+        status, err_body = await call_asgi('POST', '/v1/embeddings', {
+            'model': api.MODEL,
+            'input': [_image_item('image/jpeg', base64.b64encode(bad_jpeg).decode('ascii'))],
+        })
+        self.assertEqual(status, 400)
+        self.assertEqual(err_body['error']['code'], 'invalid_request')
+        self.assertEqual(err_body['error']['param'], 'input')
 
 
 if __name__ == '__main__':

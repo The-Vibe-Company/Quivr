@@ -248,6 +248,9 @@ def create_app(token, embed, *, embed_multimodal=None):
                 vectors = await embed_multimodal(items)
                 count = len(items)
             result = response_vectors(vectors, count)
+        except InvalidRequest as exc:
+            await error(400, 'invalid_request', exc.param)
+            return
         except Exception:
             # Dependency errors may contain inputs; never return or log their payloads.
             await error(503, 'encoding_failed')
