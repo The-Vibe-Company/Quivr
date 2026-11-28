@@ -204,7 +204,7 @@ configuration:
         minimum: 0
         maximum: 400
         default: 80
-        description: End offset of the Recall Band region scored with compact lead views (set 0 to disable Recall Band, up to 400).
+        description: End offset of the Recall Band region scored with compact lead views during full-tier reranking when the request limit exceeds the effective rerank band start (set 0 to disable Recall Band, up to 400).
       rerank_band_max_chars:
         type: integer
         minimum: 200
@@ -222,7 +222,7 @@ configuration:
       adaptive_cascade:
         type: boolean
         default: false
-        description: Optional QPP confidence early-exit that skips the deep reranker on high-agreement queries to save GPU cost.
+        description: Optional 3-tier QPP confidence cascade that skips reranking on high-confidence queries, uses a compact fast rerank on medium-confidence queries, and runs full reranking on hard queries.
       cascade_jaccard_threshold:
         type: number
         minimum: 0
@@ -238,6 +238,36 @@ configuration:
         minimum: 0
         maximum: 10
         default: 2.25
+      cascade_medium_top_k:
+        type: integer
+        minimum: 0
+        maximum: 400
+        default: 20
+        description: Number of top Stage-1 candidates reranked in the medium-confidence fast tier when adaptive_cascade is enabled (set 0 to disable the medium tier for binary skip/full cascade).
+      cascade_medium_max_doc_chars:
+        type: integer
+        minimum: 200
+        maximum: 32000
+        default: 1000
+        description: Maximum surrogate character length per candidate in the medium-confidence fast cascade tier.
+      cascade_medium_jaccard_threshold:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0.30
+        description: Minimum dense/lexical top-10 Jaccard overlap for the medium-confidence fast cascade tier.
+      cascade_medium_margin_threshold:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0.08
+        description: Minimum Stage-1 top-vs-rank-10 score margin for the medium-confidence fast cascade tier.
+      cascade_medium_dgap_threshold:
+        type: number
+        minimum: 0
+        maximum: 10
+        default: 1.50
+        description: Minimum dense score distribution gap (QPP) for the medium-confidence fast cascade tier.
     if:
       properties:
         rerank_protocol:

@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -16,8 +17,7 @@ import (
 )
 
 const (
-	responseMargin = 50 * time.Millisecond
-	maxCandidates  = 400
+	maxCandidates = 400
 )
 
 const (
@@ -75,11 +75,16 @@ type configuration struct {
 	RerankBandEnd           int     `json:"rerank_band_end"`
 	RerankBandMaxChars      int     `json:"rerank_band_max_chars"`
 	RerankBandWeight        float64 `json:"rerank_band_weight"`
-	FallbackOnError         *bool   `json:"fallback_on_error"`
-	AdaptiveCascade         bool    `json:"adaptive_cascade"`
-	CascadeJaccardThreshold float64 `json:"cascade_jaccard_threshold"`
-	CascadeMarginThreshold  float64 `json:"cascade_margin_threshold"`
-	CascadeDGapThreshold    float64 `json:"cascade_dgap_threshold"`
+	FallbackOnError               *bool   `json:"fallback_on_error"`
+	AdaptiveCascade               bool    `json:"adaptive_cascade"`
+	CascadeJaccardThreshold       float64 `json:"cascade_jaccard_threshold"`
+	CascadeMarginThreshold        float64 `json:"cascade_margin_threshold"`
+	CascadeDGapThreshold          float64 `json:"cascade_dgap_threshold"`
+	CascadeMediumTopK             int     `json:"cascade_medium_top_k"`
+	CascadeMediumMaxDocChars      int     `json:"cascade_medium_max_doc_chars"`
+	CascadeMediumJaccardThreshold float64 `json:"cascade_medium_jaccard_threshold"`
+	CascadeMediumMarginThreshold  float64 `json:"cascade_medium_margin_threshold"`
+	CascadeMediumDGapThreshold    float64 `json:"cascade_medium_dgap_threshold"`
 }
 
 func (c configuration) includeLead() bool {
@@ -96,46 +101,78 @@ func (c configuration) fallbackOnError() bool {
 	return *c.FallbackOnError
 }
 
+func (c configuration) cascadeThresholds() cascadeThresholds {
+	return cascadeThresholds{
+		HighJaccard:   c.CascadeJaccardThreshold,
+		HighMargin:    c.CascadeMarginThreshold,
+		HighDGap:      c.CascadeDGapThreshold,
+		MediumEnabled: c.CascadeMediumTopK > 0,
+		MediumJaccard: c.CascadeMediumJaccardThreshold,
+		MediumMargin:  c.CascadeMediumMarginThreshold,
+		MediumDGap:    c.CascadeMediumDGapThreshold,
+	}
+}
+
+func (c configuration) rerankParams(tier cascadeTier) (topK, maxDocChars int) {
+	if tier == cascadeTierFast {
+		topK = c.CascadeMediumTopK
+		if c.RerankTopK > 0 && topK > c.RerankTopK {
+			topK = c.RerankTopK
+		}
+		maxDocChars = c.CascadeMediumMaxDocChars
+		if maxDocChars <= 0 || (c.RerankMaxDocChars > 0 && maxDocChars > c.RerankMaxDocChars) {
+			maxDocChars = c.RerankMaxDocChars
+		}
+		return topK, maxDocChars
+	}
+	return c.RerankTopK, c.RerankMaxDocChars
+}
+
 // readConfig returns the high-performance Grand Champion defaults out of the
 // box; callers override individual fields to opt out for lighter cost/latency.
 func readConfig(raw json.RawMessage) (configuration, error) {
 	cfg := configuration{
-		DenseK:                  100,
-		LexicalK:                60,
-		CleanLexicalQuery:       true,
-		Fusion:                  "convex",
-		RRFK:                    60,
-		DenseWeight:             0.65,
-		LexicalWeight:           0.35,
-		DenseViewMode:           "question",
-		DenseViewWeight:         0.16,
-		DenseViewGrouped:        true,
-		LexicalViewMode:         "question",
-		LexicalViewWeight:       0.10,
-		TitleLeadWeight:         0.12,
-		LeadChars:               250,
-		PassageRatioWeight:      0.10,
-		PassageSupportWeight:    0.12,
-		MetadataOverlapWeight:   0.08,
-		DateAlignmentWeight:     0.06,
-		RecencyWeight:           0,
-		RecencyHalfLifeDays:     30,
-		RerankProtocol:          "tei",
-		RerankTopK:              50,
-		RerankScoreSpace:        "logit",
-		RerankRanking:           "zscore",
-		RerankWeight:            0.90,
-		RerankMaxDocChars:       2000,
-		RerankTimeoutMS:         12000,
-		RerankParallelRequests:  2,
-		RerankBandStart:         30,
-		RerankBandEnd:           80,
-		RerankBandMaxChars:      900,
-		RerankBandWeight:        0.85,
-		AdaptiveCascade:         false,
-		CascadeJaccardThreshold: 0.50,
-		CascadeMarginThreshold:  0.15,
-		CascadeDGapThreshold:    2.25,
+		DenseK:                        100,
+		LexicalK:                      60,
+		CleanLexicalQuery:             true,
+		Fusion:                        "convex",
+		RRFK:                          60,
+		DenseWeight:                   0.65,
+		LexicalWeight:                 0.35,
+		DenseViewMode:                 "question",
+		DenseViewWeight:               0.16,
+		DenseViewGrouped:              true,
+		LexicalViewMode:               "question",
+		LexicalViewWeight:             0.10,
+		TitleLeadWeight:               0.12,
+		LeadChars:                     250,
+		PassageRatioWeight:            0.10,
+		PassageSupportWeight:          0.12,
+		MetadataOverlapWeight:         0.08,
+		DateAlignmentWeight:           0.06,
+		RecencyWeight:                 0,
+		RecencyHalfLifeDays:           30,
+		RerankProtocol:                "tei",
+		RerankTopK:                    50,
+		RerankScoreSpace:              "logit",
+		RerankRanking:                 "zscore",
+		RerankWeight:                  0.90,
+		RerankMaxDocChars:             2000,
+		RerankTimeoutMS:               defaultRerankTimeoutMS,
+		RerankParallelRequests:        2,
+		RerankBandStart:               30,
+		RerankBandEnd:                 80,
+		RerankBandMaxChars:            900,
+		RerankBandWeight:              0.85,
+		AdaptiveCascade:               false,
+		CascadeJaccardThreshold:       0.50,
+		CascadeMarginThreshold:        0.15,
+		CascadeDGapThreshold:          2.25,
+		CascadeMediumTopK:             20,
+		CascadeMediumMaxDocChars:      1000,
+		CascadeMediumJaccardThreshold: 0.30,
+		CascadeMediumMarginThreshold:  0.08,
+		CascadeMediumDGapThreshold:    1.50,
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -237,20 +274,24 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	if req.Profile == "deep" && cfg.RerankEndpoint != "" && req.Query.Mode != "lexical" {
-		skipRerank := false
+		decision := cascadeDecision{Tier: cascadeTierFull}
 		if cfg.AdaptiveCascade {
-			conf := computeStage1Confidence(denseForQPP, lexicalFull, bundles)
-			skipRerank = conf.Jaccard10 >= cfg.CascadeJaccardThreshold &&
-				conf.ScoreMargin >= cfg.CascadeMarginThreshold &&
-				conf.DenseGap >= cfg.CascadeDGapThreshold
+			decision.Confidence = computeStage1Confidence(denseForQPP, lexicalFull, bundles)
+			decision.Tier = decideCascadeTier(decision.Confidence, cfg.cascadeThresholds())
 		}
-		if !skipRerank {
-			reranked, rerr := r.applyDeepRerank(ctx, req, cfg, started, bundles)
+		var meta rerankExecMeta
+		if decision.Tier == cascadeTierSkip {
+			annotateBundleExplanations(bundles, decision.Tier, "")
+		} else {
+			reranked, rmeta, rerr := r.applyDeepRerank(ctx, req, cfg, started, bundles, decision.Tier)
 			if rerr != nil {
+				logDeepDecision(ctx, req, cfg, started, decision, rmeta, rerr)
 				return nil, rerr
 			}
 			bundles = reranked
+			meta = rmeta
 		}
+		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
 	limit := req.Limit
@@ -700,35 +741,128 @@ func fuseAndScore(
 	return bundles, densePrimary
 }
 
+type rerankExecMeta struct {
+	DocsSent         int
+	HeadDocs         int
+	BandDocs         int
+	BandGatedByLimit bool
+	Fallback         bool
+	FallbackReason   string
+}
+
+func recallBandWindow(tier cascadeTier, cfg configuration, reqLimit, topK, tailLen int) (bandStartIdx, tailOffset, bandN int, gatedByLimit bool) {
+	bs := cfg.RerankBandStart
+	if bs <= 0 {
+		bs = topK
+	}
+	be := min(cfg.RerankBandEnd, topK+tailLen)
+	if tier != cascadeTierFull || be <= topK || be <= bs {
+		return bs, 0, 0, false
+	}
+	// Recall Band only reorders out[bs:be) and never alters ranks 0..bs-1.
+	// Use the same effective band start for both limit-gating and reordering so
+	// rerank_top_k < rerank_band_start never lets the band alter earlier ranks.
+	if reqLimit > 0 && reqLimit <= bs {
+		return bs, 0, 0, true
+	}
+	tailOffset = max(0, bs-topK)
+	bandN = be - max(topK, bs)
+	return bs, tailOffset, bandN, false
+}
+
+func annotateBundleExplanation(b *recordBundle, tier cascadeTier, fallbackReason string) {
+	suffix := "tier=" + string(tier)
+	if fallbackReason != "" {
+		suffix += ",fallback=" + fallbackReason
+	}
+	if strings.HasSuffix(b.Explanation, ")") {
+		b.Explanation = b.Explanation[:len(b.Explanation)-1] + "," + suffix + ")"
+	} else if b.Explanation != "" {
+		b.Explanation = b.Explanation + " (" + suffix + ")"
+	} else {
+		b.Explanation = "newsroom(" + suffix + ")"
+	}
+}
+
+func annotateBundleExplanations(bundles []*recordBundle, tier cascadeTier, fallbackReason string) {
+	for _, b := range bundles {
+		annotateBundleExplanation(b, tier, fallbackReason)
+	}
+}
+
+func logDeepDecision(
+	ctx context.Context,
+	req *quivrplugin.SearchRequest,
+	cfg configuration,
+	started time.Time,
+	decision cascadeDecision,
+	meta rerankExecMeta,
+	err error,
+) {
+	if req == nil || req.Logger() == nil {
+		return
+	}
+	attrs := []any{
+		"component", "newsroom.retrieve",
+		"tier", string(decision.Tier),
+		"adaptive_cascade", cfg.AdaptiveCascade,
+		"jaccard10", decision.Confidence.Jaccard10,
+		"score_margin", decision.Confidence.ScoreMargin,
+		"dense_gap", decision.Confidence.DenseGap,
+		"limit", req.Limit,
+		"rerank_docs", meta.DocsSent,
+		"head_docs", meta.HeadDocs,
+		"band_docs", meta.BandDocs,
+		"band_gated_by_limit", meta.BandGatedByLimit,
+		"parallel_requests", cfg.RerankParallelRequests,
+		"fallback", meta.Fallback,
+		"fallback_reason", meta.FallbackReason,
+		"elapsed_ms", time.Since(started).Milliseconds(),
+	}
+	if err != nil {
+		attrs = append(attrs, "error", err.Error())
+		req.Logger().WarnContext(ctx, "newsroom deep rerank failed", attrs...)
+		return
+	}
+	if meta.Fallback {
+		req.Logger().WarnContext(ctx, "newsroom deep rerank degraded to Stage-1", attrs...)
+		return
+	}
+	req.Logger().InfoContext(ctx, "newsroom deep retrieval decision", attrs...)
+}
+
 func (r retriever) applyDeepRerank(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
 	cfg configuration,
 	started time.Time,
 	bundles []*recordBundle,
-) ([]*recordBundle, error) {
-	topK := min(cfg.RerankTopK, len(bundles))
+	tier cascadeTier,
+) ([]*recordBundle, rerankExecMeta, error) {
+	cfgTopK, maxDocChars := cfg.rerankParams(tier)
+	topK := min(cfgTopK, len(bundles))
 	if topK <= 0 {
-		return bundles, nil
+		return bundles, rerankExecMeta{}, nil
 	}
 	head := bundles[:topK]
 	tail := bundles[topK:]
 
-	deadline := time.Now().Add(time.Duration(cfg.RerankTimeoutMS) * time.Millisecond)
-	if req.Budget != nil {
-		budgetDeadline := started.Add(time.Duration(req.Budget.RemainingTimeMS)*time.Millisecond - responseMargin)
-		if budgetDeadline.Before(deadline) {
-			deadline = budgetDeadline
-		}
+	bs, tailOffset, bandN, bandGated := recallBandWindow(tier, cfg, req.Limit, topK, len(tail))
+	meta := rerankExecMeta{
+		HeadDocs:         len(head),
+		BandDocs:         bandN,
+		BandGatedByLimit: bandGated,
 	}
-	if parentDeadline, ok := ctx.Deadline(); ok && parentDeadline.Add(-responseMargin).Before(deadline) {
-		deadline = parentDeadline.Add(-responseMargin)
-	}
-	if time.Until(deadline) <= 0 {
+
+	deadline, ok := computeRerankDeadline(ctx, req.Budget, cfg.RerankTimeoutMS, started, time.Now())
+	if !ok {
+		meta.Fallback = true
+		meta.FallbackReason = "budget"
 		if cfg.fallbackOnError() {
-			return bundles, nil
+			annotateBundleExplanations(bundles, tier, meta.FallbackReason)
+			return bundles, meta, nil
 		}
-		return nil, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: "reranker budget exhausted", Retryable: true}
+		return nil, meta, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: "reranker budget exhausted", Retryable: true}
 	}
 	callCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
@@ -738,25 +872,29 @@ func (r retriever) applyDeepRerank(
 		preRerank[b] = b.FinalScore
 	}
 
-	docs := make([]string, len(head))
+	docs := make([]string, len(head), len(head)+bandN)
 	for i, b := range head {
-		docs[i] = buildSurrogate(b, cfg.RerankMaxDocChars)
-	}
-	bandN := 0
-	if cfg.RerankBandEnd > topK {
-		bandN = min(cfg.RerankBandEnd-topK, len(tail))
+		docs[i] = buildSurrogate(b, maxDocChars)
 	}
 	bandStart := len(docs)
 	for i := 0; i < bandN; i++ {
-		docs = append(docs, buildLeadView(tail[i], cfg.RerankBandMaxChars))
+		docs = append(docs, buildLeadView(tail[tailOffset+i], cfg.RerankBandMaxChars))
 	}
+	meta.DocsSent = len(docs)
 
 	rs, err := r.callRerankerSharded(callCtx, cfg, req.Query.Text, docs, cfg.RerankParallelRequests)
 	if err != nil {
-		if cfg.fallbackOnError() {
-			return bundles, nil
+		reason := "error"
+		if errors.Is(err, errRerankTimeout) {
+			reason = "timeout"
 		}
-		return nil, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: err.Error(), Retryable: true}
+		meta.Fallback = true
+		meta.FallbackReason = reason
+		if cfg.fallbackOnError() {
+			annotateBundleExplanations(bundles, tier, reason)
+			return bundles, meta, nil
+		}
+		return nil, meta, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: err.Error(), Retryable: true}
 	}
 	all := rs.Prob
 	if cfg.RerankScoreSpace == "logit" {
@@ -778,9 +916,10 @@ func (r retriever) applyDeepRerank(
 		for pos, idx := range order {
 			rrank[idx] = pos + 1
 		}
+		exp := fmt.Sprintf("newsroom+deep(rrf,tier=%s)", tier)
 		for i, b := range reranked {
 			b.FinalScore = 1.0/float64(61+i) + 1.0/float64(60+rrank[i])
-			b.Explanation = "newsroom+deep(rrf)"
+			b.Explanation = exp
 		}
 	case "zscore":
 		baseScores := make([]float64, len(reranked))
@@ -789,9 +928,10 @@ func (r retriever) applyDeepRerank(
 		}
 		zb := zScores(baseScores)
 		zr := zScores(scores)
+		exp := fmt.Sprintf("newsroom+deep(zscore,tier=%s)", tier)
 		for i, b := range reranked {
 			b.FinalScore = cfg.RerankWeight*zr[i] + (1.0-cfg.RerankWeight)*zb[i]
-			b.Explanation = "newsroom+deep(zscore)"
+			b.Explanation = exp
 		}
 	case "linear":
 		baseScores := make([]float64, len(reranked))
@@ -800,14 +940,16 @@ func (r retriever) applyDeepRerank(
 		}
 		nb := minMaxNormalize(baseScores)
 		nr := minMaxNormalize(scores)
+		exp := fmt.Sprintf("newsroom+deep(linear,tier=%s)", tier)
 		for i, b := range reranked {
 			b.FinalScore = cfg.RerankWeight*nr[i] + (1.0-cfg.RerankWeight)*nb[i]
-			b.Explanation = "newsroom+deep(linear)"
+			b.Explanation = exp
 		}
 	default: // rerank_only
+		exp := fmt.Sprintf("newsroom+deep(rerank_only,tier=%s)", tier)
 		for i, b := range reranked {
 			b.FinalScore = scores[i]
-			b.Explanation = "newsroom+deep(rerank_only)"
+			b.Explanation = exp
 		}
 	}
 	sortBundlesDeterministic(reranked)
@@ -825,20 +967,16 @@ func (r retriever) applyDeepRerank(
 	}
 	out := append(reranked, tail...)
 
-	// Recall Band: re-sort [band_start, topK+bandN) straddling the Recall@50 cut
-	// in the configured score space while keeping the top head untouched.
+	// Recall Band: re-sort [bs, be) straddling the Recall@50 cut in the
+	// configured score space while keeping ranks 0..bs-1 untouched.
 	if bandN > 0 {
-		bs := cfg.RerankBandStart
-		if bs <= 0 || bs > topK {
-			bs = topK
-		}
-		be := topK + bandN
+		be := topK + tailOffset + bandN
 		scoreOf := make(map[*recordBundle]float64, len(head)+bandN)
 		for i, b := range head {
 			scoreOf[b] = all[i]
 		}
 		for i := 0; i < bandN; i++ {
-			scoreOf[tail[i]] = all[bandStart+i]
+			scoreOf[tail[tailOffset+i]] = all[bandStart+i]
 		}
 		region := out[bs:be]
 		origScores := make([]float64, len(region))
@@ -860,12 +998,18 @@ func (r retriever) applyDeepRerank(
 			}
 			return region[i].RecordID < region[j].RecordID
 		})
+		bandExp := fmt.Sprintf("newsroom+deep(band,tier=%s)", tier)
 		for i, b := range region {
 			b.FinalScore = origScores[i]
 			if !strings.HasPrefix(b.Explanation, "newsroom+deep") {
-				b.Explanation = "newsroom+deep(band)"
+				b.Explanation = bandExp
 			}
 		}
 	}
-	return out, nil
+	for _, b := range out {
+		if !strings.Contains(b.Explanation, "tier=") {
+			annotateBundleExplanation(b, tier, "")
+		}
+	}
+	return out, meta, nil
 }

@@ -424,6 +424,47 @@ func computeStage1Confidence(dense, lexical []quivrplugin.Candidate, ranked []*r
 	return conf
 }
 
+type cascadeTier string
+
+const (
+	cascadeTierSkip cascadeTier = "skip"
+	cascadeTierFast cascadeTier = "fast"
+	cascadeTierFull cascadeTier = "full"
+)
+
+type cascadeThresholds struct {
+	HighJaccard   float64
+	HighMargin    float64
+	HighDGap      float64
+	MediumEnabled bool
+	MediumJaccard float64
+	MediumMargin  float64
+	MediumDGap    float64
+}
+
+type cascadeDecision struct {
+	Tier       cascadeTier
+	Confidence stage1Confidence
+}
+
+// decideCascadeTier maps Stage-1 confidence signals to a 3-tier cascade action:
+// high confidence skips reranking ("skip"), medium confidence runs a compact
+// fast rerank ("fast") when enabled, and low confidence runs full reranking ("full").
+func decideCascadeTier(conf stage1Confidence, th cascadeThresholds) cascadeTier {
+	if conf.Jaccard10 >= th.HighJaccard &&
+		conf.ScoreMargin >= th.HighMargin &&
+		conf.DenseGap >= th.HighDGap {
+		return cascadeTierSkip
+	}
+	if th.MediumEnabled &&
+		conf.Jaccard10 >= th.MediumJaccard &&
+		conf.ScoreMargin >= th.MediumMargin &&
+		conf.DenseGap >= th.MediumDGap {
+		return cascadeTierFast
+	}
+	return cascadeTierFull
+}
+
 func recordKey(c quivrplugin.Candidate) string {
 	if c.RecordID != "" {
 		return c.RecordID
