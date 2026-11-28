@@ -61,6 +61,8 @@ type Store struct {
 	metadataProperties map[string]bool
 	schemaSync         map[string]*semaphore.Weighted
 	metrics            atomic.Pointer[telemetry.DependencyMetrics]
+	// bulkWrites admits bulk-class gRPC batch writes; nil admits all.
+	bulkWrites *semaphore.Weighted
 }
 
 // legacyVector is the named vector of the built-in space and of every
@@ -311,7 +313,7 @@ func New(endpoint string, apiKey ...string) *Store {
 }
 
 func newStore(endpoint string, transport http.RoundTripper, apiKey []string) *Store {
-	store := &Store{Endpoint: strings.TrimRight(endpoint, "/"), vectors: &sync.Map{}, vectorSchema: semaphore.NewWeighted(1)}
+	store := &Store{Endpoint: strings.TrimRight(endpoint, "/"), vectors: &sync.Map{}, vectorSchema: semaphore.NewWeighted(1), bulkWrites: semaphore.NewWeighted(bulkWriteConcurrency)}
 	store.Client = &http.Client{Timeout: 4 * time.Second, Transport: telemetry.Transport(store.countRequests(store.authenticate(transport, apiKey)), "weaviate.request")}
 	if store.apiKey != "" {
 		store.Client.CheckRedirect = outbound.CheckRedirect
@@ -1003,7 +1005,37 @@ func (s *Store) Publish(ctx context.Context, g content.Generation, org, corpusID
 	if !className.MatchString(g.Collection) {
 		return errors.New("invalid projection route")
 	}
-	if len(v.RecordACL) > 0 {
+	if err := s.ensurePublishSchema(ctx, g, len(v.RecordACL) > 0); err != nil {
+		return err
+	}
+	metadata := projectionMetadata(g, v)
+	texts, _ := content.ProjectionText(v, seg, g.Fields)
+	objects := make([]projectionObject, 0, projectionBatch)
+	flush := func() error {
+		err := s.publishAnchors(ctx, g, org, objects)
+		objects = objects[:0]
+		return err
+	}
+
+	for i := range seg.Segments {
+		lastPassageWithItem := g.ItemKeywordsProjected && i == len(seg.Segments)-1
+		if len(objects) == projectionBatch || (lastPassageWithItem && len(objects) == projectionBatch-1) {
+			if err := flush(); err != nil {
+				return err
+			}
+		}
+		objects = append(objects, segmentAnchor(g, org, corpusID, namespace, v, seg, i, texts[i], metadata))
+	}
+	if g.ItemKeywordsProjected {
+		objects = append(objects, itemAnchor(g, org, corpusID, namespace, v, metadata))
+	}
+	return flush()
+}
+
+// ensurePublishSchema reconciles the additive properties a Version's lexical
+// objects need, record ACL properties only when the Version restricts access.
+func (s *Store) ensurePublishSchema(ctx context.Context, g content.Generation, acl bool) error {
+	if acl {
 		if err := s.ensurePropertiesLazy(ctx, g.Collection, visibilityPropertyNames, visibilityProperties); err != nil {
 			return err
 		}
@@ -1011,9 +1043,12 @@ func (s *Store) Publish(ctx context.Context, g content.Generation, org, corpusID
 	if err := s.ensureItemSchema(ctx, g); err != nil {
 		return err
 	}
-	if err := s.ensureMetadata(ctx, g); err != nil {
-		return err
-	}
+	return s.ensureMetadata(ctx, g)
+}
+
+// projectionMetadata maps a Version's filterable metadata to the physical
+// properties of g; empty unless the generation projects metadata.
+func projectionMetadata(g content.Generation, v content.Version) map[string]any {
 	metadata := map[string]any{}
 	if g.MetadataProjected {
 		values := content.ProjectionMetadata(v, g.Fields)
@@ -1023,51 +1058,38 @@ func (s *Store) Publish(ctx context.Context, g content.Generation, org, corpusID
 			}
 		}
 	}
-	texts, _ := content.ProjectionText(v, seg, g.Fields)
-	objects := make([]projectionObject, 0, projectionBatch)
-	flush := func() error {
-		err := s.publishAnchors(ctx, g, org, objects)
-		objects = objects[:0]
-		return err
-	}
+	return metadata
+}
 
-	for i, p := range seg.Segments {
-		id := objectID(org, g.ID, p.ID)
-		properties := map[string]any{"organization": org, "corpusId": corpusID, "generationId": g.ID, "versionId": v.ID, "segmentationId": seg.ID, "segmentId": p.ID, sourceNamespaceProperty: namespace, "body": texts[i].Body, "title": texts[i].Title}
-		addRecordACL(properties, v.RecordACL)
-		if g.ItemKeywordsProjected {
-			delete(properties, "body")
-			delete(properties, "title")
-			properties[itemKind] = segmentKind
-			properties[passageText] = p.Text
-			properties["recordId"] = v.RecordID
-		}
-		for key, value := range metadata {
-			properties[key] = value
-		}
-		if pluginID := content.PluginOfRecipe(seg.Recipe); pluginID != "" {
-			mediaType := v.SourceMediaType
-			if mediaType == "" {
-				mediaType = "text/plain"
-			}
-			properties[projectionPluginProperty] = pluginID
-			properties[sourceMediaTypeProperty] = mediaType
-		}
-		if g.SpacesProjected && p.Derivation.LexicalText != "" {
-			properties[lexicalProperty] = p.Derivation.LexicalText
-		}
-		lastPassageWithItem := g.ItemKeywordsProjected && i == len(seg.Segments)-1
-		if len(objects) == projectionBatch || (lastPassageWithItem && len(objects) == projectionBatch-1) {
-			if err := flush(); err != nil {
-				return err
-			}
-		}
-		objects = append(objects, projectionObject{Class: g.Collection, ID: id, Properties: properties})
-	}
+// segmentAnchor is the lexical object Publish writes for segment i: an
+// immutable passage anchor, or the seed of a unified segment for an
+// item-keyword generation.
+func segmentAnchor(g content.Generation, org, corpusID, namespace string, v content.Version, seg content.Segmentation, i int, text content.SegmentText, metadata map[string]any) projectionObject {
+	p := seg.Segments[i]
+	properties := map[string]any{"organization": org, "corpusId": corpusID, "generationId": g.ID, "versionId": v.ID, "segmentationId": seg.ID, "segmentId": p.ID, sourceNamespaceProperty: namespace, "body": text.Body, "title": text.Title}
+	addRecordACL(properties, v.RecordACL)
 	if g.ItemKeywordsProjected {
-		objects = append(objects, itemAnchor(g, org, corpusID, namespace, v, metadata))
+		delete(properties, "body")
+		delete(properties, "title")
+		properties[itemKind] = segmentKind
+		properties[passageText] = p.Text
+		properties["recordId"] = v.RecordID
 	}
-	return flush()
+	for key, value := range metadata {
+		properties[key] = value
+	}
+	if pluginID := content.PluginOfRecipe(seg.Recipe); pluginID != "" {
+		mediaType := v.SourceMediaType
+		if mediaType == "" {
+			mediaType = "text/plain"
+		}
+		properties[projectionPluginProperty] = pluginID
+		properties[sourceMediaTypeProperty] = mediaType
+	}
+	if g.SpacesProjected && p.Derivation.LexicalText != "" {
+		properties[lexicalProperty] = p.Derivation.LexicalText
+	}
+	return projectionObject{Class: g.Collection, ID: objectID(org, g.ID, p.ID), Properties: properties}
 }
 
 func itemAnchor(g content.Generation, org, corpusID, namespace string, v content.Version, metadata map[string]any) projectionObject {
@@ -1288,24 +1310,10 @@ func (s *Store) PublishEmbeddings(ctx context.Context, g content.Generation, org
 	if err := s.ensureVectors(ctx, g); err != nil {
 		return err
 	}
-	// One enriched object per segment, in the order segments first appear.
-	var order []string
-	bySegment := map[string][]encodedEmbedding{}
-	for _, p := range data {
-		e := p.Artifact
-		if e.Organization != org || !g.Carries(e.SpaceID) {
-			return errors.New("incompatible embedding projection")
-		}
-		raw, err := content.VectorBytes(p.Vector)
-		if err != nil || content.Hash(raw) != e.Payload.SHA256 {
-			return errors.New("embedding payload mismatch")
-		}
-		if _, ok := bySegment[e.SegmentID]; !ok {
-			order = append(order, e.SegmentID)
-		}
-		bySegment[e.SegmentID] = append(bySegment[e.SegmentID], encodedEmbedding{EmbeddingData: p, raw: raw})
+	order, bySegment, err := embeddingsBySegment(g, org, data)
+	if err != nil {
+		return err
 	}
-
 	if len(order) == 0 {
 		return nil
 	}
@@ -1333,6 +1341,28 @@ func (s *Store) PublishEmbeddings(ctx context.Context, g content.Generation, org
 		}
 	}
 	return nil
+}
+
+// embeddingsBySegment validates data for g and groups it into one enriched
+// object per segment, in the order segments first appear.
+func embeddingsBySegment(g content.Generation, org string, data []content.EmbeddingData) ([]string, map[string][]encodedEmbedding, error) {
+	var order []string
+	bySegment := map[string][]encodedEmbedding{}
+	for _, p := range data {
+		e := p.Artifact
+		if e.Organization != org || !g.Carries(e.SpaceID) {
+			return nil, nil, errors.New("incompatible embedding projection")
+		}
+		raw, err := content.VectorBytes(p.Vector)
+		if err != nil || content.Hash(raw) != e.Payload.SHA256 {
+			return nil, nil, errors.New("embedding payload mismatch")
+		}
+		if _, ok := bySegment[e.SegmentID]; !ok {
+			order = append(order, e.SegmentID)
+		}
+		bySegment[e.SegmentID] = append(bySegment[e.SegmentID], encodedEmbedding{EmbeddingData: p, raw: raw})
+	}
+	return order, bySegment, nil
 }
 
 // encodedEmbedding pairs an embedding with the payload validated against its
@@ -1482,20 +1512,7 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 			return retrieval.ErrProjectionMissing
 		}
 		object := spec.object
-		for _, key := range lexicalProperties {
-			// A legacy anchor may have no value to copy.
-			if value, ok := anchor.Properties[key]; ok {
-				object.Properties[key] = value
-			}
-		}
-		if g.ItemKeywordsProjected && anchor.Properties[itemKind] != segmentKind {
-			object.Properties[itemKind] = "vector"
-		}
-		for key, value := range anchor.Properties {
-			if strings.HasPrefix(key, "m_") {
-				object.Properties[key] = value
-			}
-		}
+		enrichFromAnchor(g, &object, anchor.Properties)
 		if spec.replacing {
 			object.Properties[embeddingRevision] = spec.revision + 1
 		}
@@ -1533,6 +1550,26 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		}
 	}
 	return nil
+}
+
+// enrichFromAnchor copies the lexical, routing and metadata properties of the
+// anchor an enriched object replaces or accompanies. An enriched object beside
+// an immutable anchor is a vector object; one replacing a seed is the segment.
+func enrichFromAnchor(g content.Generation, object *projectionObject, anchor map[string]any) {
+	for _, key := range lexicalProperties {
+		// A legacy anchor may have no value to copy.
+		if value, ok := anchor[key]; ok {
+			object.Properties[key] = value
+		}
+	}
+	if g.ItemKeywordsProjected && anchor[itemKind] != segmentKind {
+		object.Properties[itemKind] = "vector"
+	}
+	for key, value := range anchor {
+		if strings.HasPrefix(key, "m_") {
+			object.Properties[key] = value
+		}
+	}
 }
 
 // Embedding revisions order successive replacements. Creation time orders

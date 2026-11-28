@@ -21,6 +21,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 func (s *Store) grpcPooled() *grpcPooledClient {
@@ -194,9 +195,33 @@ func valueSize(value *structpb.Value) int {
 	}
 }
 
+// bulkWriteConcurrency bounds the bulk-class batch writes in flight per Store,
+// one per process, so rebuilds and backfills cannot hold every shard lock and
+// gRPC stream that live ingestion and search share.
+const bulkWriteConcurrency = 6
+
+// admitWrite waits for a bulk write slot when ctx carries the bulk work class.
+// Live writes are never queued behind bulk ones. The wait ends with ctx, before
+// anything is sent.
+func (s *Store) admitWrite(ctx context.Context) (func(), error) {
+	if s.bulkWrites == nil || workqueue.Class(ctx) != workqueue.Bulk {
+		return func() {}, nil
+	}
+	if err := s.bulkWrites.Acquire(ctx, 1); err != nil {
+		return nil, fmt.Errorf("projection bulk write not admitted: %w", err)
+	}
+	return func() { s.bulkWrites.Release(1) }, nil
+}
+
 // grpcSendBatch sends one batch under a deadline sized to its encoding and
 // returns the ascending, distinct indexes of the objects the reply rejects.
+// The deadline starts once a bulk write is admitted.
 func (s *Store) grpcSendBatch(ctx context.Context, objects []*pb.BatchObject) ([]int, error) {
+	release, err := s.admitWrite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	request := &pb.BatchObjectsRequest{Objects: objects}
 	rpcCtx, cancel := s.rpcContextTimeout(ctx, telemetry.OpWrite, false, s.writeTimeout(batchSize(objects)))
 	defer cancel()
