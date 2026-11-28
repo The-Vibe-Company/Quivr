@@ -1,5 +1,5 @@
 id: newsml-g2
-version: 0.1.1
+version: 0.1.2
 description: Normalizes IPTC NewsML-G2 text news items and preserves their metadata.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
@@ -67,13 +67,13 @@ extensions:
             type: object
             additionalProperties: false
             properties:
-              href: {type: string}
-              rendition: {type: string}
-              contenttype: {type: string}
-              width: {type: integer, minimum: 0}
-              height: {type: integer, minimum: 0}
-              size: {type: integer, minimum: 0}
-              residref: {type: string}
+              href: {type: string, maxLength: 2048}
+              rendition: {type: string, maxLength: 256}
+              contenttype: {type: string, maxLength: 256}
+              width: {type: integer, minimum: 0, maximum: 999999999999999999}
+              height: {type: integer, minimum: 0, maximum: 999999999999999999}
+              size: {type: integer, minimum: 0, maximum: 999999999999999999}
+              residref: {type: string, maxLength: 256}
   newsml-g2.xml:
     "1":
       type: object

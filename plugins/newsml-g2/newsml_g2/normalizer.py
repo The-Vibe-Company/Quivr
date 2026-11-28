@@ -21,6 +21,7 @@ MAX_NODES = 10000
 MAX_DEPTH = 64
 MAX_TEXT_PARTS = 64
 MAX_REMOTE_CONTENTS = 16
+MAX_REMOTE_CONTENTS_BYTES = 4096
 MAX_REMOTE_HREF_CHARS = 2048
 MAX_REMOTE_ATTR_CHARS = 256
 MAX_EXTENSIONS_BYTES = 65536
@@ -95,27 +96,31 @@ def _is_picture(item):
     return False
 
 
-def _is_caption_role(role):
-    normalized = role.strip().lower()
-    return normalized == 'caption' or normalized.endswith(':caption')
+def _is_caption_node(node):
+    role = node.attrib.get('role', '').strip()
+    roleuri = node.attrib.get('roleuri', '').strip()
+    if any(tok == 'caption' or tok.endswith(':caption') for tok in role.lower().split()):
+        return True
+    return any(tok.endswith('/caption') or tok.endswith('#caption') for tok in roleuri.lower().split())
 
 
-def _select_captions(item, contexts):
+def _select_captions(item, contexts, existing_keys=()):
     caption_nodes, unroled_nodes, other_nodes = [], [], []
     for node in item.findall('contentMeta/description', {'': NAR}):
         text = _text(node)
         if not text:
             continue
         role = node.attrib.get('role', '').strip()
-        if _is_caption_role(role):
+        roleuri = node.attrib.get('roleuri', '').strip()
+        if _is_caption_node(node):
             caption_nodes.append((node, text))
-        elif not role:
+        elif not role and not roleuri:
             unroled_nodes.append((node, text))
         else:
             other_nodes.append((node, text))
     chosen = caption_nodes or unroled_nodes or other_nodes
     result = []
-    seen = set()
+    seen = set(existing_keys)
     for node, text in chosen:
         key = ' '.join(text.split())
         if key in seen:
@@ -136,15 +141,14 @@ def _remote_content(node):
         if not raw or _has_control_chars(raw):
             continue
         if attr == 'href':
-            if raw.lower().startswith(_UNSAFE_HREF_SCHEMES):
+            if raw.lower().startswith(_UNSAFE_HREF_SCHEMES) or len(raw) > MAX_REMOTE_HREF_CHARS:
                 continue
-            raw = raw[:MAX_REMOTE_HREF_CHARS]
-        else:
-            raw = raw[:MAX_REMOTE_ATTR_CHARS]
+        elif len(raw) > MAX_REMOTE_ATTR_CHARS:
+            continue
         entry[attr] = raw
     for attr in ('width', 'height', 'size'):
         raw = (node.attrib.get(attr) or '').strip()
-        if re.fullmatch(r'\d{1,18}', raw):
+        if re.fullmatch(r'[0-9]{1,18}', raw):
             entry[attr] = int(raw)
     return entry
 
@@ -153,6 +157,8 @@ def _remote_contents(item):
     entries = []
     for node in item.findall('contentSet/remoteContent', {'': NAR}):
         if entry := _remote_content(node):
+            if _json_bytes(entries + [entry]) > MAX_REMOTE_CONTENTS_BYTES:
+                break
             entries.append(entry)
             if len(entries) >= MAX_REMOTE_CONTENTS:
                 break
@@ -328,16 +334,19 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
                 role = 'title' if name == 'headline' and not title_found else 'body'
                 title_found = title_found or role == 'title'
                 item_candidates.append((f'{prefix}{name}-{counts[name]}', role, text, contexts[node]))
+        paragraph_candidates = []
         number = 0
         for inline in item.findall('contentSet/inlineXML', {'': NAR}):
             for node in inline.iter():
                 if node.tag in {'p', '{http://www.w3.org/1999/xhtml}p',
                                 '{http://iptc.org/std/NITF/2006-10-18/}p'} and (text := _text(node)):
                     number += 1
-                    item_candidates.append((f'{prefix}paragraph-{number}', 'body', text, contexts[node]))
+                    paragraph_candidates.append((f'{prefix}paragraph-{number}', 'body', text, contexts[node]))
         if number == 0 or _is_picture(item):
-            for caption_number, (text, context) in enumerate(_select_captions(item, contexts), 1):
+            existing_keys = {' '.join(text.split()) for _, _, text, _ in item_candidates + paragraph_candidates}
+            for caption_number, (text, context) in enumerate(_select_captions(item, contexts, existing_keys), 1):
                 item_candidates.append((f'{prefix}caption-{caption_number}', 'body', text, context))
+        item_candidates.extend(paragraph_candidates)
         language = contexts[item].get('language')
         if not language:
             language_node = item.find('contentMeta/language', {'': NAR})

@@ -254,8 +254,11 @@ class Normalizer(unittest.TestCase):
             ],
         )
 
-        # Fallback tiers: unroled description first, otherwise any non-empty description.
+        # Fallback tiers: roleuri and QCode-list role are recognized as caption roles;
+        # unroled description wins next, otherwise any non-empty description.
         for desc_xml, expected_text in [
+            ('<description>Unroled note.</description><description roleuri="http://cv.iptc.org/newscodes/descriptionrole/caption">URI caption.</description>', 'URI caption.'),
+            ('<description>Unroled note.</description><description role="drol:main drol:caption">List role caption.</description>', 'List role caption.'),
             ('<description role="drol:abstract">Ignored abstract</description><description>Generic photo caption.</description>', 'Generic photo caption.'),
             ('<description role="drol:abstract">Fallback abstract caption.</description>', 'Fallback abstract caption.'),
         ]:
@@ -264,6 +267,31 @@ class Normalizer(unittest.TestCase):
                 self.assertIsNone(reply.warnings)
                 self.assertEqual([(p.key, p.role, p.content.text) for p in reply.manifest.parts if p.content.kind == 'text'],
                                  [('caption-1', 'body', expected_text)])
+
+        # Picture with both description and inlineXML keeps XML source order (caption
+        # before paragraph) and skips captions repeating headline or paragraph text.
+        mixed_photo_xml = (
+            f'<newsItem xmlns="{NAR}" xml:lang="en">'
+            '<itemMeta><itemClass qcode="ninat:picture"/></itemMeta>'
+            '<contentMeta>'
+            '<headline>Harbour beacon</headline>'
+            '<description role="drol:caption">Harbour beacon</description>'
+            '<description role="drol:caption">Beacon glowing at dusk.</description>'
+            '<description role="drol:caption">Extended photo note.</description>'
+            '</contentMeta>'
+            '<contentSet><inlineXML><p xmlns="">Extended photo note.</p><p xmlns="">Second paragraph.</p></inlineXML></contentSet>'
+            '</newsItem>'
+        )
+        mixed_photo = expect_response(self.invoke(mixed_photo_xml))
+        self.assertEqual(
+            [(p.key, p.role, p.content.text) for p in mixed_photo.manifest.parts if p.content.kind == 'text'],
+            [
+                ('headline-1', 'title', 'Harbour beacon'),
+                ('caption-1', 'body', 'Beacon glowing at dusk.'),
+                ('paragraph-1', 'body', 'Extended photo note.'),
+                ('paragraph-2', 'body', 'Second paragraph.'),
+            ],
+        )
 
         # Non-picture text articles with inlineXML paragraphs keep source_type news_item
         # and do not emit contentMeta/description as duplicate body Parts.
@@ -294,8 +322,8 @@ class Normalizer(unittest.TestCase):
     def test_remote_content_metadata_sanitization_and_bounding(self):
         renditions = [
             '<remoteContent/>',
-            '<remoteContent unknown="secret" href="javascript:alert(1)" rendition="rnd:thumb" contenttype="image/jpeg" width="-10" height="abc" size="99999999999999999999"/>',
-            '<remoteContent href="data:image/png;base64,AA" rendition="rnd:inline&#10;break" residref="res:0"/>',
+            f'<remoteContent unknown="secret" href="javascript:alert(1)" rendition="rnd:thumb" contenttype="image/jpeg" width="-10" height="abc" size="99999999999999999999" residref="{"r" * 257}"/>',
+            f'<remoteContent href="https://example.com/{"a" * 2040}" rendition="rnd:inline&#10;break" residref="res:0"/>',
             '<remoteContent href="file:///etc/passwd" contenttype="image/jpeg" width="800" height="600" size="0"/>',
         ] + [
             f'<remoteContent href="photos/harbour-{i:02d}.jpg" rendition="rnd:r{i:02d}" contenttype="image/jpeg" width="{100 + i}" height="{80 + i}" size="{1000 + i}" residref="res:{i:02d}"/>'
@@ -311,3 +339,14 @@ class Normalizer(unittest.TestCase):
         self.assertEqual(remote[3]['href'], 'photos/harbour-01.jpg')
         self.assertEqual(remote[-1]['residref'], 'res:13')
         self._validate_document_and_common_schemas(response)
+
+        # Aggregate byte cap retains renditions that fit instead of losing all of them.
+        large_href = 'https://example.com/' + 'x' * 1500
+        many_large = ''.join(f'<remoteContent href="{large_href}" residref="res:{i}"/>' for i in range(10))
+        large_xml = f'<newsItem xmlns="{NAR}"><itemMeta><itemClass qcode="ninat:picture"/></itemMeta><contentMeta><description role="drol:caption">Harbour photo.</description></contentMeta><contentSet>{many_large}</contentSet></newsItem>'
+        large_resp = expect_response(self.invoke(large_xml))
+        large_remote = large_resp.extensions['newsml-g2.document'].data['remote_content']
+        self.assertEqual(len(large_remote), 2)
+        self.assertEqual(large_remote[0]['residref'], 'res:0')
+        self.assertEqual(large_remote[1]['residref'], 'res:1')
+        self._validate_document_and_common_schemas(large_resp)

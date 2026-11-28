@@ -61,7 +61,7 @@ The normalizer cannot change the submitted identity.
 | Configured header paths | `newsml-g2.headers.paths`, arrays of matching element trees |
 | Original XML | `source` Blob Part, referencing the input without rewriting it |
 
-Only XHTML, NITF and unqualified paragraphs become body text. Span overrides
+Inside `inlineXML`, only XHTML, NITF and unqualified paragraphs become body text. Span overrides
 and foreign elements stay in the XML tree. Multi-item Part keys start with `item-1-`, `item-2-`, …; single-item keys
 stay unchanged. Each item supplies its own fallback language. All extensions use
 schema version `1`. Subject QCodes, catalogs and scheme declarations stay as supplied.
