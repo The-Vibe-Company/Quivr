@@ -333,68 +333,169 @@ func TestProviderHTTPClientReusesKeepAliveConnections(t *testing.T) {
 	if got := newConns.Load(); got != 1 {
 		t.Fatalf("opened %d TCP connections for 16 sequential requests; want 1 reused keep-alive connection", got)
 	}
+
+	t.Run("custom DefaultTransport does not panic", func(t *testing.T) {
+		orig := http.DefaultTransport
+		custom := roundTripFunc(func(*http.Request) (*http.Response, error) { return nil, errors.New("unused") })
+		http.DefaultTransport = custom
+		defer func() { http.DefaultTransport = orig }()
+
+		client := newProviderHTTPClient(time.Second, 8)
+		if client.Transport == nil {
+			t.Fatal("expected non-nil Transport fallback")
+		}
+	})
 }
 
-// Protects query-first admission ordering and cancellation cleanup without sleeps.
+type lineSizeCheckingCounter struct {
+	t        *testing.T
+	maxBytes int
+	calls    int
+}
+
+func (c *lineSizeCheckingCounter) Encode(_ context.Context, inputs []tokenInput) ([]tokenEncoding, error) {
+	c.calls++
+	raw, err := json.Marshal(inputs)
+	if err != nil {
+		c.t.Fatalf("marshal chunk: %v", err)
+	}
+	if len(raw)+1 > c.maxBytes {
+		c.t.Fatalf("IPC line length %d exceeded cap %d (rows=%d)", len(raw)+1, c.maxBytes, len(inputs))
+	}
+	out := make([]tokenEncoding, len(inputs))
+	for i := range inputs {
+		out[i] = tokenEncoding{Tokens: 1}
+	}
+	return out, nil
+}
+
+// Protects encodeBatch against JSON-escaping expansion exceeding the helper's
+// 4 MiB line limit on markup/control-heavy text.
+func TestEncodeBatchRespectsJSONEscapedLineLimit(t *testing.T) {
+	// '<' expands 6x ("\u003c") under encoding/json. 150 KiB raw -> ~900 KiB JSON per row;
+	// 8 rows (~1.2 MiB raw) expand to ~7.2 MiB JSON and must split across multiple calls.
+	markup := strings.Repeat("<", 150<<10)
+	inputs := make([]tokenInput, 8)
+	for i := range inputs {
+		inputs[i] = tokenInput{Text: markup, Special: true}
+	}
+	counter := &lineSizeCheckingCounter{t: t, maxBytes: 4 << 20}
+	out, err := encodeBatch(t.Context(), counter, inputs)
+	if err != nil {
+		t.Fatalf("encodeBatch failed: %v", err)
+	}
+	if len(out) != len(inputs) {
+		t.Fatalf("got %d encodings, want %d", len(out), len(inputs))
+	}
+	if counter.calls < 2 {
+		t.Fatalf("expected JSON-expanded batch to split across >=2 calls, got %d", counter.calls)
+	}
+}
+
+// Protects query-first admission ordering, bounded anti-starvation for document
+// batches, non-slot-holding throttle waits, and cancellation cleanup without sleeps.
 func TestProviderGateQueryFirstPreemption(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		g := newProviderGate(1)
-		ctx := t.Context()
+	t.Run("queries preempt documents with bounded anti-starvation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := newProviderGate(1)
+			ctx := t.Context()
 
-		// Hold the single slot.
-		if err := g.acquire(ctx, "document"); err != nil {
-			t.Fatal(err)
-		}
+			// Hold the single slot.
+			if err := g.acquire(ctx, "document"); err != nil {
+				t.Fatal(err)
+			}
 
-		order := make(chan string, 6)
-		spawnWaiter := func(waitCtx context.Context, mode, label string) <-chan error {
-			errCh := make(chan error, 1)
-			go func() {
-				err := g.acquire(waitCtx, mode)
-				if err == nil {
-					order <- label
+			order := make(chan string, 10)
+			spawnWaiter := func(waitCtx context.Context, mode, label string) <-chan error {
+				errCh := make(chan error, 1)
+				go func() {
+					err := g.acquire(waitCtx, mode)
+					if err == nil {
+						order <- label
+					}
+					errCh <- err
+				}()
+				synctest.Wait()
+				return errCh
+			}
+
+			// Enqueue two documents first, then a canceled query, then six live queries.
+			doc1Err := spawnWaiter(ctx, "document", "doc1")
+			doc2Err := spawnWaiter(ctx, "document", "doc2")
+
+			cancelCtx, cancel := context.WithCancel(ctx)
+			canceledQueryErr := spawnWaiter(cancelCtx, "query", "canceled-query")
+			cancel()
+			synctest.Wait()
+			if err := <-canceledQueryErr; !errors.Is(err, context.Canceled) {
+				t.Fatalf("canceled query err = %v, want context.Canceled", err)
+			}
+
+			var queryErrs []<-chan error
+			for idx := 1; idx <= 6; idx++ {
+				queryErrs = append(queryErrs, spawnWaiter(ctx, "query", fmt.Sprintf("q%d", idx)))
+			}
+
+			// First 4 queries preempt doc1, then doc1 is admitted to prevent starvation,
+			// followed by remaining queries and doc2.
+			wantOrder := []string{"q1", "q2", "q3", "q4", "doc1", "q5", "q6", "doc2"}
+			for _, want := range wantOrder {
+				g.release()
+				synctest.Wait()
+				select {
+				case got := <-order:
+					if got != want {
+						t.Fatalf("woke %q, want %q (full expected order %v)", got, want, wantOrder)
+					}
+				default:
+					t.Fatalf("expected %q to wake on release", want)
 				}
-				errCh <- err
+			}
+			g.release()
+
+			for _, ch := range append([]<-chan error{doc1Err, doc2Err}, queryErrs...) {
+				if err := <-ch; err != nil {
+					t.Fatalf("waiter error: %v", err)
+				}
+			}
+		})
+	})
+
+	t.Run("throttle wait does not hold inFlight slot", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			g := newProviderGate(1)
+			ctx := t.Context()
+
+			// Hold slot 1 and queue a document waiter, then trigger Retry-After and release.
+			if err := g.acquire(ctx, "document"); err != nil {
+				t.Fatal(err)
+			}
+			docDone := make(chan error, 1)
+			go func() {
+				err := g.acquire(ctx, "document")
+				if err == nil {
+					g.release()
+				}
+				docDone <- err
 			}()
 			synctest.Wait()
-			return errCh
-		}
 
-		// Enqueue two documents first, then a canceled query, then two live queries.
-		doc1Err := spawnWaiter(ctx, "document", "doc1")
-		doc2Err := spawnWaiter(ctx, "document", "doc2")
-
-		cancelCtx, cancel := context.WithCancel(ctx)
-		canceledQueryErr := spawnWaiter(cancelCtx, "query", "canceled-query")
-		cancel()
-		synctest.Wait()
-		if err := <-canceledQueryErr; !errors.Is(err, context.Canceled) {
-			t.Fatalf("canceled query err = %v, want context.Canceled", err)
-		}
-
-		q1Err := spawnWaiter(ctx, "query", "q1")
-		q2Err := spawnWaiter(ctx, "query", "q2")
-
-		wantOrder := []string{"q1", "q2", "doc1", "doc2"}
-		for _, want := range wantOrder {
+			g.throttle(500 * time.Millisecond)
 			g.release()
 			synctest.Wait()
-			select {
-			case got := <-order:
-				if got != want {
-					t.Fatalf("woke %q, want %q (full expected order %v)", got, want, wantOrder)
-				}
-			default:
-				t.Fatalf("expected %q to wake on release", want)
-			}
-		}
-		g.release()
 
-		for _, ch := range []<-chan error{q1Err, q2Err, doc1Err, doc2Err} {
-			if err := <-ch; err != nil {
-				t.Fatalf("waiter error: %v", err)
+			// While the document waits out Retry-After, no inFlight slot may be held.
+			g.mu.Lock()
+			inFlight := g.inFlight
+			g.mu.Unlock()
+			if inFlight != 0 {
+				t.Fatalf("inFlight = %d during Retry-After wait, want 0", inFlight)
 			}
-		}
+
+			if err := <-docDone; err != nil {
+				t.Fatalf("throttled document failed: %v", err)
+			}
+		})
 	})
 }
 
@@ -555,13 +656,13 @@ func TestProviderGateAIMDBackoffAndRecovery(t *testing.T) {
 		})
 	})
 
-	t.Run("provider 429 503 timeout backoff and 200 recovery", func(t *testing.T) {
+	t.Run("provider 429 5xx timeout backoff and 200 recovery", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			var nextStatus atomic.Int32
 			var failTimeout atomic.Bool
 			c := testConfig("openai", "http://fake.local")
 			c.Model = "google/embeddinggemma-2"
-			c.MaxConcurrentRequests = 8
+			c.MaxConcurrentRequests = 32
 			c.MaxRetries = 0
 			ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
 			ing.provider.client = &http.Client{
@@ -588,43 +689,45 @@ func TestProviderGateAIMDBackoffAndRecovery(t *testing.T) {
 				}),
 			}
 
-			// HTTP 429 -> 8 -> 4.
-			nextStatus.Store(http.StatusTooManyRequests)
-			if _, err := ing.EmbedQuery(t.Context(), queryRequest(c, "q-429")); err == nil {
-				t.Fatal("expected 429 error")
-			}
-			if got := probeCapacity(t, ing.provider.gate, 8); got != 4 {
-				t.Fatalf("capacity after 429 = %d, want 4", got)
-			}
-
-			// HTTP 503 -> 4 -> 2.
-			nextStatus.Store(http.StatusServiceUnavailable)
-			if _, err := ing.EmbedQuery(t.Context(), queryRequest(c, "q-503")); err == nil {
-				t.Fatal("expected 503 error")
-			}
-			if got := probeCapacity(t, ing.provider.gate, 8); got != 2 {
-				t.Fatalf("capacity after 503 = %d, want 2", got)
-			}
-
-			// Timeout -> 2 -> 1.
-			failTimeout.Store(true)
-			if _, err := ing.EmbedQuery(t.Context(), queryRequest(c, "q-timeout")); err == nil {
-				t.Fatal("expected timeout error")
-			}
-			failTimeout.Store(false)
-			if got := probeCapacity(t, ing.provider.gate, 8); got != 1 {
-				t.Fatalf("capacity after timeout = %d, want 1", got)
+			// Every retryable status (429, 500, 502, 503, 504) halves capacity:
+			// 32 -> 16 -> 8 -> 4 -> 2 -> 1.
+			for _, tc := range []struct {
+				status int
+				want   int
+			}{
+				{http.StatusTooManyRequests, 16},
+				{http.StatusInternalServerError, 8},
+				{http.StatusBadGateway, 4},
+				{http.StatusServiceUnavailable, 2},
+				{http.StatusGatewayTimeout, 1},
+			} {
+				nextStatus.Store(int32(tc.status))
+				if _, err := ing.EmbedQuery(t.Context(), queryRequest(c, fmt.Sprintf("q-%d", tc.status))); err == nil {
+					t.Fatalf("expected HTTP %d error", tc.status)
+				}
+				if got := probeCapacity(t, ing.provider.gate, 32); got != tc.want {
+					t.Fatalf("capacity after HTTP %d = %d, want %d", tc.status, got, tc.want)
+				}
 			}
 
-			// 16 healthy HTTP 200 calls -> 1 -> 2.
+			// Recover 1 -> 2 via 16 healthy HTTP 200 calls, then confirm timeout halves 2 -> 1.
 			nextStatus.Store(http.StatusOK)
 			for n := range 16 {
 				if _, err := ing.EmbedQuery(t.Context(), queryRequest(c, fmt.Sprintf("q-ok-%d", n))); err != nil {
 					t.Fatalf("healthy call %d failed: %v", n, err)
 				}
 			}
-			if got := probeCapacity(t, ing.provider.gate, 8); got != 2 {
+			if got := probeCapacity(t, ing.provider.gate, 32); got != 2 {
 				t.Fatalf("capacity after 16 healthy HTTP 200 calls = %d, want 2", got)
+			}
+
+			failTimeout.Store(true)
+			if _, err := ing.EmbedQuery(t.Context(), queryRequest(c, "q-timeout")); err == nil {
+				t.Fatal("expected timeout error")
+			}
+			failTimeout.Store(false)
+			if got := probeCapacity(t, ing.provider.gate, 32); got != 1 {
+				t.Fatalf("capacity after timeout = %d, want 1", got)
 			}
 		})
 	})

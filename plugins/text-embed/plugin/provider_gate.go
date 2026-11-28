@@ -6,24 +6,28 @@ import (
 	"time"
 )
 
-const aimdRecoveryWindow = 16
+const (
+	aimdRecoveryWindow            = 16
+	maxConsecutiveQueryAdmissions = 4
+)
 
 type gateWaiter struct {
 	ch chan struct{}
 }
 
-// providerGate shares admission, query-first priority scheduling, AIMD
+// providerGate shares admission, bounded query-first priority scheduling, AIMD
 // concurrency control, and throttling across document/query calls in one
-// plugin process. Already outstanding calls may finish after a 429/503.
+// plugin process. Already outstanding calls may finish after a 429/5xx.
 type providerGate struct {
-	mu            sync.Mutex
-	maxLimit      int
-	limit         int
-	inFlight      int
-	healthyStreak int
-	queryWaiters  []*gateWaiter
-	docWaiters    []*gateWaiter
-	blockedUntil  time.Time
+	mu                 sync.Mutex
+	maxLimit           int
+	limit              int
+	inFlight           int
+	healthyStreak      int
+	consecutiveQueries int
+	queryWaiters       []*gateWaiter
+	docWaiters         []*gateWaiter
+	blockedUntil       time.Time
 }
 
 func newProviderGate(maxConcurrent int) *providerGate {
@@ -36,21 +40,50 @@ func newProviderGate(maxConcurrent int) *providerGate {
 	}
 }
 
-func (g *providerGate) acquire(ctx context.Context, mode string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	isQuery := mode == "query"
-	g.mu.Lock()
-	if g.maxLimit < 1 {
-		g.maxLimit = 1
-		g.limit = 1
-	}
-	canAdmit := g.inFlight < g.limit && len(g.queryWaiters) == 0 && (isQuery || len(g.docWaiters) == 0)
-	if canAdmit {
-		g.inFlight++
+func (g *providerGate) waitThrottle(ctx context.Context) error {
+	for {
+		g.mu.Lock()
+		delay := time.Until(g.blockedUntil)
 		g.mu.Unlock()
-	} else {
+		if delay <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (g *providerGate) acquire(ctx context.Context, mode string) error {
+	isQuery := mode == "query"
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Wait out any shared Retry-After fence before claiming an inFlight
+		// slot so queries can preempt document work as soon as capacity opens.
+		if err := g.waitThrottle(ctx); err != nil {
+			return err
+		}
+		g.mu.Lock()
+		if g.maxLimit < 1 {
+			g.maxLimit = 1
+			g.limit = 1
+		}
+		if time.Until(g.blockedUntil) > 0 {
+			g.mu.Unlock()
+			continue
+		}
+		if g.inFlight < g.limit && len(g.queryWaiters) == 0 && len(g.docWaiters) == 0 {
+			g.inFlight++
+			g.consecutiveQueries = 0
+			g.mu.Unlock()
+			return nil
+		}
 		w := &gateWaiter{ch: make(chan struct{}, 1)}
 		if isQuery {
 			g.queryWaiters = append(g.queryWaiters, w)
@@ -64,6 +97,16 @@ func (g *providerGate) acquire(ctx context.Context, mode string) error {
 				g.release()
 				return err
 			}
+			// If a shared Retry-After fence became active while queued,
+			// release the slot and wait outside capacity admission.
+			g.mu.Lock()
+			throttled := time.Until(g.blockedUntil) > 0
+			g.mu.Unlock()
+			if throttled {
+				g.release()
+				continue
+			}
+			return nil
 		case <-ctx.Done():
 			g.mu.Lock()
 			if !g.removeWaiterLocked(w, isQuery) {
@@ -72,22 +115,6 @@ func (g *providerGate) acquire(ctx context.Context, mode string) error {
 			}
 			g.mu.Unlock()
 			return ctx.Err()
-		}
-	}
-	for {
-		g.mu.Lock()
-		delay := time.Until(g.blockedUntil)
-		g.mu.Unlock()
-		if delay <= 0 {
-			return nil
-		}
-		timer := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			g.release()
-			return ctx.Err()
-		case <-timer.C:
 		}
 	}
 }
@@ -129,12 +156,18 @@ func (g *providerGate) releaseLocked() {
 func (g *providerGate) wakeLocked() {
 	for g.inFlight < g.limit {
 		var w *gateWaiter
-		if len(g.queryWaiters) > 0 {
+		pickQuery := len(g.queryWaiters) > 0 && (len(g.docWaiters) == 0 || g.consecutiveQueries < maxConsecutiveQueryAdmissions)
+		if pickQuery {
 			w = g.queryWaiters[0]
 			g.queryWaiters[0] = nil
 			g.queryWaiters = g.queryWaiters[1:]
 			if len(g.queryWaiters) == 0 {
 				g.queryWaiters = nil
+			}
+			if len(g.docWaiters) > 0 {
+				g.consecutiveQueries++
+			} else {
+				g.consecutiveQueries = 0
 			}
 		} else if len(g.docWaiters) > 0 {
 			w = g.docWaiters[0]
@@ -143,6 +176,7 @@ func (g *providerGate) wakeLocked() {
 			if len(g.docWaiters) == 0 {
 				g.docWaiters = nil
 			}
+			g.consecutiveQueries = 0
 		} else {
 			break
 		}

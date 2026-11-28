@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"strings"
 	"unicode"
@@ -11,9 +12,9 @@ import (
 )
 
 const (
-	sourceSeparator      = "\n\n"
-	maxTokenizerRows     = 512
-	maxTokenizerEstBytes = 2 << 20
+	sourceSeparator       = "\n\n"
+	maxTokenizerRows      = 512
+	maxTokenizerLineBytes = 4<<20 - 1 // leaves room for trailing '\n' under helper's 4 MiB line cap
 )
 
 type paragraph struct {
@@ -74,13 +75,20 @@ func encodeBatch(ctx context.Context, t tokenCounter, inputs []tokenInput) ([]to
 	results := make([]tokenEncoding, 0, len(inputs))
 	for start := 0; start < len(inputs); {
 		end := start
-		estBytes := 0
+		lineBytes := 2 // '[' and ']'
 		for end < len(inputs) && end-start < maxTokenizerRows {
-			itemBytes := len(inputs[end].Text)*2 + 32
-			if end > start && estBytes+itemBytes > maxTokenizerEstBytes {
+			rowRaw, err := json.Marshal(inputs[end])
+			if err != nil {
+				return nil, quivrplugin.RetryableIngestError("tokenizer_unavailable", "configured model tokenizer unavailable")
+			}
+			add := len(rowRaw)
+			if end > start {
+				add++ // ',' separator
+			}
+			if end > start && lineBytes+add > maxTokenizerLineBytes {
 				break
 			}
-			estBytes += itemBytes
+			lineBytes += add
 			end++
 		}
 		chunk := inputs[start:end]

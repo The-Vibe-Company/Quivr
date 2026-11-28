@@ -31,10 +31,14 @@ type provider struct {
 }
 
 func newProviderHTTPClient(timeout time.Duration, maxConcurrent int) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.MaxIdleConns = 128
-	transport.MaxIdleConnsPerHost = max(32, maxConcurrent*2)
-	transport.IdleConnTimeout = 90 * time.Second
+	transport := http.DefaultTransport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.MaxIdleConns = 128
+		cloned.MaxIdleConnsPerHost = max(32, maxConcurrent*2)
+		cloned.IdleConnTimeout = 90 * time.Second
+		transport = cloned
+	}
 	return &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
@@ -202,6 +206,8 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 		}
 		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
 			p.gate.throttle(delay)
+		}
+		if res.StatusCode == http.StatusTooManyRequests || (res.StatusCode >= 500 && res.StatusCode <= 599) {
 			p.gate.onBackoff()
 		}
 		p.gate.release()

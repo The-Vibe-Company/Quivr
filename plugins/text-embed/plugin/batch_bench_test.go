@@ -125,6 +125,7 @@ func BenchmarkSegmentAndEmbedPageBatch(b *testing.B) {
 	}
 	b.ReportMetric(float64(gotProvider)/float64(b.N), "provider_calls/op")
 	b.ReportMetric(float64(gotTok)/float64(b.N), "tok_calls/op")
+	b.ReportMetric(float64(counter.rows.Load())/float64(b.N), "tok_rows/op")
 }
 
 func BenchmarkDocumentBatcherFill(b *testing.B) {
@@ -154,6 +155,7 @@ func BenchmarkDocumentBatcherFill(b *testing.B) {
 
 	providerCalls.Store(0)
 	counter.calls.Store(0)
+	counter.rows.Store(0)
 	b.ResetTimer()
 	for n := 0; n < b.N; n++ {
 		org := fmt.Sprintf("org-%d", n)
@@ -184,4 +186,5 @@ func BenchmarkDocumentBatcherFill(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(providerCalls.Load())/float64(b.N), "provider_calls/op")
 	b.ReportMetric(float64(counter.calls.Load())/float64(b.N), "tok_calls/op")
+	b.ReportMetric(float64(counter.rows.Load())/float64(b.N), "tok_rows/op")
 }
