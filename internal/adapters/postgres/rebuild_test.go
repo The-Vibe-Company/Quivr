@@ -582,12 +582,18 @@ func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 	if err = f.store.ConfirmCancel(ctx, f.org, stopped.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.store.ClaimOperations(ctx, 25); err != nil {
-		t.Fatal(err)
+	// Each poll reclaims a bounded share of one 2048-record page of gaps.
+	remaining := -1
+	for polls := 0; polls < 2048/256+1 && remaining != 0; polls++ {
+		if _, err = f.store.ClaimOperations(ctx, 25); err != nil {
+			t.Fatal(err)
+		}
+		if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2)+(SELECT count(*) FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2)`, f.org, stopped.ID).Scan(&remaining); err != nil {
+			t.Fatal(err)
+		}
 	}
-	var remaining int
-	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2)+(SELECT count(*) FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2)`, f.org, stopped.ID).Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("terminal validation scratch remaining=%d err=%v", remaining, err)
+	if remaining != 0 {
+		t.Fatalf("terminal validation scratch remaining=%d after polling", remaining)
 	}
 }
 
@@ -680,6 +686,7 @@ func TestRebuildBookkeepingUsesOneStatementPerBatch(t *testing.T) {
 		progress = `UPDATE operations SET counters`
 		gaps     = `UPDATE projection_rebuild_dirty_records d SET checked=true`
 		metadata = `INSERT INTO projection_metadata`
+		writable = `FROM unnest($2::text[]) WITH ORDINALITY k(version_id,ord)`
 	)
 
 	page, err := store.RebuildCandidates(ctx, f.org, op.ID, versions)
@@ -739,8 +746,8 @@ func TestRebuildBookkeepingUsesOneStatementPerBatch(t *testing.T) {
 	if err = records.SaveProjectionMetadataBatch(ctx, f.org, prior.ID, items); err != nil {
 		t.Fatal(err)
 	}
-	if n := trace.take(metadata); n[0] != 1 {
-		t.Fatalf("%d metadata upserts for one batch, want one", n[0])
+	if n := trace.take(writable, metadata); n[0] != 1 || n[1] != 1 {
+		t.Fatalf("one metadata batch took %d fenced writability reads and %d upserts, want one each", n[0], n[1])
 	}
 	rows, err := pool.Query(ctx, `SELECT version_id,data->>'metadata.kind' FROM projection_metadata WHERE organization=$1 AND generation_id=$2 ORDER BY version_id`, f.org, prior.ID)
 	if err != nil {

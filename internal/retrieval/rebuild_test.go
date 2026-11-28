@@ -1003,12 +1003,28 @@ func (c *batchedRebuildContent) TrustedVersionsContent(_ context.Context, _, _ s
 	return out, nil
 }
 
-// batchedRebuildProjection publishes whole batches; the first one waits until
-// every other Version is derived and queued behind it.
+// batchedRebuildProjection publishes whole batches. The first one opens
+// derivation of the other Versions, then waits until they are queued behind it.
 type batchedRebuildProjection struct {
 	fakeRebuildProjection
+	held    chan struct{}
 	hold    chan struct{}
 	batches [][]string
+}
+
+// heldRebuildDeriver derives only the first Version until the first
+// publication batch is held, which fixes that batch to the first Version.
+type heldRebuildDeriver struct {
+	fakeDeriver
+	first string
+	held  <-chan struct{}
+}
+
+func (d *heldRebuildDeriver) Derive(ctx context.Context, org, corpusID string, v content.Version, g content.Generation) (content.Segmentation, []content.EmbeddingData, error) {
+	if v.ID != d.first {
+		<-d.held
+	}
+	return d.fakeDeriver.Derive(ctx, org, corpusID, v, g)
 }
 
 func (p *batchedRebuildProjection) PublishDocuments(_ context.Context, _ content.Generation, _, _ string, docs []retrieval.DocumentProjection) error {
@@ -1021,6 +1037,7 @@ func (p *batchedRebuildProjection) PublishDocuments(_ context.Context, _ content
 	first := len(p.batches) == 1
 	p.mu.Unlock()
 	if first {
+		close(p.held)
 		<-p.hold
 	}
 	return nil
@@ -1063,8 +1080,9 @@ func TestRebuildPublishesAndCoversInBatches(t *testing.T) {
 		}
 		store := &batchedRebuildStore{fakeRebuildStore: base, conflict: "v007"}
 		canonical := &batchedRebuildContent{fakeRebuildContent: fakeRebuildContent{versionErr: content.ErrArtifactCorrupt, missingID: "v003"}, omitted: "v003"}
-		projection := &batchedRebuildProjection{hold: make(chan struct{})}
-		r := retrieval.Rebuilder{Concurrency: 4, Store: store, Cancellation: base, Content: canonical, Projection: projection, Plugin: &fakeDeriver{}, Routing: routedTo("space")}
+		projection := &batchedRebuildProjection{held: make(chan struct{}), hold: make(chan struct{})}
+		plugin := &heldRebuildDeriver{first: "v000", held: projection.held}
+		r := retrieval.Rebuilder{Concurrency: 4, Store: store, Cancellation: base, Content: canonical, Projection: projection, Plugin: plugin, Routing: routedTo("space")}
 		finished := make(chan error, 1)
 		go func() { _, err := r.Step(t.Context(), "org", "op"); finished <- err }()
 		synctest.Wait()
@@ -1081,9 +1099,13 @@ func TestRebuildPublishesAndCoversInBatches(t *testing.T) {
 		if len(base.covered) != versions-2 {
 			t.Fatalf("covered %d Versions, want %d", len(base.covered), versions-2)
 		}
-		published := len(projection.batches[0]) + len(projection.batches[1])
-		if len(projection.batches) != 2 || published != versions-1 || len(store.batches) != 2 || len(store.batches[1]) != len(projection.batches[1]) {
+		// The held batch is v000 alone; every other derived Version (all but
+		// the omitted v003) queued behind it and is published in one batch.
+		if len(projection.batches) != 2 || len(store.batches) != 2 {
 			t.Fatalf("publication batches=%v coverage batches=%v; want the held batch and one batch of every queued Version", projection.batches, store.batches)
+		}
+		if !slices.Equal(projection.batches[0], []string{"v000"}) || len(projection.batches[1]) != versions-2 || !slices.Equal(store.batches[0], projection.batches[0]) || !slices.Equal(store.batches[1], projection.batches[1]) {
+			t.Fatalf("publication batches=%v coverage batches=%v; want [v000] then the %d other derived Versions", projection.batches, store.batches, versions-2)
 		}
 	})
 }

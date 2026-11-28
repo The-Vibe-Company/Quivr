@@ -23,3 +23,9 @@ v1.32.2 and Go SDK v1.50.0, without provider APIs, from the workflow that adds
 rebuild-no-step-sleep=1: two steps with Version work start the next step at
 once, an idle step waits 200ms, and the last step activates. Worker identity
 and the sticky queue host are neutral.
+
+rebuild-no-step-sleep-continued.json.gz was captured the same way: the same
+workflow ran 400 steps with Version work and continued as new. The recorded
+history is the continued run, which records rebuild-no-step-sleep=1 itself
+and keeps the unpaced step: one step with Version work, an idle step and its
+200ms wait, then activation. Worker identity and the sticky queue host are neutral.

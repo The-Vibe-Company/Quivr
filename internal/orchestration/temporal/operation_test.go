@@ -97,7 +97,7 @@ func TestBackgroundWorkflowRetriesInterruptedStep(t *testing.T) {
 // rollover. Completed activity results come from history, never fake execution.
 func TestBackgroundWorkflowReplaysHistories(t *testing.T) {
 	files, err := filepath.Glob("testdata/legacy/*.json.gz")
-	if err != nil || len(files) != 8 {
+	if err != nil || len(files) != 9 {
 		t.Fatalf("legacy histories %v: %v", files, err)
 	}
 	for _, path := range files {

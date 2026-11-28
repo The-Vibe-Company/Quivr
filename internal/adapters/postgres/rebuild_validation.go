@@ -13,10 +13,16 @@ import (
 )
 
 // Bound input records before applying coverage predicates. LIMIT on the missing
-// output alone can still walk every covered record in a large corpus. Every
-// check of a page is one set-based statement, so a page costs the same round
-// trips at any size.
+// output alone can still walk every covered record in a large corpus. Checking
+// a page takes the same round trips at any page size: one canonical read, then
+// one batch that marks its gaps and deletes its clean rows.
 const rebuildValidationBatch = 2048
+
+// rebuildValidationCleanupBatch bounds the terminal scratch rows one dispatcher
+// poll reclaims. Cleanup holds the exclusive routing fence, which stalls every
+// coverage writer, so each poll stays small and well inside its 100ms budget;
+// later polls reclaim the rest of a canceled Operation's page.
+const rebuildValidationCleanupBatch = 256
 
 const markRebuildRecordsSQL = `INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id,version_id)
  SELECT DISTINCT r.organization,s.operation_id,r.id,COALESCE(r.current_version_id,'')
@@ -307,7 +313,7 @@ func (s OperationStore) cleanupRebuildValidation(parent context.Context) error {
 	// linear in the page. Joining the locked batch can plan as a nested loop
 	// on fresh scratch statistics, quadratic in the page size.
 	_, err = tx.Exec(ctx, `DELETE FROM projection_rebuild_dirty_records WHERE ctid=ANY(ARRAY(
- SELECT ctid FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 ORDER BY record_id LIMIT $3 FOR UPDATE SKIP LOCKED))`, org, id, rebuildValidationBatch)
+ SELECT ctid FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 ORDER BY record_id LIMIT $3 FOR UPDATE SKIP LOCKED))`, org, id, rebuildValidationCleanupBatch)
 	if err != nil {
 		return err
 	}
