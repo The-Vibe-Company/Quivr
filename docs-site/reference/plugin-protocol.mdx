@@ -532,8 +532,8 @@ Since Plugin API 0.6. One Record Version's text Parts and the enabled vector spa
 | `blob_parts[].size_bytes` | integer | yes | — |
 | `blob_parts[].sha256` | string | yes | — |
 | `blob_parts[].reference` | any | yes | — |
-| `blob_parts[].width` | integer | no | Since Plugin API 0.23. Intrinsic pixel width of an image Blob Part, when the engine knows it. 1 to 65535. |
-| `blob_parts[].height` | integer | no | Since Plugin API 0.23. Intrinsic pixel height of an image Blob Part, when the engine knows it. 1 to 65535. |
+| `blob_parts[].width` | integer | no | Since Plugin API 0.23. Intrinsic pixel width of an image Blob Part as stored, before any EXIF rotation, when the engine knows it; sent with height. 1 to 65535. |
+| `blob_parts[].height` | integer | no | Since Plugin API 0.23. Intrinsic pixel height of an image Blob Part as stored, before any EXIF rotation, when the engine knows it; sent with width. 1 to 65535. |
 | `spaces` | array of `SpaceId` (plugin-manifest.schema.json) | yes | The declared spaces to embed, among those this deployment enables. Every segment carries exactly one vector for each of them. Empty (since Plugin API 0.8) asks for the segments only, without vectors: the core segments a Version first and embeds it later, and the segments must then be the same. 0 to 8 items. |
 | `page` | object | no | Since Plugin API 0.18. Bounded ingestion of exactly one source window. Offsets remain in that request Part. The host durably records each negotiated page before requesting the next. |
 | `page.start` | integer | yes | Unicode code-point offset into the request Part at which this bounded page begins. |
@@ -577,7 +577,7 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `profile` | `ProfileName` (plugin-manifest.schema.json) | yes | One of the manifest's profiles. |
 | `round` | integer | yes | 1 for the first call of a search; the last round the manifest allows must answer a ranking. 1 to 3. |
 | `query` | object | yes | — |
-| `query.text` | string | no | The query text. Required unless modality is image. 1 to 8192 characters. |
+| `query.text` | string | no | The query text: required for a text query, absent from an image query. 1 to 8192 characters. |
 | `query.mode` | `lexical`, `semantic`, `hybrid` | yes | The mode the client asked for; a hint the plugin may follow. |
 | `query.modality` | `text`, `image` | no | Since Plugin API 0.23, sent only to a plugin whose plugin_api range admits only 0.23 or later. image is a search by a verified query Blob, named by blob_id; omitted, the query is text. |
 | `query.blob_id` | string | no | Since Plugin API 0.23. The verified query Blob of an image query; near_vector requests rank by it with query_blob_id. 1 to 200 characters. |

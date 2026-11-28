@@ -79,17 +79,6 @@
           },
           "modality": "image",
           "score": 0.87
-        },
-        {
-          "segment_id": "seg_harbour_caption",
-          "record_id": "rec_harbour",
-          "version_id": "ver_harbour",
-          "part_key": "caption",
-          "text": "Harbour at dawn",
-          "start": 0,
-          "end": 15,
-          "modality": "text",
-          "score": 0.61
         }
       ]
     }

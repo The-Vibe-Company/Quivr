@@ -553,7 +553,7 @@ type SearchSpace struct {
 
 // SearchQuery is the client's query and mode. Since Plugin API 0.23 an
 // image query has Modality image and the verified query Blob's BlobID, which
-// a near_vector request names as query_blob_id; Text is then optional.
+// a near_vector request names as query_blob_id; Text is then empty.
 type SearchQuery struct {
 	Text     string `json:"text,omitempty"`
 	Mode     string `json:"mode"`

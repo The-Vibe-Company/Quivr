@@ -1001,6 +1001,9 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 		}
 	}
 	if c.Filter != nil && len(c.Filter.Modalities) > 0 {
+		if !validModalities(c.Filter.Modalities) {
+			return fc, fmt.Errorf("%w: invalid modality filter", ErrPluginInvalid)
+		}
 		pq.Modalities = c.Filter.Modalities
 		for _, r := range sv.routes {
 			if !r.Generation.ModalityProjected {

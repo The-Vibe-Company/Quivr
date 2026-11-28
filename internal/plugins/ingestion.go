@@ -415,7 +415,7 @@ func blobAnchorIssues(path string, s IngestionSegment) []Issue {
 		}
 	}
 	switch {
-	case s.Temporal == nil && s.Modality != "" && s.Modality != content.ModalityImage:
+	case s.Temporal == nil && s.Region != nil && s.Modality != "" && s.Modality != content.ModalityImage:
 		issues = append(issues, Issue{Code: CodeInvalidModality, Path: path + "/modality",
 			Message: fmt.Sprintf("a Blob Part segment with a region and no temporal anchor is an image, not %q", s.Modality)})
 	case s.Temporal != nil && s.Modality != content.ModalityVideo && s.Modality != content.ModalityAudio:

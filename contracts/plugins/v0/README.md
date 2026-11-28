@@ -275,7 +275,7 @@ version.
 | `contributions.connector.kinds.<kind>.api.routes` | Since 0.11, 1–32 named GET/POST routes with `name`, relative `path`, `auth: quivr_key` (or `instance_token` / `signature` since 0.12), signature metadata and optional local JSON Schema `request_schema`. Requires push mode. Names are unique; path templates match one segment; literals take precedence and ambiguous templates are refused |
 | `contributions.connector.limits` | `max_response_bytes` (default 4 MiB, at most 16 MiB), `max_items` per page (default 100, at most 1000) and `max_checkpoint_bytes` (since 0.3.1; default 64 KiB, at most 1 MiB) |
 | `requires` | Required retrieval plugins: `[{plugin, version, profiles}]`, with local profile names and the same comparator grammar as compatibility. Available with profile candidates; checked against the full installation. |
-| `contributions.ingestion.spaces.<id>` | One owned vector space (1–8): `version`, `model`, `dimensions` (1–4096), `metric` (`cosine`, `dot`, `l2`), `indexes` and `query_modalities` (`[text]`), `description`, and since 0.9 an optional `input_price` (`usd_per_million_tokens`) that backfill estimates use, the cost being unknown without it; the id is the plugin id or starts with `<id>.` |
+| `contributions.ingestion.spaces.<id>` | One owned vector space (1–8): `version`, `model`, `dimensions` (1–4096), `metric` (`cosine`, `dot`, `l2`), `indexes` and `query_modalities` (`[text]`; since 0.23 also `image`), `description`, and since 0.9 an optional `input_price` (`usd_per_million_tokens`) that backfill estimates use, the cost being unknown without it; the id is the plugin id or starts with `<id>.` |
 | `contributions.ingestion.timeout_ms`, `.query_timeout_ms` | Deadlines of `segment_and_embed` (1000–300000, default 30000) and `embed_query` (100–10000, default 2000) |
 | `contributions.ingestion.limits` | `max_segments` per answer/page (default 256, at most 1024; total paged Version coverage is unbounded) and `max_response_bytes` (default and cap 16 MiB) |
 | `configuration.schema` | JSON Schema 2020-12 for installer configuration |
@@ -979,6 +979,7 @@ answer for the engine and the Contract Runner:
 | At most `max_requests` requests, each `k` at most `max_candidates` | `too_many_requests`, `candidate_limit` |
 | A space the request offers; a vector of its dimensions | `unknown_space`, `dimension_mismatch`, `invalid_vector` |
 | A filter inside the search's scope | `filter_outside_scope` |
+| A `near_vector` `query_blob_id` naming the search's own image query Blob (Plugin API 0.23) | `unknown_query_blob` |
 | Hits served earlier in this search, each once, at most `limit` | `unserved_candidate`, `duplicate_hit`, `too_many_hits` |
 | Reported cost within the profile's `max_cost_cents` (Runner; engine enforces chains speaking profile candidates and logs older standalone searches) | `over_budget` |
 

@@ -56,7 +56,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 8192,
-          "description": "The query text. Required unless modality is image."
+          "description": "The query text: required for a text query, absent from an image query."
         },
         "mode": {
           "enum": [
@@ -95,7 +95,12 @@
           "then": {
             "required": [
               "blob_id"
-            ]
+            ],
+            "not": {
+              "required": [
+                "text"
+              ]
+            }
           },
           "else": {
             "required": [

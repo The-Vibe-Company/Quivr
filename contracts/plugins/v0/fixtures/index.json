@@ -2960,7 +2960,7 @@
       ],
       "manifest": "manifests/valid/ingestion-multimodal.yaml",
       "request": "requests/ingestion/segment-and-embed-blob.json",
-      "description": "Segment modality requires Plugin API 0.23."
+      "description": "Segment modality and temporal anchors require Plugin API 0.23."
     },
     {
       "file": "responses/ingestion/segment-and-embed-modality-mismatch.json",

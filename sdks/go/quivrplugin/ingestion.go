@@ -613,7 +613,7 @@ func blobAnchorProblem(s Segment) string {
 		}
 		return ""
 	}
-	if s.Modality != "" && s.Modality != "image" {
+	if s.Region != nil && s.Modality != "" && s.Modality != "image" {
 		return fmt.Sprintf("a region segment without a temporal anchor is an image, not %q", s.Modality)
 	}
 	return ""

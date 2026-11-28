@@ -3,6 +3,7 @@ package plugins
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"sort"
 
@@ -122,6 +123,13 @@ type EmbedQueryRequest struct {
 // BuildEmbedQueryRequest applies the ingestion Contribution and shared empty-
 // configuration default.
 func BuildEmbedQueryRequest(r EmbedQueryRequest) ([]byte, error) {
+	// Each modality carries exactly its own payload, as the schema requires.
+	switch q := r.Query; {
+	case q.Modality == QueryModalityText && q.Text != "" && q.Blob == nil:
+	case q.Modality == QueryModalityImage && q.Blob != nil && q.Text == "":
+	default:
+		return nil, fmt.Errorf("embed_query %q query needs exactly its own payload", q.Modality)
+	}
 	r.Contribution = "ingestion"
 	r.Configuration = defaultConfiguration(r.Configuration)
 	return json.Marshal(r)

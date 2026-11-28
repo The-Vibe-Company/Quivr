@@ -98,7 +98,7 @@ def _blob_anchor_problems(segment: dict[str, Any], prefix: str) -> list[str]:
     modality = segment.get("modality")
     temporal = segment.get("temporal")
     if temporal is None:
-        if modality not in (None, "image"):
+        if segment.get("region") is not None and modality not in (None, "image"):
             return [f"{prefix}/modality: a region segment without a temporal anchor is an image, not {modality!r}"]
         return []
     problems = []
@@ -253,19 +253,11 @@ def _output_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
         if not is_blob:
             problems.extend(_source_ranges_problems(manifest, segment, prefix, part_order, lengths))
         source_ranges = segment.get("source_ranges") or []
-        if temporal is not None:
-            identity = (
-                part_key,
-                "temporal",
-                segment.get("modality"),
-                temporal["start_ms"],
-                temporal["end_ms"],
-                temporal.get("frame_index", -1),
-                temporal.get("derivative_variant", ""),
-                tuple(sorted((region or {}).items())),
-            )
-        elif region is not None:
-            identity = (
+        # The core dedupes regions on their normalized fields only, never on
+        # image_width or image_height.
+        region_identity = None
+        if region is not None:
+            region_identity = (
                 part_key,
                 "region",
                 region.get("coordinate_system"),
@@ -275,6 +267,19 @@ def _output_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
                 float(region.get("height", 0.0)),
                 region.get("label", ""),
             )
+        if temporal is not None:
+            identity = (
+                part_key,
+                "temporal",
+                segment.get("modality"),
+                temporal["start_ms"],
+                temporal["end_ms"],
+                temporal.get("frame_index", -1),
+                temporal.get("derivative_variant", ""),
+                region_identity,
+            )
+        elif region_identity is not None:
+            identity = region_identity
         elif source_ranges:
             identity = tuple((item["part_key"], item["start"], item["end"]) for item in source_ranges)
         else:

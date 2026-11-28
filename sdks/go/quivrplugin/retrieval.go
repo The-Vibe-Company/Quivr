@@ -371,6 +371,9 @@ func multimodalRequestProblem(pluginAPI string, req *SearchRequest, c CandidateR
 		return fmt.Sprintf("query_blob_id and filter modalities require a plugin_api range admitting only Plugin API %s or later", FeatureSince["multimodal_retrieval"])
 	}
 	if c.QueryBlobID != "" {
+		if c.Primitive != "near_vector" {
+			return fmt.Sprintf("query_blob_id applies only to near_vector requests, not %q", c.Primitive)
+		}
 		if req.Query.Modality != "image" || c.QueryBlobID != req.Query.BlobID {
 			return fmt.Sprintf("query Blob %q is not the search's query Blob", c.QueryBlobID)
 		}

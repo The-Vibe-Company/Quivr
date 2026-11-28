@@ -70,6 +70,19 @@ var ErrMetadataFilterUnavailable = publicerr.MetadataFilterUnavailable
 // shares the public metadata filter code.
 var ErrModalityFilterUnavailable = publicerr.MetadataFilterUnavailable
 
+// validModalities reports whether every modality of a filter is a known one,
+// named once.
+func validModalities(modalities []string) bool {
+	seen := make(map[string]bool, len(modalities))
+	for _, m := range modalities {
+		if m == "" || !content.ValidModality(m) || seen[m] {
+			return false
+		}
+		seen[m] = true
+	}
+	return true
+}
+
 // ErrSourceFilterUnavailable reports a source filter on a Corpus whose routed
 // generation predates projected Source Namespaces; a rebuild enables it.
 var ErrSourceFilterUnavailable = publicerr.SourceFilterUnavailable
@@ -335,12 +348,8 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		}
 		namespaces[ns] = true
 	}
-	modalities := map[string]bool{}
-	for _, m := range q.Modalities {
-		if m == "" || !content.ValidModality(m) || modalities[m] {
-			return out, ErrUnsupported
-		}
-		modalities[m] = true
+	if !validModalities(q.Modalities) {
+		return out, ErrUnsupported
 	}
 	for _, ids := range [][]string{q.RecordIDs, q.VersionIDs} {
 		if ids != nil && len(ids) == 0 || len(ids) > 50 {

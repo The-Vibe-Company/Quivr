@@ -214,6 +214,9 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 		}
 	}
 	if c.Filter != nil && len(c.Filter.Modalities) > 0 {
+		if !validModalities(c.Filter.Modalities) {
+			return nil, nil, Phases{}, fmt.Errorf("%w: invalid modality filter", ErrPluginInvalid)
+		}
 		q.Modalities = c.Filter.Modalities
 	}
 	if len(q.Modalities) > 0 {
