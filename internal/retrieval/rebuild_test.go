@@ -16,6 +16,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/operations"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 type fakeRebuildStore struct {
@@ -438,7 +439,8 @@ func TestRebuildQuarantinesAnEligibleItemThatCannotBeHydrated(t *testing.T) {
 			store := &fakeRebuildStore{candidates: []retrieval.RebuildCandidate{{RecordID: "r1", VersionID: "v1"}}, covered: map[string][]content.Embedding{}}
 			canonical := &fakeRebuildContent{versionErr: corpus.ErrNotFound}
 			if withdrawn {
-				canonical.onRead = func() { store.candidates = nil }
+				// Candidate pages are listed while canonical reads run.
+				canonical.onRead = func() { store.mu.Lock(); store.candidates = nil; store.mu.Unlock() }
 			}
 			run(t, rebuilder(store, canonical, &fakeRebuildProjection{}))
 			if withdrawn {
@@ -979,4 +981,227 @@ func TestRebuildJoinsCanceledCandidatesBeforeSettling(t *testing.T) {
 			}
 		})
 	}
+}
+
+// batchedRebuildContent reads a batch at once and omits one Version, which
+// must be read again with TrustedVersion to get its exact error.
+type batchedRebuildContent struct {
+	fakeRebuildContent
+	omitted string
+	batched []string
+}
+
+func (c *batchedRebuildContent) TrustedVersionsContent(_ context.Context, _, _ string, ids []string) (map[string]content.Version, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := map[string]content.Version{}
+	for _, id := range ids {
+		c.batched = append(c.batched, id)
+		if id != c.omitted {
+			out[id] = content.Version{ID: id, RecordID: "r" + id}
+		}
+	}
+	return out, nil
+}
+
+// batchedRebuildProjection publishes whole batches. The first one opens
+// derivation of the other Versions, then waits until they are queued behind it.
+type batchedRebuildProjection struct {
+	fakeRebuildProjection
+	held    chan struct{}
+	hold    chan struct{}
+	batches [][]string
+}
+
+// heldRebuildDeriver derives only the first Version until the first
+// publication batch is held, which fixes that batch to the first Version.
+type heldRebuildDeriver struct {
+	fakeDeriver
+	first string
+	held  <-chan struct{}
+}
+
+func (d *heldRebuildDeriver) Derive(ctx context.Context, org, corpusID string, v content.Version, g content.Generation) (content.Segmentation, []content.EmbeddingData, error) {
+	if v.ID != d.first {
+		<-d.held
+	}
+	return d.fakeDeriver.Derive(ctx, org, corpusID, v, g)
+}
+
+func (p *batchedRebuildProjection) PublishDocuments(_ context.Context, _ content.Generation, _, _ string, docs []retrieval.DocumentProjection) error {
+	p.mu.Lock()
+	ids := []string{}
+	for _, d := range docs {
+		ids = append(ids, d.Version.ID)
+	}
+	p.batches = append(p.batches, ids)
+	first := len(p.batches) == 1
+	p.mu.Unlock()
+	if first {
+		close(p.held)
+		<-p.hold
+	}
+	return nil
+}
+
+type batchedRebuildStore struct {
+	*fakeRebuildStore
+	conflict string
+	batches  [][]string
+}
+
+func (s *batchedRebuildStore) CoverRebuildBatch(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) []retrieval.RebuildCovered {
+	out := make([]retrieval.RebuildCovered, len(items))
+	ids := []string{}
+	for i, item := range items {
+		ids = append(ids, item.Segmentation.VersionID)
+		if item.Segmentation.VersionID == s.conflict {
+			out[i].Err = content.ErrConflict
+			continue
+		}
+		out[i].Covered, out[i].Err = s.CoverRebuild(ctx, org, id, item.Segmentation, item.Artifacts)
+	}
+	s.mu.Lock()
+	s.batches = append(s.batches, ids)
+	s.mu.Unlock()
+	return out
+}
+
+// Owns the batch capabilities of the pipeline: canonical content is read per
+// batch with the per-Version fallback for omitted Versions, and derived
+// Versions are published and covered in batches whose per-item outcomes stay
+// isolated. Synctest makes the second batch carry every queued Version.
+func TestRebuildPublishesAndCoversInBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const versions = 20
+		base := &fakeRebuildStore{covered: map[string][]content.Embedding{}}
+		for i := range versions {
+			id := fmt.Sprintf("v%03d", i)
+			base.candidates = append(base.candidates, retrieval.RebuildCandidate{RecordID: "r" + id, VersionID: id, VectorsRequired: true})
+		}
+		store := &batchedRebuildStore{fakeRebuildStore: base, conflict: "v007"}
+		canonical := &batchedRebuildContent{fakeRebuildContent: fakeRebuildContent{versionErr: content.ErrArtifactCorrupt, missingID: "v003"}, omitted: "v003"}
+		projection := &batchedRebuildProjection{held: make(chan struct{}), hold: make(chan struct{})}
+		plugin := &heldRebuildDeriver{first: "v000", held: projection.held}
+		r := retrieval.Rebuilder{Concurrency: 4, Store: store, Cancellation: base, Content: canonical, Projection: projection, Plugin: plugin, Routing: routedTo("space")}
+		finished := make(chan error, 1)
+		go func() { _, err := r.Step(t.Context(), "org", "op"); finished <- err }()
+		synctest.Wait()
+		close(projection.hold)
+		if err := <-finished; err != nil {
+			t.Fatal(err)
+		}
+		if canonical.reads != 1 || len(canonical.batched) != versions {
+			t.Fatalf("per-Version reads=%d batched=%v; want only omitted v003 read alone", canonical.reads, canonical.batched)
+		}
+		if base.quarantined["v003"].Code != "canonical_content_unavailable" || base.quarantined["v007"].Code != "segmentation_mismatch" || len(base.quarantined) != 2 {
+			t.Fatalf("held=%v; want omitted corrupt v003 and conflicting v007", base.quarantined)
+		}
+		if len(base.covered) != versions-2 {
+			t.Fatalf("covered %d Versions, want %d", len(base.covered), versions-2)
+		}
+		// The held batch is v000 alone; every other derived Version (all but
+		// the omitted v003) queued behind it and is published in one batch.
+		if len(projection.batches) != 2 || len(store.batches) != 2 {
+			t.Fatalf("publication batches=%v coverage batches=%v; want the held batch and one batch of every queued Version", projection.batches, store.batches)
+		}
+		if !slices.Equal(projection.batches[0], []string{"v000"}) || len(projection.batches[1]) != versions-2 || !slices.Equal(store.batches[0], projection.batches[0]) || !slices.Equal(store.batches[1], projection.batches[1]) {
+			t.Fatalf("publication batches=%v coverage batches=%v; want [v000] then the %d other derived Versions", projection.batches, store.batches, versions-2)
+		}
+	})
+}
+
+// leaseCounter is a work tracker that counts the leases held at once.
+type leaseCounter struct {
+	mu      sync.Mutex
+	active  int
+	tracked []string
+}
+
+func (l *leaseCounter) Track(ctx context.Context, _, _, _, document string, run func(context.Context) error) error {
+	l.mu.Lock()
+	l.active++
+	l.tracked = append(l.tracked, document)
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		l.active--
+		l.mu.Unlock()
+	}()
+	return run(ctx)
+}
+
+func (l *leaseCounter) held() (int, []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.active, slices.Clone(l.tracked)
+}
+
+// A Version takes its work lease when a worker starts deriving it. While the
+// embedder holds every worker, Versions admitted and read ahead stay waiting
+// in the queue snapshot instead of counting as in progress.
+func TestRebuildLeasesOnlyVersionsBeingDerived(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const versions, concurrency = 64, 3
+		store := &fakeRebuildStore{covered: map[string][]content.Embedding{}}
+		for i := range versions {
+			store.candidates = append(store.candidates, retrieval.RebuildCandidate{RecordID: fmt.Sprint(i), VersionID: fmt.Sprintf("v%03d", i), VectorsRequired: true})
+		}
+		release := make(chan struct{})
+		d := &gatedRebuildDeriver{entered: make(chan string, versions), release: release}
+		r := rebuilder(store, &fakeRebuildContent{}, &fakeRebuildProjection{})
+		r.Plugin, r.Concurrency = d, concurrency
+		leases := &leaseCounter{}
+		finished := make(chan error, 1)
+		go func() {
+			_, err := r.Step(workqueue.WithTracker(t.Context(), leases), "org", "op")
+			finished <- err
+		}()
+		synctest.Wait()
+		if active, tracked := leases.held(); active != concurrency || len(tracked) != concurrency || d.active.Load() != concurrency {
+			t.Fatalf("held embedder: %d leases over %v while %d Versions derive; want %d", active, tracked, d.active.Load(), concurrency)
+		}
+		close(release)
+		if err := <-finished; err != nil {
+			t.Fatal(err)
+		}
+		active, tracked := leases.held()
+		slices.Sort(tracked)
+		if active != 0 || len(tracked) != versions || len(slices.Compact(tracked)) != versions || len(store.covered) != versions {
+			t.Fatalf("leases active=%d tracked=%d covered=%d; want each of %d Versions leased once and released", active, len(tracked), len(store.covered), versions)
+		}
+	})
+}
+
+// slowLease is a work tracker whose lease claim takes delay.
+type slowLease struct{ delay time.Duration }
+
+func (l slowLease) Track(ctx context.Context, _, _, _, _ string, run func(context.Context) error) error {
+	claim := time.NewTimer(l.delay)
+	defer claim.Stop()
+	select {
+	case <-claim.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return run(ctx)
+}
+
+// A lease claimed after the turn ended does not start its Version: the turn
+// yields and the Version stays unfinished, unread and underived.
+func TestRebuildDoesNotStartAVersionLeasedAfterTheTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &fakeRebuildStore{covered: map[string][]content.Embedding{}, candidates: []retrieval.RebuildCandidate{{RecordID: "r0", VersionID: "v000", VectorsRequired: true}}}
+		canonical, d := &fakeRebuildContent{}, &fakeDeriver{}
+		r := rebuilder(store, canonical, &fakeRebuildProjection{})
+		r.Plugin = d
+		started := time.Now()
+		done, err := r.Step(workqueue.WithTracker(t.Context(), slowLease{delay: 2 * time.Minute}), "org", "op")
+		if done || err != nil || time.Since(started) != 2*time.Minute {
+			t.Fatalf("turn done=%v err=%v elapsed=%v; want a yield once the late lease returns", done, err, time.Since(started))
+		}
+		if canonical.reads != 0 || d.derived != 0 || len(store.covered) != 0 || len(store.quarantined) != 0 || store.cursor != "" {
+			t.Fatalf("late lease started its Version: reads=%d derived=%d covered=%v held=%v cursor=%q", canonical.reads, d.derived, store.covered, store.quarantined, store.cursor)
+		}
+	})
 }

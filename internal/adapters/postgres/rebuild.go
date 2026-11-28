@@ -2,11 +2,14 @@ package postgres
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/operations"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
@@ -186,101 +189,268 @@ func collectRebuildCandidates(rows pgx.Rows) ([]retrieval.RebuildCandidate, erro
 }
 
 func (s RebuildStore) CoverRebuild(ctx context.Context, org, id string, seg content.Segmentation, artifacts []content.Embedding) (bool, error) {
-	var result0 bool
-	err := retryJournalWrite(ctx, "CoverRebuild", func(ctx context.Context) error {
-		var err error
-		result0, err = s.coverRebuildAttempt(ctx, org, id, seg, artifacts)
-		return err
-	})
-	return result0, err
+	out := s.coverRebuild(ctx, org, id, []retrieval.RebuildCoverage{{Segmentation: seg, Artifacts: artifacts}})
+	return out[0].Covered, out[0].Err
 }
 
-func (s RebuildStore) coverRebuildAttempt(ctx context.Context, org, id string, seg content.Segmentation, artifacts []content.Embedding) (bool, error) {
+// errCoverRebuildItem reports a batch item whose CoverRebuild result differs
+// from coverage: it would fail, or be withdrawn after its preparation. The
+// batch rolls back and each of its items is covered alone.
+var errCoverRebuildItem = errors.New("rebuild coverage item needs its own transaction")
+
+// CoverRebuildBatch records the coverage of several Versions with one
+// Operation lock, one coverage insert and one progress update. Each result
+// equals CoverRebuild's for that item: an item that would fail, or lose its
+// eligibility after preparation, makes every item of the batch be covered
+// alone instead.
+func (s RebuildStore) CoverRebuildBatch(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) []retrieval.RebuildCovered {
+	if len(items) <= 1 {
+		return s.coverRebuild(ctx, org, id, items)
+	}
+	out := s.coverRebuild(ctx, org, id, items)
+	if len(out) == 0 || !errors.Is(out[0].Err, errCoverRebuildItem) {
+		return out
+	}
+	out = make([]retrieval.RebuildCovered, len(items))
+	for i := range items {
+		out[i] = s.coverRebuild(ctx, org, id, items[i:i+1])[0]
+	}
+	return out
+}
+
+func (s RebuildStore) coverRebuild(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) []retrieval.RebuildCovered {
+	var out []retrieval.RebuildCovered
+	err := retryJournalWrite(ctx, "CoverRebuild", func(ctx context.Context) error {
+		var err error
+		out, err = s.coverRebuildAttempt(ctx, org, id, items)
+		return err
+	})
+	if err != nil {
+		// A failure before any per-item outcome applies to every item.
+		out = make([]retrieval.RebuildCovered, len(items))
+		for i := range out {
+			out[i].Err = err
+		}
+	}
+	return out
+}
+
+// rebuildEligibilitySQL reports, for each Version $2 in order, whether it
+// exists and is a current eligible Version of Corpus $3.
+var rebuildEligibilitySQL = `SELECT e.found IS NOT NULL,e.eligible FROM unnest($2::text[]) WITH ORDINALITY k(id,ord)
+ LEFT JOIN LATERAL (SELECT true AS found,` + eligibleVersionSQL + ` AND r.corpus_id=$3 AND r.current_version_id=v.id AS eligible
+  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) WHERE v.organization=$1 AND v.id=k.id) e ON true
+ ORDER BY k.ord`
+
+func rebuildEligibility(ctx context.Context, tx pgx.Tx, org, corpusID string, items []retrieval.RebuildCoverage) ([]bool, error) {
+	ids := make([]string, len(items))
+	for i, item := range items {
+		ids[i] = item.Segmentation.VersionID
+	}
+	rows, err := tx.Query(ctx, rebuildEligibilitySQL, org, ids, corpusID)
+	if err != nil {
+		return nil, err
+	}
+	type row struct {
+		found    bool
+		eligible *bool
+	}
+	got, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (row, error) {
+		var out row
+		err := r.Scan(&out.found, &out.eligible)
+		return out, err
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]bool, len(got))
+	for i, r := range got {
+		switch {
+		case !r.found:
+			return nil, itemFailure(items, corpus.ErrNotFound)
+		case r.eligible == nil:
+			return nil, itemFailure(items, errors.New("rebuild eligibility is undefined"))
+		}
+		out[i] = *r.eligible
+	}
+	return out, nil
+}
+
+// itemFailure is the error one item of items returns: its own when it is
+// alone, otherwise a request to cover each item in its own transaction.
+func itemFailure(items []retrieval.RebuildCoverage, err error) error {
+	if len(items) == 1 || isDeadlock(err) {
+		return err
+	}
+	return errCoverRebuildItem
+}
+
+// rebuildDigestsSQL returns the durable digest of each segmentation, in order.
+const rebuildDigestsSQL = `SELECT s.digest FROM unnest($2::text[],$3::text[]) WITH ORDINALITY k(id,version_id,ord)
+ LEFT JOIN segmentations s ON s.organization=$1 AND s.id=k.id AND s.version_id=k.version_id ORDER BY k.ord`
+
+// prepareRebuildCoverage inserts target coverage for the hinted items, in
+// Version order so concurrent batches lock shared rows in one order. It
+// returns the Versions and passage/space entries each item newly covered.
+func prepareRebuildCoverage(ctx context.Context, tx pgx.Tx, org string, op operations.Operation, items []retrieval.RebuildCoverage, prepared []bool) (indexed, reused []int64, err error) {
+	order := make([]int, 0, len(items))
+	for i := range items {
+		if prepared[i] {
+			order = append(order, i)
+		}
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return cmp.Compare(items[a].Segmentation.VersionID, items[b].Segmentation.VersionID)
+	})
+	segmentations, versions := make([]string, len(order)), make([]string, len(order))
+	for n, i := range order {
+		segmentations[n], versions[n] = items[i].Segmentation.ID, items[i].Segmentation.VersionID
+	}
+	rows, err := tx.Query(ctx, rebuildDigestsSQL, org, segmentations, versions)
+	if err != nil {
+		return nil, nil, err
+	}
+	digests, err := pgx.CollectRows(rows, pgx.RowTo[*string])
+	if err != nil {
+		return nil, nil, err
+	}
+	for n, i := range order {
+		if digests[n] == nil || *digests[n] != content.SegmentationDigest(items[i].Segmentation) {
+			return nil, nil, itemFailure(items, content.ErrConflict)
+		}
+	}
+	target := content.Generation{ID: op.TargetGenerationID}
+	var spaces []byte
+	if err = tx.QueryRow(ctx, `SELECT space_id,spaces,spaces_projected FROM `+effectiveGenerationsSQL+` WHERE id=$1`, op.TargetGenerationID).Scan(&target.SpaceID, &spaces, &target.SpacesProjected); err != nil {
+		return nil, nil, err
+	}
+	if target.Spaces, err = scanSpaces(spaces); err != nil {
+		return nil, nil, err
+	}
+	rows, err = tx.Query(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
+ SELECT $1,k.version_id,$2,k.segmentation_id FROM unnest($3::text[],$4::text[]) k(version_id,segmentation_id) ORDER BY k.version_id
+ ON CONFLICT DO NOTHING RETURNING version_id`, org, op.TargetGenerationID, versions, segmentations)
+	if err != nil {
+		return nil, nil, err
+	}
+	inserted, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		return nil, nil, err
+	}
+	indexed, reused = make([]int64, len(items)), make([]int64, len(items))
+	for _, version := range inserted {
+		for _, i := range order {
+			if items[i].Segmentation.VersionID == version {
+				indexed[i]++
+				break
+			}
+		}
+	}
+	for _, i := range order {
+		reused[i], err = insertEmbeddingCoverage(ctx, tx, org, items[i].Segmentation, target, items[i].Artifacts)
+		if err == pgx.ErrNoRows {
+			err = content.ErrConflict
+		}
+		if err != nil {
+			return nil, nil, itemFailure(items, err)
+		}
+	}
+	return indexed, reused, nil
+}
+
+func (s RebuildStore) coverRebuildAttempt(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) ([]retrieval.RebuildCovered, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		if seen[item.Segmentation.VersionID] {
+			return nil, errCoverRebuildItem
+		}
+		seen[item.Segmentation.VersionID] = true
+	}
 	tx, err := database(ctx, s.Pool).Begin(ctx)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer tx.Rollback(ctx)
 	if err = lockProjectionRouting(ctx, tx); err != nil {
-		return false, err
+		return nil, err
 	}
 	var hintOp operations.Operation
 	hintOp, err = scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE organization=$1 AND id=$2`, org, id))
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	var hint bool
-	if err = tx.QueryRow(ctx, `SELECT `+eligibleVersionSQL+` AND r.corpus_id=$3 AND r.current_version_id=v.id FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) WHERE v.organization=$1 AND v.id=$2`, org, seg.VersionID, hintOp.CorpusID).Scan(&hint); err != nil {
-		return false, notFound(err)
+	prepared, err := rebuildEligibility(ctx, tx, org, hintOp.CorpusID, items)
+	if err != nil {
+		return nil, err
 	}
-	prepared := hint && hintOp.State == operations.StateRunning
-	var indexed, reused int64
-	if prepared {
+	anyPrepared := false
+	for i := range prepared {
+		prepared[i] = prepared[i] && hintOp.State == operations.StateRunning
+		anyPrepared = anyPrepared || prepared[i]
+	}
+	indexed, reused := make([]int64, len(items)), make([]int64, len(items))
+	if anyPrepared {
 		if _, err = prepareJournal(ctx, tx, func(tx pgx.Tx) error {
-			op := hintOp
-			var digest string
-			if err = tx.QueryRow(ctx, `SELECT digest FROM segmentations WHERE organization=$1 AND id=$2 AND version_id=$3`, org, seg.ID, seg.VersionID).Scan(&digest); err != nil {
-				if err == pgx.ErrNoRows {
-					return content.ErrConflict
-				}
-				return err
-			}
-			if digest != content.SegmentationDigest(seg) {
-				return content.ErrConflict
-			}
-			target := content.Generation{ID: op.TargetGenerationID}
-			var spaces []byte
-			if err = tx.QueryRow(ctx, `SELECT space_id,spaces,spaces_projected FROM `+effectiveGenerationsSQL+` WHERE id=$1`, op.TargetGenerationID).Scan(&target.SpaceID, &spaces, &target.SpacesProjected); err != nil {
-				return err
-			}
-			if target.Spaces, err = scanSpaces(spaces); err != nil {
-				return err
-			}
-			tag, err := tx.Exec(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, org, seg.VersionID, op.TargetGenerationID, seg.ID)
-			if err != nil {
-				return err
-			}
-			indexed = tag.RowsAffected()
-			reused, err = insertEmbeddingCoverage(ctx, tx, org, seg, target, artifacts)
-			if err == pgx.ErrNoRows {
-				return content.ErrConflict
-			}
+			indexed, reused, err = prepareRebuildCoverage(ctx, tx, org, hintOp, items, prepared)
 			return err
 		}); err != nil {
-			return false, err
+			return nil, err
 		}
 	}
 	if err = lockJournal(ctx, tx, org); err != nil {
-		return false, err
+		return nil, err
 	}
 	op, err := lockOperation(ctx, tx, org, id)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	if op.State != operations.StateRunning {
-		return false, operations.ErrNotRunning
+		return nil, operations.ErrNotRunning
 	}
-	var eligible bool
-	err = tx.QueryRow(ctx, `SELECT `+eligibleVersionSQL+` AND r.corpus_id=$3 AND r.current_version_id=v.id FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) WHERE v.organization=$1 AND v.id=$2`, org, seg.VersionID, op.CorpusID).Scan(&eligible)
+	eligible, err := rebuildEligibility(ctx, tx, org, op.CorpusID, items)
 	if err != nil {
-		return false, notFound(err)
+		return nil, err
 	}
-	if !eligible {
-		// Withdrawn or superseded meanwhile; canonical hydration already hides it.
-		return false, nil
+	out := make([]retrieval.RebuildCovered, len(items))
+	var versions, passages int64
+	covered := false
+	for i := range items {
+		switch {
+		case !eligible[i] && prepared[i]:
+			// Withdrawn or superseded meanwhile; its prepared coverage must
+			// roll back with its own transaction.
+			if len(items) == 1 {
+				return out, nil
+			}
+			return nil, errCoverRebuildItem
+		case !eligible[i]:
+			// Withdrawn or superseded meanwhile; canonical hydration already hides it.
+		case !prepared[i]:
+			out[i].Err = ErrGenerationChanged
+		default:
+			out[i].Covered, covered = true, true
+			versions += indexed[i]
+			passages += reused[i]
+		}
 	}
-	if !prepared {
-		return false, ErrGenerationChanged
+	if !covered {
+		// Nothing to record; like a single refused item, commit nothing.
+		return out, nil
 	}
 	// Coverage insert deltas count Versions and passage/space entries separately.
 	if _, err = tx.Exec(ctx, `UPDATE operations SET counters=counters || jsonb_build_object(
  'versions_covered',coalesce((counters->>'versions_covered')::bigint,0)+$3,
  'passages_covered',coalesce((counters->>'passages_covered')::bigint,0)+$4),
- updated_at=now() WHERE organization=$1 AND id=$2`, org, id, indexed, reused); err != nil {
-		return false, err
+ updated_at=now() WHERE organization=$1 AND id=$2`, org, id, versions, passages); err != nil {
+		return nil, err
 	}
-	return true, tx.Commit(ctx)
+	return out, tx.Commit(ctx)
 }
+
+var _ retrieval.BatchRebuildStore = RebuildStore{}
 
 func (s RebuildStore) ActivateRebuild(ctx context.Context, org, id string) (bool, error) {
 	var state string

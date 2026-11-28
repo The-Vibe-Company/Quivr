@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/operations"
 	"github.com/The-Vibe-Company/quivr/internal/quarantine"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -446,22 +450,23 @@ func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 	if _, err = f.store.CoverRebuild(ctx, f.org, op.ID, seed, nil); err != nil {
 		t.Fatal(err)
 	}
-	// Clone a valid canonical fixture in SQL to cross a page boundary without
-	// adding hundreds of ingestion round trips to this storage contract owner.
+	// Clone a valid canonical fixture in SQL to cross the 2048-record page
+	// boundary without adding thousands of ingestion round trips to this
+	// storage contract owner.
 	for _, sql := range []string{
-		`INSERT INTO records SELECT (jsonb_populate_record(NULL::records,to_jsonb(r)||jsonb_build_object('id','r'||lpad(n::text,6,'0'),'record_key',n::text,'current_version_id','version_zz'||lpad(n::text,6,'0'),'desired_version_id','version_zz'||lpad(n::text,6,'0')))).* FROM records r CROSS JOIN generate_series(1,260) n WHERE r.organization=$1 AND r.current_version_id=$2`,
-		`INSERT INTO record_versions SELECT (jsonb_populate_record(NULL::record_versions,to_jsonb(v)||jsonb_build_object('id','version_zz'||lpad(n::text,6,'0'),'record_id','r'||lpad(n::text,6,'0'),'provenance','{}'::jsonb))).* FROM record_versions v CROSS JOIN generate_series(1,260) n WHERE v.organization=$1 AND v.id=$2`,
-		`INSERT INTO accepted_revisions SELECT (jsonb_populate_record(NULL::accepted_revisions,to_jsonb(a)||jsonb_build_object('record_id','r'||lpad(n::text,6,'0'),'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM accepted_revisions a CROSS JOIN generate_series(1,260) n WHERE a.organization=$1 AND a.version_id=$2`,
-		`INSERT INTO version_parts SELECT (jsonb_populate_record(NULL::version_parts,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0')))).* FROM version_parts p CROSS JOIN generate_series(1,260) n WHERE p.organization=$1 AND p.version_id=$2`,
-		`INSERT INTO segmentations SELECT (jsonb_populate_record(NULL::segmentations,to_jsonb(s)||jsonb_build_object('id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segmentations s CROSS JOIN generate_series(1,260) n WHERE s.organization=$1 AND s.version_id=$2`,
-		`INSERT INTO segments SELECT (jsonb_populate_record(NULL::segments,to_jsonb(s)||jsonb_build_object('id','segment'||n,'segmentation_id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segments s CROSS JOIN generate_series(1,260) n WHERE s.organization=$1 AND s.version_id=$2`,
-		`INSERT INTO projection_coverage SELECT (jsonb_populate_record(NULL::projection_coverage,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0'),'segmentation_id','seg'||n))).* FROM projection_coverage p CROSS JOIN generate_series(1,260) n WHERE p.organization=$1 AND p.version_id=$2`,
+		`INSERT INTO records SELECT (jsonb_populate_record(NULL::records,to_jsonb(r)||jsonb_build_object('id','r'||lpad(n::text,6,'0'),'record_key',n::text,'current_version_id','version_zz'||lpad(n::text,6,'0'),'desired_version_id','version_zz'||lpad(n::text,6,'0')))).* FROM records r CROSS JOIN generate_series(1,2052) n WHERE r.organization=$1 AND r.current_version_id=$2`,
+		`INSERT INTO record_versions SELECT (jsonb_populate_record(NULL::record_versions,to_jsonb(v)||jsonb_build_object('id','version_zz'||lpad(n::text,6,'0'),'record_id','r'||lpad(n::text,6,'0'),'provenance','{}'::jsonb))).* FROM record_versions v CROSS JOIN generate_series(1,2052) n WHERE v.organization=$1 AND v.id=$2`,
+		`INSERT INTO accepted_revisions SELECT (jsonb_populate_record(NULL::accepted_revisions,to_jsonb(a)||jsonb_build_object('record_id','r'||lpad(n::text,6,'0'),'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM accepted_revisions a CROSS JOIN generate_series(1,2052) n WHERE a.organization=$1 AND a.version_id=$2`,
+		`INSERT INTO version_parts SELECT (jsonb_populate_record(NULL::version_parts,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0')))).* FROM version_parts p CROSS JOIN generate_series(1,2052) n WHERE p.organization=$1 AND p.version_id=$2`,
+		`INSERT INTO segmentations SELECT (jsonb_populate_record(NULL::segmentations,to_jsonb(s)||jsonb_build_object('id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segmentations s CROSS JOIN generate_series(1,2052) n WHERE s.organization=$1 AND s.version_id=$2`,
+		`INSERT INTO segments SELECT (jsonb_populate_record(NULL::segments,to_jsonb(s)||jsonb_build_object('id','segment'||n,'segmentation_id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segments s CROSS JOIN generate_series(1,2052) n WHERE s.organization=$1 AND s.version_id=$2`,
+		`INSERT INTO projection_coverage SELECT (jsonb_populate_record(NULL::projection_coverage,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0'),'segmentation_id','seg'||n))).* FROM projection_coverage p CROSS JOIN generate_series(1,2052) n WHERE p.organization=$1 AND p.version_id=$2`,
 	} {
 		if _, err = pool.Exec(ctx, sql, f.org, seed.VersionID); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err = f.store.CheckpointRebuild(ctx, f.org, op.ID, "version_zz000260"); err != nil {
+	if err = f.store.CheckpointRebuild(ctx, f.org, op.ID, "version_zz002052"); err != nil {
 		t.Fatal(err)
 	}
 	resumed := postgres.RebuildStore{Pool: pool}
@@ -577,11 +582,189 @@ func TestRunningRebuildResumesBoundedValidation(t *testing.T) {
 	if err = f.store.ConfirmCancel(ctx, f.org, stopped.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = f.store.ClaimOperations(ctx, 25); err != nil {
+	// Each poll reclaims a bounded share of one 2048-record page of gaps.
+	remaining := -1
+	for polls := 0; polls < 2048/256+1 && remaining != 0; polls++ {
+		if _, err = f.store.ClaimOperations(ctx, 25); err != nil {
+			t.Fatal(err)
+		}
+		if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2)+(SELECT count(*) FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2)`, f.org, stopped.ID).Scan(&remaining); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if remaining != 0 {
+		t.Fatalf("terminal validation scratch remaining=%d after polling", remaining)
+	}
+}
+
+// rebuildStatements records the SQL a pool sends, batch members included.
+type rebuildStatements struct {
+	mu  sync.Mutex
+	sql []string
+}
+
+func (s *rebuildStatements) record(sql string) {
+	s.mu.Lock()
+	s.sql = append(s.sql, sql)
+	s.mu.Unlock()
+}
+func (s *rebuildStatements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	s.record(d.SQL)
+	return ctx
+}
+func (*rebuildStatements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (*rebuildStatements) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return ctx
+}
+func (s *rebuildStatements) TraceBatchQuery(_ context.Context, _ *pgx.Conn, d pgx.TraceBatchQueryData) {
+	s.record(d.SQL)
+}
+func (*rebuildStatements) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {}
+
+// take returns how many recorded statements contain each fragment, then resets.
+func (s *rebuildStatements) take(fragments ...string) []int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]int, len(fragments))
+	for _, sql := range s.sql {
+		for i, f := range fragments {
+			if strings.Contains(sql, f) {
+				out[i]++
+			}
+		}
+	}
+	s.sql = nil
+	return out
+}
+
+// Owns the per-batch statement budget of rebuild bookkeeping: the validation
+// scan marks every gap of a page in one statement, CoverRebuildBatch takes the
+// Operation lock, inserts coverage and records progress once per batch with
+// CoverRebuild's per-item results, and catalog metadata of a batch is written
+// in one upsert behind one writability fence.
+func TestRebuildBookkeepingUsesOneStatementPerBatch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool := scratchDatabase(t, ctx)
+	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
 		t.Fatal(err)
 	}
-	var remaining int
-	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2)+(SELECT count(*) FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2)`, f.org, stopped.ID).Scan(&remaining); err != nil || remaining != 0 {
-		t.Fatalf("terminal validation scratch remaining=%d err=%v", remaining, err)
+	f := controlFixture{t: t, ctx: ctx, pool: pool, org: "adapter-rebuild-batch", store: contentStores(pool)}
+	corpusID := f.corpus("batch")
+	scope := corpus.Scope{Organization: f.org, Actions: []string{"content:write"}, Corpora: []string{"*"}}
+	const versions = 6
+	var segs []content.Segmentation
+	for i := range versions {
+		segs = append(segs, rebuildSegmentation(t, ctx, f.store, scope, corpusID, fmt.Sprint(i)))
+	}
+	sort.Slice(segs, func(i, j int) bool { return segs[i].VersionID < segs[j].VersionID })
+	prior, err := f.store.Generation(ctx, f.org, corpusID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, seg := range segs {
+		if err = f.store.Promote(ctx, f.org, seg, prior); err != nil {
+			t.Fatal(err)
+		}
+	}
+	op := f.rebuild(corpusID, "batch")
+	if _, err = f.store.BeginRebuild(ctx, f.org, op.ID); err != nil {
+		t.Fatal(err)
+	}
+	trace := &rebuildStatements{}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = trace
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer traced.Close()
+	store := postgres.RebuildStore{Pool: traced}
+	const (
+		lock     = `FROM operations WHERE organization=$1 AND id=$2 FOR UPDATE`
+		coverage = `INSERT INTO projection_coverage`
+		progress = `UPDATE operations SET counters`
+		gaps     = `UPDATE projection_rebuild_dirty_records d SET checked=true`
+		metadata = `INSERT INTO projection_metadata`
+		writable = `FROM unnest($2::text[]) WITH ORDINALITY k(version_id,ord)`
+	)
+
+	page, err := store.RebuildCandidates(ctx, f.org, op.ID, versions)
+	if err != nil || len(page) != versions {
+		t.Fatalf("candidates %+v %v", page, err)
+	}
+	if n := trace.take(gaps); n[0] != 1 {
+		t.Fatalf("validation marked %d gaps with %d statements, want one", versions, n[0])
+	}
+
+	cover := func(segs ...content.Segmentation) []retrieval.RebuildCovered {
+		items := make([]retrieval.RebuildCoverage, len(segs))
+		for i, seg := range segs {
+			items[i] = retrieval.RebuildCoverage{Segmentation: seg}
+		}
+		return store.CoverRebuildBatch(ctx, f.org, op.ID, items)
+	}
+	counted := func(want int) {
+		t.Helper()
+		read, err := f.store.Operation(ctx, f.org, op.ID)
+		if err != nil || read.Counters["versions_covered"] != want {
+			t.Fatalf("counters %+v %v, want %d Versions covered", read.Counters, err, want)
+		}
+	}
+	for i, out := range cover(segs[:4]...) {
+		if !out.Covered || out.Err != nil {
+			t.Fatalf("item %d: %+v", i, out)
+		}
+	}
+	if n := trace.take(lock, coverage, progress); n[0] != 1 || n[1] != 1 || n[2] != 1 {
+		t.Fatalf("4 Versions took %d Operation locks, %d coverage inserts, %d progress updates; want one each", n[0], n[1], n[2])
+	}
+	counted(4)
+
+	// A conflicting item gets CoverRebuild's own result; the others of its
+	// batch are still covered alone, and repeated coverage is counted once.
+	tampered := segs[4]
+	tampered.Segments = []content.Segment{{ID: tampered.Segments[0].ID, PartKey: "body", Start: 0, End: 3, Text: "Reb"}}
+	out := cover(segs[0], tampered, segs[4])
+	if !out[0].Covered || out[0].Err != nil || out[1].Covered || !errors.Is(out[1].Err, content.ErrConflict) || !out[2].Covered || out[2].Err != nil {
+		t.Fatalf("mixed batch %+v", out)
+	}
+	counted(5)
+	if single, err := store.CoverRebuild(ctx, f.org, op.ID, tampered, nil); single || !errors.Is(err, content.ErrConflict) {
+		t.Fatalf("CoverRebuild of the conflicting item = %v %v", single, err)
+	}
+	trace.take()
+
+	// Catalog metadata: one fenced read and one upsert. An unknown Version is
+	// not writable, and a repeated Version keeps its last values.
+	records := postgres.RecordStore{Pool: traced}
+	items := []retrieval.VersionMetadata{{VersionID: "unknown-version", Values: map[string]any{"metadata.kind": "x"}}}
+	for _, seg := range segs {
+		items = append(items, retrieval.VersionMetadata{VersionID: seg.VersionID, Values: map[string]any{"metadata.kind": "first"}})
+	}
+	items = append(items, retrieval.VersionMetadata{VersionID: segs[0].VersionID, Values: map[string]any{"metadata.kind": "last"}})
+	if err = records.SaveProjectionMetadataBatch(ctx, f.org, prior.ID, items); err != nil {
+		t.Fatal(err)
+	}
+	if n := trace.take(writable, metadata); n[0] != 1 || n[1] != 1 {
+		t.Fatalf("one metadata batch took %d fenced writability reads and %d upserts, want one each", n[0], n[1])
+	}
+	rows, err := pool.Query(ctx, `SELECT version_id,data->>'metadata.kind' FROM projection_metadata WHERE organization=$1 AND generation_id=$2 ORDER BY version_id`, f.org, prior.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := map[string]string{}
+	for rows.Next() {
+		var id, kind string
+		if err = rows.Scan(&id, &kind); err != nil {
+			t.Fatal(err)
+		}
+		saved[id] = kind
+	}
+	if err = rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved) != versions || saved[segs[0].VersionID] != "last" || saved[segs[1].VersionID] != "first" {
+		t.Fatalf("saved metadata %v", saved)
 	}
 }
