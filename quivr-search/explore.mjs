@@ -499,10 +499,14 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     };
   }
 
-  // A lexical answer marked as missing vectors for the corpora searched.
-  function vectorsUnavailable(data, ids) {
+  // A lexical answer marked as missing vectors for the corpora searched,
+  // leaving out those a filter excluded.
+  function vectorsUnavailable(data, requested) {
+    const excluded = new Set((data?.excluded_corpora || []).map((e) => e.corpus_id));
+    const ids = requested.filter((id) => !excluded.has(id));
     const profile = data?.retrieval_profile || {};
     const degraded = profile.degraded || [];
+    if (!ids.length) return data;
     return {
       ...data,
       retrieval_profile: {

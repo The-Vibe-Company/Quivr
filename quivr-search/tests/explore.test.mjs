@@ -47,14 +47,14 @@ test("Explorer search falls back to lexical once on model_unavailable", async ()
         if (path.startsWith("/v0/records/")) return { status: 200, data: { source: { corpus_id: "corpus_a" } } };
         return { status: 200, data: { name: "Example corpus", schema: { fields: [language] } } };
       },
-      picked: async () => ["corpus_a"],
+      picked: async () => ["corpus_a", "corpus_b"],
       demo: () => "corpus_a",
       history: { note() {}, of: () => [] },
     });
     return { searches, explorer };
   };
   const unavailable = { status: 503, data: { code: "model_unavailable" } };
-  const lexical = { status: 200, data: { items: [{ record_id: "rec-1", version_id: "ver-1", rank: 1 }], retrieval_profile: { name: "default", version: "v" } } };
+  const lexical = { status: 200, data: { items: [{ record_id: "rec-1", version_id: "ver-1", rank: 1 }], retrieval_profile: { name: "default", version: "v" }, excluded_corpora: [{ corpus_id: "corpus_b", fields: [language.name] }] } };
   const params = new URLSearchParams({ q: "harbour", metadata: JSON.stringify([filter]) });
   const signal = new AbortController().signal;
 
@@ -64,11 +64,12 @@ test("Explorer search falls back to lexical once on model_unavailable", async ()
   assert.equal(ok.searches[0].body.mode, undefined);
   assert.deepEqual(ok.searches[1].body, { ...ok.searches[0].body, mode: "lexical" });
   assert.equal(ok.searches[1].body.query, "harbour");
-  assert.deepEqual(ok.searches[1].body.corpus_ids, ["corpus_a"]);
+  assert.deepEqual(ok.searches[1].body.corpus_ids, ["corpus_a", "corpus_b"]);
   assert.deepEqual(ok.searches[1].body.filter, { metadata: [filter] });
   assert.equal(ok.searches[1].signal, signal);
   assert.equal(ok.searches[1].timeout, 10000);
   assert.deepEqual(page.items.map((i) => i.record_id ?? i.record?.record_id), ["rec-1"]);
+  // A corpus the filter excluded was not searched, so it is not marked degraded.
   assert.deepEqual(page.retrieval_profile.degraded, [{ reason: "vectors_unavailable", corpus_ids: ["corpus_a"] }]);
 
   for (const answers of [[unavailable, unavailable], [{ status: 503, data: { code: "search_unavailable" } }], [{ status: 422, data: { code: "unsupported_search" } }]]) {
