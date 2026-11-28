@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"runtime/debug"
+	"strings"
 	"sync"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -548,24 +549,28 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 // initial metadata lookup and the post-blob-read recheck.
 // Resolve routing overlays once per distinct requested generation, rather than
 // repeating their control-table probes for every hit and embedding lookup.
+// Each hit's rollback gap and accepted revision are sought once in located
+// (resolvedRoutingSQL) and read by both the serving decision and the response.
 func hydrationLookupsSQL(response bool) string {
-	segmentFields, outerVersionFields, innerVersionFields, generationFields := "", "", "", ""
+	segmentFields, outerVersionFields, innerVersionFields, generationFields, leadArg, leadField := "", "", "", "", "", ""
 	if response {
 		segmentFields = ",sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation"
 		outerVersionFields = ",v.manifest_blob_id,v.common_metadata"
 		innerVersionFields = ",v.manifest_blob_id,v.extensions->'quivr.metadata'->'data' AS common_metadata"
-		generationFields = ",g.spaces,g.space_id"
+		generationFields = ",g.spaces,g.space_id," + servedSpacesSQL + " AS served_spaces"
+		leadArg, leadField = ",$8::boolean[]", ",include_lead"
 	}
+	routingFields, routingJoins := resolvedRoutingSQL(response)
 	return `WITH candidates AS MATERIALIZED (
- SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[]) WITH ORDINALITY AS c(organization,segment_id,generation_id,evaluation_plugin,evaluation_space,n)
+ SELECT * FROM unnest($1::text[],$2::text[],$3::text[],$4::text[],$5::text[]` + leadArg + `) WITH ORDINALITY AS c(organization,segment_id,generation_id,evaluation_plugin,evaluation_space` + leadField + `,n)
 ), generations AS MATERIALIZED (
  SELECT g.id,g.coverage_routed,g.ingestion_routing` + generationFields + `
  FROM (SELECT DISTINCT generation_id FROM candidates) requested
  JOIN ` + effectiveGenerationsSQL + ` g ON g.id=requested.generation_id
-), located AS MATERIALIZED (
+), ` + gapsSQL + `, located AS MATERIALIZED (
  SELECT c.*,sg.version_id,sg.segmentation_id` + segmentFields + `,
- v.record_id,v.slot,v.baseline_ready,v.quarantined` + outerVersionFields + `,r.corpus_id,r.current_version_id,r.withdrawn
-FROM candidates c JOIN generations g ON g.id=c.generation_id
+ v.record_id,v.slot,v.baseline_ready,v.quarantined` + outerVersionFields + `,r.corpus_id,r.current_version_id,r.withdrawn` + routingFields + `
+FROM candidates c JOIN generations g ON g.id=c.generation_id LEFT JOIN gaps ON true
 JOIN LATERAL (SELECT sg.organization,sg.id,sg.version_id,sg.segmentation_id` + segmentFields + `
  FROM segments sg WHERE (sg.organization,sg.id)>=(c.organization,c.segment_id)
  ORDER BY sg.organization,sg.id LIMIT 1) sg ON (sg.organization,sg.id)=(c.organization,c.segment_id)
@@ -574,7 +579,7 @@ JOIN LATERAL (SELECT v.organization,v.id,v.record_id,v.slot,v.baseline_ready,v.q
  ORDER BY v.organization,v.id LIMIT 1) v ON (v.organization,v.id)=(c.organization,sg.version_id)
 JOIN LATERAL (SELECT r.organization,r.id,r.corpus_id,r.current_version_id,r.withdrawn FROM records r
  WHERE (r.organization,r.id)>=(c.organization,v.record_id)
- ORDER BY r.organization,r.id LIMIT 1) r ON (r.organization,r.id)=(c.organization,v.record_id)
+ ORDER BY r.organization,r.id LIMIT 1) r ON (r.organization,r.id)=(c.organization,v.record_id)` + routingJoins + `
 ), routes AS MATERIALIZED (
  SELECT requested.organization,requested.corpus_id,cp.archived,
  ` + routedGenerationSQL("requested.organization", "requested.corpus_id") + ` AS generation_id
@@ -592,11 +597,21 @@ JOIN routes route ON (route.organization,route.corpus_id)=(c.organization,c.corp
 CROSS JOIN LATERAL (SELECT c.organization,c.segment_id AS id,c.version_id,c.segmentation_id) sg
 CROSS JOIN LATERAL (SELECT c.organization,c.version_id AS id,c.record_id,c.slot,c.baseline_ready,c.quarantined) v
 CROSS JOIN LATERAL (SELECT c.organization,c.record_id AS id,c.corpus_id,c.current_version_id,c.withdrawn) r
-CROSS JOIN LATERAL (SELECT pc.organization,pc.version_id,pc.plugin_id FROM projection_coverage pc WHERE pc.organization=c.organization AND pc.version_id=sg.version_id AND pc.generation_id=c.generation_id AND pc.segmentation_id=sg.segmentation_id AND ((c.evaluation_plugin='' AND ` + effectiveServingSQL("pc", "g", "v") + `) OR (c.evaluation_plugin<>'' AND pc.plugin_id=c.evaluation_plugin)) OFFSET 0) pc
+CROSS JOIN LATERAL (SELECT pc.organization,pc.version_id,pc.plugin_id FROM projection_coverage pc WHERE pc.organization=c.organization AND pc.version_id=sg.version_id AND pc.generation_id=c.generation_id AND pc.segmentation_id=sg.segmentation_id AND ((c.evaluation_plugin='' AND ` + resolvedServingSQL("pc", "g", "c") + `) OR (c.evaluation_plugin<>'' AND pc.plugin_id=c.evaluation_plugin)) OFFSET 0) pc
 `
 
-func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (string, []any) {
+// hydrationVisibility returns the caller's Record access predicate on the
+// hydration row c and the statement's arguments. leads binds the per-candidate
+// lead requests ($8) that only hydrateSQL reads.
+func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.Candidate, leads bool) (string, []any) {
 	args := hydrationArgs(scope, cs)
+	if leads {
+		include := make([]bool, len(cs))
+		for i, c := range cs {
+			include[i] = c.IncludeLead
+		}
+		args = append(args, include)
+	}
 	acl := visibilityPredicate(ctx, &args, "visible_record")
 	if acl == "" {
 		return "", args
@@ -627,37 +642,70 @@ var hydrateSourcesSQL = `CASE WHEN jsonb_typeof(c.derivation->'source_ranges')='
  FROM jsonb_array_elements(c.derivation->'source_ranges') WITH ORDINALITY AS item(value,ordinality)
  CROSS JOIN LATERAL (SELECT item.value->>'part_key' AS part_key,(item.value->>'start')::integer AS start_offset,(item.value->>'end')::integer AS end_offset,item.ordinality) sr
  LEFT JOIN LATERAL (SELECT vp.organization,vp.version_id,vp.part_key,vp.blob_id,vp.pack_offset,vp.pack_length FROM version_parts vp
-  WHERE sr.part_key<>c.part_key AND (vp.organization,vp.version_id,vp.part_key)>=(c.organization,sg.version_id,sr.part_key)
-  ORDER BY vp.organization,vp.version_id,vp.part_key LIMIT 1) sp ON (sp.organization,sp.version_id,sp.part_key)=(c.organization,sg.version_id,sr.part_key)
+  WHERE sr.part_key<>c.part_key AND (vp.organization,vp.version_id,vp.part_key)>=(c.organization,c.version_id,sr.part_key)
+  ORDER BY vp.organization,vp.version_id,vp.part_key LIMIT 1) sp ON (sp.organization,sp.version_id,sp.part_key)=(c.organization,c.version_id,sr.part_key)
  LEFT JOIN LATERAL (SELECT cb.organization,cb.blob_id,cb.object_key,cb.sha256,cb.byte_length FROM content_blobs cb
   WHERE sr.part_key<>c.part_key AND sp.blob_id IS NOT NULL AND (cb.organization,cb.blob_id)>=(c.organization,sp.blob_id)
   ORDER BY cb.organization,cb.blob_id LIMIT 1) sb ON (sb.organization,sb.blob_id)=(c.organization,sp.blob_id)
  WHERE (sr.part_key=c.part_key AND b.blob_id IS NOT NULL) OR sb.blob_id IS NOT NULL
 ) END`
 
-var hydrateSQL = hydrationLookupsSQL(true) + `SELECT c.n,r.id,v.id,r.corpus_id,sg.segmentation_id,sg.id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
+// hydrateRowFieldsSQL lists the columns of a hit or lead row of hydrateSQL.
+const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,manifest_blob_id,common_metadata,title`
+
+// hydrateSQL returns the single-statement hydration of a batch for the
+// caller's access predicate acl (hydrationVisibility). hits are the candidates
+// that pass every serving, currentness and access fence. Hits that asked for
+// their lead ($8) with a positive ordinal add their segmentation's opening
+// text segment as a lead row: one seek and one row per segmentation, serving
+// every hit of it (a hit that is its own lead has no other one). A lead shares
+// its hits' Version, Record and coverage, so it reuses their fences instead
+// of hydrating as a candidate of its own. Blob, Manifest and
+// packed-source metadata resolve the same way for hits and leads; segment
+// counts and embedding coverage only for hits.
+func hydrateSQL(acl string) string { return hydrateHeadSQL + acl + hydrateTailSQL }
+
+var hydrateHeadSQL = hydrationLookupsSQL(true) + `, hits AS MATERIALIZED (
+ SELECT c.*,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
+
+var hydrateTailSQL = `
+), leads AS MATERIALIZED (
+ SELECT h.n,lead.id AS segment_id,lead.part_key,lead.start_offset,lead.end_offset,lead.text_sha256,lead.derivation,` + prefixed("h.", hydrateRowFieldsSQL) + `
+ FROM (SELECT DISTINCT ON (h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin) h.n,` + prefixed("h.", hydrateRowFieldsSQL) + `
+  FROM hits h WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0
+  ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) h
+ CROSS JOIN LATERAL (SELECT sg.id,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation FROM segments sg
+  WHERE sg.organization=h.organization AND sg.segmentation_id=h.segmentation_id AND sg.derivation->'region' IS NULL AND sg.version_id=h.version_id
+  ORDER BY sg.organization,sg.segmentation_id,coalesce((sg.derivation->>'ordinal')::integer,0),sg.id LIMIT 1) lead
+), rows AS (
+ SELECT h.n,false AS lead,h.segment_id,h.part_key,h.start_offset,h.end_offset,h.text_sha256,h.derivation,h.embedding_space,` + prefixed("h.", hydrateRowFieldsSQL) + ` FROM hits h
+ UNION ALL
+ SELECT l.n,true,l.segment_id,l.part_key,l.start_offset,l.end_offset,l.text_sha256,l.derivation,NULL,` + prefixed("l.", hydrateRowFieldsSQL) + ` FROM leads l
+)
+SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
  jsonb_build_object('source_ranges',c.derivation->'source_ranges','source_separator',c.derivation->'source_separator','region',c.derivation->'region','ordinal',coalesce((c.derivation->>'ordinal')::integer,0)),
  ` + hydrateSourcesSQL + `,
- coalesce(ar.title,''),c.common_metadata,coalesce(s.segment_count,0)
-` + hydrationCandidatesSQL + `
-LEFT JOIN LATERAL (SELECT ar.organization,ar.record_id,ar.slot,ar.title FROM accepted_revisions ar
- WHERE (ar.organization,ar.record_id,ar.slot)>=(c.organization,v.record_id,v.slot)
- ORDER BY ar.organization,ar.record_id,ar.slot LIMIT 1) ar ON (ar.organization,ar.record_id,ar.slot)=(c.organization,v.record_id,v.slot)
+ coalesce(c.title,''),c.common_metadata,coalesce(s.segment_count,0)
+FROM rows c
 LEFT JOIN LATERAL (SELECT s.organization,s.id,s.segment_count FROM segmentations s
- WHERE (s.organization,s.id)>=(c.organization,sg.segmentation_id)
- ORDER BY s.organization,s.id LIMIT 1) s ON (s.organization,s.id)=(c.organization,sg.segmentation_id)
+ WHERE NOT c.lead AND (s.organization,s.id)>=(c.organization,c.segmentation_id)
+ ORDER BY s.organization,s.id LIMIT 1) s ON (s.organization,s.id)=(c.organization,c.segmentation_id)
 LEFT JOIN LATERAL (SELECT p.organization,p.version_id,p.part_key,p.blob_id,p.pack_offset,p.pack_length FROM version_parts p
- WHERE c.derivation->'region' IS NULL AND (p.organization,p.version_id,p.part_key)>=(c.organization,sg.version_id,c.part_key)
- ORDER BY p.organization,p.version_id,p.part_key LIMIT 1) p ON (p.organization,p.version_id,p.part_key)=(c.organization,sg.version_id,c.part_key)
+ WHERE c.derivation->'region' IS NULL AND (p.organization,p.version_id,p.part_key)>=(c.organization,c.version_id,c.part_key)
+ ORDER BY p.organization,p.version_id,p.part_key LIMIT 1) p ON (p.organization,p.version_id,p.part_key)=(c.organization,c.version_id,c.part_key)
 LEFT JOIN LATERAL (SELECT mb.organization,mb.blob_id,mb.object_key,mb.sha256,mb.byte_length FROM content_blobs mb
  WHERE c.derivation->'region' IS NULL AND p.pack_offset IS NULL AND jsonb_typeof(c.derivation->'source_ranges')='array' AND jsonb_array_length(CASE WHEN jsonb_typeof(c.derivation->'source_ranges')='array' THEN c.derivation->'source_ranges' ELSE '[]'::jsonb END)>1 AND c.manifest_blob_id IS NOT NULL AND (mb.organization,mb.blob_id)>=(c.organization,c.manifest_blob_id)
  ORDER BY mb.organization,mb.blob_id LIMIT 1) mb ON (mb.organization,mb.blob_id)=(c.organization,c.manifest_blob_id)
 LEFT JOIN LATERAL (SELECT b.organization,b.blob_id,b.object_key,b.sha256,b.byte_length FROM content_blobs b
  WHERE c.derivation->'region' IS NULL AND mb.blob_id IS NULL AND p.blob_id IS NOT NULL AND (b.organization,b.blob_id)>=(c.organization,p.blob_id)
  ORDER BY b.organization,b.blob_id LIMIT 1) b ON (b.organization,b.blob_id)=(c.organization,p.blob_id)
-LEFT JOIN LATERAL (SELECT ec.artifact_id AS id,ec.space_id FROM ` + embeddingCoverageForSegmentSQL("c.organization", "c.segment_id") + ` ec WHERE ec.generation_id=g.id AND ((c.evaluation_plugin='' AND ` + selectedVectorSpaceSQL("pc", "g", "v") + `=ec.space_id) OR (c.evaluation_plugin<>'' AND ec.space_id=c.evaluation_space))
-  AND ec.organization=c.organization AND ec.segment_id=c.segment_id AND ec.generation_id=c.generation_id ORDER BY ec.artifact_id LIMIT 1) e ON true
-` + hydrationFenceSQL
+LEFT JOIN LATERAL (SELECT ec.artifact_id AS id,ec.space_id FROM ` + embeddingCoverageForSegmentSQL("c.organization", "c.segment_id") + ` ec WHERE NOT c.lead AND ec.generation_id=c.generation_id AND ec.space_id=c.embedding_space
+  AND ec.organization=c.organization AND ec.segment_id=c.segment_id ORDER BY ec.artifact_id LIMIT 1) e ON true`
+
+// prefixed qualifies each column of a comma-separated list with prefix.
+func prefixed(prefix, columns string) string {
+	return prefix + strings.ReplaceAll(columns, ",", ","+prefix)
+}
 
 func hydrationArgs(scope corpus.Scope, cs []content.Candidate) []any {
 	orgs, segments, generations, evaluations, spaces := make([]string, len(cs)), make([]string, len(cs)), make([]string, len(cs)), make([]string, len(cs)), make([]string, len(cs))
@@ -708,6 +756,8 @@ func decodeHydratedSources(expected int, raw []byte) ([]content.LocatedSource, e
 	return sources, nil
 }
 
+var recheckSQL = hydrationLookupsSQL(false) + `SELECT c.n,r.corpus_id ` + hydrationCandidatesSQL + hydrationFenceSQL
+
 // RecheckHydration checks only mutable serving fences after canonical bytes
 // have been read. Immutable Part/blob/embedding metadata stays in the initial
 // hydration; both paths use the same authorization and currentness predicates.
@@ -716,8 +766,8 @@ func (s ProjectionStore) RecheckHydration(ctx context.Context, scope corpus.Scop
 	if len(cs) == 0 {
 		return out, nil
 	}
-	acl, args := hydrationVisibility(ctx, scope, cs)
-	rows, err := database(ctx, s.Pool).Query(ctx, hydrationLookupsSQL(false)+`SELECT c.n,r.corpus_id `+hydrationCandidatesSQL+hydrationFenceSQL+acl, args...)
+	acl, args := hydrationVisibility(ctx, scope, cs, false)
+	rows, err := database(ctx, s.Pool).Query(ctx, recheckSQL+acl, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -735,22 +785,22 @@ func (s ProjectionStore) RecheckHydration(ctx context.Context, scope corpus.Scop
 	return out, rows.Err()
 }
 
-// hydrateShardMin is the smallest batch split across concurrent pool
-// connections so cold random page reads overlap across storage I/O queues.
-const hydrateShardMin = 12
+// hydrateAtomicMax is the largest batch looked up by one statement, under
+// one snapshot. Search pages (tens to a couple of hundred unique candidates)
+// stay atomic, so a warm search whose blobs are all cached needs no recheck.
+const hydrateAtomicMax = 256
 
-// hydrateMaxShards caps per-search connection fan-out; pool sizing further
-// bounds it to at most a quarter of MaxConns so concurrent searches do not
-// starve the pool.
+// hydrateMaxShards caps per-search connection fan-out for larger batches;
+// pool sizing further bounds it to at most a quarter of MaxConns so
+// concurrent searches do not starve the pool. Shards overlap cold random page
+// reads across storage I/O queues.
 const hydrateMaxShards = 4
 
 func hydrateShards(candidates int, maxConns int32) int {
-	if candidates <= hydrateShardMin || maxConns < 4 {
+	if candidates <= hydrateAtomicMax || maxConns < 4 {
 		return 1
 	}
-	byPool := min(hydrateMaxShards, int(maxConns/4))
-	bySize := (candidates + hydrateShardMin - 1) / hydrateShardMin
-	return max(1, min(byPool, bySize))
+	return max(1, min(hydrateMaxShards, int(maxConns/4)))
 }
 
 // HydrateIsAtomic reports whether Hydrate for candidates executes under a
@@ -762,10 +812,16 @@ func (s ProjectionStore) HydrateIsAtomic(ctx context.Context, candidates int) bo
 	return hydrateShards(candidates, s.Pool.Config().MaxConns) == 1
 }
 
-// Hydrate looks a batch of candidates up with response and packed-source fields.
-// Large non-transactional batches fan out across a bounded slice of pool
-// connections so cold random seeks execute concurrently. A candidate outside
-// the caller's Corpora is absent, as if it did not exist.
+// HydratesLeads reports that Hydrate resolves Candidate.IncludeLead inline.
+func (ProjectionStore) HydratesLeads() bool { return true }
+
+var _ content.LeadHydrator = ProjectionStore{}
+
+// Hydrate looks a batch of candidates up with response and packed-source
+// fields, and the leads candidates ask for, in one statement. Batches over
+// hydrateAtomicMax outside a transaction fan out across a bounded slice of
+// pool connections so cold random seeks execute concurrently. A candidate
+// outside the caller's Corpora is absent, as if it did not exist.
 func (s ProjectionStore) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
 	if len(cs) == 0 {
 		return map[int]content.Located{}, nil
@@ -856,19 +912,22 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, scope corpus.Scope, c
 	if len(cs) == 0 {
 		return out, nil
 	}
-	acl, args := hydrationVisibility(ctx, scope, cs)
-	rows, err := database(ctx, s.Pool).Query(ctx, hydrateSQL+acl, args...)
+	acl, args := hydrationVisibility(ctx, scope, cs, true)
+	rows, err := database(ctx, s.Pool).Query(ctx, hydrateSQL(acl), args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
+	type leadKey struct{ segmentation, generation, evaluation string }
+	var leads map[leadKey]*content.Located
 	for rows.Next() {
 		var n int
+		var lead bool
 		var l content.Located
 		var corpusID string
 		var derivation, sourcesRaw, commonMetadata []byte
 		h := &l.Hydrated
-		if err = rows.Scan(&n, &h.RecordID, &h.VersionID, &corpusID, &h.SegmentationID, &h.Segment.ID, &h.Segment.PartKey, &h.Segment.Start, &h.Segment.End, &h.TextSHA256,
+		if err = rows.Scan(&n, &lead, &h.RecordID, &h.VersionID, &corpusID, &h.SegmentationID, &h.Segment.ID, &h.Segment.PartKey, &h.Segment.Start, &h.Segment.End, &h.TextSHA256,
 			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &h.TotalPassages); err != nil {
 			return nil, err
 		}
@@ -886,12 +945,31 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, scope corpus.Scope, c
 				return nil, err
 			}
 		}
-		h.GenerationID = cs[n-1].GenerationID
+		c := cs[n-1]
+		h.GenerationID = c.GenerationID
 		h.Availability = content.Availability{State: "retrieval_ready", Current: true, Searchable: true}
+		if lead {
+			if leads == nil {
+				leads = map[leadKey]*content.Located{}
+			}
+			leads[leadKey{h.SegmentationID, c.GenerationID, c.EvaluationPlugin}] = &l
+			continue
+		}
 		out[n-1] = l
 	}
 	if err = rows.Err(); err != nil {
 		return nil, err
+	}
+	// hydrateSQL emits one lead per segmentation; every hit of it that asked
+	// for its lead shares it. content.Service reports no lead for the lead
+	// itself.
+	for i, l := range out {
+		if c := cs[i]; c.IncludeLead && l.Segment.Derivation.Ordinal > 0 {
+			if lead := leads[leadKey{l.SegmentationID, c.GenerationID, c.EvaluationPlugin}]; lead != nil {
+				l.Lead = lead
+				out[i] = l
+			}
+		}
 	}
 	return out, nil
 }
@@ -900,7 +978,8 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, scope corpus.Scope, c
 type ProjectionStore struct{ Pool *pgxpool.Pool }
 
 // LeadSegments resolves the opening (lowest-ordinal) text segment ID for each
-// requested segmentation using the segments_by_version composite index.
+// requested segmentation with one segments_lead seek per segmentation. Hydrate
+// resolves the same leads inline for Candidate.IncludeLead.
 func (s ProjectionStore) LeadSegments(ctx context.Context, org string, refs []content.LeadSegmentRef) (map[string]string, error) {
 	out := map[string]string{}
 	if len(refs) == 0 {
@@ -918,7 +997,7 @@ JOIN LATERAL (
  SELECT sg.id FROM segments sg
  WHERE sg.organization=req.organization AND sg.version_id=req.version_id AND sg.segmentation_id=req.segmentation_id
    AND sg.derivation->'region' IS NULL
- ORDER BY coalesce((sg.derivation->>'ordinal')::integer,0), sg.id
+ ORDER BY sg.organization,sg.segmentation_id,coalesce((sg.derivation->>'ordinal')::integer,0),sg.id
  LIMIT 1
 ) s ON true`, orgs, versions, segmentations)
 	if err != nil {
