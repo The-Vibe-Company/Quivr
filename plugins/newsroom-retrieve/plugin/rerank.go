@@ -10,11 +10,53 @@ import (
 	"math"
 	"net/http"
 	"sync"
+	"time"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
 const (
 	maxRerankResponseBytes = 1 << 20
+	// rerankSafetyMargin reserves headroom before the engine's hard profile
+	// deadline or request budget expires so fallback_on_error: true can always
+	// serialize and return Stage-1 ranked results cleanly instead of HTTP 503.
+	rerankSafetyMargin     = 300 * time.Millisecond
+	defaultRerankTimeoutMS = 12000
 )
+
+var errRerankTimeout = errors.New("reranker request timed out")
+
+// computeRerankDeadline bounds the reranker HTTP call to the earliest of
+// now+timeoutMS, started+budget.RemainingTimeMS-rerankSafetyMargin, and
+// ctx.Deadline()-rerankSafetyMargin. Returns (_, false) when no positive
+// rerank window remains.
+func computeRerankDeadline(
+	ctx context.Context,
+	budget *quivrplugin.SearchBudget,
+	timeoutMS int,
+	started, now time.Time,
+) (time.Time, bool) {
+	if timeoutMS <= 0 {
+		timeoutMS = defaultRerankTimeoutMS
+	}
+	deadline := now.Add(time.Duration(timeoutMS) * time.Millisecond)
+	if budget != nil {
+		budgetDeadline := started.Add(time.Duration(budget.RemainingTimeMS)*time.Millisecond - rerankSafetyMargin)
+		if budgetDeadline.Before(deadline) {
+			deadline = budgetDeadline
+		}
+	}
+	if parentDeadline, ok := ctx.Deadline(); ok {
+		ctxDeadline := parentDeadline.Add(-rerankSafetyMargin)
+		if ctxDeadline.Before(deadline) {
+			deadline = ctxDeadline
+		}
+	}
+	if !deadline.After(now) {
+		return deadline, false
+	}
+	return deadline, true
+}
 
 type rerankResult struct {
 	Index          *int     `json:"index"`
@@ -70,6 +112,9 @@ func newRerankHTTPClient() *http.Client {
 // GPUs) and merges the results back into document order. Any shard failure
 // cancels sibling shards and returns the root error that triggered cancellation.
 func (r retriever) callRerankerSharded(ctx context.Context, cfg configuration, query string, docs []string, n int) (rerankScores, error) {
+	if len(docs) == 0 {
+		return rerankScores{}, nil
+	}
 	if n <= 1 || len(docs) < 2*n {
 		return r.callRerankerScores(ctx, cfg, query, docs)
 	}
@@ -156,7 +201,7 @@ func (r retriever) callRerankerScores(ctx context.Context, cfg configuration, qu
 	resp, err := r.client.Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return rerankScores{}, errors.New("reranker request timed out")
+			return rerankScores{}, errRerankTimeout
 		}
 		return rerankScores{}, errors.New("reranker request failed")
 	}
@@ -166,6 +211,9 @@ func (r retriever) callRerankerScores(ctx context.Context, cfg configuration, qu
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRerankResponseBytes+1))
 	if err != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return rerankScores{}, errRerankTimeout
+		}
 		return rerankScores{}, errors.New("reranker read failed")
 	}
 	if len(raw) > maxRerankResponseBytes {

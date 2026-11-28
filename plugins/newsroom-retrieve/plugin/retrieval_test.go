@@ -1,16 +1,24 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -55,6 +63,10 @@ func TestHighPerfDefaultsEnabledOutOfTheBox(t *testing.T) {
 	}
 	if cfg.RerankBandStart != 30 || cfg.RerankBandEnd != 80 || cfg.RerankParallelRequests != 2 {
 		t.Fatalf("expected Recall Band 30..80 and 2-shard defaults ON, got band=%d..%d shards=%d", cfg.RerankBandStart, cfg.RerankBandEnd, cfg.RerankParallelRequests)
+	}
+	if cfg.AdaptiveCascade || cfg.CascadeMediumTopK != 20 || cfg.CascadeMediumMaxDocChars != 1000 ||
+		cfg.CascadeMediumJaccardThreshold != 0.30 || cfg.CascadeMediumMarginThreshold != 0.08 || cfg.CascadeMediumDGapThreshold != 1.50 {
+		t.Fatalf("unexpected 3-tier adaptive cascade defaults: %+v", cfg)
 	}
 	if got := clampK(250, 10); got != 250 {
 		t.Fatalf("expected Plugin API 0.21 deep pool k=250 preserved, got %d", got)
@@ -313,9 +325,12 @@ func TestRecallBandStraddlesCutAndPreservesHeadAndMonotonicity(t *testing.T) {
 	}
 	req := &quivrplugin.SearchRequest{Profile: "deep", Round: 2, Limit: 6}
 	req.Query.Text = "q"
-	out, err := ret.applyDeepRerank(context.Background(), req, cfg, time.Now(), bundles)
+	out, meta, err := ret.applyDeepRerank(context.Background(), req, cfg, time.Now(), bundles, cascadeTierFull)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if meta.BandDocs != 2 || meta.BandGatedByLimit {
+		t.Fatalf("expected band executed with 2 docs, got %+v", meta)
 	}
 	if out[0].RecordID != "H0" || out[1].RecordID != "B0" || out[5].RecordID != "T0" {
 		t.Fatalf("unexpected Recall Band order: %s %s %s %s %s %s",
@@ -595,5 +610,728 @@ func TestCommonMetadataOverlapDateAlignmentAndPoolRecency(t *testing.T) {
 	dates := extractQueryDates("March 14, 2025 summit and 2024-11 review in 2023")
 	if len(dates) != 3 || dates[0] != (queryDate{Year: 2024, Month: 11}) || dates[1] != (queryDate{Year: 2025, Month: 3}) || dates[2] != (queryDate{Year: 2023, Month: 0}) {
 		t.Fatalf("unexpected extracted query dates: %+v", dates)
+	}
+}
+
+func TestLimitGatedRecallBandSkipsWhenLimitAtOrBelowBandStartAndPreservesTop30(t *testing.T) {
+	var lastDocs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Texts []string `json:"texts"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		lastDocs.Store(int32(len(body.Texts)))
+		out := make([]map[string]any, len(body.Texts))
+		for i, txt := range body.Texts {
+			// Batch-size-independent cross-encoder score per document.
+			raw := float64(100-i) * 0.1
+			if strings.Contains(txt, "BAND_GEM_DOC") {
+				raw = 25.0
+			} else if strings.Contains(txt, "HEAD_TOP_00") {
+				raw = 15.0
+			}
+			out[i] = map[string]any{"index": i, "score": 0.5, "raw_score": raw}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+
+	mkReq := func(limit int) *quivrplugin.SearchRequest {
+		cands := make([]quivrplugin.Candidate, 60)
+		for i := range cands {
+			txt := fmt.Sprintf("Dispatch body %02d about maritime port negotiations.", i)
+			if i == 0 {
+				txt = "HEAD_TOP_00 " + txt
+			}
+			if i == 45 {
+				txt = "BAND_GEM_DOC " + txt
+			}
+			cands[i] = quivrplugin.Candidate{
+				SegmentID:      fmt.Sprintf("seg_%02d", i),
+				RecordID:       fmt.Sprintf("rec_%02d", i),
+				PartKey:        "body",
+				Start:          0,
+				End:            len(txt),
+				Title:          fmt.Sprintf("Title %02d", i),
+				Text:           txt,
+				PassageOrdinal: intPtr(0),
+				TotalPassages:  1,
+				Score:          1.0 - float64(i)*0.01,
+			}
+		}
+		req := &quivrplugin.SearchRequest{
+			Profile: "deep",
+			Round:   2,
+			Limit:   limit,
+			Configuration: json.RawMessage(fmt.Sprintf(`{
+				"rerank_endpoint": %q,
+				"rerank_top_k": 40,
+				"rerank_band_start": 30,
+				"rerank_band_end": 60,
+				"rerank_band_weight": 0.95,
+				"rerank_parallel_requests": 1,
+				"dense_view_mode": "none",
+				"lexical_view_mode": "none"
+			}`, srv.URL)),
+			Spaces: []quivrplugin.SearchSpace{{ID: "sp1", Role: "served"}},
+			Served: []quivrplugin.ServedRequest{{
+				Round:        1,
+				RequestIndex: 0,
+				Request:      quivrplugin.CandidateRequest{Primitive: quivrplugin.PrimitiveNearVector, QueryText: "maritime port", Space: "sp1", K: 100},
+				Candidates:   cands,
+			}},
+		}
+		req.Query.Text = "maritime port"
+		req.Query.Mode = "semantic"
+		return req
+	}
+
+	ret := retriever{client: srv.Client()}
+
+	// Full limit=60 (> bandStart=30) MUST execute Recall Band (40 head + 20 band = 60 docs).
+	ans60, err := ret.Search(context.Background(), mkReq(60))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lastDocs.Load(); got != 60 {
+		t.Fatalf("expected limit=60 to send 60 docs (head+band), got %d", got)
+	}
+	if ans60.Ranking[30].SegmentID != "seg_45" || ans60.Ranking[30].Explanation != "newsroom+deep(band)" {
+		t.Fatalf("expected BAND_GEM_DOC promoted to rank 30 when limit>bandStart, got %+v", ans60.Ranking[30])
+	}
+
+	// limit=10 (<= bandStart=30) MUST skip Recall Band (only 40 head docs) with identical top-10 scores.
+	ans10, err := ret.Search(context.Background(), mkReq(10))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lastDocs.Load(); got != 40 {
+		t.Fatalf("expected limit=10 to gate Recall Band and send 40 docs, got %d", got)
+	}
+	for i := 0; i < 10; i++ {
+		if ans10.Ranking[i].SegmentID != ans60.Ranking[i].SegmentID || ans10.Ranking[i].Score != ans60.Ranking[i].Score {
+			t.Fatalf("top-10 mismatch at %d: limit10=%+v vs limit60=%+v", i, ans10.Ranking[i], ans60.Ranking[i])
+		}
+	}
+
+	// limit=30 (== bandStart=30) MUST also skip Recall Band with identical top-30 scores.
+	ans30, err := ret.Search(context.Background(), mkReq(30))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lastDocs.Load(); got != 40 {
+		t.Fatalf("expected limit=30 to gate Recall Band and send 40 docs, got %d", got)
+	}
+	for i := 0; i < 30; i++ {
+		if ans30.Ranking[i].SegmentID != ans60.Ranking[i].SegmentID || ans30.Ranking[i].Score != ans60.Ranking[i].Score {
+			t.Fatalf("top-30 mismatch at %d: limit30=%+v vs limit60=%+v", i, ans30.Ranking[i], ans60.Ranking[i])
+		}
+	}
+
+	// limit=31 (> bandStart=30) MUST run Recall Band and return the promoted band hit at rank 30.
+	ans31, err := ret.Search(context.Background(), mkReq(31))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lastDocs.Load(); got != 60 {
+		t.Fatalf("expected limit=31 to run Recall Band and send 60 docs, got %d", got)
+	}
+	if ans31.Ranking[30].SegmentID != "seg_45" {
+		t.Fatalf("expected limit=31 rank 30 to be promoted band hit seg_45, got %+v", ans31.Ranking[30])
+	}
+}
+
+func TestAdaptiveCascadeThreeTiersAndSchemaDiagnostics(t *testing.T) {
+	// 1. Direct tier decision boundary table.
+	th := cascadeThresholds{
+		HighJaccard:   0.50,
+		HighMargin:    0.15,
+		HighDGap:      2.25,
+		MediumEnabled: true,
+		MediumJaccard: 0.30,
+		MediumMargin:  0.08,
+		MediumDGap:    1.50,
+	}
+	cases := []struct {
+		name string
+		conf stage1Confidence
+		th   cascadeThresholds
+		want cascadeTier
+	}{
+		{"high_skip", stage1Confidence{Jaccard10: 0.60, ScoreMargin: 0.25, DenseGap: 2.80}, th, cascadeTierSkip},
+		{"medium_fast", stage1Confidence{Jaccard10: 0.40, ScoreMargin: 0.12, DenseGap: 1.90}, th, cascadeTierFast},
+		{"low_full_jaccard", stage1Confidence{Jaccard10: 0.20, ScoreMargin: 0.25, DenseGap: 2.80}, th, cascadeTierFull},
+		{"low_full_dgap", stage1Confidence{Jaccard10: 0.45, ScoreMargin: 0.14, DenseGap: 1.10}, th, cascadeTierFull},
+		{
+			"medium_disabled_falls_to_full",
+			stage1Confidence{Jaccard10: 0.40, ScoreMargin: 0.12, DenseGap: 1.90},
+			cascadeThresholds{HighJaccard: 0.50, HighMargin: 0.15, HighDGap: 2.25, MediumEnabled: false, MediumJaccard: 0.30, MediumMargin: 0.08, MediumDGap: 1.50},
+			cascadeTierFull,
+		},
+	}
+	for _, tc := range cases {
+		if got := decideCascadeTier(tc.conf, tc.th); got != tc.want {
+			t.Fatalf("%s: decideCascadeTier=%q want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// 2. End-to-end Search() verification for skip, fast, full, and adaptive_cascade=false.
+	var mu sync.Mutex
+	var calls int
+	var receivedDocs []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Texts []string `json:"texts"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		mu.Lock()
+		calls++
+		receivedDocs = append([]string(nil), body.Texts...)
+		mu.Unlock()
+		out := make([]map[string]any, len(body.Texts))
+		for i := range body.Texts {
+			out[i] = map[string]any{"index": i, "score": 0.5, "raw_score": float64(len(body.Texts) - i)}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+
+	resetCalls := func() {
+		mu.Lock()
+		calls = 0
+		receivedDocs = nil
+		mu.Unlock()
+	}
+
+	longBody := strings.Repeat("editorial dispatch content ", 120) // > 3000 chars
+	mkServed := func(overlap int, topBoost float64) []quivrplugin.ServedRequest {
+		dense := make([]quivrplugin.Candidate, 40)
+		for i := range dense {
+			score := 0.40 - float64(i)*0.002
+			if i < 5 {
+				score = 0.40 + topBoost - float64(i)*0.01
+			}
+			dense[i] = quivrplugin.Candidate{
+				SegmentID:      fmt.Sprintf("seg_d_%02d", i),
+				RecordID:       fmt.Sprintf("rec_%02d", i),
+				VersionID:      "v1",
+				PartKey:        "body",
+				Start:          0,
+				End:            len(longBody),
+				Title:          fmt.Sprintf("Headline %02d", i),
+				Text:           longBody,
+				PassageOrdinal: intPtr(0),
+				TotalPassages:  1,
+				Score:          score,
+			}
+		}
+		lex := make([]quivrplugin.Candidate, 10)
+		for i := 0; i < 10; i++ {
+			recID := fmt.Sprintf("rec_lexonly_%02d", i)
+			segID := fmt.Sprintf("seg_l_%02d", i)
+			if i < overlap {
+				recID = fmt.Sprintf("rec_%02d", i)
+				segID = fmt.Sprintf("seg_d_%02d", i)
+			}
+			lex[i] = quivrplugin.Candidate{
+				SegmentID:      segID,
+				RecordID:       recID,
+				VersionID:      "v1",
+				PartKey:        "body",
+				Start:          0,
+				End:            len(longBody),
+				Title:          fmt.Sprintf("Lex Headline %02d", i),
+				Text:           longBody,
+				PassageOrdinal: intPtr(0),
+				TotalPassages:  1,
+				Score:          20.0 - float64(i)*1.5,
+			}
+		}
+		return []quivrplugin.ServedRequest{
+			{
+				Round:        1,
+				RequestIndex: 0,
+				Request:      quivrplugin.CandidateRequest{Primitive: quivrplugin.PrimitiveNearVector, QueryText: "harbour strike", Space: "sp1", K: 100},
+				Candidates:   dense,
+			},
+			{
+				Round:        1,
+				RequestIndex: 1,
+				Request:      quivrplugin.CandidateRequest{Primitive: quivrplugin.PrimitiveBM25, QueryText: "harbour strike", Field: quivrplugin.FieldSource, K: 60, GroupBy: "record"},
+				Candidates:   lex,
+			},
+		}
+	}
+
+	mkSearchReq := func(cfgJSON string, limit int, served []quivrplugin.ServedRequest) *quivrplugin.SearchRequest {
+		req := &quivrplugin.SearchRequest{
+			Profile:       "deep",
+			Round:         2,
+			Limit:         limit,
+			Configuration: json.RawMessage(cfgJSON),
+			Spaces:        []quivrplugin.SearchSpace{{ID: "sp1", Role: "served"}},
+			Served:        served,
+		}
+		req.Query.Text = "harbour strike"
+		req.Query.Mode = "hybrid"
+		return req
+	}
+
+	ret := retriever{client: srv.Client()}
+	cascadeCfg := fmt.Sprintf(`{
+		"rerank_endpoint": %q,
+		"rerank_top_k": 35,
+		"rerank_max_doc_chars": 2000,
+		"rerank_band_start": 25,
+		"rerank_band_end": 40,
+		"rerank_parallel_requests": 1,
+		"dense_view_mode": "none",
+		"lexical_view_mode": "none",
+		"adaptive_cascade": true,
+		"cascade_jaccard_threshold": 0.50,
+		"cascade_margin_threshold": 0.15,
+		"cascade_dgap_threshold": 2.25,
+		"cascade_medium_top_k": 15,
+		"cascade_medium_max_doc_chars": 800,
+		"cascade_medium_jaccard_threshold": 0.30,
+		"cascade_medium_margin_threshold": 0.08,
+		"cascade_medium_dgap_threshold": 1.50
+	}`, srv.URL)
+
+	// High confidence (overlap=8/10 -> Jaccard10=0.667, large dense gap & margin) -> tier=skip, 0 GPU calls.
+	resetCalls()
+	ansSkip, err := ret.Search(context.Background(), mkSearchReq(cascadeCfg, 10, mkServed(8, 0.50)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 reranker calls on high-confidence skip tier, got %d", calls)
+	}
+	if !strings.Contains(ansSkip.Ranking[0].Explanation, "tier=skip") {
+		t.Fatalf("expected tier=skip diagnostic in explanation, got %q", ansSkip.Ranking[0].Explanation)
+	}
+
+	// Medium confidence (overlap=5/10 -> Jaccard10=5/15=0.333, below high 0.50, above medium 0.30) -> tier=fast, 15 docs @ <=800 chars, no band even with limit=30.
+	resetCalls()
+	ansFast, err := ret.Search(context.Background(), mkSearchReq(cascadeCfg, 30, mkServed(5, 0.45)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 {
+		t.Fatalf("expected 1 reranker call on medium-confidence fast tier, got %d", calls)
+	}
+	if len(receivedDocs) != 15 {
+		t.Fatalf("expected fast tier to send cascade_medium_top_k=15 docs (no Recall Band), got %d", len(receivedDocs))
+	}
+	for i, doc := range receivedDocs {
+		if n := utf8.RuneCountInString(doc); n > 800 {
+			t.Fatalf("fast tier doc %d exceeded cascade_medium_max_doc_chars=800: got %d runes", i, n)
+		}
+	}
+	if !strings.Contains(ansFast.Ranking[0].Explanation, "tier=fast") {
+		t.Fatalf("expected tier=fast diagnostic in explanation, got %q", ansFast.Ranking[0].Explanation)
+	}
+	for i := 1; i < len(ansFast.Ranking); i++ {
+		if ansFast.Ranking[i].Score > ansFast.Ranking[i-1].Score {
+			t.Fatalf("fast tier ranking not monotonic at %d: %f > %f", i, ansFast.Ranking[i].Score, ansFast.Ranking[i-1].Score)
+		}
+	}
+
+	// Low confidence (overlap=1/10 -> Jaccard10=1/19=0.053) -> tier=full, full rerank_top_k=35 docs @ >800 chars (up to 2000).
+	resetCalls()
+	ansFull, err := ret.Search(context.Background(), mkSearchReq(cascadeCfg, 10, mkServed(1, 0.05)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || len(receivedDocs) != 35 {
+		t.Fatalf("expected full tier (limit=10<=bandStart=25) to send 35 docs in 1 call, got calls=%d docs=%d", calls, len(receivedDocs))
+	}
+	if n := utf8.RuneCountInString(receivedDocs[0]); n <= 800 || n > 2000 {
+		t.Fatalf("expected full tier surrogate between 801..2000 runes, got %d", n)
+	}
+	if !strings.Contains(ansFull.Ranking[0].Explanation, "tier=full") {
+		t.Fatalf("expected tier=full diagnostic in explanation, got %q", ansFull.Ranking[0].Explanation)
+	}
+
+	// Default adaptive_cascade=false ignores high confidence and always runs tier=full.
+	resetCalls()
+	offCfg := strings.Replace(cascadeCfg, `"adaptive_cascade": true`, `"adaptive_cascade": false`, 1)
+	ansOff, err := ret.Search(context.Background(), mkSearchReq(offCfg, 10, mkServed(8, 0.50)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || len(receivedDocs) != 35 || !strings.Contains(ansOff.Ranking[0].Explanation, "tier=full") {
+		t.Fatalf("expected adaptive_cascade=false to run full tier, got calls=%d docs=%d exp=%q", calls, len(receivedDocs), ansOff.Ranking[0].Explanation)
+	}
+
+	// 3. Validate manifest schema (additionalProperties: false) + structured trace log via Plugin.Handler().
+	secretBytes := []byte("0123456789abcdef0123456789abcdef")
+	secretB64 := base64.RawURLEncoding.EncodeToString(secretBytes)
+	t.Setenv(quivrplugin.EnvSigningKeys, fmt.Sprintf(`{"active":"k1","keys":[{"id":"k1","secret":%q,"not_before":0,"not_after":0}]}`, secretB64))
+	signRequest := func(method, target string, body []byte) string {
+		now := time.Now().Unix()
+		sum := sha256.Sum256(body)
+		hdrJSON, _ := json.Marshal(map[string]string{"alg": "HS256", "typ": "quivr-engine+jwt", "kid": "k1"})
+		claimsJSON, _ := json.Marshal(map[string]any{
+			"aud":          "newsroom.retrieve",
+			"plugin_id":    "newsroom.retrieve",
+			"contribution": "retrieval",
+			"method":       method,
+			"target":       target,
+			"iat":          now,
+			"exp":          now + 30,
+			"body_sha256":  hex.EncodeToString(sum[:]),
+		})
+		unsigned := base64.RawURLEncoding.EncodeToString(hdrJSON) + "." + base64.RawURLEncoding.EncodeToString(claimsJSON)
+		mac := hmac.New(sha256.New, secretBytes)
+		_, _ = mac.Write([]byte(unsigned))
+		return "Bearer " + unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	p, err := quivrplugin.New("../quivr-plugin.yaml", quivrplugin.WithLogger(logger))
+	if err != nil {
+		t.Fatalf("load manifest: %v", err)
+	}
+	if err := p.Retrieval(ret); err != nil {
+		t.Fatal(err)
+	}
+	h, err := p.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	postSearch := func(cfgObj map[string]any, served []quivrplugin.ServedRequest) *httptest.ResponseRecorder {
+		payload := map[string]any{
+			"invocation_id":   "inv_cascade_test",
+			"contribution":    "retrieval",
+			"organization_id": "org_1",
+			"configuration":   cfgObj,
+			"profile":         "deep",
+			"round":           2,
+			"query":           map[string]any{"text": "harbour strike", "mode": "hybrid"},
+			"limit":           10,
+			"scope":           map[string]any{"corpus_ids": []string{"c1"}},
+			"spaces":          []map[string]any{{"id": "sp1", "owner": map[string]any{"kind": "engine"}, "model": "google/embeddinggemma-2", "dimensions": 768, "metric": "cosine", "indexes": []string{"hnsw"}, "query_modalities": []string{"text"}, "role": "served", "coverage": map[string]any{"segments": 100, "total": 100}}},
+			"served":          served,
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const target = "/v0/contributions/retrieval/search"
+		req := httptest.NewRequest(http.MethodPost, target, bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", signRequest(http.MethodPost, target, raw))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	validCfg := map[string]any{
+		"rerank_endpoint":                  srv.URL,
+		"adaptive_cascade":                 true,
+		"cascade_medium_top_k":             20,
+		"cascade_medium_max_doc_chars":     1000,
+		"cascade_medium_jaccard_threshold": 0.30,
+		"cascade_medium_margin_threshold":  0.08,
+		"cascade_medium_dgap_threshold":    1.50,
+		"rerank_parallel_requests":         1,
+		"dense_view_mode":                  "none",
+		"lexical_view_mode":                "none",
+	}
+
+	// Valid new cascade_medium_* keys are accepted and emit structured trace logs for all 3 tiers.
+	for _, tc := range []struct {
+		wantTier string
+		served   []quivrplugin.ServedRequest
+	}{
+		{"tier=skip", mkServed(8, 0.50)},
+		{"tier=fast", mkServed(5, 0.45)},
+		{"tier=full", mkServed(1, 0.05)},
+	} {
+		logBuf.Reset()
+		recOK := postSearch(validCfg, tc.served)
+		if recOK.Code != http.StatusOK {
+			t.Fatalf("%s: expected HTTP 200 for valid 3-tier cascade config, got %d: %s", tc.wantTier, recOK.Code, recOK.Body.String())
+		}
+		if !strings.Contains(logBuf.String(), tc.wantTier) {
+			t.Fatalf("expected structured trace log containing %q, got %q", tc.wantTier, logBuf.String())
+		}
+	}
+
+	// Unknown config key must still be rejected under additionalProperties: false.
+	recBad := postSearch(map[string]any{"cascade_unknown_knob": 1}, mkServed(8, 0.50))
+	if recBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for unknown config property, got %d: %s", recBad.Code, recBad.Body.String())
+	}
+}
+
+func TestRerankDeadlineSafetyMarginAndSingleShard(t *testing.T) {
+	// 1. Deterministic deadline math (no wall-clock waits).
+	base := time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
+	started := base
+	now := base.Add(20 * time.Millisecond)
+
+	// Tight context deadline (< 300ms remaining) leaves no safe rerank window.
+	tightCtx, tightCancel := context.WithDeadline(context.Background(), now.Add(250*time.Millisecond))
+	defer tightCancel()
+	if _, ok := computeRerankDeadline(tightCtx, nil, 12000, started, now); ok {
+		t.Fatal("expected deadline within 300ms safety margin to report exhausted budget")
+	}
+
+	// Parent deadline 1000ms away with rerank_timeout_ms=12000 bounds to parent - 300ms = now + 700ms.
+	boundedCtx, boundedCancel := context.WithDeadline(context.Background(), now.Add(1000*time.Millisecond))
+	defer boundedCancel()
+	gotDeadline, ok := computeRerankDeadline(boundedCtx, nil, 12000, started, now)
+	if !ok || !gotDeadline.Equal(now.Add(700*time.Millisecond)) {
+		t.Fatalf("expected deadline=%v ok=true, got %v ok=%v", now.Add(700*time.Millisecond), gotDeadline, ok)
+	}
+
+	// Request budget tighter than context deadline also respects 300ms safety margin.
+	gotBudget, ok := computeRerankDeadline(boundedCtx, &quivrplugin.SearchBudget{RemainingTimeMS: 600}, 12000, started, now)
+	wantBudget := started.Add(600*time.Millisecond - rerankSafetyMargin)
+	if !ok || !gotBudget.Equal(wantBudget) {
+		t.Fatalf("expected budget deadline=%v ok=true, got %v ok=%v", wantBudget, gotBudget, ok)
+	}
+
+	// Configured rerank_timeout_ms smaller than remaining - 300ms wins directly without extra margin deduction.
+	gotCfg, ok := computeRerankDeadline(boundedCtx, nil, 150, started, now)
+	if !ok || !gotCfg.Equal(now.Add(150*time.Millisecond)) {
+		t.Fatalf("expected configured timeout deadline=%v ok=true, got %v ok=%v", now.Add(150*time.Millisecond), gotCfg, ok)
+	}
+
+	// 2. End-to-end tight-deadline graceful fallback returns Stage-1 hits with 0 error and headroom left.
+	var hitCount atomic.Int32
+	release := make(chan struct{})
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCount.Add(1)
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+	}))
+	defer func() {
+		close(release)
+		hangSrv.Close()
+	}()
+
+	mkReq := func(cfgJSON string, budget *quivrplugin.SearchBudget) *quivrplugin.SearchRequest {
+		req := &quivrplugin.SearchRequest{
+			Profile:       "deep",
+			Round:         2,
+			Limit:         2,
+			Budget:        budget,
+			Configuration: json.RawMessage(cfgJSON),
+			Spaces:        []quivrplugin.SearchSpace{{ID: "sp1", Role: "served"}},
+			Served: []quivrplugin.ServedRequest{{
+				Round:        1,
+				RequestIndex: 0,
+				Request:      quivrplugin.CandidateRequest{Primitive: quivrplugin.PrimitiveNearVector, QueryText: "harbour strike", Space: "sp1", K: 100},
+				Candidates: []quivrplugin.Candidate{
+					{SegmentID: "s1", RecordID: "r1", PartKey: "body", Start: 0, Text: "Harbour strike blocks ships", Score: 0.9},
+					{SegmentID: "s2", RecordID: "r2", PartKey: "body", Start: 0, Text: "Other news", Score: 0.5},
+				},
+			}},
+		}
+		req.Query.Text = "harbour strike"
+		req.Query.Mode = "semantic"
+		return req
+	}
+
+	ret := retriever{client: hangSrv.Client()}
+	cfgJSON := fmt.Sprintf(`{"rerank_endpoint":%q,"rerank_timeout_ms":12000,"rerank_parallel_requests":1,"fallback_on_error":true}`, hangSrv.URL)
+
+	// Sub-margin deadline (200ms < 300ms): immediately falls back to Stage-1 without calling reranker.
+	ctxSub, cancelSub := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancelSub()
+	ansSub, err := ret.Search(ctxSub, mkReq(cfgJSON, nil))
+	if err != nil {
+		t.Fatalf("expected graceful Stage-1 fallback under sub-margin deadline, got err=%v", err)
+	}
+	if hitCount.Load() != 0 {
+		t.Fatalf("expected 0 reranker HTTP calls when remaining deadline < 300ms safety margin, got %d", hitCount.Load())
+	}
+	if len(ansSub.Ranking) != 2 || ansSub.Ranking[0].SegmentID != "s1" || !strings.Contains(ansSub.Ranking[0].Explanation, "fallback=budget") {
+		t.Fatalf("unexpected sub-margin fallback ranking: %+v", ansSub.Ranking)
+	}
+
+	// Slightly above margin (380ms -> ~80ms rerank window, 300ms margin): hanging reranker is canceled well before parent deadline.
+	ctxAbove, cancelAbove := context.WithTimeout(context.Background(), 380*time.Millisecond)
+	defer cancelAbove()
+	parentDeadline, _ := ctxAbove.Deadline()
+	ansAbove, err := ret.Search(ctxAbove, mkReq(cfgJSON, nil))
+	if err != nil {
+		t.Fatalf("expected graceful Stage-1 fallback when hanging reranker hits bounded deadline, got err=%v", err)
+	}
+	if ctxAbove.Err() != nil {
+		t.Fatalf("parent context must still be alive after bounded rerank fallback, got %v", ctxAbove.Err())
+	}
+	if rem := time.Until(parentDeadline); rem < 150*time.Millisecond {
+		t.Fatalf("expected >=150ms safety margin remaining before parent deadline, got %v", rem)
+	}
+	if len(ansAbove.Ranking) != 2 || ansAbove.Ranking[0].SegmentID != "s1" || !strings.Contains(ansAbove.Ranking[0].Explanation, "fallback=timeout") {
+		t.Fatalf("unexpected timeout fallback ranking: %+v", ansAbove.Ranking)
+	}
+
+	// 3. Single-shard option (rerank_parallel_requests: 1) sends a large 50-doc batch in 1 HTTP call.
+	var singleCalls atomic.Int32
+	var singleDocs atomic.Int32
+	singleSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		singleCalls.Add(1)
+		var body struct {
+			Texts []string `json:"texts"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		singleDocs.Add(int32(len(body.Texts)))
+		out := make([]map[string]any, len(body.Texts))
+		for i := range body.Texts {
+			out[i] = map[string]any{"index": i, "score": 0.5, "raw_score": float64(len(body.Texts) - i)}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer singleSrv.Close()
+	retSingle := retriever{client: singleSrv.Client()}
+	cfgSingle, err := readConfig(json.RawMessage(fmt.Sprintf(`{"rerank_endpoint":%q,"rerank_parallel_requests":1}`, singleSrv.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs50 := make([]string, 50)
+	for i := range docs50 {
+		docs50[i] = fmt.Sprintf("doc_%02d", i)
+	}
+	if _, err := retSingle.callRerankerSharded(context.Background(), cfgSingle, "q", docs50, cfgSingle.RerankParallelRequests); err != nil {
+		t.Fatal(err)
+	}
+	if singleCalls.Load() != 1 || singleDocs.Load() != 50 {
+		t.Fatalf("expected single-shard option to send 50 docs in 1 request, got calls=%d docs=%d", singleCalls.Load(), singleDocs.Load())
+	}
+}
+
+func BenchmarkDeepRerankLimitGatingAndCascade(b *testing.B) {
+	var totalDocs atomic.Int64
+	var totalReqBytes atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Texts []string `json:"texts"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		totalDocs.Add(int64(len(body.Texts)))
+		totalReqBytes.Add(r.ContentLength)
+		out := make([]map[string]any, len(body.Texts))
+		for i := range body.Texts {
+			out[i] = map[string]any{"index": i, "score": 0.5, "raw_score": float64(len(body.Texts) - i)}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer srv.Close()
+
+	longBody := strings.Repeat("editorial dispatch newsroom passage ", 80)
+	mkServed := func(overlap int, topBoost float64) []quivrplugin.ServedRequest {
+		dense := make([]quivrplugin.Candidate, 100)
+		for i := range dense {
+			score := 0.45 - float64(i)*0.002
+			if i < 5 {
+				score = 0.45 + topBoost - float64(i)*0.01
+			}
+			dense[i] = quivrplugin.Candidate{
+				SegmentID:      fmt.Sprintf("seg_d_%03d", i),
+				RecordID:       fmt.Sprintf("rec_%03d", i),
+				PartKey:        "body",
+				Start:          0,
+				End:            len(longBody),
+				Title:          fmt.Sprintf("Headline %03d", i),
+				Text:           longBody,
+				PassageOrdinal: intPtr(0),
+				TotalPassages:  1,
+				Score:          score,
+			}
+		}
+		lex := make([]quivrplugin.Candidate, 10)
+		for i := range lex {
+			recID := fmt.Sprintf("rec_l_%03d", i)
+			segID := fmt.Sprintf("seg_l_%03d", i)
+			if i < overlap {
+				recID = fmt.Sprintf("rec_%03d", i)
+				segID = fmt.Sprintf("seg_d_%03d", i)
+			}
+			lex[i] = quivrplugin.Candidate{
+				SegmentID:      segID,
+				RecordID:       recID,
+				PartKey:        "body",
+				Start:          0,
+				End:            len(longBody),
+				Title:          fmt.Sprintf("Lex %03d", i),
+				Text:           longBody,
+				PassageOrdinal: intPtr(0),
+				TotalPassages:  1,
+				Score:          20.0 - float64(i),
+			}
+		}
+		return []quivrplugin.ServedRequest{
+			{
+				Round:        1,
+				RequestIndex: 0,
+				Request:      quivrplugin.CandidateRequest{Primitive: quivrplugin.PrimitiveNearVector, QueryText: "harbour strike", Space: "sp1", K: 100},
+				Candidates:   dense,
+			},
+			{
+				Round:        1,
+				RequestIndex: 1,
+				Request:      quivrplugin.CandidateRequest{Primitive: quivrplugin.PrimitiveBM25, QueryText: "harbour strike", Field: quivrplugin.FieldSource, K: 60, GroupBy: "record"},
+				Candidates:   lex,
+			},
+		}
+	}
+
+	ret := retriever{client: srv.Client()}
+	scenarios := []struct {
+		name     string
+		limit    int
+		adaptive bool
+		overlap  int
+		topBoost float64
+	}{
+		{"full_limit50_with_band", 50, false, 1, 0.05},
+		{"full_limit10_band_gated", 10, false, 1, 0.05},
+		{"cascade_fast_limit10", 10, true, 5, 0.45},
+		{"cascade_skip_limit10", 10, true, 8, 0.50},
+	}
+
+	for _, sc := range scenarios {
+		b.Run(sc.name, func(b *testing.B) {
+			cfgJSON := json.RawMessage(fmt.Sprintf(`{
+				"rerank_endpoint": %q,
+				"rerank_parallel_requests": 1,
+				"dense_view_mode": "none",
+				"lexical_view_mode": "none",
+				"adaptive_cascade": %t
+			}`, srv.URL, sc.adaptive))
+			served := mkServed(sc.overlap, sc.topBoost)
+			req := &quivrplugin.SearchRequest{
+				Profile:       "deep",
+				Round:         2,
+				Limit:         sc.limit,
+				Configuration: cfgJSON,
+				Spaces:        []quivrplugin.SearchSpace{{ID: "sp1", Role: "served"}},
+				Served:        served,
+			}
+			req.Query.Text = "harbour strike"
+			req.Query.Mode = "hybrid"
+
+			totalDocs.Store(0)
+			totalReqBytes.Store(0)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := ret.Search(context.Background(), req); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.StopTimer()
+			b.ReportMetric(float64(totalDocs.Load())/float64(b.N), "docs/op")
+			b.ReportMetric(float64(totalReqBytes.Load())/float64(b.N), "req-bytes/op")
+		})
 	}
 }
