@@ -612,7 +612,7 @@ func Run(command string, args ...string) error {
 	if command == "api" {
 		hydrationBlobCache = content.NewHydrationBlobCache(hydrationBlobCacheBytes)
 	}
-	contents := content.Service{Submissions: submissions, Receipts: receipts, RecordStore: records, Versions: versions, Materialization: materialization, Catalog: records, Stats: postgres.CorpusStatsStore{Pool: pool}, Facets: records, Blobs: blobs, BlobCache: hydrationBlobCache, Baseline: baseline, Embeddings: embeddings, BlobSource: uploadStore, Relations: records, Extensions: live, Normalizations: normalizations, Supersession: normalizations, Routes: live,
+	contents := content.Service{Submissions: submissions, Receipts: receipts, RecordStore: records, Versions: versions, Materialization: materialization, Catalog: records, Stats: postgres.CorpusStatsStore{Pool: pool}, Facets: records, Blobs: blobs, BlobCache: hydrationBlobCache, Baseline: baseline, Embeddings: embeddings, BlobSource: uploadStore, Relations: records, Extensions: live, Normalizations: normalizations, Supersession: normalizations, Routes: live, Parts: versions, Streams: blobs,
 		Received: recorder.Received}
 	uploadService := uploads.Service{Store: uploadStore, Transfer: blobs}
 	projection, closeProjection, err := weaviate.NewWithTransport(cfg.WeaviateURL, cfg.WeaviateGRPCAddress, cfg.TLS.Weaviate, cfg.WeaviateAPIKey)

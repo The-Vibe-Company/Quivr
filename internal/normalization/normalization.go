@@ -252,7 +252,11 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 	if err != nil {
 		return s.retry(ctx, org, receiptID, "blob_verification_unavailable", err)
 	}
-	stored, err := s.Store.SaveNormalized(ctx, org, work.VersionID, content.Normalized{Outcome: content.OutcomeNormalized, Manifest: blob, Provenance: inv.provenance, InputBlobID: input.ID, Extensions: response.Extensions})
+	media, err := s.storeMedia(ctx, org, pin, response)
+	if err != nil {
+		return s.retry(ctx, org, receiptID, "derivative_storage_unavailable", err)
+	}
+	stored, err := s.Store.SaveNormalized(ctx, org, work.VersionID, content.Normalized{Outcome: content.OutcomeNormalized, Manifest: blob, Provenance: inv.provenance, InputBlobID: input.ID, Extensions: response.Extensions, Media: media})
 	if err != nil {
 		return s.retry(ctx, org, receiptID, "normalization_store_unavailable", err)
 	}
@@ -260,13 +264,47 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 	// key is a normalizer_conflict. It never overwrites the recorded outcome,
 	// which is the one the Version publishes, and it is recorded so that the
 	// Version read shows it.
-	if stored.Provenance.IdempotencyKey == inv.provenance.IdempotencyKey && stored.Outcome == content.OutcomeNormalized && (stored.Manifest.SHA256 != blob.SHA256 || !sameExtensions(stored.Extensions, response.Extensions)) {
+	if stored.Provenance.IdempotencyKey == inv.provenance.IdempotencyKey && stored.Outcome == content.OutcomeNormalized && (stored.Manifest.SHA256 != blob.SHA256 || !sameExtensions(stored.Extensions, response.Extensions) || !sameMedia(stored.Media, media)) {
 		slog.Warn("normalizer_conflict: divergent output for one idempotency key; the recorded Manifest is kept", "receipt_id", receiptID, "version_id", work.VersionID, "plugin_id", inv.provenance.PluginID, "invocation_id", inv.provenance.InvocationID)
 		if err := s.Store.RecordConflict(ctx, org, work.VersionID, content.NormalizationConflict{InvocationID: inv.provenance.InvocationID, ManifestSHA256: blob.SHA256}); err != nil {
 			return s.retry(ctx, org, receiptID, "normalization_store_unavailable", err)
 		}
 	}
 	return nil
+}
+
+// storeMedia writes the derivatives of a checked response as immutable
+// content-addressed objects of the Organization: plugins.CheckNormalizerOutput
+// has already bounded them and verified their bytes against their declared
+// checksum, media type and dimensions. Only the engine ever writes them.
+func (s Service) storeMedia(ctx context.Context, org string, pin *plugins.Pin, r plugins.NormalizerResponse) (*content.NormalizedMedia, error) {
+	media := &content.NormalizedMedia{Parts: r.PartMedia}
+	producer := pin.Manifest.ID + "@" + pin.Manifest.Version
+	for _, d := range r.Derivatives {
+		blob, err := s.Content.Blobs.Put(ctx, org, d.Data)
+		if err != nil {
+			return nil, err
+		}
+		if blob.SHA256 != d.SHA256 || blob.Size != int64(len(d.Data)) {
+			return nil, fmt.Errorf("stored derivative differs from its verified bytes: %w", content.ErrArtifactCorrupt)
+		}
+		media.Derivatives = append(media.Derivatives, content.Derivative{PartKey: d.PartKey, Kind: d.Kind, Variant: d.Variant, MediaType: d.MediaType, Width: d.Width, Height: d.Height, Blob: blob, Producer: producer})
+	}
+	if media.Empty() {
+		return nil, nil
+	}
+	return media, nil
+}
+
+// sameMedia compares two outputs' media by their JSON, absent and empty
+// being equal.
+func sameMedia(a, b *content.NormalizedMedia) bool {
+	if a.Empty() || b.Empty() {
+		return a.Empty() && b.Empty()
+	}
+	x, errA := json.Marshal(a)
+	y, errB := json.Marshal(b)
+	return errA == nil && errB == nil && string(x) == string(y)
 }
 
 // sameExtensions compares two outputs' top-level extensions by their

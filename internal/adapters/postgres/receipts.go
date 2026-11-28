@@ -115,7 +115,7 @@ func quarantinedReceiptDiagnostic(ctx context.Context, q querier, org, versionID
 		return &d, nil
 	}
 	if q != nil {
-		n, err := (NormalizationStore{}).scanNormalization(ctx, q.QueryRow(ctx, `SELECT `+normalizationMetadataColumns+`, '{}'::jsonb, '', '', 0 FROM normalizations WHERE organization=$1 AND version_id=$2`, org, versionID))
+		n, err := (NormalizationStore{}).scanNormalization(ctx, q.QueryRow(ctx, `SELECT `+normalizationMetadataColumns+`, '{}'::jsonb, '', '', 0, NULL::jsonb FROM normalizations WHERE organization=$1 AND version_id=$2`, org, versionID))
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, nil

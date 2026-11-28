@@ -29,6 +29,7 @@ Every endpoint requires `ApiKey` unless it says otherwise.
 | [`POST /v0/records/withdrawals`](#post-v0recordswithdrawals) | `withdrawRecord` | `content:write` |
 | [`GET /v0/records/{record_id}`](#get-v0recordsrecord_id) | `getRecord` | `content:read` |
 | [`GET /v0/records/{record_id}/versions/{version_id}`](#get-v0recordsrecord_idversionsversion_id) | `getVersion` | `content:read` |
+| [`GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content`](#get-v0recordsrecord_idversionsversion_idpartspart_keycontent) | `getVersionPartContent` | `content:read` |
 | [`POST /v0/facets`](#post-v0facets) | `countFacets` | `content:read` |
 | [`GET /v0/corpora/{corpus_id}/stats`](#get-v0corporacorpus_idstats) | `getCorpusStats` | `content:read` |
 | [`POST /v0/corpora`](#post-v0corpora) | `createCorpus` | `corpora:write` |
@@ -274,6 +275,31 @@ Authorized immutable source Manifest plus separate live availability and relatio
 | --- | --- | --- |
 | `200` | `application/json` [`Version`](#version) | Successful response |
 | `default` | `application/json` [`Error`](#error) | Structured error. 400 malformed; 401 unauthenticated; 403 forbidden action; 404 absent or inaccessible; 409 conflict; 413 oversized; 422 invalid input; 429 throttled; 503 temporary failure. |
+
+#### `GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content`
+
+Operation `getVersionPartContent`. Requires `content:read`.
+
+Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+
+**Parameters**
+
+| Name | In | Type | Required | Description |
+| --- | --- | --- | --- | --- |
+| `record_id` | path | string | yes | Minimum length `1`. |
+| `version_id` | path | string | yes | Minimum length `1`. |
+| `part_key` | path | string | yes | Minimum length `1`. |
+| `variant` | query | string |  | original (default) serves the Blob Part's verified Blob; thumbnail and preview serve the engine-verified derivative a normalizer produced for it. One of `original`, `thumbnail`, `preview`. Default `original`. |
+| `If-None-Match` | header | string |  | ETags of bytes the caller already holds, comma-separated or repeated; a match on the strong ETag of this content answers 304 after the same access checks, without reading storage. |
+
+**Responses**
+
+| Status | Body | Description |
+| --- | --- | --- |
+| `200` | `*/*` string (binary)<br><br>Header `ETag`: string. The quoted lower-case hex SHA-256 of the bytes.<br><br>Header `Cache-Control`: string. Always private, no-store.<br><br>Header `Content-Disposition`: string. inline for JPEG, PNG, WebP and GIF images; attachment otherwise.<br><br>Header `X-Content-Type-Options`: string. Always nosniff. | The verified bytes, in the media type recorded for the Blob or derivative. |
+| `304` |  | If-None-Match named the ETag of these bytes; no body. |
+| `4XX` | `application/json` [`Error`](#error) | Structured error. 400 malformed; 401 unauthenticated; 403 forbidden action; 404 absent or inaccessible; 429 throttled. A JSON 200 body is a Blob Part's own bytes, never an Error, so errors are declared by status class rather than as the default response. |
+| `5XX` | `application/json` [`Error`](#error) | Structured error. 503 temporary failure. |
 
 ### Facets
 

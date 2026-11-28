@@ -70,6 +70,24 @@ type NormalizerResponse struct {
 	Extensions content.Extensions  `json:"extensions,omitempty"`
 	Language   string              `json:"language,omitempty"`
 	Warnings   []NormalizerWarning `json:"warnings,omitempty"`
+	// PartMedia and Derivatives (Plugin API 0.22.0, normalizer_derivatives)
+	// describe the Manifest's Blob Parts and carry bounded renditions of them,
+	// which only the engine stores.
+	PartMedia   []content.BlobPartFacts `json:"part_media,omitempty"`
+	Derivatives []NormalizerDerivative  `json:"derivatives,omitempty"`
+}
+
+// NormalizerDerivative is one bounded rendition of a Blob Part a normalizer
+// returns inline; Data is base64 on the wire.
+type NormalizerDerivative struct {
+	PartKey   string `json:"part_key"`
+	Kind      string `json:"kind"`
+	Variant   string `json:"variant"`
+	MediaType string `json:"media_type"`
+	Width     int    `json:"width"`
+	Height    int    `json:"height"`
+	SHA256    string `json:"sha256"`
+	Data      []byte `json:"data"`
 }
 
 // InvocationID identifies one attempt, while a request's key identifies work.

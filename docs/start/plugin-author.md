@@ -21,6 +21,7 @@ How to extend Quivr with your own plugins, for example a new file format or a ne
 
 ## Guides
 
+- [Image Metadata Normalizer Plugin](../../plugins/image-metadata/README.md): normalize photos into searchable Parts from EXIF, IPTC and XMP metadata, with an engine-stored thumbnail
 - [Read NewsML-G2 text items](../../plugins/newsml-g2/README.md): normalize NewsML-G2 text items and preserve their source metadata
 - [pdf-text](../../plugins/pdf-text/README.md): the reference PDF normalizer, one Part per page
 - [push-source](../../plugins/push-source/README.md): an offline instance-token push source and its certification

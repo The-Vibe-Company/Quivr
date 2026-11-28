@@ -188,25 +188,31 @@ func (r *ImageRegion) Valid() bool {
 }
 
 type SegmentDerivation struct {
-	SourceRanges     []SourceRange `json:"source_ranges,omitempty"`
-	SourceSeparator  string        `json:"source_separator,omitempty"`
-	Region           *ImageRegion  `json:"region,omitempty"`
-	Ordinal          int           `json:"ordinal"`
-	UTF8Start        int           `json:"utf8_start"`
-	UTF8End          int           `json:"utf8_end"`
-	TokenStart       int           `json:"token_start"`
-	TokenEnd         int           `json:"token_end"`
-	Overlap          int           `json:"overlap_tokens"`
-	HardStart        bool          `json:"hard_start"`
-	HardEnd          bool          `json:"hard_end"`
-	NormalizedSHA256 string        `json:"normalized_content_sha256"`
-	TitleFullSHA256  string        `json:"full_title_sha256,omitempty"`
-	TitleUsedSHA256  string        `json:"title_used_sha256,omitempty"`
-	TitleTokens      int           `json:"title_tokens"`
-	TitleTruncated   bool          `json:"title_truncated"`
-	ModelInput       string        `json:"model_input"`
-	ModelInputSHA256 string        `json:"model_input_sha256"`
-	ModelTokens      int           `json:"model_tokens"`
+	SourceRanges    []SourceRange `json:"source_ranges,omitempty"`
+	SourceSeparator string        `json:"source_separator,omitempty"`
+	Region          *ImageRegion  `json:"region,omitempty"`
+	// Temporal anchors the segment in time on a video or audio Blob Part,
+	// alone or with Region for a localized keyframe (ADR 0010).
+	Temporal *TemporalAnchor `json:"temporal,omitempty"`
+	// Modality is text, image, video or audio; empty on legacy derivations,
+	// which InferredModality reads.
+	Modality         string `json:"modality,omitempty"`
+	Ordinal          int    `json:"ordinal"`
+	UTF8Start        int    `json:"utf8_start"`
+	UTF8End          int    `json:"utf8_end"`
+	TokenStart       int    `json:"token_start"`
+	TokenEnd         int    `json:"token_end"`
+	Overlap          int    `json:"overlap_tokens"`
+	HardStart        bool   `json:"hard_start"`
+	HardEnd          bool   `json:"hard_end"`
+	NormalizedSHA256 string `json:"normalized_content_sha256"`
+	TitleFullSHA256  string `json:"full_title_sha256,omitempty"`
+	TitleUsedSHA256  string `json:"title_used_sha256,omitempty"`
+	TitleTokens      int    `json:"title_tokens"`
+	TitleTruncated   bool   `json:"title_truncated"`
+	ModelInput       string `json:"model_input"`
+	ModelInputSHA256 string `json:"model_input_sha256"`
+	ModelTokens      int    `json:"model_tokens"`
 	// LexicalText is the keyword-search text an ingestion plugin returned
 	// for the segment, indexed apart from the source text.
 	LexicalText string `json:"lexical_text,omitempty"`
@@ -466,7 +472,7 @@ func (s Service) SaveSegmentation(ctx context.Context, org string, v Version, re
 	for i := range result.Segments {
 		p := &result.Segments[i]
 		if blobSHA, isBlob := blobParts[p.PartKey]; isBlob {
-			if p.Start != 0 || p.End != 0 || p.Text != "" || len(p.Derivation.SourceRanges) > 0 || !p.Derivation.Region.Valid() {
+			if p.Start != 0 || p.End != 0 || p.Text != "" || len(p.Derivation.SourceRanges) > 0 || !validBlobAnchors(p.Derivation.Region, p.Derivation.Temporal, p.Derivation.Modality) {
 				return ErrInvalid
 			}
 			if p.TitleKey != "" {
@@ -485,7 +491,7 @@ func (s Service) SaveSegmentation(ctx context.Context, org string, v Version, re
 			}
 			continue
 		}
-		if p.Derivation.Region != nil {
+		if !validTextAnchors(p.Derivation.Region, p.Derivation.Temporal, p.Derivation.Modality) {
 			return ErrInvalid
 		}
 		text, ok := parts[p.PartKey]
@@ -1154,7 +1160,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 	total := 0
 	for i, l := range located {
 		switch {
-		case len(l.Sources) == 0 && l.Blob.Key == "" && l.ManifestBlob.Key == "" && l.Segment.Derivation.Region != nil && l.Segment.Start == 0 && l.Segment.End == 0:
+		case len(l.Sources) == 0 && l.Blob.Key == "" && l.ManifestBlob.Key == "" && (l.Segment.Derivation.Region != nil || l.Segment.Derivation.Temporal != nil) && l.Segment.Start == 0 && l.Segment.End == 0:
 			if regionOnly == nil {
 				regionOnly = map[int]bool{}
 			}
@@ -1460,6 +1466,15 @@ func (p PackRange) bounds(size int64) ([2]int64, error) {
 
 func SegmentID(org, segmentation string, p Segment) string {
 	base := StableID("segment", org, segmentation, p.PartKey, strconv.Itoa(p.Derivation.Ordinal), strconv.Itoa(p.Start), strconv.Itoa(p.End), strconv.Itoa(p.Derivation.UTF8Start), strconv.Itoa(p.Derivation.UTF8End), p.Derivation.NormalizedSHA256, Hash([]byte(p.Text)))
+	// Legacy text, region and packed segments keep their exact hash inputs,
+	// so no persisted id changes. A temporal anchor, or a modality other than
+	// the one a legacy derivation implies, hashes in its own domain.
+	if d := p.Derivation; d.Temporal != nil || d.Modality != "" && d.Modality != legacyModality(d.Region) {
+		region, _ := json.Marshal(d.Region)
+		temporal, _ := json.Marshal(d.Temporal)
+		ranges, _ := json.Marshal(d.SourceRanges)
+		return StableID("multimodal-segment", base, d.InferredModality(), string(region), string(temporal), string(ranges), d.SourceSeparator)
+	}
 	if p.Derivation.Region != nil {
 		raw, _ := json.Marshal(p.Derivation.Region)
 		return StableID("region-segment", base, string(raw))

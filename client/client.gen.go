@@ -1503,6 +1503,27 @@ func (e ListRecordsParamsOrder) Valid() bool {
 	}
 }
 
+// Defines values for GetVersionPartContentParamsVariant.
+const (
+	Original  GetVersionPartContentParamsVariant = "original"
+	Preview   GetVersionPartContentParamsVariant = "preview"
+	Thumbnail GetVersionPartContentParamsVariant = "thumbnail"
+)
+
+// Valid indicates whether the value is a known member of the GetVersionPartContentParamsVariant enum.
+func (e GetVersionPartContentParamsVariant) Valid() bool {
+	switch e {
+	case Original:
+		return true
+	case Preview:
+		return true
+	case Thumbnail:
+		return true
+	default:
+		return false
+	}
+}
+
 // ActionRequest defines model for ActionRequest.
 type ActionRequest struct {
 	IdempotencyKey string `json:"idempotency_key"`
@@ -4177,6 +4198,18 @@ type CountRecordsParams struct {
 	AcceptedBefore *time.Time `form:"accepted_before,omitempty" json:"accepted_before,omitempty"`
 }
 
+// GetVersionPartContentParams defines parameters for GetVersionPartContent.
+type GetVersionPartContentParams struct {
+	// Variant original (default) serves the Blob Part's verified Blob; thumbnail and preview serve the engine-verified derivative a normalizer produced for it.
+	Variant *GetVersionPartContentParamsVariant `form:"variant,omitempty" json:"variant,omitempty"`
+
+	// IfNoneMatch ETags of bytes the caller already holds, comma-separated or repeated; a match on the strong ETag of this content answers 304 after the same access checks, without reading storage.
+	IfNoneMatch *string `json:"If-None-Match,omitempty"`
+}
+
+// GetVersionPartContentParamsVariant defines parameters for GetVersionPartContent.
+type GetVersionPartContentParamsVariant string
+
 // ListSubscriptionsParams defines parameters for ListSubscriptions.
 type ListSubscriptionsParams struct {
 	// Owner A Subscription Owner, or none for global Subscriptions. Without it the request is 422 invalid_query; an empty or refused owner is 422 invalid_owner, as on creation.
@@ -5387,6 +5420,11 @@ type ClientInterface interface {
 	//
 	// Authorized immutable source Manifest plus separate live availability and relation expansion. Available links supply current eligible target Record and Version IDs; unavailable links reveal no resolved target IDs or absence/access reason. Historical lookup grants no new rights.
 	GetVersion(ctx context.Context, recordId string, versionId string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetVersionPartContent performs a GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content (the `GetVersionPartContent` operationId) request.
+	//
+	// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+	GetVersionPartContent(ctx context.Context, recordId string, versionId string, partKey string, params *GetVersionPartContentParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// CreateSavedQueryWithBody performs a POST /v0/saved-queries (the `CreateSavedQuery` operationId) request,
 	// with any type of body and a specified content type.
@@ -7308,6 +7346,21 @@ func (c *Client) GetRecord(ctx context.Context, recordId string, reqEditors ...R
 // Authorized immutable source Manifest plus separate live availability and relation expansion. Available links supply current eligible target Record and Version IDs; unavailable links reveal no resolved target IDs or absence/access reason. Historical lookup grants no new rights.
 func (c *Client) GetVersion(ctx context.Context, recordId string, versionId string, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetVersionRequest(c.Server, recordId, versionId)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetVersionPartContent performs a GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content (the `GetVersionPartContent` operationId) request.
+//
+// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+func (c *Client) GetVersionPartContent(ctx context.Context, recordId string, versionId string, partKey string, params *GetVersionPartContentParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetVersionPartContentRequest(c.Server, recordId, versionId, partKey, params)
 	if err != nil {
 		return nil, err
 	}
@@ -12145,6 +12198,96 @@ func NewGetVersionRequest(server string, recordId string, versionId string) (*ht
 	return req, nil
 }
 
+// NewGetVersionPartContentRequest constructs an http.Request for the GetVersionPartContent method
+func NewGetVersionPartContentRequest(server string, recordId string, versionId string, partKey string, params *GetVersionPartContentParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "record_id", recordId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam1 string
+
+	pathParam1, err = runtime.StyleParamWithOptions("simple", false, "version_id", versionId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	var pathParam2 string
+
+	pathParam2, err = runtime.StyleParamWithOptions("simple", false, "part_key", partKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v0/records/%s/versions/%s/parts/%s/content", pathParam0, pathParam1, pathParam2)
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if params.Variant != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "variant", *params.Variant, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+
+		if params.IfNoneMatch != nil {
+			var headerParam0 string
+
+			headerParam0, err = runtime.StyleParamWithOptions("simple", false, "If-None-Match", *params.IfNoneMatch, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+			if err != nil {
+				return nil, err
+			}
+
+			req.Header.Set("If-None-Match", headerParam0)
+		}
+
+	}
+
+	return req, nil
+}
+
 // NewCreateSavedQueryRequest calls the generic CreateSavedQuery builder with application/json body
 func NewCreateSavedQueryRequest(server string, body CreateSavedQueryJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -13896,6 +14039,13 @@ type ClientWithResponsesInterface interface {
 	//
 	// Returns a wrapper object for the known response body format(s).
 	GetVersionWithResponse(ctx context.Context, recordId string, versionId string, reqEditors ...RequestEditorFn) (*GetVersionResponse, error)
+
+	// GetVersionPartContentWithResponse performs a GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content (the `GetVersionPartContent` operationId) request.
+	//
+	// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	GetVersionPartContentWithResponse(ctx context.Context, recordId string, versionId string, partKey string, params *GetVersionPartContentParams, reqEditors ...RequestEditorFn) (*GetVersionPartContentResponse, error)
 
 	// CreateSavedQueryWithBodyWithResponse performs a POST /v0/saved-queries (the `CreateSavedQuery` operationId) request,
 	// with any type of body and a specified content type.
@@ -18103,6 +18253,64 @@ func (r GetVersionResponse) ContentType() string {
 	return ""
 }
 
+// GetVersionPartContentResponse200Headers the declared response headers of an HTTP 200 response for GetVersionPartContent
+type GetVersionPartContentResponse200Headers struct {
+	CacheControl        *string
+	ContentDisposition  *string
+	ETag                *string
+	XContentTypeOptions *string
+}
+
+type GetVersionPartContentResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON4XX the response for an HTTP 4XX `application/json` response
+	JSON4XX *Error
+	// JSON5XX the response for an HTTP 5XX `application/json` response
+	JSON5XX *Error
+	// Headers200 the parsed response headers for an HTTP 200 response
+	Headers200 *GetVersionPartContentResponse200Headers
+}
+
+// GetJSON4XX returns the response for an HTTP 4XX `application/json` response
+func (r GetVersionPartContentResponse) GetJSON4XX() *Error {
+	return r.JSON4XX
+}
+
+// GetJSON5XX returns the response for an HTTP 5XX `application/json` response
+func (r GetVersionPartContentResponse) GetJSON5XX() *Error {
+	return r.JSON5XX
+}
+
+// GetBody returns the raw response body bytes
+func (r GetVersionPartContentResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetVersionPartContentResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetVersionPartContentResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetVersionPartContentResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type CreateSavedQueryResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -20621,6 +20829,19 @@ func (c *ClientWithResponses) GetVersionWithResponse(ctx context.Context, record
 		return nil, err
 	}
 	return ParseGetVersionResponse(rsp)
+}
+
+// GetVersionPartContentWithResponse performs a GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content (the `GetVersionPartContent` operationId) request.
+//
+// Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404, so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+//
+// Returns a wrapper object for the known response body format(s).
+func (c *ClientWithResponses) GetVersionPartContentWithResponse(ctx context.Context, recordId string, versionId string, partKey string, params *GetVersionPartContentParams, reqEditors ...RequestEditorFn) (*GetVersionPartContentResponse, error) {
+	rsp, err := c.GetVersionPartContent(ctx, recordId, versionId, partKey, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetVersionPartContentResponse(rsp)
 }
 
 // CreateSavedQueryWithBodyWithResponse performs a POST /v0/saved-queries (the `CreateSavedQuery` operationId) request,
@@ -23905,6 +24126,76 @@ func ParseGetVersionResponse(rsp *http.Response) (*GetVersionResponse, error) {
 		}
 		response.JSONDefault = &dest
 
+	}
+
+	return response, nil
+}
+
+// ParseGetVersionPartContentResponse parses an HTTP response from a GetVersionPartContentWithResponse call
+func ParseGetVersionPartContentResponse(rsp *http.Response) (*GetVersionPartContentResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetVersionPartContentResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case rsp.StatusCode == 304:
+		break // No content-type
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode/100 == 4:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON4XX = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode/100 == 5:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON5XX = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 200:
+		var headers GetVersionPartContentResponse200Headers
+		if values := rsp.Header.Values("Cache-Control"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Cache-Control", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.CacheControl = &value
+		}
+		if values := rsp.Header.Values("Content-Disposition"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "Content-Disposition", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ContentDisposition = &value
+		}
+		if values := rsp.Header.Values("ETag"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "ETag", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.ETag = &value
+		}
+		if values := rsp.Header.Values("X-Content-Type-Options"); len(values) > 0 {
+			var value string
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-Content-Type-Options", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XContentTypeOptions = &value
+		}
+		response.Headers200 = &headers
 	}
 
 	return response, nil

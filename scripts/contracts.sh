@@ -37,10 +37,14 @@ node contracts/http/v0/checks/webhook.cjs
 generator_image='openapitools/openapi-generator-cli:v7.25.0@sha256:2ab0a9680222de65dc9d3baf861aa02b99e1b80c211d8221ebf3ae8f8a102524'
 python3 scripts/ci_fetch.py -- docker pull "$generator_image"
 for generator in python typescript-fetch; do
+  # TypeScript models share a scope with DOM globals: like Error -> ModelError,
+  # the Blob metadata model is renamed so binary responses keep the DOM Blob.
+  names=()
+  [ "$generator" = typescript-fetch ] && names=(--model-name-mappings Blob=ModelBlob)
   docker run --rm --network none --user "$(id -u):$(id -g)" -v "$work:/out" \
     --pull=never "$generator_image" \
     generate -i /out/client-openapi.yaml -g "$generator" -o "/out/$generator" \
-    --additional-properties packageName=quivr_client,npmName=quivr-client,npmVersion=0.0.0 > "$work/$generator.log"
+    --additional-properties packageName=quivr_client,npmName=quivr-client,npmVersion=0.0.0 ${names[@]+"${names[@]}"} > "$work/$generator.log"
 done
 PYTHONPATH="$work/python" "$work/venv/bin/python" contracts/http/v0/checks/roundtrip.py
 cp contracts/http/v0/checks/typescript-package.json "$work/package.json"

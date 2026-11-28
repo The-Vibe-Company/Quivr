@@ -145,6 +145,27 @@ class ResponseWarning(Model):
 
 
 @dataclass(kw_only=True)
+class NormalizerResponsePartMediaItem(Model):
+    part_key: str
+    width: int | None = None
+    height: int | None = None
+    exif_orientation: int | None = None
+    orientation_normalized: bool | None = None
+
+
+@dataclass(kw_only=True)
+class NormalizerResponseDerivativesItem(Model):
+    part_key: str
+    kind: Literal["image_rendition"] = "image_rendition"
+    variant: Literal["thumbnail", "preview"]
+    media_type: Literal["image/jpeg", "image/png", "image/webp"]
+    width: int
+    height: int
+    sha256: str
+    data: str
+
+
+@dataclass(kw_only=True)
 class NormalizerResponse(Model):
     "200 body of POST /v0/contributions/normalizer. The Manifest uses the exact public Manifest shape; the engine applies the same semantic validation as for kind manifest submissions before anything is committed."
 
@@ -152,6 +173,8 @@ class NormalizerResponse(Model):
     extensions: dict[str, ExtensionEntry] | None = None
     language: str | None = None
     warnings: list[ResponseWarning] | None = None
+    part_media: list[NormalizerResponsePartMediaItem] | None = None
+    derivatives: list[NormalizerResponseDerivativesItem] | None = None
 
 
 @dataclass(kw_only=True)
@@ -1449,6 +1472,8 @@ __all__ = [
     "NormalizerContribution",
     "NormalizerRequest",
     "NormalizerResponse",
+    "NormalizerResponseDerivativesItem",
+    "NormalizerResponsePartMediaItem",
     "OutputLimits",
     "Part",
     "PluginIdentity",

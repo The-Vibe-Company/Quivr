@@ -1503,6 +1503,27 @@ func (e ListRecordsParamsOrder) Valid() bool {
 	}
 }
 
+// Defines values for GetVersionPartContentParamsVariant.
+const (
+	Original  GetVersionPartContentParamsVariant = "original"
+	Preview   GetVersionPartContentParamsVariant = "preview"
+	Thumbnail GetVersionPartContentParamsVariant = "thumbnail"
+)
+
+// Valid indicates whether the value is a known member of the GetVersionPartContentParamsVariant enum.
+func (e GetVersionPartContentParamsVariant) Valid() bool {
+	switch e {
+	case Original:
+		return true
+	case Preview:
+		return true
+	case Thumbnail:
+		return true
+	default:
+		return false
+	}
+}
+
 // ActionRequest defines model for ActionRequest.
 type ActionRequest struct {
 	IdempotencyKey string `json:"idempotency_key"`
@@ -4177,6 +4198,18 @@ type CountRecordsParams struct {
 	AcceptedBefore *time.Time `form:"accepted_before,omitempty" json:"accepted_before,omitempty"`
 }
 
+// GetVersionPartContentParams defines parameters for GetVersionPartContent.
+type GetVersionPartContentParams struct {
+	// Variant original (default) serves the Blob Part's verified Blob; thumbnail and preview serve the engine-verified derivative a normalizer produced for it.
+	Variant *GetVersionPartContentParamsVariant `form:"variant,omitempty" json:"variant,omitempty"`
+
+	// IfNoneMatch ETags of bytes the caller already holds, comma-separated or repeated; a match on the strong ETag of this content answers 304 after the same access checks, without reading storage.
+	IfNoneMatch *string `json:"If-None-Match,omitempty"`
+}
+
+// GetVersionPartContentParamsVariant defines parameters for GetVersionPartContent.
+type GetVersionPartContentParamsVariant string
+
 // ListSubscriptionsParams defines parameters for ListSubscriptions.
 type ListSubscriptionsParams struct {
 	// Owner A Subscription Owner, or none for global Subscriptions. Without it the request is 422 invalid_query; an empty or refused owner is 422 invalid_owner, as on creation.
@@ -4933,6 +4966,9 @@ type ServerInterface interface {
 
 	// (GET /v0/records/{record_id}/versions/{version_id})
 	GetVersion(w http.ResponseWriter, r *http.Request, recordId string, versionId string)
+
+	// (GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content)
+	GetVersionPartContent(w http.ResponseWriter, r *http.Request, recordId string, versionId string, partKey string, params GetVersionPartContentParams)
 
 	// (POST /v0/saved-queries)
 	CreateSavedQuery(w http.ResponseWriter, r *http.Request)
@@ -5950,6 +5986,20 @@ func (siw *ServerInterfaceWrapper) GetVersion(w http.ResponseWriter, r *http.Req
 	handler.ServeHTTP(w, r)
 }
 
+func (siw *ServerInterfaceWrapper) GetVersionPartContent(w http.ResponseWriter, r *http.Request) {
+	recordId := string(r.PathValue("record_id"))
+	versionId := string(r.PathValue("version_id"))
+	partKey := string(r.PathValue("part_key"))
+	var params GetVersionPartContentParams
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetVersionPartContent(w, r, recordId, versionId, partKey, params)
+	}))
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+	handler.ServeHTTP(w, r)
+}
+
 func (siw *ServerInterfaceWrapper) CreateSavedQuery(w http.ResponseWriter, r *http.Request) {
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -6269,6 +6319,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v0/records/withdrawals", wrapper.WithdrawRecord)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v0/records/{record_id}", wrapper.GetRecord)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v0/records/{record_id}/versions/{version_id}", wrapper.GetVersion)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content", wrapper.GetVersionPartContent)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v0/ingestion-receipts/{receipt_id}", wrapper.GetReceipt)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v0/uploads", wrapper.CreateUpload)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v0/uploads/{upload_id}/confirm", wrapper.ConfirmUpload)
@@ -10588,6 +10639,110 @@ func (response GetVersiondefaultJSONResponse) VisitGetVersionResponse(w http.Res
 	return err
 }
 
+type GetVersionPartContentRequestObject struct {
+	// HTTPRequest retains bounded, deferred input parsing after service authorization.
+	HTTPRequest *http.Request
+	RecordId    string `json:"record_id"`
+	VersionId   string `json:"version_id"`
+	PartKey     string `json:"part_key"`
+	Params      GetVersionPartContentParams
+}
+
+type GetVersionPartContentResponseObject interface {
+	VisitGetVersionPartContentResponse(w http.ResponseWriter) error
+}
+
+// GetVersionPartContentResponseFunc writes a deferred response, including streams and plugin answers.
+type GetVersionPartContentResponseFunc func(http.ResponseWriter)
+
+func (response GetVersionPartContentResponseFunc) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
+	response(w)
+	return nil
+}
+
+type GetVersionPartContent200ResponseHeaders struct {
+	CacheControl        *string
+	ContentDisposition  *string
+	ETag                *string
+	XContentTypeOptions *string
+}
+
+type GetVersionPartContent200AsteriskResponse struct {
+	Body          io.Reader
+	Headers       GetVersionPartContent200ResponseHeaders
+	ContentType   string
+	ContentLength int64
+}
+
+func (response GetVersionPartContent200AsteriskResponse) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
+
+	w.Header().Set("Content-Type", response.ContentType)
+	if response.ContentLength != 0 {
+		w.Header().Set("Content-Length", fmt.Sprint(response.ContentLength))
+	}
+	if response.Headers.CacheControl != nil {
+		w.Header().Set("Cache-Control", fmt.Sprint(*response.Headers.CacheControl))
+	}
+	if response.Headers.ContentDisposition != nil {
+		w.Header().Set("Content-Disposition", fmt.Sprint(*response.Headers.ContentDisposition))
+	}
+	if response.Headers.ETag != nil {
+		w.Header().Set("ETag", fmt.Sprint(*response.Headers.ETag))
+	}
+	if response.Headers.XContentTypeOptions != nil {
+		w.Header().Set("X-Content-Type-Options", fmt.Sprint(*response.Headers.XContentTypeOptions))
+	}
+	w.WriteHeader(200)
+
+	if closer, ok := response.Body.(io.ReadCloser); ok {
+		defer closer.Close()
+	}
+	_, err := io.Copy(w, response.Body)
+	return err
+}
+
+type GetVersionPartContent304Response struct {
+}
+
+func (response GetVersionPartContent304Response) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
+	w.WriteHeader(304)
+	return nil
+}
+
+type GetVersionPartContent4XXJSONResponse struct {
+	Body       Error
+	StatusCode int
+}
+
+func (response GetVersionPartContent4XXJSONResponse) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(response.StatusCode)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type GetVersionPartContent5XXJSONResponse struct {
+	Body       Error
+	StatusCode int
+}
+
+func (response GetVersionPartContent5XXJSONResponse) VisitGetVersionPartContentResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(response.StatusCode)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type CreateSavedQueryRequestObject struct {
 	// HTTPRequest retains bounded, deferred input parsing after service authorization.
 	HTTPRequest *http.Request
@@ -11953,6 +12108,9 @@ type StrictServerInterface interface {
 
 	// (GET /v0/records/{record_id}/versions/{version_id})
 	GetVersion(ctx context.Context, request GetVersionRequestObject) (GetVersionResponseObject, error)
+
+	// (GET /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content)
+	GetVersionPartContent(ctx context.Context, request GetVersionPartContentRequestObject) (GetVersionPartContentResponseObject, error)
 
 	// (POST /v0/saved-queries)
 	CreateSavedQuery(ctx context.Context, request CreateSavedQueryRequestObject) (CreateSavedQueryResponseObject, error)
@@ -14317,6 +14475,37 @@ func (sh *strictHandler) GetVersion(w http.ResponseWriter, r *http.Request, reco
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(GetVersionResponseObject); ok {
 		if err := validResponse.VisitGetVersionResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// GetVersionPartContent operation middleware
+func (sh *strictHandler) GetVersionPartContent(w http.ResponseWriter, r *http.Request, recordId string, versionId string, partKey string, params GetVersionPartContentParams) {
+	var request GetVersionPartContentRequestObject
+
+	request.RecordId = recordId
+	request.VersionId = versionId
+	request.PartKey = partKey
+	request.Params = params
+	// Input validation stays inside the service's authorized preparation callback.
+	request.HTTPRequest = r
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.GetVersionPartContent(ctx, request.(GetVersionPartContentRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "GetVersionPartContent")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(GetVersionPartContentResponseObject); ok {
+		if err := validResponse.VisitGetVersionPartContentResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

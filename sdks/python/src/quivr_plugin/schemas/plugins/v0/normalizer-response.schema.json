@@ -43,6 +43,141 @@
           }
         }
       }
+    },
+    "part_media": {
+      "type": "array",
+      "maxItems": 64,
+      "description": "Plugin API 0.22.0 (normalizer_derivatives). Intrinsic facts of the Manifest's Blob Parts, recorded with the Record Version. At most one entry per Blob Part.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "part_key"
+        ],
+        "properties": {
+          "part_key": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Key of a Blob Part of this response's Manifest."
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Intrinsic pixel width as stored, before any EXIF rotation."
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535,
+            "description": "Intrinsic pixel height as stored, before any EXIF rotation."
+          },
+          "exif_orientation": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 8,
+            "description": "EXIF Orientation tag of the stored bytes."
+          },
+          "orientation_normalized": {
+            "type": "boolean",
+            "description": "Derivatives of this Part are already rotated upright."
+          }
+        }
+      }
+    },
+    "derivatives": {
+      "type": "array",
+      "maxItems": 4,
+      "description": "Plugin API 0.22.0 (normalizer_derivatives). Bounded renditions of Blob Parts. The engine decodes each one, re-verifies its sha256, byte length, media type and dimensions from the image header, and stores it immutably; the plugin never writes storage. A thumbnail is at most 512 KiB and 1024 pixels per edge, a preview at most 2 MiB and 2048 pixels per edge, and one response carries at most 4 MiB of derivative bytes.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "part_key",
+          "kind",
+          "variant",
+          "media_type",
+          "width",
+          "height",
+          "sha256",
+          "data"
+        ],
+        "properties": {
+          "part_key": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Key of a Blob Part of this response's Manifest."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "image_rendition"
+            ]
+          },
+          "variant": {
+            "type": "string",
+            "enum": [
+              "thumbnail",
+              "preview"
+            ],
+            "description": "At most one derivative per part_key, kind and variant."
+          },
+          "media_type": {
+            "type": "string",
+            "enum": [
+              "image/jpeg",
+              "image/png",
+              "image/webp"
+            ]
+          },
+          "width": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2048
+          },
+          "height": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2048
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "Lower-case hex SHA-256 of the decoded bytes."
+          },
+          "data": {
+            "type": "string",
+            "contentEncoding": "base64",
+            "minLength": 4,
+            "maxLength": 2796204,
+            "description": "Standard base64 of the image bytes."
+          }
+        },
+        "if": {
+          "properties": {
+            "variant": {
+              "const": "thumbnail"
+            }
+          },
+          "required": [
+            "variant"
+          ]
+        },
+        "then": {
+          "description": "A thumbnail is at most 1024 pixels per edge and 512 KiB (699052 base64 characters).",
+          "properties": {
+            "width": {
+              "maximum": 1024
+            },
+            "height": {
+              "maximum": 1024
+            },
+            "data": {
+              "maxLength": 699052
+            }
+          }
+        }
+      }
     }
   }
 }

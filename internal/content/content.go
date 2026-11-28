@@ -250,9 +250,37 @@ type Publication struct {
 	Normalized Blob
 	Manifest   Blob
 	Parts      []PartBlob
+	// BlobParts and Derivatives are recorded in version_blob_parts and
+	// version_derivatives in the same transaction as the Version.
+	BlobParts   []BlobPart
+	Derivatives []Derivative
 	// Quarantine, when set, publishes the Version quarantined with this
 	// reason in the same transaction, announced by record.quarantined.
 	Quarantine *Diagnostic
+}
+
+// withMedia attaches what a normalization produced beside its Manifest: the
+// facts of its Blob Parts and its verified derivatives of them.
+func (p *Publication) withMedia(m *NormalizedMedia) {
+	if m.Empty() {
+		return
+	}
+	facts := map[string]BlobPartFacts{}
+	for _, f := range m.Parts {
+		facts[f.PartKey] = f
+	}
+	keys := map[string]bool{}
+	for i, b := range p.BlobParts {
+		keys[b.Key] = true
+		if f, ok := facts[b.Key]; ok {
+			p.BlobParts[i].Facts = f
+		}
+	}
+	for _, d := range m.Derivatives {
+		if keys[d.PartKey] {
+			p.Derivatives = append(p.Derivatives, d)
+		}
+	}
 }
 
 type StoredVersion struct {
@@ -350,6 +378,10 @@ type Service struct {
 	// Supersession lets a routed Version skip normalization once its Record
 	// was withdrawn or desires another revision; nil never skips.
 	Supersession Supersession
+	// Parts locates and Streams opens the bytes a Record-scoped content read
+	// serves; nil serves none.
+	Parts   PartContentReader
+	Streams ObjectStreamer
 	// Received observes each accepted command that reserved a new revision,
 	// by Organization and source namespace (THE-798); nil observes nothing.
 	// It must not block: it runs on the request path.
@@ -954,8 +986,9 @@ func (s Service) Materialize(ctx context.Context, org, receiptID string) error {
 	}
 	manifest := ManifestFor(work.Command)
 	var quarantine *Diagnostic
+	var media *NormalizedMedia
 	if work.Command.Content.Kind == "blob" {
-		manifest, quarantine, err = s.routedManifest(ctx, &work)
+		manifest, media, quarantine, err = s.routedManifest(ctx, &work)
 		if errors.Is(err, errWithdrawn) {
 			// A withdrawn Record never publishes: publication resolves the
 			// receipt as a conflict without reading any object.
@@ -980,6 +1013,7 @@ func (s Service) Materialize(ctx context.Context, org, receiptID string) error {
 		return err
 	}
 	publication.Quarantine = quarantine
+	publication.withMedia(media)
 	if err = s.Materialization.Publish(ctx, work, publication); err != nil {
 		_ = s.Materialization.Progress(ctx, org, receiptID, "retrying", "publication_unavailable")
 		return errors.New("canonical transaction unavailable")
@@ -1013,6 +1047,7 @@ func (s Service) objects(ctx context.Context, org string, manifest Manifest) (Pu
 	for i := range publication.Parts {
 		publication.Parts[i].Blob = normalized
 	}
+	publication.BlobParts = blobParts(manifest)
 	return publication, nil
 }
 
@@ -1035,7 +1070,7 @@ func (s Service) Republication(ctx context.Context, org, receiptID string) (Work
 	if work.Command.Content.Kind != "blob" {
 		return work, Publication{}, nil, fmt.Errorf("%w: the Version was not published from a Blob", ErrInvalid)
 	}
-	manifest, quarantine, err := s.routedManifest(ctx, &work)
+	manifest, media, quarantine, err := s.routedManifest(ctx, &work)
 	switch {
 	case errors.Is(err, errWithdrawn):
 		return work, Publication{}, nil, ErrRepublicationWithdrawn
@@ -1045,6 +1080,7 @@ func (s Service) Republication(ctx context.Context, org, receiptID string) (Work
 		return work, Publication{}, quarantine, nil
 	}
 	publication, err := s.objects(ctx, org, manifest)
+	publication.withMedia(media)
 	return work, publication, nil, err
 }
 
@@ -1141,6 +1177,10 @@ type Normalized struct {
 	Extensions Extensions
 	Failure    *NormalizationFailure
 	Conflict   *NormalizationConflict
+	// Media is what the normalizer produced beside its Manifest, verified
+	// and stored by the engine; nil for a fallback or a failure. It is kept
+	// in its own column, never in the compact outcome object.
+	Media *NormalizedMedia `json:"-"`
 }
 
 // Failed reports whether nothing from the plugin may be published.
@@ -1208,63 +1248,64 @@ func BuiltinRefusal(err error) bool {
 // removed (and that the built-in text path cannot take) are quarantined, and a
 // removed route over a text Blob takes the built-in text path; otherwise the
 // Version waits for normalization.
-func (s Service) routedManifest(ctx context.Context, work *Work) (Manifest, *Diagnostic, error) {
+func (s Service) routedManifest(ctx context.Context, work *Work) (Manifest, *NormalizedMedia, *Diagnostic, error) {
 	c := work.Command
 	if s.Normalizations == nil {
-		return Manifest{}, nil, ErrNormalizationPending
+		return Manifest{}, nil, nil, ErrNormalizationPending
 	}
 	n, found, err := s.Normalizations.Normalized(ctx, work.Organization, work.VersionID)
 	if err != nil {
-		return Manifest{}, nil, err
+		return Manifest{}, nil, nil, err
 	}
 	if found {
 		if n.Failed() {
 			diagnostics := n.Diagnostics()
-			return ManifestFor(c), &diagnostics[0], nil
+			return ManifestFor(c), nil, &diagnostics[0], nil
 		}
-		return s.normalizedManifest(ctx, work, n)
+		m, err := s.normalizedManifest(ctx, work, n)
+		return m, n.Media, nil, err
 	}
 	if s.Supersession != nil {
 		withdrawn, superseded, err := s.Supersession.Superseded(ctx, work.Organization, work.RecordID, work.VersionID)
 		if err != nil {
-			return Manifest{}, nil, err
+			return Manifest{}, nil, nil, err
 		}
 		if withdrawn {
-			return Manifest{}, nil, errWithdrawn
+			return Manifest{}, nil, nil, errWithdrawn
 		}
 		if superseded {
-			return ManifestFor(c), &Diagnostic{Code: CodeNormalizationSuperseded, Message: "A newer revision of the Record was accepted before this Version was normalized; the normalizer was not invoked."}, nil
+			return ManifestFor(c), nil, &Diagnostic{Code: CodeNormalizationSuperseded, Message: "A newer revision of the Record was accepted before this Version was normalized; the normalizer was not invoked."}, nil
 		}
 	}
 	if s.Routes != nil && s.Routes.Routed(ctx, c.Content.MediaType) {
-		return Manifest{}, nil, ErrNormalizationPending
+		return Manifest{}, nil, nil, ErrNormalizationPending
 	}
 	// The route was removed after acceptance.
 	m, err := s.BuiltinManifest(ctx, work.Organization, c.Content)
 	if BuiltinRefusal(err) {
-		return ManifestFor(c), &Diagnostic{Code: CodeNormalizerUnrouted, Message: fmt.Sprintf("No normalizer route handles %q any more and the built-in text path cannot read this Blob.", c.Content.MediaType)}, nil
+		return ManifestFor(c), nil, &Diagnostic{Code: CodeNormalizerUnrouted, Message: fmt.Sprintf("No normalizer route handles %q any more and the built-in text path cannot read this Blob.", c.Content.MediaType)}, nil
 	}
-	return m, nil, err
+	return m, nil, nil, err
 }
 
 // normalizedManifest loads the recorded normalized or fallback Manifest and
 // records its provenance on the Work.
-func (s Service) normalizedManifest(ctx context.Context, work *Work, n Normalized) (Manifest, *Diagnostic, error) {
+func (s Service) normalizedManifest(ctx context.Context, work *Work, n Normalized) (Manifest, error) {
 	data, err := s.Blobs.Read(ctx, n.Manifest)
 	if err != nil {
-		return Manifest{}, nil, err
+		return Manifest{}, err
 	}
 	var m Manifest
 	if err = json.Unmarshal(data, &m); err != nil {
-		return Manifest{}, nil, fmt.Errorf("normalized manifest: %w", ErrArtifactCorrupt)
+		return Manifest{}, fmt.Errorf("normalized manifest: %w", ErrArtifactCorrupt)
 	}
 	raw, err := json.Marshal(n.Provenance)
 	if err != nil {
-		return Manifest{}, nil, err
+		return Manifest{}, err
 	}
 	var normalization map[string]any
 	if err = json.Unmarshal(raw, &normalization); err != nil {
-		return Manifest{}, nil, err
+		return Manifest{}, err
 	}
 	provenance := make(map[string]any, len(work.Command.Provenance)+1)
 	for k, v := range work.Command.Provenance {
@@ -1295,5 +1336,5 @@ func (s Service) normalizedManifest(ctx context.Context, work *Work, n Normalize
 		}
 		work.Command.Extensions = extensions
 	}
-	return m, nil, nil
+	return m, nil
 }

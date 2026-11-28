@@ -1,0 +1,7 @@
+{
+  "description": "Synthetic 96x64 JPEG with an XMP headline, caption, keywords and creator, normalized into an image Blob Part, searchable text Parts and an upright thumbnail.",
+  "input": {
+    "path": "harbour.jpg",
+    "media_type": "image/jpeg"
+  }
+}

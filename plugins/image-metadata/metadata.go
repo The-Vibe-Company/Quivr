@@ -1,0 +1,318 @@
+package main
+
+import (
+	"fmt"
+	"math"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+// Value bounds, in Unicode code points. They keep the published extensions
+// well under the engine's 64 KiB extension budget even when every character
+// needs a JSON escape.
+const (
+	maxListValues   = 256 // values kept per repeatable source field while parsing
+	maxFieldRunes   = 200
+	maxCaptionRunes = 2000
+	maxKeywords     = 32
+	maxKeywordRunes = 64
+	maxCreators     = 10
+)
+
+// imageMeta is the merged, sanitized view of one image.
+type imageMeta struct {
+	format          string
+	width, height   int
+	orientation     int
+	title, headline string
+	caption         string
+	keywords        []string
+	creators        []string
+	credit, source  string
+	copyright       string
+	sublocation     string
+	city, state     string
+	country         string
+	capturedAt      string
+	cameraMake      string
+	cameraModel     string
+	lens            string
+	fNumber         float64
+	exposureSeconds float64
+	exposureText    string
+	focalLength     float64
+	iso             int
+}
+
+// extractMetadata merges the embedded metadata of an image. For a field
+// present in several sources XMP wins over IPTC IIM, IPTC over PNG text, and
+// PNG text over EXIF; keywords are the union of XMP and IPTC, deduplicated
+// case-insensitively.
+func extractMetadata(data []byte, h imageHeader) imageMeta {
+	raw := collectRaw(data, h.format)
+	ex := parseEXIF(raw.exif)
+	ip := parseIPTC(raw.iptc)
+	xm := parseXMP(raw.xmp)
+	png := raw.pngText
+	m := imageMeta{format: h.format, width: h.width, height: h.height, orientation: 1}
+	if ex.orientation != 0 {
+		m.orientation = ex.orientation
+	}
+	field := func(values ...string) string { return firstClean(maxFieldRunes, values...) }
+	m.title = field(xm.first(nsDC, "title"), ip.objectName, png["Title"])
+	m.headline = field(xm.first(nsPhotoshop, "Headline"), ip.headline)
+	m.caption = firstClean(maxCaptionRunes, xm.first(nsDC, "description"), ip.caption, png["Description"], ex.description)
+	m.keywords = cleanList(maxKeywords, maxKeywordRunes, xm.all(nsDC, "subject"), ip.keywords)
+	m.creators = cleanList(maxCreators, maxFieldRunes, xm.all(nsDC, "creator"))
+	if len(m.creators) == 0 {
+		m.creators = cleanList(maxCreators, maxFieldRunes, ip.byline)
+	}
+	if len(m.creators) == 0 {
+		if creator := field(png["Author"], ex.artist); creator != "" {
+			m.creators = []string{creator}
+		}
+	}
+	m.credit = field(xm.first(nsPhotoshop, "Credit"), ip.credit)
+	m.source = field(xm.first(nsPhotoshop, "Source"), ip.source)
+	m.copyright = field(xm.first(nsDC, "rights"), ip.copyright, png["Copyright"], ex.copyright)
+	m.sublocation = field(xm.first(nsIPTCCore, "Location"), ip.sublocation)
+	m.city = field(xm.first(nsPhotoshop, "City"), ip.city)
+	m.state = field(xm.first(nsPhotoshop, "State"), ip.state)
+	m.country = field(xm.first(nsPhotoshop, "Country"), ip.country)
+	m.capturedAt = firstDate(
+		normalizeDate(xm.first(nsPhotoshop, "DateCreated")),
+		normalizeDate(xm.first(nsXMP, "CreateDate")),
+		iptcDate(ip.dateCreated, ip.timeCreated),
+		normalizeDate(exifDate(ex.dateTimeOriginal, ex.offsetTimeOriginal)),
+		pngDate(png["Creation Time"]),
+		normalizeDate(exifDate(ex.dateTime, "")),
+	)
+	m.cameraMake = field(ex.make)
+	m.cameraModel = field(ex.model)
+	m.lens = field(ex.lens)
+	if v, ok := positive(ex.fNumber.value()); ok {
+		m.fNumber = round(v, 2)
+	}
+	if v, ok := positive(ex.focalLength.value()); ok {
+		m.focalLength = round(v, 2)
+	}
+	if v, ok := positive(ex.exposureTime.value()); ok {
+		m.exposureSeconds = round(v, 6)
+		m.exposureText = exposureText(ex.exposureTime, v)
+	}
+	m.iso = ex.iso
+	return m
+}
+
+// decodeText reads bytes up to the first NUL as UTF-8, or as ISO 8859-1
+// when they are not valid UTF-8 (EXIF ASCII, PNG tEXt and IIM without a
+// declared character set are commonly either).
+func decodeText(b []byte) string {
+	if i := indexByte(b, 0); i >= 0 {
+		b = b[:i]
+	}
+	if utf8.Valid(b) {
+		return string(b)
+	}
+	runes := make([]rune, len(b))
+	for i, c := range b {
+		runes[i] = rune(c)
+	}
+	return string(runes)
+}
+
+func indexByte(b []byte, c byte) int {
+	for i, v := range b {
+		if v == c {
+			return i
+		}
+	}
+	return -1
+}
+
+// clean returns s as valid UTF-8 on one line: control and format characters
+// become spaces, runs of white space collapse, and the result keeps at most
+// limit code points.
+func clean(s string, limit int) string {
+	s = strings.ToValidUTF8(s, "")
+	s = strings.Map(func(r rune) rune {
+		// Cf covers bidi overrides (U+202E), zero-width and BOM characters.
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' {
+			return ' '
+		}
+		return r
+	}, s)
+	s = strings.Join(strings.Fields(s), " ")
+	if utf8.RuneCountInString(s) > limit {
+		s = strings.TrimSpace(string([]rune(s)[:limit]))
+	}
+	return s
+}
+
+func firstClean(limit int, values ...string) string {
+	for _, v := range values {
+		if v = clean(v, limit); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+// cleanList concatenates the lists, cleans each value and drops empty and
+// case-insensitive duplicates, keeping at most limit values.
+func cleanList(limit, runes int, lists ...[]string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, list := range lists {
+		for _, v := range list {
+			v = clean(v, runes)
+			key := strings.ToLower(v)
+			if v == "" || seen[key] {
+				continue
+			}
+			if len(out) == limit {
+				return out
+			}
+			seen[key] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func firstDate(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+var dateTimePattern = regexp.MustCompile(`^(\d{4})(?:[-:](\d{2})(?:[-:](\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d{1,9})?)?)?)?)?\s*(Z|[+-]\d{2}:?\d{2})?$`)
+
+// normalizeDate turns an ISO 8601 (XMP) or EXIF ("2006:01:02 15:04:05")
+// date into YYYY[-MM[-DD[THH:MM:SS[.f][Z|±HH:MM]]]], or "" when it is not a
+// real calendar date. A zone is kept only with a time of day.
+func normalizeDate(s string) string {
+	m := dateTimePattern.FindStringSubmatch(strings.TrimSpace(s))
+	if m == nil {
+		return ""
+	}
+	atoi := func(v string) int { n, _ := strconv.Atoi(v); return n }
+	year := atoi(m[1])
+	if year < 1 {
+		return ""
+	}
+	if m[2] == "" {
+		return m[1]
+	}
+	month := atoi(m[2])
+	if month < 1 || month > 12 {
+		return ""
+	}
+	if m[3] == "" {
+		return m[1] + "-" + m[2]
+	}
+	day := atoi(m[3])
+	if day < 1 || time.Date(year, time.Month(month), day, 0, 0, 0, 0, time.UTC).Day() != day {
+		return ""
+	}
+	out := m[1] + "-" + m[2] + "-" + m[3]
+	if m[4] == "" {
+		return out
+	}
+	sec := m[6]
+	if sec == "" {
+		sec = "00"
+	}
+	if atoi(m[4]) > 23 || atoi(m[5]) > 59 || atoi(sec) > 59 {
+		return ""
+	}
+	out += "T" + m[4] + ":" + m[5] + ":" + sec + m[7]
+	switch zone := strings.ReplaceAll(m[8], ":", ""); {
+	case zone == "Z":
+		out += "Z"
+	case zone != "":
+		if atoi(zone[1:3]) > 23 || atoi(zone[3:5]) > 59 {
+			return ""
+		}
+		out += zone[:3] + ":" + zone[3:]
+	}
+	return out
+}
+
+// exifDate joins an EXIF date and its OffsetTime* companion; a malformed
+// offset leaves the bare date rather than losing it.
+func exifDate(dateTime, offset string) string {
+	dateTime = strings.TrimSpace(dateTime)
+	if offset = strings.TrimSpace(offset); dateTime != "" && len(offset) == 6 && normalizeDate(dateTime+offset) != "" {
+		return dateTime + offset
+	}
+	return dateTime
+}
+
+var iptcDatePattern = regexp.MustCompile(`^(\d{4})(\d{2})(\d{2})$`)
+var iptcTimePattern = regexp.MustCompile(`^(\d{2})(\d{2})(\d{2})([+-]\d{4})?$`)
+
+// iptcDate joins IIM DateCreated (CCYYMMDD) and TimeCreated (HHMMSS±HHMM).
+func iptcDate(date, clock string) string {
+	d := iptcDatePattern.FindStringSubmatch(strings.TrimSpace(date))
+	if d == nil {
+		return ""
+	}
+	s := d[1] + "-" + d[2] + "-" + d[3]
+	if t := iptcTimePattern.FindStringSubmatch(strings.TrimSpace(clock)); t != nil {
+		s += "T" + t[1] + ":" + t[2] + ":" + t[3] + t[4]
+	}
+	if v := normalizeDate(s); v != "" {
+		return v
+	}
+	return normalizeDate(s[:10])
+}
+
+// pngDate reads the PNG "Creation Time" keyword, which the PNG specification
+// recommends to write in RFC 1123 form.
+func pngDate(s string) string {
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{time.RFC1123Z, time.RFC1123} {
+		t, err := time.Parse(layout, s)
+		if err != nil {
+			continue
+		}
+		// An abbreviated zone other than UTC/GMT has no reliable offset.
+		if name, _ := t.Zone(); layout == time.RFC1123 && name != "UTC" && name != "GMT" {
+			return t.Format("2006-01-02T15:04:05")
+		}
+		if layout == time.RFC1123 {
+			t = t.UTC()
+		}
+		return t.Format(time.RFC3339)
+	}
+	return normalizeDate(s)
+}
+
+// hasZone reports whether a normalized date is an instant (time and zone).
+func hasZone(date string) bool {
+	return len(date) > 19 && (strings.HasSuffix(date, "Z") || strings.ContainsAny(date[19:], "+-"))
+}
+
+func exposureText(r rational, seconds float64) string {
+	if seconds >= 1 {
+		return strconv.FormatFloat(round(seconds, 1), 'f', -1, 64) + " s"
+	}
+	// Only a unit numerator is a true 1/n shutter speed; 9/10 reads 0.9 s.
+	if r.num == 1 {
+		return fmt.Sprintf("1/%d s", r.den)
+	}
+	return strconv.FormatFloat(round(seconds, 4), 'f', -1, 64) + " s"
+}
+
+func round(v float64, places int) float64 {
+	p := math.Pow(10, float64(places))
+	return math.Round(v*p) / p
+}
