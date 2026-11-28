@@ -126,20 +126,24 @@ export function RecordPage({
   const imageMeta = version ? imageMetadataOf(version) : null;
   const imagePart = version ? imagePartOf(version) : undefined;
   const exifRows = imageMeta ? imageFactRows(imageMeta, { includeKeywords: true }) : [];
+  const displayCaptions = shownText?.captions.length
+    ? shownText.captions
+    : imageMeta?.caption
+      ? [{ key: "image-meta-caption", role: "caption", text: imageMeta.caption }]
+      : [];
   // A text without a title Part (one added by hand) is titled by its first line.
   const title =
     shownText?.title ||
     imageMeta?.headline ||
     imageMeta?.title ||
-    shownText?.captions[0]?.text.trim().split("\n")[0] ||
+    displayCaptions[0]?.text.trim().split("\n")[0] ||
     shownText?.texts[0]?.text.trim().split("\n")[0] ||
     filenameFrom(record.source.record_key) ||
     "Sans titre";
-  const bodyMetadata =
-    !imageMeta && !shownText?.captions.length && !shownText?.texts.length ? shownText?.metadata || [] : [];
+  const bodyMetadata = !imageMeta ? shownText?.metadata || [] : [];
   const hasReadableContent =
     !!imagePart ||
-    !!shownText?.captions.length ||
+    !!displayCaptions.length ||
     !!shownText?.texts.length ||
     !!bodyMetadata.length;
   const fields = [...corpus.common, ...corpus.own];
@@ -197,6 +201,7 @@ export function RecordPage({
             <>
               {imagePart && (
                 <ImagePreview
+                  key={`${record.record_id}:${version.version_id}:${imagePart.key}`}
                   recordId={record.record_id}
                   versionId={version.version_id}
                   partKey={imagePart.key}
@@ -206,7 +211,7 @@ export function RecordPage({
                   format={imageMeta?.format}
                 />
               )}
-              {shownText?.captions.map((c) => (
+              {displayCaptions.map((c) => (
                 <p key={c.key} className="record-caption" dir="auto">
                   {c.text.trim()}
                 </p>

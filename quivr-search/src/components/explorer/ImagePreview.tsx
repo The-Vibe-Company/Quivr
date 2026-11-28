@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { ArrowSquareOut } from "@phosphor-icons/react";
 import { countLabel, partContentUrl } from "../../lib/explore";
 import { Dialog } from "../Dialog";
@@ -7,7 +7,9 @@ import { Dialog } from "../Dialog";
  * Image preview for an Explorer record's image Blob Part: loads `variant=preview`
  * with automatic fallback to `variant=thumbnail`, holds a stable aspect-ratio frame
  * for zero layout shift, and opens `variant=original` in a lightbox dialog (with a
- * link to open in a new tab). Never creates `blob:` URLs (strict CSP safe).
+ * link to open in a new tab). Callers key this component on
+ * `${recordId}:${versionId}:${partKey}` so stage/modal state resets immediately on
+ * record or version change. Never creates `blob:` URLs (strict CSP safe).
  */
 export function ImagePreview({
   recordId,
@@ -30,11 +32,6 @@ export function ImagePreview({
 }) {
   const [stage, setStage] = useState<"preview" | "thumbnail" | "failed">("preview");
   const [open, setOpen] = useState(false);
-
-  useEffect(() => {
-    setStage("preview");
-    setOpen(false);
-  }, [recordId, versionId, partKey]);
 
   const originalUrl = partContentUrl(recordId, versionId, partKey, "original");
   const previewUrl =

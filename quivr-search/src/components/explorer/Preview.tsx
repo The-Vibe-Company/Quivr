@@ -114,15 +114,15 @@ export function Preview({
   const { title, texts, captions, metadata } = textsOf(version);
   const imageMeta = imageMetadataOf(version);
   const imagePart = imagePartOf(version);
+  const rawCaption = captions[0]?.text.trim() || imageMeta?.caption?.trim();
   const headline =
     title ||
     imageMeta?.headline ||
     imageMeta?.title ||
-    captions[0]?.text.trim().split("\n")[0] ||
+    rawCaption?.split("\n")[0] ||
     texts[0]?.text.trim().split("\n")[0] ||
     filenameFrom(record.source.record_key) ||
     "Sans titre";
-  const rawCaption = captions[0]?.text.trim();
   const captionBody =
     rawCaption && !title && !imageMeta?.headline && !imageMeta?.title
       ? rawCaption.split(/\n+/).slice(1).join(" ").trim()
@@ -176,6 +176,7 @@ export function Preview({
       </h2>
       {imagePart && (
         <ImagePreview
+          key={`${record.record_id}:${version.version_id}:${imagePart.key}`}
           compact
           recordId={record.record_id}
           versionId={version.version_id}

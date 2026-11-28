@@ -520,6 +520,8 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   const thumb = photoRow.locator(".wire-thumb img");
   await expect(thumb).toHaveAttribute("loading", "lazy");
   await expect(thumb).toHaveAttribute("decoding", "async");
+  await expect(thumb).toHaveAttribute("width", "52");
+  await expect(thumb).toHaveAttribute("height", "36");
   await expect(thumb).toHaveAttribute(
     "src",
     "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=thumbnail",
@@ -536,6 +538,9 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
     "src",
     "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=preview",
   );
+  await expect
+    .poll(() => previewImg.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
+    .toBe(true);
   await expect(card.locator(".preview-lede")).toHaveText("Fishing boats moored beside the northern pier.");
   await expect(card).not.toContainText("RAW_TECH_META");
   const exif = card.getByRole("region", { name: "EXIF / IPTC" });
@@ -588,10 +593,11 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   await expect(recordExif).toContainText("ExampleCam M5 · 50mm f/1.8");
   await expect(recordExif).toContainText("harbor, boats");
   await article.locator("details").getByText("Source brute").click();
+  await expect(article.locator("details")).toContainText("L’image est servie directement par le proxy de contenu.");
   await expect(article.locator("details")).not.toContainText("ne sert pas encore les octets");
   await article.getByRole("button", { name: "Tous les documents" }).click();
 
-  // Modality segmented toggle syncs URL, sends source_type predicate for Images, and filters Textes.
+  // Modality segmented toggle syncs URL and sends server-side source_type predicates.
   const modality = page.getByRole("group", { name: "Type de contenu" });
   answer(["rec_photo"], { ...WIRE_FACETS, total: 1 });
   let next = listed(page);
@@ -604,16 +610,23 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   await page.reload();
   await expect(modality.getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
 
-  // Switching to Textes drops the image predicate and hides media rows client-side.
-  answer(["rec_photo", "rec_wport"]);
+  // Switching to Textes sends the text source_type predicate before retrieval.
+  answer(["rec_wport"], { ...WIRE_FACETS, total: 1 });
   next = listed(page);
   await modality.getByRole("button", { name: "Textes" }).click();
-  expect((await next).has("metadata")).toBe(false);
+  const textPreds = JSON.parse((await next).get("metadata")!);
+  expect(textPreds).toHaveLength(1);
+  expect(textPreds[0].field).toBe("metadata.source_type");
+  expect(textPreds[0].any_of).toContain("news_item");
+  expect(textPreds[0].any_of).not.toContain("image");
   await expect(page).toHaveURL(/modality=text/);
   await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
 
-  // Back to Tous clears modality from the URL.
+  // Back to Tous clears modality from the URL and drops the source_type predicate.
+  answer(["rec_photo", "rec_wport"]);
+  next = listed(page);
   await modality.getByRole("button", { name: "Tous" }).click();
+  expect((await next).has("metadata")).toBe(false);
   await expect(page).not.toHaveURL(/modality=/);
   await expect(headlines(page)).toHaveText(["Harbor at dawn", "Port reopens after three-day closure"]);
 

@@ -34,7 +34,15 @@ export interface Article {
   link?: string;
   updated_at?: string;
   /** The Version a correction replaced. */
-  previous?: { version_id: string; title: string; body: string };
+  previous?: {
+    version_id: string;
+    title: string;
+    body: string;
+    media?: { part_key: string; media_type: string; blob_id: string; width?: number; height?: number };
+    caption?: string;
+    metadataText?: string;
+    imageMetadata?: Record<string, unknown>;
+  };
   /** Its corpus, when not the demo corpus. */
   corpus_id?: string;
   /** Its common metadata (quivr.metadata) and its corpus's own extension. */
@@ -383,22 +391,27 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
   const find = (id: string) => [...stored(["demo", "wires"]), ...ws.photos].find((a) => a.record_id === id);
   // A Version as the engine returns it: its text, metadata and own fields.
   const versionOf = (a: Article, version_id = a.version_id) => {
-    const shown = a.previous?.version_id === version_id ? a.previous : a;
-    const parts = a.media
+    const isPrev = a.previous?.version_id === version_id;
+    const shown = isPrev ? a.previous! : a;
+    const shownMedia = isPrev ? a.previous?.media : a.media;
+    const shownCaption = isPrev ? a.previous?.caption : a.caption;
+    const shownMetadataText = isPrev ? a.previous?.metadataText : a.metadataText;
+    const shownImageMeta = isPrev ? a.previous?.imageMetadata : a.imageMetadata;
+    const parts = shownMedia
       ? [
           {
-            key: a.media.part_key,
+            key: shownMedia.part_key,
             role: "image",
-            content: { kind: "blob", blob_id: a.media.blob_id, media_type: a.media.media_type },
+            content: { kind: "blob", blob_id: shownMedia.blob_id, media_type: shownMedia.media_type },
           },
           ...(shown.title
-            ? [{ key: "title", role: "title", parent_key: a.media.part_key, content: { kind: "text", text: shown.title } }]
+            ? [{ key: "title", role: "title", parent_key: shownMedia.part_key, content: { kind: "text", text: shown.title } }]
             : []),
-          ...(a.caption
-            ? [{ key: "caption", role: "caption", parent_key: a.media.part_key, content: { kind: "text", text: a.caption } }]
+          ...(shownCaption
+            ? [{ key: "caption", role: "caption", parent_key: shownMedia.part_key, content: { kind: "text", text: shownCaption } }]
             : []),
-          ...(a.metadataText
-            ? [{ key: "metadata", role: "metadata", parent_key: a.media.part_key, content: { kind: "text", text: a.metadataText } }]
+          ...(shownMetadataText
+            ? [{ key: "metadata", role: "metadata", parent_key: shownMedia.part_key, content: { kind: "text", text: shownMetadataText } }]
             : []),
         ]
       : a.namespace === "web-demo"
@@ -411,18 +424,18 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
       "quivr.metadata": { schema_version: "1", data: { language: "fr", ...a.metadata } },
     };
     if (a.own) extensions["wire.item"] = { schema_version: "1", data: a.own };
-    if (a.imageMetadata) extensions["image-metadata.image"] = { schema_version: "1", data: a.imageMetadata };
+    if (shownImageMeta) extensions["image-metadata.image"] = { schema_version: "1", data: shownImageMeta };
     return {
       record_id: a.record_id,
       version_id: shown.version_id,
-      accepted_at: shown === a ? a.received_at : minutes(24 * 60),
+      accepted_at: !isPrev ? a.received_at : minutes(24 * 60),
       manifest: { parts },
       extensions,
       provenance: {
-        source_blob_ids: a.media ? [a.media.blob_id] : a.corpus_id ? [`blob_${a.record_id}`] : [],
-        producer: a.media ? "image-metadata" : a.corpus_id ? "wire-normalizer" : "rss",
+        source_blob_ids: shownMedia ? [shownMedia.blob_id] : a.corpus_id ? [`blob_${a.record_id}`] : [],
+        producer: shownMedia ? "image-metadata" : a.corpus_id ? "wire-normalizer" : "rss",
       },
-      availability: { state: "retrieval_ready", searchable: true, is_current: shown === a },
+      availability: { state: "retrieval_ready", searchable: true, is_current: !isPrev },
     };
   };
   // The corpora a facade request picks (?corpora=), the demo corpus by default.

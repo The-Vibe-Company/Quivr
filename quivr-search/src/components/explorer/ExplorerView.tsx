@@ -321,14 +321,9 @@ export function ExplorerView({
   const timeline = timelineCount?.fields?.[0];
   // A search keeps its rank on request; otherwise rows go by date.
   const byDay = !state.q || state.sort !== "relevance";
-  const items = useMemo(() => {
-    const raw = page?.items || [];
-    const scoped = modality === "text" ? raw.filter((item) => !item.media) : raw;
-    return byDay ? byDate(scoped) : scoped;
-  }, [page, byDay, modality]);
+  const items = useMemo(() => (byDay ? byDate(page?.items || []) : page?.items || []), [page, byDay]);
   const first = lead?.key === listKey ? (byDay ? lead.byDate : lead.byRank) : undefined;
-  const previewed =
-    state.selected || (first && items.some((i) => i.record_id === first) ? first : undefined) || items[0]?.record_id || null;
+  const previewed = state.selected || first || items[0]?.record_id || null;
   const timingMs = state.q && status === "ready" ? searchTimingMs(page?.timing) : undefined;
   const timingDetail = timingMs !== undefined ? formatTimingDetail(page?.timing) : "";
   const count = state.q

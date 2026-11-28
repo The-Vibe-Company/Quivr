@@ -170,10 +170,22 @@ export const partContentUrl = (
 
 export type Modality = "all" | "text" | "image";
 
+export const IMAGE_SOURCE_TYPES = ["image", "photo"] as const;
+export const TEXT_SOURCE_TYPES = [
+  "news_item",
+  "rss",
+  "document",
+  "mail",
+  "social",
+  "text",
+  "article",
+  "web",
+] as const;
+
 /**
  * The engine's predicates for what is picked: a value list per field, one
- * period for another date field, the timeline's range, and the image modality
- * filter when active without an explicit source_type pick.
+ * period for another date field, the timeline's range, and the modality
+ * source_type filter when active without an explicit source_type pick.
  */
 export function predicatesOf(
   selection: Selection,
@@ -197,8 +209,12 @@ export function predicatesOf(
         : { field, any_of: values.map((v) => typed(v, types.get(field))) },
     );
   if (range) out.push({ field: TIMELINE_FIELD, ...rangeBounds(range) });
-  if (modality === "image" && !selection["metadata.source_type"]?.length) {
-    out.push({ field: "metadata.source_type", any_of: ["image", "photo"] });
+  if (!selection["metadata.source_type"]?.length) {
+    if (modality === "image") {
+      out.push({ field: "metadata.source_type", any_of: [...IMAGE_SOURCE_TYPES] });
+    } else if (modality === "text") {
+      out.push({ field: "metadata.source_type", any_of: [...TEXT_SOURCE_TYPES] });
+    }
   }
   return out.sort((a, b) => a.field.localeCompare(b.field));
 }
@@ -580,6 +596,16 @@ export function imageMetadataOf(version: VersionDetail | null | undefined): Imag
 const shortNumber = (n: number) =>
   Number.isInteger(n) ? String(n) : n.toLocaleString("fr-FR", { maximumFractionDigits: 1 });
 
+function formatExposureTime(seconds: number) {
+  if (seconds < 1) {
+    const denom = Math.round(1 / seconds);
+    if (denom >= 2 && Math.abs(seconds - 1 / denom) / seconds < 0.01) {
+      return `1/${denom} s`;
+    }
+  }
+  return `${seconds.toLocaleString("fr-FR", { maximumFractionDigits: 4 })} s`;
+}
+
 /** Structured EXIF/IPTC facts formatted as `[label, value]` pairs for display. */
 export function imageFactRows(meta: ImageMetadata, { includeKeywords = false } = {}): [string, string][] {
   const rows: [string, string][] = [];
@@ -606,11 +632,7 @@ export function imageFactRows(meta: ImageMetadata, { includeKeywords = false } =
     if (focal_length_mm !== undefined) parts.push(`${shortNumber(focal_length_mm)} mm`);
     if (f_number !== undefined) parts.push(`f/${shortNumber(f_number)}`);
     if (exposure_time_s !== undefined) {
-      parts.push(
-        exposure_time_s < 1
-          ? `1/${Math.max(1, Math.round(1 / exposure_time_s))} s`
-          : `${shortNumber(exposure_time_s)} s`,
-      );
+      parts.push(formatExposureTime(exposure_time_s));
     }
     if (iso !== undefined) parts.push(`ISO ${iso}`);
     if (parts.length) rows.push(["Exposition", parts.join(" · ")]);

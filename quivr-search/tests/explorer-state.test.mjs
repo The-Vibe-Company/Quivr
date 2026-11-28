@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   formatTimingDetail,
+  IMAGE_SOURCE_TYPES,
   imageFactRows,
   imageMetadataOf,
   imagePartOf,
@@ -10,6 +11,7 @@ import {
   rangeLabel,
   readState,
   searchTimingMs,
+  TEXT_SOURCE_TYPES,
   textsOf,
   wordCount,
   writeState,
@@ -53,13 +55,19 @@ test("modality round-trips in URL state (omitted for all/invalid) and adds sourc
     ["metadata.source_type", "string"],
   ]);
   assert.deepEqual(predicatesOf({}, types, undefined, "image"), [
-    { field: "metadata.source_type", any_of: ["image", "photo"] },
+    { field: "metadata.source_type", any_of: [...IMAGE_SOURCE_TYPES] },
   ]);
   assert.deepEqual(
     predicatesOf({ "metadata.source_type": ["photo"] }, types, undefined, "image"),
     [{ field: "metadata.source_type", any_of: ["photo"] }],
   );
-  assert.deepEqual(predicatesOf({}, types, undefined, "text"), []);
+  assert.deepEqual(predicatesOf({}, types, undefined, "text"), [
+    { field: "metadata.source_type", any_of: [...TEXT_SOURCE_TYPES] },
+  ]);
+  assert.deepEqual(
+    predicatesOf({ "metadata.source_type": ["rss"] }, types, undefined, "text"),
+    [{ field: "metadata.source_type", any_of: ["rss"] }],
+  );
   assert.deepEqual(predicatesOf({}, types, undefined, "all"), []);
 });
 
@@ -132,6 +140,15 @@ test("imageMetadataOf, imagePartOf, imageFactRows, textsOf, and searchTimingMs h
   assert.equal(facts.Format, "JPEG");
   assert.equal(facts.Appareil, "ExampleCam M5 · 50mm f/1.8");
   assert.equal(facts.Exposition, "50 mm · f/2,8 · 1/250 s · ISO 400");
+  // Non-unit sub-second exposures and >= 1s exposures preserve decimal precision.
+  assert.equal(
+    Object.fromEntries(imageFactRows({ exposure: { exposure_time_s: 0.4 } })).Exposition,
+    "0,4 s",
+  );
+  assert.equal(
+    Object.fromEntries(imageFactRows({ exposure: { exposure_time_s: 1.25 } })).Exposition,
+    "1,25 s",
+  );
   assert.equal(facts.Lieu, "Old Pier, Harborville, Exampleland");
   assert.equal(facts.Auteur, "Alex Photographer");
   assert.equal(facts.Crédit, "Example Photo Pool");

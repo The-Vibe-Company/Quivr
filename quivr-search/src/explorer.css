@@ -1000,12 +1000,15 @@
   justify-content: center;
   gap: 6px;
   width: 100%;
-  max-height: 220px;
+  max-height: 480px;
   border: 1px dashed var(--ex-line);
   border-radius: 8px;
   background: var(--panel);
   color: var(--ink-faint);
   font-size: 12px;
+}
+.explorer-image[data-compact] .explorer-image-fallback {
+  max-height: 220px;
 }
 .explorer-lightbox {
   display: flex;

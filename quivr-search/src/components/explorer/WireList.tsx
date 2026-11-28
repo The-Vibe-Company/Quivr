@@ -188,6 +188,7 @@ export function WireList({
                 {thumb && (
                   <span className="wire-thumb" aria-hidden="true">
                     <img
+                      key={thumb}
                       src={thumb}
                       alt=""
                       width={52}
