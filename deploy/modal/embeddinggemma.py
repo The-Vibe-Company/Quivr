@@ -39,6 +39,48 @@ gpu_image = (modal.Image.debian_slim(python_version='3.12')
              .add_local_file(ROOT / 'embedding_api.py', '/root/embedding_api.py', copy=True))
 
 
+MAX_IMAGE_PIXELS = 40_000_000
+DEFAULT_IMAGE_MAX_EDGE = 512
+
+
+def _prepare_image(image_bytes: bytes, max_edge: int = DEFAULT_IMAGE_MAX_EDGE):
+    """GPU-only helper: decode, EXIF-orient, convert to RGB, and downscale to <= max_edge."""
+    import io
+    from PIL import Image, ImageOps
+    from embedding_api import InvalidRequest
+
+    if type(max_edge) is not int or not 64 <= max_edge <= 1024:
+        raise InvalidRequest('input')
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    bomb_error = getattr(Image, 'DecompressionBombError', ValueError)
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as opened:
+            width, height = opened.size
+            if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
+                raise InvalidRequest('input')
+            oriented = ImageOps.exif_transpose(opened)
+            try:
+                rgb = oriented.convert('RGB')
+            finally:
+                if oriented is not opened:
+                    oriented.close()
+        width, height = rgb.size
+        longest = max(width, height)
+        if longest > max_edge:
+            if width >= height:
+                new_size = (max_edge, max(1, round(height * max_edge / width)))
+            else:
+                new_size = (max(1, round(width * max_edge / height)), max_edge)
+            resized = rgb.resize(new_size, Image.Resampling.BICUBIC)
+            rgb.close()
+            return resized
+        return rgb
+    except InvalidRequest:
+        raise
+    except (ValueError, OSError, SyntaxError, bomb_error):
+        raise InvalidRequest('input') from None
+
+
 # A list lets Modal fall back when one GPU type has no capacity; all fit the model.
 @app.cls(image=gpu_image, gpu=['L4', 'A10G', 'L40S'], cpu=4, memory=8192, timeout=90,
          min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS, scaledown_window=60)
@@ -52,13 +94,58 @@ class Encoder:
         if ModelCard.load('/model/README.md').data.license != 'apache-2.0':
             raise ValueError('pinned model card licence must be Apache-2.0')
         self.model = SentenceTransformer('/model', device='cuda', local_files_only=True,
-            config_kwargs={'vision_config': None, 'audio_config': None},
+            config_kwargs={'audio_config': None},
             model_kwargs={'torch_dtype': torch.bfloat16})
 
     @modal.batched(max_batch_size=32, wait_ms=20)
     def encode(self, texts: list[str]) -> list[list[float]]:
         from embedding_api import encode_batch
         return encode_batch(self.model, texts)
+
+    @modal.batched(max_batch_size=8, wait_ms=20)
+    def encode_image(self, items: list[dict]) -> list[list[float] | None]:
+        from embedding_api import DIMENSIONS, InvalidRequest
+
+        images = []
+        pure_indices, pure_inputs = [], []
+        joint_indices, joint_inputs = [], []
+        results = [None] * len(items)
+        try:
+            for index, item in enumerate(items):
+                try:
+                    image = _prepare_image(item['bytes'], item.get('max_edge', DEFAULT_IMAGE_MAX_EDGE))
+                except InvalidRequest:
+                    # Isolate per-item decode/pixel-bound failures so sibling requests in
+                    # the same dynamic GPU batch still succeed; web() maps None to HTTP 400.
+                    continue
+                images.append(image)
+                text = item.get('text')
+                if text is not None:
+                    joint_indices.append(index)
+                    joint_inputs.append({'image': image, 'text': text})
+                else:
+                    pure_indices.append(index)
+                    pure_inputs.append(image)
+
+            for indices, batch in ((pure_indices, pure_inputs), (joint_indices, joint_inputs)):
+                if not batch:
+                    continue
+                vectors = self.model.encode(
+                    batch,
+                    prompt='',
+                    batch_size=8,
+                    show_progress_bar=False,
+                    convert_to_numpy=True,
+                    normalize_embeddings=True,
+                )
+                if vectors.shape != (len(batch), DIMENSIONS):
+                    raise RuntimeError('unexpected embedding shape')
+                for index, vector in zip(indices, vectors.tolist()):
+                    results[index] = vector
+        finally:
+            for image in images:
+                image.close()
+        return results
 
 
 # Authentication and validation run on CPU before any GPU dispatch. GPU containers
@@ -73,7 +160,7 @@ web_image = (modal.Image.debian_slim(python_version='3.12')
 @modal.asgi_app()
 def web():
     import asyncio
-    from embedding_api import create_app
+    from embedding_api import InvalidRequest, create_app
     encoder = Encoder()
 
     async def embed(texts):
@@ -81,4 +168,20 @@ def web():
         # gather preserves OpenAI's request order even when calls complete out of order.
         return await asyncio.gather(*(encoder.encode.remote.aio(text) for text in texts))
 
-    return create_app(os.environ['EMBED_API_KEY'], embed)
+    async def encode_one_image(item):
+        vector = await encoder.encode_image.remote.aio(item)
+        if vector is None:
+            raise InvalidRequest('input')
+        return vector
+
+    async def embed_multimodal(items):
+        # Dispatch text and image items to their respective dynamic GPU batchers while
+        # preserving exact OpenAI request index order.
+        return await asyncio.gather(*(
+            encoder.encode.remote.aio(item['text'])
+            if item['type'] == 'text'
+            else encode_one_image(item)
+            for item in items
+        ))
+
+    return create_app(os.environ['EMBED_API_KEY'], embed, embed_multimodal=embed_multimodal)
