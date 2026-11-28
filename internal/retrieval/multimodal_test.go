@@ -130,6 +130,7 @@ func (e *recordingEncoder) EncodeQuery(_ context.Context, _, space, _ string) ([
 type multimodalRanker struct {
 	apiRange string
 	served   []plugins.ServedRequest
+	scope    plugins.SearchScope
 }
 
 func (r *multimodalRanker) Manifest() *plugins.Manifest {
@@ -148,6 +149,7 @@ func (r *multimodalRanker) Manifest() *plugins.Manifest {
 func (r *multimodalRanker) Configuration() json.RawMessage { return json.RawMessage(`{}`) }
 func (r *multimodalRanker) Round(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
 	if q.Round == 1 {
+		r.scope = q.Scope
 		var reqs []map[string]any
 		for _, sp := range q.Spaces {
 			if sp.Role != content.SpaceServed {
@@ -197,6 +199,7 @@ func TestCrossModalImageSearchAndTextOnlyIsolation(t *testing.T) {
 		SpaceID:                  "core.ingest.e5-small@1",
 		SourceNamespaceProjected: true,
 		SpacesProjected:          true,
+		ModalityProjected:        true,
 		Spaces: []content.GenerationSpace{
 			{ID: "core.ingest.e5-small@1", Role: content.SpaceServed, OwnerPluginID: "core.ingest"},
 			{ID: "crossmodal.image.vision@1", Role: content.SpaceServed, OwnerPluginID: "crossmodal.image"},
@@ -204,11 +207,16 @@ func TestCrossModalImageSearchAndTextOnlyIsolation(t *testing.T) {
 	}
 
 	t.Run("multimodal corpus returns hydrated image region", func(t *testing.T) {
+		modalities := []string{"image", "text"}
 		for _, tc := range []struct {
 			name             string
 			apiRange         string
 			wantCandidateReg bool
+			// wantModality: candidates carry their modality and the scope
+			// the search's modalities (Plugin API 0.23).
+			wantModality bool
 		}{
+			{name: "0.23 ranker receives modality on candidate and scope", apiRange: ">=0.23.0 <0.24.0", wantCandidateReg: true, wantModality: true},
 			{name: "0.20 ranker receives region on candidate", apiRange: ">=0.20.0 <0.21.0", wantCandidateReg: true},
 			{name: "older ranker omits region on candidate", apiRange: ">=0.7.0 <0.20.0", wantCandidateReg: false},
 		} {
@@ -228,7 +236,7 @@ func TestCrossModalImageSearchAndTextOnlyIsolation(t *testing.T) {
 					Content:    content.Service{Baseline: multimodalBaseline{}, Blobs: fakeBlobs{}},
 				}
 
-				res, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "red beacon top left", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "hybrid", Limit: 5})
+				res, err := svc.Search(context.Background(), searchScope, retrieval.Request{Query: "red beacon top left", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "hybrid", Limit: 5, Modalities: modalities})
 				if err != nil {
 					t.Fatalf("Search: %v", err)
 				}
@@ -250,9 +258,19 @@ func TestCrossModalImageSearchAndTextOnlyIsolation(t *testing.T) {
 				if txtHit == nil || txtHit.Segment.Derivation.Region != nil || txtHit.Segment.Text != segmentText {
 					t.Fatalf("unexpected text hit: %+v", txtHit)
 				}
+				if got := ranker.scope.Modalities; slices.Equal(got, modalities) != tc.wantModality || !tc.wantModality && got != nil {
+					t.Fatalf("scope modalities = %v, want them sent: %v", got, tc.wantModality)
+				}
 				var sawImgCandidate bool
 				for _, s := range ranker.served {
 					for _, c := range s.Candidates {
+						want := ""
+						if tc.wantModality {
+							want = map[string]string{"img-seg-1": "image", "txt-seg-1": "text"}[c.SegmentID]
+						}
+						if c.Modality != want {
+							t.Fatalf("candidate %s modality = %q, want %q", c.SegmentID, c.Modality, want)
+						}
 						if c.SegmentID == "img-seg-1" {
 							sawImgCandidate = true
 							if (c.Region != nil) != tc.wantCandidateReg {

@@ -49,14 +49,14 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "text",
         "mode"
       ],
       "properties": {
         "text": {
           "type": "string",
           "minLength": 1,
-          "maxLength": 8192
+          "maxLength": 8192,
+          "description": "The query text. Required unless modality is image."
         },
         "mode": {
           "enum": [
@@ -65,8 +65,50 @@
             "hybrid"
           ],
           "description": "The mode the client asked for; a hint the plugin may follow."
+        },
+        "modality": {
+          "enum": [
+            "text",
+            "image"
+          ],
+          "description": "Since Plugin API 0.23, sent only to a plugin whose plugin_api range admits only 0.23 or later. image is a search by a verified query Blob, named by blob_id; omitted, the query is text."
+        },
+        "blob_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Since Plugin API 0.23. The verified query Blob of an image query; near_vector requests rank by it with query_blob_id."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "required": [
+              "modality"
+            ],
+            "properties": {
+              "modality": {
+                "const": "image"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "blob_id"
+            ]
+          },
+          "else": {
+            "required": [
+              "text"
+            ],
+            "not": {
+              "required": [
+                "blob_id"
+              ]
+            }
+          }
+        }
+      ]
     },
     "limit": {
       "type": "integer",
@@ -101,6 +143,16 @@
             "minLength": 1
           },
           "description": "When present, every candidate comes from one of these Source Namespaces."
+        },
+        "modalities": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "plugin-manifest.schema.json#/$defs/SegmentModality"
+          },
+          "description": "Since Plugin API 0.23. When present, every candidate is a segment of one of these modalities."
         }
       }
     },
@@ -307,6 +359,12 @@
           },
           "description": "near_vector only: a query vector with the space's dimensions, instead of query_text."
         },
+        "query_blob_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200,
+          "description": "Since Plugin API 0.23. near_vector only: rank by the search's query Blob (query.blob_id), which the core encodes with the space's owner as an image query, instead of query_text or vector. The space must declare the image query modality."
+        },
         "space": {
           "type": "string",
           "minLength": 1,
@@ -359,6 +417,16 @@
                 "maxLength": 200
               },
               "description": "Keep only Records from these Source Namespaces, each one the search's scope admits."
+            },
+            "modalities": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "uniqueItems": true,
+              "items": {
+                "$ref": "plugin-manifest.schema.json#/$defs/SegmentModality"
+              },
+              "description": "Since Plugin API 0.23. Keep only segments of these modalities, each one the search's scope admits."
             }
           }
         },
@@ -449,6 +517,11 @@
                   "required": [
                     "profile"
                   ]
+                },
+                {
+                  "required": [
+                    "query_blob_id"
+                  ]
                 }
               ]
             }
@@ -476,6 +549,11 @@
               {
                 "required": [
                   "vector"
+                ]
+              },
+              {
+                "required": [
+                  "query_blob_id"
                 ]
               }
             ],
@@ -529,6 +607,11 @@
                 {
                   "required": [
                     "profile"
+                  ]
+                },
+                {
+                  "required": [
+                    "query_blob_id"
                   ]
                 }
               ]
@@ -587,6 +670,11 @@
                 {
                   "required": [
                     "group_by"
+                  ]
+                },
+                {
+                  "required": [
+                    "query_blob_id"
                   ]
                 }
               ]
@@ -671,6 +759,10 @@
           "$ref": "plugin-manifest.schema.json#/$defs/ImageRegion",
           "description": "Since Plugin API 0.20. Optional image region provenance when the candidate comes from a Blob Part (0 <= x, y <= 1, 0 < width, height <= 1, x + width <= 1 and y + height <= 1)."
         },
+        "modality": {
+          "$ref": "plugin-manifest.schema.json#/$defs/SegmentModality",
+          "description": "Since Plugin API 0.23. The modality of the candidate's segment."
+        },
         "explanation": {
           "type": "string",
           "minLength": 1,
@@ -747,6 +839,16 @@
             "maxLength": 200
           },
           "description": "Keep only Records from these Source Namespaces, each one the search's scope admits."
+        },
+        "modalities": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "plugin-manifest.schema.json#/$defs/SegmentModality"
+          },
+          "description": "Since Plugin API 0.23. Keep only segments of these modalities, each one the search's scope admits."
         }
       }
     }

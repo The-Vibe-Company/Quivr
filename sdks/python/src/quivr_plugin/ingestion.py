@@ -34,6 +34,7 @@ MAX_PACKED_TEXT_CODEPOINTS = 16384
 MAX_SOURCE_SEPARATOR_CODEPOINTS = 16
 MULTI_PART_SEGMENTS_API = FEATURE_SINCE.get("multi_part_segments", "0.17.0")
 MULTIMODAL_INGESTION_API = FEATURE_SINCE.get("multimodal_ingestion", "0.20.0")
+MULTIMODAL_QUERY_API = FEATURE_SINCE.get("multimodal_query", "0.23.0")
 
 SegmentAndEmbedHandler = Callable[[SegmentAndEmbedRequest], SegmentAndEmbedResponse | dict[str, Any]]
 EmbedQueryHandler = Callable[[EmbedQueryRequest], EmbedQueryResponse | dict[str, Any]]
@@ -85,6 +86,29 @@ def _supports_multi_part_segments(manifest: LoadedManifest) -> bool:
 
 def _supports_multimodal_ingestion(manifest: LoadedManifest) -> bool:
     return _version_tuple(manifest.plugin_api) >= _version_tuple(MULTIMODAL_INGESTION_API)
+
+
+def _supports_multimodal_query(manifest: LoadedManifest) -> bool:
+    return _version_tuple(manifest.plugin_api) >= _version_tuple(MULTIMODAL_QUERY_API)
+
+
+def _blob_anchor_problems(segment: dict[str, Any], prefix: str) -> list[str]:
+    """A region alone is an image; a temporal anchor is a video segment,
+    optionally with a region, or an audio segment without one."""
+    modality = segment.get("modality")
+    temporal = segment.get("temporal")
+    if temporal is None:
+        if modality not in (None, "image"):
+            return [f"{prefix}/modality: a region segment without a temporal anchor is an image, not {modality!r}"]
+        return []
+    problems = []
+    if temporal["end_ms"] < temporal["start_ms"]:
+        problems.append(f"{prefix}/temporal: end_ms must be at least start_ms")
+    if modality not in ("video", "audio"):
+        problems.append(f"{prefix}/modality: a temporal segment has modality video or audio, not {modality!r}")
+    elif modality == "audio" and segment.get("region") is not None:
+        problems.append(f"{prefix}/region: an audio segment carries no region")
+    return problems
 
 
 def _region_problems(region: dict[str, Any], prefix: str) -> list[str]:
@@ -196,6 +220,10 @@ def _output_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
         region = segment.get("region")
         if "region" in segment and not _supports_multimodal_ingestion(manifest):
             problems.append(f"{prefix}/region: region requires Plugin API {MULTIMODAL_INGESTION_API}")
+        for field in ("modality", "temporal"):
+            if field in segment and not _supports_multimodal_query(manifest):
+                problems.append(f"{prefix}/{field}: {field} requires Plugin API {MULTIMODAL_QUERY_API}")
+        temporal = segment.get("temporal")
         is_text = part_key in lengths
         is_blob = part_key in blob_parts
         if not is_text and not is_blob:
@@ -205,8 +233,9 @@ def _output_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
                 problems.append(f"{prefix}/part_key: Blob Part segments require Plugin API {MULTIMODAL_INGESTION_API}")
             if start != 0 or end != 0:
                 problems.append(f"{prefix}: Blob Part offsets must be [0, 0)")
-            if region is None:
-                problems.append(f"{prefix}/region: Blob Part segment requires region provenance")
+            if region is None and temporal is None:
+                problems.append(f"{prefix}/region: Blob Part segment requires region provenance or a temporal anchor")
+            problems.extend(_blob_anchor_problems(segment, prefix))
             if segment.get("source_ranges") or segment.get("source_separator"):
                 problems.append(f"{prefix}/source_ranges: Blob Part segments may not carry source_ranges or source_separator")
         elif start > end or end > lengths[part_key]:
@@ -215,12 +244,27 @@ def _output_problems(manifest: LoadedManifest, request: SegmentAndEmbedRequest,
             problems.append(f"{prefix}: an empty segment requires a title Part")
         if is_text and region is not None:
             problems.append(f"{prefix}/region: region applies only to Blob Parts")
+        if is_text and temporal is not None:
+            problems.append(f"{prefix}/temporal: temporal applies only to Blob Parts")
+        if is_text and segment.get("modality") not in (None, "text"):
+            problems.append(f"{prefix}/modality: a text Part segment has modality text")
         if region is not None:
             problems.extend(_region_problems(region, f"{prefix}/region"))
         if not is_blob:
             problems.extend(_source_ranges_problems(manifest, segment, prefix, part_order, lengths))
         source_ranges = segment.get("source_ranges") or []
-        if region is not None:
+        if temporal is not None:
+            identity = (
+                part_key,
+                "temporal",
+                segment.get("modality"),
+                temporal["start_ms"],
+                temporal["end_ms"],
+                temporal.get("frame_index", -1),
+                temporal.get("derivative_variant", ""),
+                tuple(sorted((region or {}).items())),
+            )
+        elif region is not None:
             identity = (
                 part_key,
                 "region",

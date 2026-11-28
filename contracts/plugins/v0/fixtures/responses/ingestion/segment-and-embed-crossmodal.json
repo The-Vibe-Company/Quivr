@@ -1,0 +1,147 @@
+{
+  "segments": [
+    {
+      "part_key": "caption",
+      "start": 0,
+      "end": 15,
+      "modality": "text",
+      "vectors": {
+        "example.crossmodal.unified": [
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    },
+    {
+      "part_key": "image",
+      "start": 0,
+      "end": 0,
+      "region": {
+        "coordinate_system": "normalized_bbox",
+        "x": 0.0,
+        "y": 0.0,
+        "width": 1.0,
+        "height": 1.0
+      },
+      "modality": "image",
+      "vectors": {
+        "example.crossmodal.unified": [
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    },
+    {
+      "part_key": "image",
+      "start": 0,
+      "end": 0,
+      "region": {
+        "coordinate_system": "normalized_bbox",
+        "x": 0.25,
+        "y": 0.25,
+        "width": 0.5,
+        "height": 0.5
+      },
+      "vectors": {
+        "example.crossmodal.unified": [
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    },
+    {
+      "part_key": "clip",
+      "start": 0,
+      "end": 0,
+      "modality": "video",
+      "temporal": {
+        "unit": "milliseconds",
+        "start_ms": 0,
+        "end_ms": 0,
+        "frame_index": 0,
+        "derivative_variant": "keyframe"
+      },
+      "vectors": {
+        "example.crossmodal.unified": [
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    },
+    {
+      "part_key": "clip",
+      "start": 0,
+      "end": 0,
+      "modality": "video",
+      "region": {
+        "coordinate_system": "normalized_bbox",
+        "x": 0.25,
+        "y": 0.25,
+        "width": 0.5,
+        "height": 0.5
+      },
+      "temporal": {
+        "unit": "milliseconds",
+        "start_ms": 0,
+        "end_ms": 0,
+        "frame_index": 0,
+        "derivative_variant": "keyframe"
+      },
+      "vectors": {
+        "example.crossmodal.unified": [
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    },
+    {
+      "part_key": "clip",
+      "start": 0,
+      "end": 0,
+      "modality": "video",
+      "temporal": {
+        "unit": "milliseconds",
+        "start_ms": 2000,
+        "end_ms": 2000,
+        "frame_index": 48
+      },
+      "vectors": {
+        "example.crossmodal.unified": [
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    },
+    {
+      "part_key": "clip",
+      "start": 0,
+      "end": 0,
+      "modality": "audio",
+      "temporal": {
+        "unit": "milliseconds",
+        "start_ms": 0,
+        "end_ms": 5000
+      },
+      "vectors": {
+        "example.crossmodal.unified": [
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    }
+  ]
+}

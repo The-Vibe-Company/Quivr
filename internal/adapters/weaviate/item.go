@@ -105,6 +105,9 @@ func (s *Store) ensurePropertiesLazy(ctx context.Context, collection string, nam
 }
 
 func (s *Store) ensureItemSchema(ctx context.Context, g content.Generation) error {
+	if err := s.ensureModalitySchema(ctx, g); err != nil {
+		return err
+	}
 	if !g.ItemKeywordsProjected {
 		return nil
 	}
@@ -1439,6 +1442,17 @@ func (s *Store) itemWhere(ctx context.Context, routes []retrieval.Route, scope c
 	if len(q.SourceNamespaces) > 0 {
 		all = append(all, containsAny(sourceNamespaceProperty, q.SourceNamespaces))
 	}
+	// Item anchors list their segments' modalities; segment and vector
+	// objects carry their own.
+	property := modalityProperty
+	if kind == "item" {
+		property = modalitiesProperty
+	}
+	modality, err := s.modalityFilter(ctx, routes, q.Modalities, property)
+	if err != nil {
+		return filter{}, err
+	}
+	all = append(all, modality)
 	all = append(all, identityConditions(q)...)
 	return and(all...), nil
 }

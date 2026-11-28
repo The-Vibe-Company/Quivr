@@ -344,7 +344,7 @@ class VectorSpace(Model):
     dimensions: int
     metric: Literal["cosine", "dot", "l2"]
     indexes: list[Literal["text", "image"]]
-    query_modalities: list[Literal["text"]]
+    query_modalities: list[Literal["text", "image"]]
     description: str | None = None
     input_price: VectorSpaceInputPrice | None = None
 
@@ -1017,6 +1017,8 @@ class IngestionBlobPart(Model):
     size_bytes: int
     sha256: str
     reference: SignedUrlReference | FileReference
+    width: int | None = None
+    height: int | None = None
 
 
 @dataclass(kw_only=True)
@@ -1066,6 +1068,17 @@ class ImageRegion(Model):
 
 
 @dataclass(kw_only=True)
+class TemporalAnchor(Model):
+    "Since Plugin API 0.23. An instant (start_ms = end_ms, such as a video keyframe) or a window (a clip or an audio span) of a time-based Blob Part, in integer milliseconds."
+
+    unit: Literal["milliseconds"] = "milliseconds"
+    start_ms: int
+    end_ms: int
+    frame_index: int | None = None
+    derivative_variant: str | None = None
+
+
+@dataclass(kw_only=True)
 class SegmentAndEmbedResponseSegmentsItem(Model):
     part_key: str
     start: int
@@ -1075,6 +1088,8 @@ class SegmentAndEmbedResponseSegmentsItem(Model):
     vectors: dict[str, list[float]]
     lexical_text: str | None = None
     region: ImageRegion | None = None
+    modality: Literal["text", "image", "video", "audio"] | None = None
+    temporal: TemporalAnchor | None = None
     provenance: dict[str, Any] | None = None
 
 
@@ -1088,8 +1103,9 @@ class SegmentAndEmbedResponse(Model):
 
 @dataclass(kw_only=True)
 class EmbedQueryRequestQuery(Model):
-    modality: Literal["text"] = "text"
-    text: str
+    modality: Literal["text", "image"]
+    text: str | None = None
+    blob: InputBlob | None = None
 
 
 @dataclass(kw_only=True)
@@ -1153,14 +1169,17 @@ class IngestionFixture(Model):
 
 @dataclass(kw_only=True)
 class SearchRequestQuery(Model):
-    text: str
+    text: str | None = None
     mode: Literal["lexical", "semantic", "hybrid"]
+    modality: Literal["text", "image"] | None = None
+    blob_id: str | None = None
 
 
 @dataclass(kw_only=True)
 class SearchRequestScope(Model):
     corpus_ids: list[str]
     source_namespaces: list[str] | None = None
+    modalities: list[Literal["text", "image", "video", "audio"]] | None = None
 
 
 @dataclass(kw_only=True)
@@ -1200,6 +1219,7 @@ class CandidateRequestFilter(Model):
     "Narrows the search's scope for this request; it never widens it."
 
     source_namespaces: list[str] | None = None
+    modalities: list[Literal["text", "image", "video", "audio"]] | None = None
 
 
 @dataclass(kw_only=True)
@@ -1217,6 +1237,7 @@ class CandidateRequest(Model):
     primitive: Literal["bm25", "near_vector", "hybrid", "profile"]
     query_text: str | None = None
     vector: list[float] | None = None
+    query_blob_id: str | None = None
     space: str | None = None
     field: Literal["source", "lexical"] | None = None
     alpha: float | None = None
@@ -1268,6 +1289,7 @@ class Candidate(Model):
     source_ranges: list[SourceRange] | None = None
     source_separator: str | None = None
     region: ImageRegion | None = None
+    modality: Literal["text", "image", "video", "audio"] | None = None
     explanation: str | None = None
     title: str | None = None
     common_metadata: CommonMetadata | None = None
@@ -1530,6 +1552,7 @@ __all__ = [
     "SubscriptionRef",
     "SubscriptionRequest",
     "SubscriptionResponse",
+    "TemporalAnchor",
     "TextContent",
     "UploadAttachmentItem",
     "UploadGrant",

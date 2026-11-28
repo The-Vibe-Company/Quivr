@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -300,6 +301,9 @@ func loadManifest(path string) (*loadedManifest, error) {
 				if idx == "image" && !features.speaks("multimodal_ingestion") {
 					return nil, fmt.Errorf("vector space %q indexes image content, which requires Plugin API %s", spaceID, FeatureSince["multimodal_ingestion"])
 				}
+			}
+			if slices.Contains(space.QueryModalities, "image") && !features.speaks("multimodal_query") {
+				return nil, fmt.Errorf("vector space %q encodes image queries, which requires Plugin API %s", spaceID, FeatureSince["multimodal_query"])
 			}
 		}
 		if in.TimeoutMS == 0 {

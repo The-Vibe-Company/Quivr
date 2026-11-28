@@ -90,7 +90,7 @@ func TestTenantIsolationUnderProjection(t *testing.T) {
 				id := strconv.Itoa(start)
 				objects := make([]projectionObject, 0, end-start+1)
 				v := content.Version{ID: id, RecordID: id}
-				objects = append(objects, itemAnchor(g, org, large.CorpusID, "example", v, nil))
+				objects = append(objects, itemAnchor(g, org, large.CorpusID, "example", v, content.Segmentation{}, nil))
 				for n := start; n < end; n++ {
 					segment := strconv.Itoa(n)
 					objects = append(objects, projectionObject{

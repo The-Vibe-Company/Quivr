@@ -560,10 +560,11 @@
           "uniqueItems": true,
           "items": {
             "enum": [
-              "text"
+              "text",
+              "image"
             ]
           },
-          "description": "Modalities of the queries embed_query encodes into this space. Plugin API 0.6 knows only text."
+          "description": "Modalities of the queries embed_query encodes into this space. Plugin API 0.6 knows text; Plugin API 0.23 adds image, a verified query Blob passed by reference."
         },
         "description": {
           "type": "string",
@@ -896,6 +897,49 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[^\\x00]*$"
+        }
+      }
+    },
+    "SegmentModality": {
+      "enum": [
+        "text",
+        "image",
+        "video",
+        "audio"
+      ],
+      "description": "Since Plugin API 0.23. What a segment addresses. Omitted, it is image for a segment with a region and text otherwise."
+    },
+    "TemporalAnchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "unit",
+        "start_ms",
+        "end_ms"
+      ],
+      "description": "Since Plugin API 0.23. An instant (start_ms = end_ms, such as a video keyframe) or a window (a clip or an audio span) of a time-based Blob Part, in integer milliseconds.",
+      "properties": {
+        "unit": {
+          "const": "milliseconds"
+        },
+        "start_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "end_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "At least start_ms."
+        },
+        "frame_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional number of a keyframe in its source."
+        },
+        "derivative_variant": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_]{0,31}$",
+          "description": "Optional variant of the engine-owned derivative of the same Blob Part that shows this keyframe."
         }
       }
     }

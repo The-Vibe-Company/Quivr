@@ -221,6 +221,18 @@
         },
         "reference": {
           "$ref": "normalizer-request.schema.json#/properties/input/properties/reference"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Since Plugin API 0.23. Intrinsic pixel width of an image Blob Part, when the engine knows it."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Since Plugin API 0.23. Intrinsic pixel height of an image Blob Part, when the engine knows it."
         }
       }
     }

@@ -94,10 +94,19 @@ func BuildSegmentAndEmbedRequest(r SegmentAndEmbedRequest) ([]byte, error) {
 	return json.Marshal(r)
 }
 
-// EmbedQuery is the query member of an EmbedQueryRequest.
+// Query modalities of embed_query.
+const (
+	QueryModalityText  = "text"
+	QueryModalityImage = "image"
+)
+
+// EmbedQuery is the query member of an EmbedQueryRequest: Text for a text
+// query, or Blob, a verified Blob passed by reference, for an image query
+// (Plugin API 0.23, multimodal_query).
 type EmbedQuery struct {
-	Modality string `json:"modality"`
-	Text     string `json:"text"`
+	Modality string           `json:"modality"`
+	Text     string           `json:"text,omitempty"`
+	Blob     *NormalizerInput `json:"blob,omitempty"`
 }
 
 // EmbedQueryRequest is the ingestion embed_query wire request.

@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
 )
 
 // Routes of the ingestion Contribution (Plugin API 0.6).
@@ -41,6 +43,8 @@ const (
 	CodeInvalidProvenance      = "invalid_provenance"
 	CodeInvalidRegion          = "invalid_region"
 	CodeMultimodalUnsupported  = "multimodal_ingestion_unsupported"
+	CodeInvalidTemporal        = "invalid_temporal"
+	CodeInvalidModality        = "invalid_modality"
 )
 
 // Bounds of one segment of a segment_and_embed answer.
@@ -104,6 +108,21 @@ type IngestionBlobPart struct {
 	SizeBytes int64               `json:"size_bytes"`
 	SHA256    string              `json:"sha256"`
 	Reference NormalizerReference `json:"reference"`
+	// Width and Height are the intrinsic pixel dimensions of an image Blob
+	// Part when known (Plugin API 0.23, multimodal_query); only sent to a
+	// plugin that speaks it.
+	Width  int `json:"width,omitempty"`
+	Height int `json:"height,omitempty"`
+}
+
+// TemporalAnchor is the temporal anchor of a video or audio segment
+// (Plugin API 0.23): an instant or a window in integer milliseconds.
+type TemporalAnchor struct {
+	Unit              string `json:"unit"`
+	StartMS           int64  `json:"start_ms"`
+	EndMS             int64  `json:"end_ms"`
+	FrameIndex        *int64 `json:"frame_index,omitempty"`
+	DerivativeVariant string `json:"derivative_variant,omitempty"`
 }
 
 // ImageRegion is normalized bounding-box provenance for an image segment.
@@ -159,6 +178,8 @@ type IngestionSegment struct {
 	Vectors         map[string][]float64 `json:"vectors"`
 	LexicalText     string               `json:"lexical_text,omitempty"`
 	Region          *ImageRegion         `json:"region,omitempty"`
+	Modality        string               `json:"modality,omitempty"`
+	Temporal        *TemporalAnchor      `json:"temporal,omitempty"`
 	Provenance      json.RawMessage      `json:"provenance,omitempty"`
 }
 
@@ -218,6 +239,12 @@ func CheckSegmentAndEmbedOutput(raw []byte, request IngestionRequestView, m *Man
 	for i, s := range answer.Segments {
 		path := fmt.Sprintf("/segments/%d", i)
 		rangesPresent, separatorPresent, regionPresent := sourceFieldsPresent(wire.Segments, i)
+		for _, field := range []string{"modality", "temporal"} {
+			if _, present := wire.Segments[i][field]; present && !manifestSpeaks(m, FeatureMultimodalQuery) {
+				issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/" + field,
+					Message: fmt.Sprintf("%s requires Plugin API %s or later", field, FeatureSince(FeatureMultimodalQuery))})
+			}
+		}
 		if (rangesPresent || separatorPresent) && !manifestSpeaks(m, FeatureMultiPartSegments) {
 			field := "source_ranges"
 			if !rangesPresent {
@@ -245,10 +272,11 @@ func CheckSegmentAndEmbedOutput(raw []byte, request IngestionRequestView, m *Man
 				issues = append(issues, Issue{Code: CodeOffsetOutOfRange, Path: path,
 					Message: fmt.Sprintf("Blob Part %q segment offsets must be [0, 0), got [%d, %d)", s.PartKey, s.Start, s.End)})
 			}
-			if s.Region == nil {
+			if s.Region == nil && s.Temporal == nil {
 				issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path + "/region",
-					Message: fmt.Sprintf("Blob Part %q segment requires region provenance", s.PartKey)})
+					Message: fmt.Sprintf("Blob Part %q segment requires region provenance or a temporal anchor", s.PartKey)})
 			}
+			issues = append(issues, blobAnchorIssues(path, s)...)
 			if len(s.SourceRanges) > 0 || s.SourceSeparator != "" {
 				issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path + "/source_ranges",
 					Message: "Blob Part segments may not carry text source_ranges or source_separator"})
@@ -263,6 +291,14 @@ func CheckSegmentAndEmbedOutput(raw []byte, request IngestionRequestView, m *Man
 		if known && s.Region != nil {
 			issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path + "/region",
 				Message: fmt.Sprintf("region applies only to Blob Parts, not text Part %q", s.PartKey)})
+		}
+		if known && s.Temporal != nil {
+			issues = append(issues, Issue{Code: CodeInvalidTemporal, Path: path + "/temporal",
+				Message: fmt.Sprintf("temporal applies only to Blob Parts, not text Part %q", s.PartKey)})
+		}
+		if known && s.Modality != "" && s.Modality != content.ModalityText {
+			issues = append(issues, Issue{Code: CodeInvalidModality, Path: path + "/modality",
+				Message: fmt.Sprintf("a segment of text Part %q has modality text, not %q", s.PartKey, s.Modality)})
 		}
 		if s.Region != nil {
 			issues = append(issues, regionIssues(path+"/region", s.Region)...)
@@ -365,6 +401,33 @@ func sourceFieldsPresent(segments []map[string]json.RawMessage, index int) (rang
 	return rangesPresent, separatorPresent, regionPresent
 }
 
+// blobAnchorIssues checks the anchors of a Blob Part segment as the engine
+// stores them: a region alone is an image (modality image or omitted); a
+// temporal anchor makes a video segment, optionally localized by a region, or
+// an audio segment without one.
+func blobAnchorIssues(path string, s IngestionSegment) []Issue {
+	var issues []Issue
+	if s.Temporal != nil {
+		t := content.TemporalAnchor{Unit: s.Temporal.Unit, StartMS: s.Temporal.StartMS, EndMS: s.Temporal.EndMS, FrameIndex: s.Temporal.FrameIndex, DerivativeVariant: s.Temporal.DerivativeVariant}
+		if !t.Valid() {
+			issues = append(issues, Issue{Code: CodeInvalidTemporal, Path: path + "/temporal",
+				Message: fmt.Sprintf("temporal [%d, %d] must be in milliseconds with 0 <= start_ms <= end_ms, a non-negative frame_index and a lower-case derivative_variant", s.Temporal.StartMS, s.Temporal.EndMS)})
+		}
+	}
+	switch {
+	case s.Temporal == nil && s.Modality != "" && s.Modality != content.ModalityImage:
+		issues = append(issues, Issue{Code: CodeInvalidModality, Path: path + "/modality",
+			Message: fmt.Sprintf("a Blob Part segment with a region and no temporal anchor is an image, not %q", s.Modality)})
+	case s.Temporal != nil && s.Modality != content.ModalityVideo && s.Modality != content.ModalityAudio:
+		issues = append(issues, Issue{Code: CodeInvalidModality, Path: path + "/modality",
+			Message: fmt.Sprintf("a temporal segment has modality video or audio, not %q", s.Modality)})
+	case s.Temporal != nil && s.Modality == content.ModalityAudio && s.Region != nil:
+		issues = append(issues, Issue{Code: CodeInvalidRegion, Path: path + "/region",
+			Message: "an audio segment carries no region"})
+	}
+	return issues
+}
+
 func regionIssues(path string, r *ImageRegion) []Issue {
 	var issues []Issue
 	if r.CoordinateSystem != "normalized_bbox" {
@@ -414,6 +477,19 @@ func manifestSpeaks(m *Manifest, feature Feature) bool {
 }
 
 func sourceSegmentIdentity(s IngestionSegment) string {
+	if s.Temporal != nil {
+		// Keyframes and windows of one Blob Part differ by their anchor.
+		frame := int64(-1)
+		if s.Temporal.FrameIndex != nil {
+			frame = *s.Temporal.FrameIndex
+		}
+		identity := fmt.Sprintf("%s\x00temporal\x00%s\x00%d\x00%d\x00%d\x00%s", s.PartKey, s.Modality, s.Temporal.StartMS, s.Temporal.EndMS, frame, s.Temporal.DerivativeVariant)
+		if s.Region != nil {
+			s.Temporal = nil
+			identity += "\x00" + sourceSegmentIdentity(s)
+		}
+		return identity
+	}
 	if s.Region != nil {
 		return fmt.Sprintf("%s\x00region\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
 			s.PartKey, s.Region.CoordinateSystem,

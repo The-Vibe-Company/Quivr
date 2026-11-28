@@ -33,6 +33,8 @@ const (
 	FeatureDeepCandidatePools             Feature = "deep_candidate_pools"
 	FeatureRichRetrievalCandidates        Feature = "rich_retrieval_candidates"
 	FeatureNormalizerDerivatives          Feature = "normalizer_derivatives"
+	FeatureMultimodalQuery                Feature = "multimodal_query"
+	FeatureMultimodalRetrieval            Feature = "multimodal_retrieval"
 )
 
 // FeatureDefinition records the public history and manifest admission rules.
@@ -72,6 +74,8 @@ var featureTable = []FeatureDefinition{
 	{FeatureDeepCandidatePools, "0.21.0", "Retrieval candidate pools above 100 (up to 400)", "", ""},
 	{FeatureRichRetrievalCandidates, "0.21.0", "Retrieval candidate title, common metadata, passage ordinals and opt-in lead passages", "", ""},
 	{FeatureNormalizerDerivatives, "0.22.0", "Normalizer Blob Part image facts and bounded inline derivatives the engine verifies and stores", "", ""},
+	{FeatureMultimodalQuery, "0.23.0", "Image query_modalities and embed_query, Blob Part dimensions, and segment modality and temporal anchors", "", ""},
+	{FeatureMultimodalRetrieval, "0.23.0", "Retrieval query modality and query Blob, modality scope and filters, and candidate modality", "", ""},
 }
 
 // FeatureTable returns the introduction history, oldest first.

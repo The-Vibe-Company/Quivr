@@ -9,7 +9,7 @@ The HTTP routes a plugin serves, with every field of their JSON bodies, the erro
 
 ## Plugin API versions
 
-Latest Plugin API: `0.22.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3.1`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`, `0.10.0`, `0.11.0`, `0.12.0`, `0.13.0`, `0.14.0`, `0.15.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`, `0.20.0`, `0.21.0`, `0.22.0`.
+Latest Plugin API: `0.23.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3.1`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`, `0.10.0`, `0.11.0`, `0.12.0`, `0.13.0`, `0.14.0`, `0.15.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`, `0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`.
 
 | Feature | Since |
 | --- | --- |
@@ -40,6 +40,8 @@ Latest Plugin API: `0.22.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3
 | Retrieval candidate pools above 100 (up to 400) | `0.21.0` |
 | Retrieval candidate title, common metadata, passage ordinals and opt-in lead passages | `0.21.0` |
 | Normalizer Blob Part image facts and bounded inline derivatives the engine verifies and stores | `0.22.0` |
+| Image query_modalities and embed_query, Blob Part dimensions, and segment modality and temporal anchors | `0.23.0` |
+| Retrieval query modality and query Blob, modality scope and filters, and candidate modality | `0.23.0` |
 
 ## Trace context
 
@@ -490,8 +492,9 @@ Since Plugin API 0.6. Encode one query into one of the plugin's spaces, so a que
 | `configuration` | object | yes | The validated plugin (installer) configuration. |
 | `space` | `SpaceId` (plugin-manifest.schema.json) | yes | — |
 | `query` | object | yes | — |
-| `query.modality` | `text` | yes | One of the space's query_modalities. Plugin API 0.6 knows only text. |
-| `query.text` | string | yes | The query, trimmed, with line breaks normalized to LF. 1 to 32768 characters. |
+| `query.modality` | `text`, `image` | yes | One of the space's query_modalities. Plugin API 0.6 knows text; Plugin API 0.23 adds image, sent only to a space that declares it. |
+| `query.text` | string | no | text queries: the query, trimmed, with line breaks normalized to LF. 1 to 32768 characters. |
+| `query.blob` | any | no | image queries, since Plugin API 0.23: the verified query Blob of the caller's Organization with a short-lived read reference; its bytes are never inline. |
 
 **Response body (200)** (`ingestion-embed-query-response.schema.json`)
 
@@ -529,6 +532,8 @@ Since Plugin API 0.6. One Record Version's text Parts and the enabled vector spa
 | `blob_parts[].size_bytes` | integer | yes | — |
 | `blob_parts[].sha256` | string | yes | — |
 | `blob_parts[].reference` | any | yes | — |
+| `blob_parts[].width` | integer | no | Since Plugin API 0.23. Intrinsic pixel width of an image Blob Part, when the engine knows it. 1 to 65535. |
+| `blob_parts[].height` | integer | no | Since Plugin API 0.23. Intrinsic pixel height of an image Blob Part, when the engine knows it. 1 to 65535. |
 | `spaces` | array of `SpaceId` (plugin-manifest.schema.json) | yes | The declared spaces to embed, among those this deployment enables. Every segment carries exactly one vector for each of them. Empty (since Plugin API 0.8) asks for the segments only, without vectors: the core segments a Version first and embeds it later, and the segments must then be the same. 0 to 8 items. |
 | `page` | object | no | Since Plugin API 0.18. Bounded ingestion of exactly one source window. Offsets remain in that request Part. The host durably records each negotiated page before requesting the next. |
 | `page.start` | integer | yes | Unicode code-point offset into the request Part at which this bounded page begins. |
@@ -549,7 +554,9 @@ Since Plugin API 0.6. One Record Version's text Parts and the enabled vector spa
 | `segments[].source_separator` | string | no | Optional Unicode separator used between source ranges when constructing the packed passage. Missing and empty separators are equivalent. At most 16 characters. |
 | `segments[].vectors` | map of array of number | yes | One vector per requested space, by space id; empty when the request asks for no space (since Plugin API 0.8). 0 to 8 entries. |
 | `segments[].lexical_text` | string | no | Optional keyword-search text for the segment (for example lower-cased, folded or stemmed words). The core indexes it in a separate keyword field; excerpts always come from the source text. At most 16384 code points, no NUL. |
-| `segments[].region` | `ImageRegion` (plugin-manifest.schema.json) | no | Since Plugin API 0.20. Required on segments referencing a Blob Part (start = end = 0); normalized bounding-box provenance with 0 &lt;= x, y &lt;= 1, 0 &lt; width, height &lt;= 1, x + width &lt;= 1 and y + height &lt;= 1. |
+| `segments[].region` | `ImageRegion` (plugin-manifest.schema.json) | no | Since Plugin API 0.20. Required on segments referencing a Blob Part (start = end = 0) unless they carry temporal; normalized bounding-box provenance with 0 &lt;= x, y &lt;= 1, 0 &lt; width, height &lt;= 1, x + width &lt;= 1 and y + height &lt;= 1. |
+| `segments[].modality` | `SegmentModality` (plugin-manifest.schema.json) | no | Since Plugin API 0.23. text on a text Part; image (with region), video (with temporal, optionally region) or audio (with temporal, no region) on a Blob Part. Omitted, it is image with a region and text otherwise. |
+| `segments[].temporal` | `TemporalAnchor` (plugin-manifest.schema.json) | no | Since Plugin API 0.23. Temporal anchor of a video or audio segment on a Blob Part (start = end = 0); requires modality video or audio. |
 | `segments[].provenance` | object | no | Optional details of how the segment was made (token counts, the embedded text's template), at most 4 KiB once serialized. Stored with the segmentation, never interpreted. |
 | `next_start` | integer | no | First uncovered Unicode code point in the request Part. When present it equals the last segment range end, strictly advances past page.start, and remains below the Part length. Omit only when the entire suffix is covered. |
 
@@ -570,12 +577,15 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `profile` | `ProfileName` (plugin-manifest.schema.json) | yes | One of the manifest's profiles. |
 | `round` | integer | yes | 1 for the first call of a search; the last round the manifest allows must answer a ranking. 1 to 3. |
 | `query` | object | yes | — |
-| `query.text` | string | yes | 1 to 8192 characters. |
+| `query.text` | string | no | The query text. Required unless modality is image. 1 to 8192 characters. |
 | `query.mode` | `lexical`, `semantic`, `hybrid` | yes | The mode the client asked for; a hint the plugin may follow. |
+| `query.modality` | `text`, `image` | no | Since Plugin API 0.23, sent only to a plugin whose plugin_api range admits only 0.23 or later. image is a search by a verified query Blob, named by blob_id; omitted, the query is text. |
+| `query.blob_id` | string | no | Since Plugin API 0.23. The verified query Blob of an image query; near_vector requests rank by it with query_blob_id. 1 to 200 characters. |
 | `limit` | integer | yes | Most hits the ranking may hold. 1 to 50. |
 | `scope` | object | yes | — |
 | `scope.corpus_ids` | array of string | yes | 1 to 16 items. |
 | `scope.source_namespaces` | array of string | no | When present, every candidate comes from one of these Source Namespaces. 1 to 50 items. |
+| `scope.modalities` | array of `SegmentModality` (plugin-manifest.schema.json) | no | Since Plugin API 0.23. When present, every candidate is a segment of one of these modalities. 1 to 4 items. |
 | `spaces` | array of object | yes | The vector spaces near_vector and hybrid may name, the served one first. At most 16 items. |
 | `spaces[].id` | string | yes | The space id near_vector and hybrid name (vector_space_id in the HTTP API). 1 to 200 characters. |
 | `spaces[].owner` | object | yes | — |
@@ -600,6 +610,7 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `served[].request.primitive` | `bm25`, `near_vector`, `hybrid`, `profile` | yes | — |
 | `served[].request.query_text` | string | no | The text to rank by: the search query or one the plugin rewrote. 1 to 8192 characters. |
 | `served[].request.vector` | array of number | no | near_vector only: a query vector with the space's dimensions, instead of query_text. 1 to 4096 items. |
+| `served[].request.query_blob_id` | string | no | Since Plugin API 0.23. near_vector only: rank by the search's query Blob (query.blob_id), which the core encodes with the space's owner as an image query, instead of query_text or vector. The space must declare the image query modality. 1 to 200 characters. |
 | `served[].request.space` | string | no | near_vector and hybrid: one id of the request's spaces. 1 to 200 characters. |
 | `served[].request.field` | `source`, `lexical` | no | bm25 and hybrid: source ranks the title and body as written; lexical ranks the lexical text an ingestion plugin produced. Default `"source"`. |
 | `served[].request.alpha` | number | no | hybrid: weight of the vector side (1 is vector only, 0 is keywords only). 0 to 1. Default `0.5`. |
@@ -607,6 +618,7 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `served[].request.k` | integer | no | Most candidates to serve; at most limits.max_candidates. Values above 100 require Plugin API 0.21. 1 to 400. |
 | `served[].request.filter` | object | no | Narrows the search's scope for this request; it never widens it. |
 | `served[].request.filter.source_namespaces` | array of string | no | Keep only Records from these Source Namespaces, each one the search's scope admits. 1 to 50 items. |
+| `served[].request.filter.modalities` | array of `SegmentModality` (plugin-manifest.schema.json) | no | Since Plugin API 0.23. Keep only segments of these modalities, each one the search's scope admits. 1 to 4 items. |
 | `served[].request.group_by` | `record` | no | record keeps the best candidate of each Record. |
 | `served[].request.include_lead` | boolean | no | Since Plugin API 0.21. When true, attach the record's opening lead passage (ordinal 0) to served candidates whose passage_ordinal is greater than 0. Default `false`. |
 | `served[].request.profile` | object | no | — |
@@ -630,6 +642,7 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `served[].candidates[].source_ranges[].end` | integer | yes | — |
 | `served[].candidates[].source_separator` | string | no | Optional Unicode separator used between source_ranges; missing and empty are equivalent. At most 16 characters. |
 | `served[].candidates[].region` | `ImageRegion` (plugin-manifest.schema.json) | no | Since Plugin API 0.20. Optional image region provenance when the candidate comes from a Blob Part (0 &lt;= x, y &lt;= 1, 0 &lt; width, height &lt;= 1, x + width &lt;= 1 and y + height &lt;= 1). |
+| `served[].candidates[].modality` | `SegmentModality` (plugin-manifest.schema.json) | no | Since Plugin API 0.23. The modality of the candidate's segment. |
 | `served[].candidates[].explanation` | string | no | The inner profile explanation, when profile candidates supply one. 1 to 1024 characters. |
 | `served[].candidates[].title` | string | no | Since Plugin API 0.21. Optional Record title when available. 1 to 1024 characters. |
 | `served[].candidates[].common_metadata` | any | no | Since Plugin API 0.21. Optional common source metadata (quivr.metadata) for this Record Version. |

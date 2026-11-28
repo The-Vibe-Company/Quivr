@@ -1,0 +1,21 @@
+id: example.crossmodal
+version: 0.1.0
+description: Image queries declared under a Plugin API range that predates them.
+compatibility:
+  engine: ">=0.1.0 <0.3.0"
+  plugin_api: ">=0.20.0 <0.23.0"
+contributions:
+  ingestion:
+    spaces:
+      example.crossmodal.unified:
+        version: "1"
+        model: example/crossmodal-4
+        dimensions: 4
+        metric: cosine
+        indexes: [text, image]
+        query_modalities: [text, image]
+    timeout_ms: 10000
+    query_timeout_ms: 500
+    limits:
+      max_segments: 16
+      max_response_bytes: 65536

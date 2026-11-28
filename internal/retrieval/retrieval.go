@@ -65,6 +65,11 @@ var ErrModelUnavailable = publicerr.ModelUnavailable
 // typed metadata projection.
 var ErrMetadataFilterUnavailable = publicerr.MetadataFilterUnavailable
 
+// ErrModalityFilterUnavailable reports a modality filter on a Corpus whose
+// routed generation predates projected modalities; a rebuild enables it. It
+// shares the public metadata filter code.
+var ErrModalityFilterUnavailable = publicerr.MetadataFilterUnavailable
+
 // ErrSourceFilterUnavailable reports a source filter on a Corpus whose routed
 // generation predates projected Source Namespaces; a rebuild enables it.
 var ErrSourceFilterUnavailable = publicerr.SourceFilterUnavailable
@@ -94,7 +99,12 @@ type Request struct {
 	EvaluationPlugin string
 	// SourceNamespaces, when set, keeps only Records from these Source
 	// Namespaces. The projection applies it before ranking.
-	SourceNamespaces      []string
+	SourceNamespaces []string
+	// Modalities, when set, keeps only segments of these modalities ("text",
+	// "image", "video", "audio") and items with at least one of them. The
+	// projection applies it before ranking; a generation that predates
+	// projected modalities refuses it until rebuilt.
+	Modalities            []string
 	Metadata              []corpus.MetadataFilter
 	RecordIDs, VersionIDs []string
 	GroupBy               string
@@ -325,6 +335,13 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		}
 		namespaces[ns] = true
 	}
+	modalities := map[string]bool{}
+	for _, m := range q.Modalities {
+		if m == "" || !content.ValidModality(m) || modalities[m] {
+			return out, ErrUnsupported
+		}
+		modalities[m] = true
+	}
 	for _, ids := range [][]string{q.RecordIDs, q.VersionIDs} {
 		if ids != nil && len(ids) == 0 || len(ids) > 50 {
 			return out, publicerr.InvalidQuery
@@ -385,6 +402,10 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		// filter would silently drop them: refuse instead.
 		if len(q.SourceNamespaces) > 0 && !g.SourceNamespaceProjected {
 			return out, ErrSourceFilterUnavailable
+		}
+		// Likewise objects of a generation before modalities carry none.
+		if len(q.Modalities) > 0 && !g.ModalityProjected {
+			return out, ErrModalityFilterUnavailable
 		}
 		// One query ranks every Corpus in one space.
 		if q.Mode == "semantic" && q.EvaluationPlugin == "" && served != "" && g.SpaceID != served {

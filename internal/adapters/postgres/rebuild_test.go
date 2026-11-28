@@ -66,8 +66,9 @@ func TestRebuildCoverageReconciliationAndAtomicCutover(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Model an already serving pre-upgrade generation; rebuilding, not an
-	// ALTER default, is the only way this Corpus gains item keyword semantics.
-	if _, err := pool.Exec(ctx, `UPDATE projection_generations SET item_keywords_projected=false WHERE id=(SELECT id FROM projection_generations WHERE active)`); err != nil {
+	// ALTER default, is the only way this Corpus gains item keyword and
+	// modality semantics.
+	if _, err := pool.Exec(ctx, `UPDATE projection_generations SET item_keywords_projected=false,modality_projected=false WHERE id=(SELECT id FROM projection_generations WHERE active)`); err != nil {
 		t.Fatal(err)
 	}
 	prior, err := store.Generation(ctx, org, a.ID)
@@ -82,7 +83,7 @@ func TestRebuildCoverageReconciliationAndAtomicCutover(t *testing.T) {
 		t.Fatalf("queued Operation activated: %v", err)
 	}
 	target, err := rebuild.BeginRebuild(ctx, org, op.ID)
-	if err != nil || target.Operation.State != operations.StateRunning || target.Generation.ID != op.TargetGenerationID || target.Generation.Collection != prior.Collection || target.Generation.SpaceID != prior.SpaceID || !target.Generation.ItemKeywordsProjected || prior.ItemKeywordsProjected {
+	if err != nil || target.Operation.State != operations.StateRunning || target.Generation.ID != op.TargetGenerationID || target.Generation.Collection != prior.Collection || target.Generation.SpaceID != prior.SpaceID || !target.Generation.ItemKeywordsProjected || prior.ItemKeywordsProjected || !target.Generation.ModalityProjected || prior.ModalityProjected {
 		t.Fatalf("begin %+v %v", target, err)
 	}
 	candidates := func(want ...string) []retrieval.RebuildCandidate {

@@ -252,7 +252,7 @@ func projectTenantDocument(t testing.TB, ctx context.Context, store *Store, org 
 		t.Fatalf("publish %s: %v", id, err)
 	}
 	tenantCtx, _ := tenantContext(ctx, g.Collection, org, route.CorpusID, g.ID)
-	anchorID := itemAnchor(g, org, route.CorpusID, "example", v, nil).ID
+	anchorID := itemAnchor(g, org, route.CorpusID, "example", v, seg, nil).ID
 	before, found, err := store.object(tenantCtx, g.Collection, anchorID)
 	if err != nil || !found {
 		t.Fatalf("read anchor %s: %v", id, err)

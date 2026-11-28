@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"slices"
 )
 
 // Retriever answers searches in rounds (the retrieval Contribution, Plugin
@@ -30,9 +31,12 @@ const (
 
 // CandidateRequest asks the core for candidates.
 type CandidateRequest struct {
-	Primitive   string             `json:"primitive"`
-	QueryText   string             `json:"query_text,omitempty"`
-	Vector      []float32          `json:"vector,omitempty"`
+	Primitive string    `json:"primitive"`
+	QueryText string    `json:"query_text,omitempty"`
+	Vector    []float32 `json:"vector,omitempty"`
+	// QueryBlobID ranks near_vector by the search's query Blob (Plugin API
+	// 0.23): it must be req.Query.BlobID of an image query.
+	QueryBlobID string             `json:"query_blob_id,omitempty"`
 	Space       string             `json:"space,omitempty"`
 	Field       string             `json:"field,omitempty"`
 	Alpha       *float64           `json:"alpha,omitempty"`
@@ -61,6 +65,8 @@ type SearchBudget struct {
 // CandidateFilter narrows a request within the search's scope.
 type CandidateFilter struct {
 	SourceNamespaces []string `json:"source_namespaces,omitempty"`
+	// Modalities keeps segments of these modalities (Plugin API 0.23).
+	Modalities []string `json:"modalities,omitempty"`
 }
 
 // Candidate is a segment the core served: authorized, current, hydrated.
@@ -76,6 +82,7 @@ type Candidate struct {
 	SourceRanges    []SourceRange   `json:"source_ranges,omitempty"`
 	SourceSeparator string          `json:"source_separator,omitempty"`
 	Region          *ImageRegion    `json:"region,omitempty"`
+	Modality        string          `json:"modality,omitempty"`
 	Score           float64         `json:"score"`
 	Explanation     string          `json:"explanation,omitempty"`
 	Title           string          `json:"title,omitempty"`
@@ -123,14 +130,20 @@ type SearchRequest struct {
 	Configuration  json.RawMessage `json:"configuration"`
 	Profile        string          `json:"profile"`
 	Round          int             `json:"round"`
-	Query          struct {
-		Text string `json:"text"`
-		Mode string `json:"mode"`
+	// Query is the client's query. Since Plugin API 0.23 an image query has
+	// Modality image and BlobID, the verified query Blob, and may have no Text.
+	Query struct {
+		Text     string `json:"text,omitempty"`
+		Mode     string `json:"mode"`
+		Modality string `json:"modality,omitempty"`
+		BlobID   string `json:"blob_id,omitempty"`
 	} `json:"query"`
 	Limit int `json:"limit"`
 	Scope struct {
 		CorpusIDs        []string `json:"corpus_ids"`
 		SourceNamespaces []string `json:"source_namespaces,omitempty"`
+		// Modalities, when present, bounds every candidate's modality.
+		Modalities []string `json:"modalities,omitempty"`
 	} `json:"scope"`
 	// Spaces are the vector spaces near_vector and hybrid may name, the
 	// served one first.
@@ -295,6 +308,9 @@ func (p *Plugin) encodeSearch(req *SearchRequest, a *SearchAnswer) ([]byte, stri
 			if c.IncludeLead && !strictlySpeaksRange(p.m.Compatibility.PluginAPI, "rich_retrieval_candidates") {
 				return nil, fmt.Sprintf("request %d: include_lead requires a plugin_api range admitting only Plugin API %s or later", i, FeatureSince["rich_retrieval_candidates"])
 			}
+			if problem := multimodalRequestProblem(p.m.Compatibility.PluginAPI, req, c); problem != "" {
+				return nil, fmt.Sprintf("request %d: %s", i, problem)
+			}
 		}
 		doc["requests"] = a.Requests
 	} else {
@@ -337,4 +353,39 @@ func (p *Plugin) encodeSearch(req *SearchRequest, a *SearchAnswer) ([]byte, stri
 		return nil, "the answer does not match the response schema: " + err.Error()
 	}
 	return body, ""
+}
+
+// multimodalRequestProblem checks the Plugin API 0.23 fields of a candidate
+// request the way the core does: only for a strictly 0.23 range, query_blob_id
+// only for the search's image query Blob on a space encoding image queries,
+// and modality filters inside the search's scope.
+func multimodalRequestProblem(pluginAPI string, req *SearchRequest, c CandidateRequest) string {
+	var modalities []string
+	if c.Filter != nil {
+		modalities = c.Filter.Modalities
+	}
+	if c.QueryBlobID == "" && len(modalities) == 0 {
+		return ""
+	}
+	if !strictlySpeaksRange(pluginAPI, "multimodal_retrieval") {
+		return fmt.Sprintf("query_blob_id and filter modalities require a plugin_api range admitting only Plugin API %s or later", FeatureSince["multimodal_retrieval"])
+	}
+	if c.QueryBlobID != "" {
+		if req.Query.Modality != "image" || c.QueryBlobID != req.Query.BlobID {
+			return fmt.Sprintf("query Blob %q is not the search's query Blob", c.QueryBlobID)
+		}
+		image := false
+		for _, s := range req.Spaces {
+			image = image || s.ID == c.Space && slices.Contains(s.QueryModalities, "image")
+		}
+		if !image {
+			return fmt.Sprintf("space %q encodes no image query", c.Space)
+		}
+	}
+	for _, m := range modalities {
+		if len(req.Scope.Modalities) > 0 && !slices.Contains(req.Scope.Modalities, m) {
+			return fmt.Sprintf("modality %q is outside the search's scope %v", m, req.Scope.Modalities)
+		}
+	}
+	return ""
 }

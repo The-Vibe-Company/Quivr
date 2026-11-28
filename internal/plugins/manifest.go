@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -752,6 +753,12 @@ func contributionVersionIssues(root map[string]any, r Range) []Issue {
 					}
 					break
 				}
+			}
+		}
+		if modalities, ok := space["query_modalities"].([]any); ok && slices.Contains(modalities, any("image")) {
+			if minimum, admitted := admitsFeature(r, FeatureMultimodalQuery); !admitted {
+				issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: "/contributions/ingestion/spaces/" + pointerToken(name) + "/query_modalities",
+					Message: fmt.Sprintf("vector space %q encodes image queries, which exist since Plugin API %s and the declared plugin_api range %q excludes; widen it, for example to \">=%s <%d.%d.0\"", name, FeatureSince(FeatureMultimodalQuery), r.String(), FeatureSince(FeatureMultimodalQuery), minimum.Major, minimum.Minor+1)})
 			}
 		}
 		if _, priced := space["input_price"]; !priced {
