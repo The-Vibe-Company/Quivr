@@ -610,15 +610,16 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   await page.reload();
   await expect(modality.getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
 
-  // Switching to Textes sends the text source_type predicate before retrieval.
+  // Switching to Textes sends the complete text source_type predicate before retrieval.
   answer(["rec_wport"], { ...WIRE_FACETS, total: 1 });
   next = listed(page);
   await modality.getByRole("button", { name: "Textes" }).click();
-  const textPreds = JSON.parse((await next).get("metadata")!);
-  expect(textPreds).toHaveLength(1);
-  expect(textPreds[0].field).toBe("metadata.source_type");
-  expect(textPreds[0].any_of).toContain("news_item");
-  expect(textPreds[0].any_of).not.toContain("image");
+  expect(JSON.parse((await next).get("metadata")!)).toEqual([
+    {
+      field: "metadata.source_type",
+      any_of: ["news_item", "rss", "document", "mail", "social", "text", "article", "web"],
+    },
+  ]);
   await expect(page).toHaveURL(/modality=text/);
   await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
 

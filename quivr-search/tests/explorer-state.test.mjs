@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   formatTimingDetail,
-  IMAGE_SOURCE_TYPES,
   imageFactRows,
   imageMetadataOf,
   imagePartOf,
@@ -11,7 +10,6 @@ import {
   rangeLabel,
   readState,
   searchTimingMs,
-  TEXT_SOURCE_TYPES,
   textsOf,
   wordCount,
   writeState,
@@ -55,14 +53,17 @@ test("modality round-trips in URL state (omitted for all/invalid) and adds sourc
     ["metadata.source_type", "string"],
   ]);
   assert.deepEqual(predicatesOf({}, types, undefined, "image"), [
-    { field: "metadata.source_type", any_of: [...IMAGE_SOURCE_TYPES] },
+    { field: "metadata.source_type", any_of: ["image", "photo"] },
   ]);
   assert.deepEqual(
     predicatesOf({ "metadata.source_type": ["photo"] }, types, undefined, "image"),
     [{ field: "metadata.source_type", any_of: ["photo"] }],
   );
   assert.deepEqual(predicatesOf({}, types, undefined, "text"), [
-    { field: "metadata.source_type", any_of: [...TEXT_SOURCE_TYPES] },
+    {
+      field: "metadata.source_type",
+      any_of: ["news_item", "rss", "document", "mail", "social", "text", "article", "web"],
+    },
   ]);
   assert.deepEqual(
     predicatesOf({ "metadata.source_type": ["rss"] }, types, undefined, "text"),
