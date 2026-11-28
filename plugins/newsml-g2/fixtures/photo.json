@@ -1,0 +1,7 @@
+{
+  "description": "Synthetic photo news item with caption description and remoteContent renditions.",
+  "input": {
+    "path": "photo.xml",
+    "media_type": "application/vnd.iptc.g2.newsitem+xml"
+  }
+}

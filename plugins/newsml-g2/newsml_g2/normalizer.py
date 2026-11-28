@@ -20,11 +20,15 @@ XML_LANG = '{http://www.w3.org/XML/1998/namespace}lang'
 MAX_NODES = 10000
 MAX_DEPTH = 64
 MAX_TEXT_PARTS = 64
+MAX_REMOTE_CONTENTS = 16
+MAX_REMOTE_HREF_CHARS = 2048
+MAX_REMOTE_ATTR_CHARS = 256
 MAX_EXTENSIONS_BYTES = 65536
 # Three owned namespaces plus shared metadata fit below the engine budget.
 MAX_NAMESPACE_BYTES = 12 * 1024
 MAX_COMMON_BYTES = 24 * 1024
 MAX_CONTEXT_BYTES = 256
+_UNSAFE_HREF_SCHEMES = ('javascript:', 'vbscript:', 'data:', 'file:')
 plugin = Plugin(Path(__file__).resolve().parent.parent / 'quivr-plugin.yaml')
 
 
@@ -82,6 +86,79 @@ def _concept(element):
     return result
 
 
+def _is_picture(item):
+    for node in item.findall('itemMeta/itemClass', {'': NAR}):
+        qcode = node.attrib.get('qcode', '').strip().lower()
+        uri = node.attrib.get('uri', '').strip().lower()
+        if qcode == 'ninat:picture' or uri.endswith('/ninature/picture'):
+            return True
+    return False
+
+
+def _is_caption_role(role):
+    normalized = role.strip().lower()
+    return normalized == 'caption' or normalized.endswith(':caption')
+
+
+def _select_captions(item, contexts):
+    caption_nodes, unroled_nodes, other_nodes = [], [], []
+    for node in item.findall('contentMeta/description', {'': NAR}):
+        text = _text(node)
+        if not text:
+            continue
+        role = node.attrib.get('role', '').strip()
+        if _is_caption_role(role):
+            caption_nodes.append((node, text))
+        elif not role:
+            unroled_nodes.append((node, text))
+        else:
+            other_nodes.append((node, text))
+    chosen = caption_nodes or unroled_nodes or other_nodes
+    result = []
+    seen = set()
+    for node, text in chosen:
+        key = ' '.join(text.split())
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append((text, contexts[node]))
+    return result
+
+
+def _has_control_chars(value):
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _remote_content(node):
+    entry = {}
+    for attr in ('href', 'rendition', 'contenttype', 'residref'):
+        raw = (node.attrib.get(attr) or '').strip()
+        if not raw or _has_control_chars(raw):
+            continue
+        if attr == 'href':
+            if raw.lower().startswith(_UNSAFE_HREF_SCHEMES):
+                continue
+            raw = raw[:MAX_REMOTE_HREF_CHARS]
+        else:
+            raw = raw[:MAX_REMOTE_ATTR_CHARS]
+        entry[attr] = raw
+    for attr in ('width', 'height', 'size'):
+        raw = (node.attrib.get(attr) or '').strip()
+        if re.fullmatch(r'\d{1,18}', raw):
+            entry[attr] = int(raw)
+    return entry
+
+
+def _remote_contents(item):
+    entries = []
+    for node in item.findall('contentSet/remoteContent', {'': NAR}):
+        if entry := _remote_content(node):
+            entries.append(entry)
+            if len(entries) >= MAX_REMOTE_CONTENTS:
+                break
+    return entries
+
+
 def _metadata(item, language):
     result = {key: item.attrib[key] for key in ('guid', 'version') if key in item.attrib}
     if language:
@@ -104,6 +181,9 @@ def _metadata(item, language):
     roles = list(dict.fromkeys(node.attrib['role'] for node in item.iter() if 'role' in node.attrib))
     if roles:
         result['roles'] = roles
+    remote_content = _remote_contents(item)
+    if remote_content:
+        result['remote_content'] = remote_content
     return result
 
 
@@ -115,7 +195,7 @@ def _common_metadata(item, document):
     def distinct(values):
         return list(dict.fromkeys(value for raw in values if (value := bounded(raw))))[:50]
 
-    result = {'source_type': 'news_item'}
+    result = {'source_type': 'photo' if _is_picture(item) else 'news_item'}
     if language := bounded(document.get('language', '')):
         result['language'] = language
     for field in ('first_created', 'version_created'):
@@ -255,6 +335,9 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
                                 '{http://iptc.org/std/NITF/2006-10-18/}p'} and (text := _text(node)):
                     number += 1
                     item_candidates.append((f'{prefix}paragraph-{number}', 'body', text, contexts[node]))
+        if number == 0 or _is_picture(item):
+            for caption_number, (text, context) in enumerate(_select_captions(item, contexts), 1):
+                item_candidates.append((f'{prefix}caption-{caption_number}', 'body', text, context))
         language = contexts[item].get('language')
         if not language:
             language_node = item.find('contentMeta/language', {'': NAR})
@@ -328,7 +411,7 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
     if merged:
         warnings.append(ResponseWarning(code='paragraphs_grouped', message='Adjacent body Parts were grouped within 64 text Parts'))
     if not candidates:
-        warnings.append(ResponseWarning(code='no_text_parts', message='No headline, slugline or supported paragraph text was found; only the source Blob is retained'))
+        warnings.append(ResponseWarning(code='no_text_parts', message='No headline, slugline, caption or supported paragraph text was found; only the source Blob is retained'))
     response = NormalizerResponse(manifest=ManifestContent(parts=parts), extensions=extensions,
                                   language=language or None,
                                   warnings=warnings or None)

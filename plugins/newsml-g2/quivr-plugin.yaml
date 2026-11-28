@@ -60,6 +60,20 @@ extensions:
         creators: {type: array, items: {type: object}}
         keywords: {type: array, items: {type: string}}
         roles: {type: array, items: {type: string}}
+        remote_content:
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            additionalProperties: false
+            properties:
+              href: {type: string}
+              rendition: {type: string}
+              contenttype: {type: string}
+              width: {type: integer, minimum: 0}
+              height: {type: integer, minimum: 0}
+              size: {type: integer, minimum: 0}
+              residref: {type: string}
   newsml-g2.xml:
     "1":
       type: object

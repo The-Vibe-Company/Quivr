@@ -151,6 +151,12 @@
         "roles": [
           "editing",
           "main"
+        ],
+        "remote_content": [
+          {
+            "href": "https://example.com/photo.jpg",
+            "contenttype": "image/jpeg"
+          }
         ]
       }
     },
