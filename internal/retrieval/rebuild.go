@@ -383,7 +383,7 @@ func (r Rebuilder) step(ctx context.Context, org, operationID string, idle *bool
 			// Admission order is pipeline order, so Versions derive in order.
 			job := pipe.admit(c)
 			go func() {
-				err := r.coverCandidate(work, ctx, org, target, c, job)
+				err := r.coverCandidate(ctx, org, target, c, job)
 				if err != nil && !errors.Is(err, errNotStarted) {
 					cancel(err)
 				}
@@ -466,28 +466,11 @@ func (r Rebuilder) step(ctx context.Context, org, operationID string, idle *bool
 // coverCandidate isolates a terminal item without canceling healthy siblings.
 // Quarantine uses the parent context so another candidate's outage cannot hide
 // a deterministic refusal already observed before the join.
-func (r Rebuilder) coverCandidate(work, parent context.Context, org string, target RebuildTarget, c RebuildCandidate, job *rebuildJob) error {
-	// The outcome is always the job's own: a Version derived before a
-	// sibling canceled the work still reports its terminal refusal. Work
-	// already canceled needs no lease; the pipeline drops what has not started.
-	var err error
-	if err = work.Err(); err != nil {
-		err = <-job.done
-	} else {
-		// A tracker runs its function with the context it received, so the
-		// pipeline's work context is this Version's tracked context.
-		waited := false
-		err = workqueue.Track(work, org, "operation", target.Operation.ID, c.VersionID, func(context.Context) error {
-			waited = true
-			return <-job.done
-		})
-		if !waited {
-			// The Version's effects still join before it reports.
-			if out := <-job.done; err == nil {
-				err = out
-			}
-		}
-	}
+func (r Rebuilder) coverCandidate(parent context.Context, org string, target RebuildTarget, c RebuildCandidate, job *rebuildJob) error {
+	// The outcome is always the job's own, reported after its effects and its
+	// work lease joined: a Version derived before a sibling canceled the work
+	// still reports its terminal refusal.
+	err := <-job.done
 	var item terminal
 	if errors.As(err, &item) {
 		reason := content.Diagnostic{Code: item.failure.Code, Message: item.failure.Message}
@@ -509,19 +492,23 @@ func (r Rebuilder) stop(ctx context.Context, org, operationID string) (bool, err
 	return true, nil
 }
 
-// rebuildJob is one admitted Version moving through the pipeline. Exactly one
-// stage reports its outcome on done, after every effect of that stage joined.
+// rebuildJob is one admitted Version moving through the pipeline. Its outcome
+// is reported once on done, after every effect and its work lease joined. A
+// published Version receives its publication and coverage outcome on published.
 type rebuildJob struct {
 	candidate RebuildCandidate
 	version   content.Version
 	read      bool
 	seg       content.Segmentation
 	data      []content.EmbeddingData
+	published chan error
 	done      chan error
 }
 
 // rebuildPipeline reads, derives and publishes the admitted Versions of one
-// Step, in admission order, under the Step's work context.
+// Step, in admission order, under the Step's work context. A Version holds its
+// work lease (workqueue.Track) from the start of its derivation until it is
+// covered, so Versions read ahead of a busy derivation stage stay waiting.
 type rebuildPipeline struct {
 	r               Rebuilder
 	work, admission context.Context
@@ -531,7 +518,7 @@ type rebuildPipeline struct {
 	read            chan *rebuildJob
 	derive          chan *rebuildJob
 	publish         chan *rebuildJob
-	stages          sync.WaitGroup
+	stages, tracked sync.WaitGroup
 }
 
 // startPipeline starts the stages. window bounds admitted Versions, so
@@ -552,27 +539,34 @@ func (r Rebuilder) startPipeline(work, admission context.Context, abort context.
 	return p
 }
 
-// stop joins every stage. Callers stop only after all admitted jobs reported.
+// stop joins every stage and lease. Callers stop only after all admitted jobs
+// reported.
 func (p *rebuildPipeline) stop() {
 	close(p.read)
 	p.stages.Wait()
+	p.tracked.Wait()
 }
 
 // admit queues one admitted Version. Its outcome arrives on the job's done
 // channel, after all of its effects joined.
 func (p *rebuildPipeline) admit(c RebuildCandidate) *rebuildJob {
-	job := &rebuildJob{candidate: c, done: make(chan error, 1)}
+	job := &rebuildJob{candidate: c, published: make(chan error, 1), done: make(chan error, 1)}
 	p.read <- job
 	return job
 }
 
-// finish reports a job. Like a failed Version before, an outage stops sibling
-// work before a free worker can start another Version.
-func (p *rebuildPipeline) finish(job *rebuildJob, err error) {
+// halt stops sibling work on an outage. Like a failed Version before, it runs
+// before a free worker can start another Version; terminal items stay isolated.
+func (p *rebuildPipeline) halt(err error) {
 	var item terminal
 	if err != nil && !errors.Is(err, errNotStarted) && !errors.As(err, &item) {
 		p.abort(err)
 	}
+}
+
+// finish reports a job's outcome.
+func (p *rebuildPipeline) finish(job *rebuildJob, err error) {
+	p.halt(err)
 	job.done <- err
 }
 
@@ -620,26 +614,58 @@ func (p *rebuildPipeline) readStage() {
 	}
 }
 
+// deriveStage starts one Version at a time under its work lease. The worker is
+// free again once that Version is derived and handed to publication, or has
+// failed; the lease stays held until the Version's coverage is recorded.
 func (p *rebuildPipeline) deriveStage() {
 	for job := range p.derive {
-		ready, err := p.prepare(job)
-		if ready {
-			p.publish <- job
+		if err := p.startable(); err != nil {
+			// Not started: no lease, no effects.
+			p.finish(job, err)
 			continue
 		}
-		p.finish(job, err)
+		derived := make(chan struct{})
+		free := sync.OnceFunc(func() { close(derived) })
+		p.tracked.Go(func() {
+			ran := false
+			err := workqueue.Track(p.work, p.org, "operation", p.target.Operation.ID, job.candidate.VersionID, func(ctx context.Context) error {
+				ran = true
+				return p.cover(ctx, job, free)
+			})
+			if !ran {
+				p.halt(err)
+				free()
+			}
+			p.finish(job, err)
+		})
+		<-derived
 	}
 }
 
-// prepare derives one Version unless its turn already ended before it started.
-func (p *rebuildPipeline) prepare(job *rebuildJob) (bool, error) {
+// startable reports why a Version must not start: the work stopped, or its
+// turn ended before a worker reached it.
+func (p *rebuildPipeline) startable() error {
 	if err := p.work.Err(); err != nil {
-		return false, err
+		return err
 	}
 	if p.admission.Err() != nil {
-		return false, errNotStarted
+		return errNotStarted
 	}
-	return p.r.deriveDocument(p.work, p.org, p.target, job)
+	return nil
+}
+
+// cover derives one Version, frees its worker and waits for its publication
+// and coverage outcome.
+func (p *rebuildPipeline) cover(ctx context.Context, job *rebuildJob, free func()) error {
+	ready, err := p.r.deriveDocument(ctx, p.org, p.target, job)
+	if !ready {
+		p.halt(err)
+		free()
+		return err
+	}
+	p.publish <- job
+	free()
+	return <-job.published
 }
 
 func (p *rebuildPipeline) publishStage() {
@@ -652,9 +678,13 @@ func (p *rebuildPipeline) publishStage() {
 // coverage together. A failed publication leaves every Version of the batch
 // unfinished, as a failed Publish left its own.
 func (p *rebuildPipeline) publishBatch(jobs []*rebuildJob) {
+	settle := func(job *rebuildJob, err error) {
+		p.halt(err)
+		job.published <- err
+	}
 	fail := func(err error) {
 		for _, job := range jobs {
-			p.finish(job, err)
+			settle(job, err)
 		}
 	}
 	if err := p.work.Err(); err != nil {
@@ -680,7 +710,7 @@ func (p *rebuildPipeline) publishBatch(jobs []*rebuildJob) {
 		if errors.Is(err, content.ErrConflict) || errors.Is(err, content.ErrInvalid) {
 			err = terminal{failure: operations.Error{Code: "segmentation_mismatch", Message: "reconstructed segmentation differs from the durable artifact"}}
 		}
-		p.finish(jobs[i], err)
+		settle(jobs[i], err)
 	}
 }
 

@@ -16,6 +16,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/operations"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 type fakeRebuildStore struct {
@@ -1106,6 +1107,68 @@ func TestRebuildPublishesAndCoversInBatches(t *testing.T) {
 		}
 		if !slices.Equal(projection.batches[0], []string{"v000"}) || len(projection.batches[1]) != versions-2 || !slices.Equal(store.batches[0], projection.batches[0]) || !slices.Equal(store.batches[1], projection.batches[1]) {
 			t.Fatalf("publication batches=%v coverage batches=%v; want [v000] then the %d other derived Versions", projection.batches, store.batches, versions-2)
+		}
+	})
+}
+
+// leaseCounter is a work tracker that counts the leases held at once.
+type leaseCounter struct {
+	mu      sync.Mutex
+	active  int
+	tracked []string
+}
+
+func (l *leaseCounter) Track(ctx context.Context, _, _, _, document string, run func(context.Context) error) error {
+	l.mu.Lock()
+	l.active++
+	l.tracked = append(l.tracked, document)
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		l.active--
+		l.mu.Unlock()
+	}()
+	return run(ctx)
+}
+
+func (l *leaseCounter) held() (int, []string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.active, slices.Clone(l.tracked)
+}
+
+// A Version takes its work lease when a worker starts deriving it. While the
+// embedder holds every worker, Versions admitted and read ahead stay waiting
+// in the queue snapshot instead of counting as in progress.
+func TestRebuildLeasesOnlyVersionsBeingDerived(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const versions, concurrency = 64, 3
+		store := &fakeRebuildStore{covered: map[string][]content.Embedding{}}
+		for i := range versions {
+			store.candidates = append(store.candidates, retrieval.RebuildCandidate{RecordID: fmt.Sprint(i), VersionID: fmt.Sprintf("v%03d", i), VectorsRequired: true})
+		}
+		release := make(chan struct{})
+		d := &gatedRebuildDeriver{entered: make(chan string, versions), release: release}
+		r := rebuilder(store, &fakeRebuildContent{}, &fakeRebuildProjection{})
+		r.Plugin, r.Concurrency = d, concurrency
+		leases := &leaseCounter{}
+		finished := make(chan error, 1)
+		go func() {
+			_, err := r.Step(workqueue.WithTracker(t.Context(), leases), "org", "op")
+			finished <- err
+		}()
+		synctest.Wait()
+		if active, tracked := leases.held(); active != concurrency || len(tracked) != concurrency || d.active.Load() != concurrency {
+			t.Fatalf("held embedder: %d leases over %v while %d Versions derive; want %d", active, tracked, d.active.Load(), concurrency)
+		}
+		close(release)
+		if err := <-finished; err != nil {
+			t.Fatal(err)
+		}
+		active, tracked := leases.held()
+		slices.Sort(tracked)
+		if active != 0 || len(tracked) != versions || len(slices.Compact(tracked)) != versions || len(store.covered) != versions {
+			t.Fatalf("leases active=%d tracked=%d covered=%d; want each of %d Versions leased once and released", active, len(tracked), len(store.covered), versions)
 		}
 	})
 }
