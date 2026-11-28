@@ -5,8 +5,10 @@ package main
 import (
 	multicall "github.com/The-Vibe-Company/quivr/deploy/plugins"
 	coreingest "github.com/The-Vibe-Company/quivr/plugins/core-ingest/plugin"
+	imagemetadata "github.com/The-Vibe-Company/quivr/plugins/image-metadata/plugin"
 	m365mail "github.com/The-Vibe-Company/quivr/plugins/m365-mail/plugin"
 	archive "github.com/The-Vibe-Company/quivr/plugins/object-storage-archive/plugin"
+	prefix "github.com/The-Vibe-Company/quivr/plugins/object-storage-prefix/plugin"
 	rss "github.com/The-Vibe-Company/quivr/plugins/rss/plugin"
 	xlist "github.com/The-Vibe-Company/quivr/plugins/x-list/plugin"
 )
@@ -14,10 +16,12 @@ import (
 func main() {
 	multicall.Run(map[string]multicall.Entry{
 		"core-ingest":            multicall.MainFunc(coreingest.Main),
-		"text-embed":           multicall.TextEmbed,
+		"image-metadata":         multicall.MainFunc(imagemetadata.Main),
 		"m365-mail":              multicall.MainFunc(m365mail.Main),
 		"object-storage-archive": multicall.MainFunc(archive.Main),
+		"object-storage-prefix":  multicall.MainFunc(prefix.Main),
 		"rss":                    multicall.MainFunc(rss.Main),
+		"text-embed":             multicall.TextEmbed,
 		"x-list":                 multicall.MainFunc(xlist.Main),
 	})
 }
