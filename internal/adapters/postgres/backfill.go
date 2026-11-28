@@ -606,20 +606,6 @@ func runningBackfillForUpdate(ctx context.Context, tx pgx.Tx, org, id string) (o
 	return op, nil
 }
 
-const validateCompactCoverageBatchSQL = `SELECT req.ord,
- encode(e.artifact_sha256,'hex'),
- f.producer,
- coalesce(sg.derivation->>'model_input_sha256','')
-FROM unnest($1::bigint[],$2::integer[],$3::text[],$4::text[],$5::text[],$6::text[])
- WITH ORDINALITY AS req(file_id,ordinal,segment_id,space_id,version_id,segmentation_id,ord)
-JOIN storage_organizations o ON o.organization=$7
-JOIN storage_segments k ON k.organization_id=o.id AND k.segment_id=req.segment_id
-JOIN storage_spaces sp ON sp.space_id=req.space_id
-JOIN compact_embeddings e ON e.organization_id=o.id AND e.file_id=req.file_id AND e.ordinal=req.ordinal AND e.segment_id=k.id AND e.space_id=sp.id
-JOIN embedding_files f ON f.id=e.file_id AND f.version_id=req.version_id AND f.segmentation_id=req.segmentation_id
-JOIN segments sg ON (sg.organization,sg.id)=(o.organization,k.segment_id)
-ORDER BY req.ord`
-
 const markRoutingVersionsSQL = `WITH rebuild_dirty AS (
  INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id,version_id)
  SELECT DISTINCT v.organization,s.operation_id,v.record_id,COALESCE(r.current_version_id,'')
@@ -776,7 +762,7 @@ FOR SHARE OF r,v`, org, checkIDs, op.CorpusID, g.ID)
 	}
 
 	if len(allArtifacts) > 0 {
-		if err = insertCompactCoverageBatch(ctx, tx, org, g, allArtifacts); err != nil {
+		if _, err = insertCompactCoverageBatch(ctx, tx, org, g, allArtifacts); err != nil {
 			return err
 		}
 		slices.Sort(touchedVersions)
@@ -934,79 +920,6 @@ WHERE NOT `+effectiveCoverageSQL("projection_coverage")+` OR projection_coverage
 		return content.ErrConflict
 	}
 	return nil
-}
-
-func insertCompactCoverageBatch(ctx context.Context, tx pgx.Tx, org string, g content.Generation, artifacts []content.Embedding) error {
-	n := len(artifacts)
-	fileIDs := make([]int64, n)
-	ordinals := make([]int, n)
-	segmentIDs := make([]string, n)
-	spaceIDs := make([]string, n)
-	versionIDs := make([]string, n)
-	segmentationIDs := make([]string, n)
-	byFile := make(map[int64][]byte)
-	rowCounts := make(map[int64]int)
-	for i, e := range artifacts {
-		if e.File == nil || e.File.ID == 0 || e.Organization != org || !g.Carries(e.SpaceID) || e.Ordinal < 0 || e.Ordinal >= e.File.RowCount {
-			return content.ErrInvalid
-		}
-		if prev, ok := rowCounts[e.File.ID]; ok && prev != e.File.RowCount {
-			return content.ErrInvalid
-		}
-		rowCounts[e.File.ID] = e.File.RowCount
-		mask := byFile[e.File.ID]
-		if mask == nil {
-			mask = make([]byte, (e.File.RowCount+7)/8)
-			byFile[e.File.ID] = mask
-		}
-		content.MarkPresent(mask, e.Ordinal)
-		fileIDs[i] = e.File.ID
-		ordinals[i] = e.Ordinal
-		segmentIDs[i] = e.SegmentID
-		spaceIDs[i] = e.SpaceID
-		versionIDs[i] = e.VersionID
-		segmentationIDs[i] = e.SegmentationID
-	}
-
-	rows, err := tx.Query(ctx, validateCompactCoverageBatchSQL, fileIDs, ordinals, segmentIDs, spaceIDs, versionIDs, segmentationIDs, org)
-	if err != nil {
-		return err
-	}
-	expectedOrd := 1
-	for rows.Next() {
-		var ord int
-		var artifactID, producer, inputSHA string
-		if err = rows.Scan(&ord, &artifactID, &producer, &inputSHA); err != nil {
-			rows.Close()
-			return err
-		}
-		if ord != expectedOrd {
-			rows.Close()
-			return pgx.ErrNoRows
-		}
-		e := artifacts[ord-1]
-		if artifactID != e.ID || producer != e.Producer || inputSHA != e.InputSHA || e.DerivationID != content.StableID("embedding-derivation", org, e.SegmentID, e.SpaceID, inputSHA, producer) {
-			rows.Close()
-			return content.ErrConflict
-		}
-		expectedOrd++
-	}
-	if err = rows.Err(); err != nil {
-		rows.Close()
-		return err
-	}
-	rows.Close()
-	if expectedOrd != len(artifacts)+1 {
-		return pgx.ErrNoRows
-	}
-
-	sortedFiles := sortedFileIDs(byFile)
-	if len(sortedFiles) == 1 {
-		_, err = mergeSingleFileCompactCoverage(ctx, tx, sortedFiles[0], g.ID, byFile[sortedFiles[0]])
-		return err
-	}
-	_, err = mergeMultiFileCompactCoverage(ctx, tx, sortedFiles, g.ID, byFile)
-	return err
 }
 
 // CoverBackfill records the target vectors of one Version, with no journal

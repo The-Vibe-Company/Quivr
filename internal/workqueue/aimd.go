@@ -62,8 +62,8 @@ func (c AIMDConfig) Resolve() AIMDConfig {
 }
 
 // aimdController tracks concurrency limits under additive increase and
-// multiplicative decrease (halving on saturation down to a floor >= 1).
-// Callers must serialize access.
+// multiplicative decrease (halving at most once per congestion epoch down to a
+// floor >= 1). Callers must serialize access.
 type aimdController struct {
 	min            int
 	max            int
@@ -71,6 +71,7 @@ type aimdController struct {
 	recoveryWindow int
 	additiveStep   int
 	healthyStreak  int
+	epoch          uint64
 }
 
 func newAIMDController(cfg AIMDConfig) aimdController {
@@ -84,7 +85,10 @@ func newAIMDController(cfg AIMDConfig) aimdController {
 	}
 }
 
-func (a *aimdController) onSuccess() (int, bool) {
+func (a *aimdController) onSuccess(admittedEpoch uint64) (int, bool) {
+	if admittedEpoch != a.epoch {
+		return a.limit, false
+	}
 	if a.limit >= a.max {
 		a.healthyStreak = 0
 		return a.limit, false
@@ -94,13 +98,22 @@ func (a *aimdController) onSuccess() (int, bool) {
 		return a.limit, false
 	}
 	a.healthyStreak = 0
-	next := min(a.max, a.limit+a.additiveStep)
+	var next int
+	if a.max-a.limit <= a.additiveStep {
+		next = a.max
+	} else {
+		next = a.limit + a.additiveStep
+	}
 	increased := next > a.limit
 	a.limit = next
 	return a.limit, increased
 }
 
-func (a *aimdController) onBackoff() (int, bool) {
+func (a *aimdController) onBackoff(admittedEpoch uint64) (int, bool) {
+	if admittedEpoch != a.epoch {
+		return a.limit, false
+	}
+	a.epoch++
 	a.healthyStreak = 0
 	next := max(a.min, a.limit/2)
 	decreased := next < a.limit
@@ -130,6 +143,12 @@ func IsSaturationError(err error) bool {
 	var statusErr interface{ HTTPStatus() int }
 	if errors.As(err, &statusErr) {
 		if code := statusErr.HTTPStatus(); code == 429 || code == 503 {
+			return true
+		}
+	}
+	var httpStatusCodeErr interface{ HTTPStatusCode() int }
+	if errors.As(err, &httpStatusCodeErr) {
+		if code := httpStatusCodeErr.HTTPStatusCode(); code == 429 || code == 503 {
 			return true
 		}
 	}

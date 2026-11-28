@@ -300,21 +300,43 @@ func (b Backfiller) Step(ctx context.Context, org, id string) (Progress, error) 
 			}
 		}
 		if len(publishDocs) > 0 {
-			pubErrs := publishEmbeddingsBatch(ctx, b.Projection, t.Generation, org, publishDocs)
-			for j, idx := range publishIdx {
-				if j >= len(pubErrs) || pubErrs[j] == nil {
-					continue
+			var releasePublish func(error)
+			if bulkLimit {
+				var acqErr error
+				releasePublish, acqErr = limiter.Acquire(ctx)
+				if acqErr != nil {
+					commitEnd = 0
+					if stepErr == nil {
+						stepErr = acqErr
+					}
 				}
-				if errors.Is(pubErrs[j], retrieval.ErrProjectionMissing) {
-					// Withdrawn or superseded meanwhile: its objects are gone.
-					outcomes[idx].skipCode = SkipUnavailable
-					outcomes[idx].artifacts = nil
-					continue
+			}
+			if commitEnd > 0 {
+				pubErrs := publishEmbeddingsBatch(ctx, b.Projection, t.Generation, org, publishDocs)
+				var publishOutcome error
+				for j, idx := range publishIdx {
+					if j >= len(pubErrs) || pubErrs[j] == nil {
+						continue
+					}
+					if errors.Is(pubErrs[j], retrieval.ErrProjectionMissing) {
+						// Withdrawn or superseded meanwhile: its objects are gone.
+						outcomes[idx].skipCode = SkipUnavailable
+						outcomes[idx].artifacts = nil
+						continue
+					}
+					if workqueue.IsSaturationError(pubErrs[j]) {
+						publishOutcome = pubErrs[j]
+					} else if publishOutcome == nil {
+						publishOutcome = pubErrs[j]
+					}
+					outcomes[idx].err = pubErrs[j]
+					if idx < commitEnd {
+						commitEnd = idx
+						stepErr = pubErrs[j]
+					}
 				}
-				outcomes[idx].err = pubErrs[j]
-				if idx < commitEnd {
-					commitEnd = idx
-					stepErr = pubErrs[j]
+				if releasePublish != nil {
+					releasePublish(publishOutcome)
 				}
 			}
 		}

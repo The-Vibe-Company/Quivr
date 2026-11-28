@@ -4,10 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 )
+
+func waitUntil(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %v waiting for %s", timeout, desc)
+		}
+		runtime.Gosched()
+	}
+}
 
 type httpStatusErr struct {
 	code int
@@ -16,6 +30,14 @@ type httpStatusErr struct {
 
 func (e httpStatusErr) Error() string   { return e.msg }
 func (e httpStatusErr) HTTPStatus() int { return e.code }
+
+type s3HTTPStatusCodeErr struct {
+	code int
+	msg  string
+}
+
+func (e s3HTTPStatusCodeErr) Error() string       { return e.msg }
+func (e s3HTTPStatusCodeErr) HTTPStatusCode() int { return e.code }
 
 type timeoutErr struct{}
 
@@ -41,6 +63,7 @@ func TestBulkLimiterAIMDRampUpAndBackoff(t *testing.T) {
 	for _, neutral := range []error{
 		context.Canceled,
 		errors.New("validation failed"),
+		s3HTTPStatusCodeErr{code: 404, msg: "not found"},
 		errors.New("plugin error bad_input (HTTP 400, retryable=false): malformed"),
 		errors.New("plugin error provider_unavailable (HTTP 503, retryable=false): disabled"),
 	} {
@@ -97,6 +120,8 @@ func TestBulkLimiterAIMDRampUpAndBackoff(t *testing.T) {
 		wantLimit int
 	}{
 		{httpStatusErr{code: 429, msg: "rate limited"}, 3},
+		{s3HTTPStatusCodeErr{code: 503, msg: "slow down"}, 1},
+		{s3HTTPStatusCodeErr{code: 429, msg: "throttled"}, 1},
 		{errors.New("plugin error provider_unavailable (HTTP 503, retryable=true): overloaded"), 1},
 		{context.DeadlineExceeded, 1},
 		{timeoutErr{}, 1},
@@ -172,9 +197,9 @@ func TestBulkLimiterLiveOverBulkPriority(t *testing.T) {
 	<-started
 	<-started
 	// Wait until both goroutines are queued in lim.waiters.
-	for lim.Stats().BulkWaiting < 2 {
-		// Spin deterministically on mutex-guarded waiter registration.
-	}
+	waitUntil(t, 5*time.Second, "two bulk waiters queued behind live", func() bool {
+		return lim.Stats().BulkWaiting >= 2
+	})
 	select {
 	case id := <-order:
 		t.Fatalf("bulk waiter %d acquired while live traffic was active", id)
@@ -214,8 +239,9 @@ func TestBulkLimiterRespectsContextCancellation(t *testing.T) {
 		_, err := lim.Acquire(cancelCtx)
 		waitErr <- err
 	}()
-	for lim.Stats().BulkWaiting != 1 {
-	}
+	waitUntil(t, 5*time.Second, "capacity-blocked bulk waiter queued", func() bool {
+		return lim.Stats().BulkWaiting == 1
+	})
 	cancel()
 	if err := <-waitErr; !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled waiter error = %v, want context.Canceled", err)
@@ -233,8 +259,9 @@ func TestBulkLimiterRespectsContextCancellation(t *testing.T) {
 		_, err := lim.Acquire(cancelLiveCtx)
 		liveWaitErr <- err
 	}()
-	for lim.Stats().BulkWaiting != 1 {
-	}
+	waitUntil(t, 5*time.Second, "live-blocked bulk waiter queued", func() bool {
+		return lim.Stats().BulkWaiting == 1
+	})
 	cancelLive()
 	if err := <-liveWaitErr; !errors.Is(err, context.Canceled) {
 		t.Fatalf("live-blocked waiter error = %v, want context.Canceled", err)
@@ -296,4 +323,58 @@ func TestBulkLimiterConcurrentStress(t *testing.T) {
 	if peak.Load() > 8 {
 		t.Fatalf("peak bulk concurrency %d exceeded Max=8", peak.Load())
 	}
+}
+
+// Owns congestion-epoch deduplication and AdditiveStep overflow safety:
+// a burst of concurrent in-flight 429/503 errors from the same congestion epoch
+// halves the limit ONCE (not once per failed call), and a huge AdditiveStep
+// saturates at Max without signed integer overflow.
+func TestBulkLimiterCongestionEpochAndAdditiveStepOverflow(t *testing.T) {
+	bulkCtx := WithClass(context.Background(), Bulk)
+
+	t.Run("4 concurrent in-flight 429s from same epoch halve limit once", func(t *testing.T) {
+		lim := NewBulkLimiter(AIMDConfig{Min: 1, Initial: 8, Max: 16, RecoveryWindow: 4})
+		releases := make([]func(error), 4)
+		for i := range releases {
+			rel, err := lim.Acquire(bulkCtx)
+			if err != nil {
+				t.Fatalf("Acquire %d: %v", i, err)
+			}
+			releases[i] = rel
+		}
+		for _, rel := range releases {
+			rel(httpStatusErr{code: 429, msg: "burst throttled"})
+		}
+		if got := lim.Limit(); got != 4 {
+			t.Fatalf("limit after 4 same-epoch 429s = %d, want 4 (halved once)", got)
+		}
+
+		// A fresh call admitted in the new epoch halves cleanly again (4 -> 2).
+		rel, err := lim.Acquire(bulkCtx)
+		if err != nil {
+			t.Fatalf("Acquire next epoch: %v", err)
+		}
+		rel(s3HTTPStatusCodeErr{code: 503, msg: "next epoch overload"})
+		if got := lim.Limit(); got != 2 {
+			t.Fatalf("limit after next-epoch 503 = %d, want 2", got)
+		}
+	})
+
+	t.Run("large AdditiveStep clamps at Max without overflow", func(t *testing.T) {
+		lim := NewBulkLimiter(AIMDConfig{
+			Min:            1,
+			Initial:        2,
+			Max:            10,
+			RecoveryWindow: 1,
+			AdditiveStep:   math.MaxInt,
+		})
+		rel, err := lim.Acquire(bulkCtx)
+		if err != nil {
+			t.Fatalf("Acquire: %v", err)
+		}
+		rel(nil)
+		if got := lim.Limit(); got != 10 {
+			t.Fatalf("limit after MaxInt additive step = %d, want 10", got)
+		}
+	})
 }

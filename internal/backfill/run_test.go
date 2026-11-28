@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sort"
 	"sync"
 	"testing"
@@ -604,7 +605,12 @@ func TestStepBatchesPrefetchPublishAndCoverWithErrorIsolation(t *testing.T) {
 			_, err := b.Step(ctx, "org", "op")
 			done <- err
 		}()
+		deadline := time.Now().Add(5 * time.Second)
 		for lim.Stats().BulkWaiting != 1 {
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for bulk backfill to queue behind live traffic")
+			}
+			runtime.Gosched()
 		}
 		select {
 		case err := <-done:
@@ -617,6 +623,32 @@ func TestStepBatchesPrefetchPublishAndCoverWithErrorIsolation(t *testing.T) {
 		}
 		if store.batchCalls != 1 || len(store.batchItems[0]) != 1 {
 			t.Fatalf("expected 1 batch commit after LeaveLive, got calls=%d items=%+v", store.batchCalls, store.batchItems)
+		}
+	})
+
+	t.Run("bulk publish saturation triggers BulkLimiter AIMD backoff", func(t *testing.T) {
+		lim := workqueue.NewBulkLimiter(workqueue.AIMDConfig{Min: 1, Initial: 8, Max: 16, RecoveryWindow: 4})
+		ctx := workqueue.WithClass(workqueue.WithBulkLimiter(context.Background(), lim), workqueue.Bulk)
+		satErr := errors.New("HTTP 503 service unavailable: projection overloaded")
+		candidates := []backfill.Candidate{
+			{RecordID: "r_v1", VersionID: "v1", Recipe: "plugin:p@1"},
+			{RecordID: "r_v2", VersionID: "v2", Recipe: "plugin:p@1"},
+		}
+		store := &batchTestStore{runStore: runStore{state: operations.StateRunning, registered: "reg", candidates: candidates, covered: map[string][]content.Embedding{}}}
+		proj := &batchProjection{errByID: map[string]error{"v1": satErr, "v2": satErr}}
+		b := backfill.Backfiller{
+			Store: store, Cancellation: store, Content: &prefetchContent{}, Plugin: runPlugin{}, Projection: proj,
+			Pinned: pinnedPlan{"reg"}, Settings: backfill.Settings{Rate: 100, Concurrency: 2},
+		}
+		_, err := b.Step(ctx, "org", "op")
+		if !errors.Is(err, satErr) {
+			t.Fatalf("Step error = %v, want %v", err, satErr)
+		}
+		if got := lim.Limit(); got != 4 {
+			t.Fatalf("BulkLimiter limit after publish saturation = %d, want 4", got)
+		}
+		if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 {
+			t.Fatalf("leaked BulkLimiter accounting after publish saturation: %+v", st)
 		}
 	})
 }

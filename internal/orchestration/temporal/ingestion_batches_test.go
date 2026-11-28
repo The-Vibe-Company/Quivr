@@ -808,7 +808,15 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 		// Start bulk batch while live batch is active: bulk must wait on lim.
 		bulkDone := make(chan struct{})
 		go func() { defer close(bulkDone); bulkEnv.ExecuteWorkflow(ingestionBatchWorkflow, bulkIn) }()
+		deadline := time.Now().Add(5 * time.Second)
 		for lim.Stats().BulkWaiting == 0 {
+			if time.Now().After(deadline) {
+				close(liveRelease)
+				<-liveDone
+				<-bulkDone
+				t.Fatal("timed out waiting for bulk batch to queue behind active live batch")
+			}
+			runtime.Gosched()
 		}
 		select {
 		case id := <-bulkEntered:

@@ -20,23 +20,23 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// statementCounter counts the statements a pool sends, one per round-trip.
-type statementCounter struct{ n atomic.Int64 }
+// leadStatementCounter counts the statements a pool sends, one per round-trip.
+type leadStatementCounter struct{ n atomic.Int64 }
 
-func (c *statementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+func (c *leadStatementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
 	c.n.Add(1)
 	return ctx
 }
 
-func (c *statementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+func (c *leadStatementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// countedPool is a pool on the adapter database whose statements are counted.
+// leadCountedPool is a pool on the adapter database whose statements are counted.
 // Sixteen connections are enough for the former hydration to shard a search page.
-func countedPool(tb testing.TB, ctx context.Context, pool *pgxpool.Pool) (*pgxpool.Pool, *statementCounter) {
+func leadCountedPool(tb testing.TB, ctx context.Context, pool *pgxpool.Pool) (*pgxpool.Pool, *leadStatementCounter) {
 	tb.Helper()
 	cfg := pool.Config().Copy()
 	cfg.MaxConns = 16
-	counter := &statementCounter{}
+	counter := &leadStatementCounter{}
 	cfg.ConnConfig.Tracer = counter
 	counted, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
@@ -213,7 +213,7 @@ func TestWarmLeadHydrationIsOneAtomicStatement(t *testing.T) {
 	defer cancel()
 	pool := adapterPool(t, ctx)
 	f := newLeadFixture(t, ctx, pool, 61)
-	counted, statements := countedPool(t, ctx, pool)
+	counted, statements := leadCountedPool(t, ctx, pool)
 	store := postgres.ProjectionStore{Pool: counted}
 	if !store.HydrateIsAtomic(ctx, 256) || store.HydrateIsAtomic(ctx, 257) {
 		t.Fatal("search pages up to 256 candidates must hydrate atomically, larger batches shard")
@@ -437,7 +437,7 @@ func BenchmarkHydrateWarmLeads(b *testing.B) {
 	ctx := context.Background()
 	pool := adapterPool(b, ctx)
 	f := newLeadFixture(b, ctx, pool, 61)
-	counted, statements := countedPool(b, ctx, pool)
+	counted, statements := leadCountedPool(b, ctx, pool)
 	reader := content.Service{Baseline: postgres.ProjectionStore{Pool: counted}, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
 	for _, mode := range []string{"inline", "two_step"} {
 		b.Run(mode, func(b *testing.B) {

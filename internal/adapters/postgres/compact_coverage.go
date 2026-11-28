@@ -7,23 +7,40 @@ import (
 	"slices"
 )
 
-// validateCompactCoverageSQL checks every artifact's stored identity in one
-// unnest statement while preserving caller ordinality so missing rows report
-// pgx.ErrNoRows and mismatches report content.ErrConflict in deterministic
-// order.
-const validateCompactCoverageSQL = `SELECT req.ord,
+func compactCoverageValidationSQL(unnestClause, orgJoin, fileJoin string) string {
+	return `SELECT req.ord,
  encode(e.artifact_sha256,'hex'),
  f.producer,
  coalesce(sg.derivation->>'model_input_sha256','')
-FROM unnest($1::bigint[],$2::integer[],$3::text[],$4::text[])
- WITH ORDINALITY AS req(file_id,ordinal,segment_id,space_id,ord)
-JOIN storage_organizations o ON o.organization=$5
+` + unnestClause + `
+` + orgJoin + `
 JOIN storage_segments k ON k.organization_id=o.id AND k.segment_id=req.segment_id
 JOIN storage_spaces sp ON sp.space_id=req.space_id
 JOIN compact_embeddings e ON e.organization_id=o.id AND e.file_id=req.file_id AND e.ordinal=req.ordinal AND e.segment_id=k.id AND e.space_id=sp.id
-JOIN embedding_files f ON f.id=e.file_id AND f.version_id=$6 AND f.segmentation_id=$7
+` + fileJoin + `
 JOIN segments sg ON (sg.organization,sg.id)=(o.organization,k.segment_id)
 ORDER BY req.ord`
+}
+
+// validateCompactCoverageSQL checks every artifact's stored identity for one
+// Segmentation in one unnest statement while preserving caller ordinality so
+// missing rows report pgx.ErrNoRows and mismatches report content.ErrConflict
+// in deterministic order.
+var validateCompactCoverageSQL = compactCoverageValidationSQL(
+	`FROM unnest($1::bigint[],$2::integer[],$3::text[],$4::text[])
+ WITH ORDINALITY AS req(file_id,ordinal,segment_id,space_id,ord)`,
+	`JOIN storage_organizations o ON o.organization=$5`,
+	`JOIN embedding_files f ON f.id=e.file_id AND f.version_id=$6 AND f.segmentation_id=$7`,
+)
+
+// validateCompactCoverageBatchSQL shares the exact validation joins of
+// validateCompactCoverageSQL across multiple Versions and Segmentations.
+var validateCompactCoverageBatchSQL = compactCoverageValidationSQL(
+	`FROM unnest($1::bigint[],$2::integer[],$3::text[],$4::text[],$5::text[],$6::text[])
+ WITH ORDINALITY AS req(file_id,ordinal,segment_id,space_id,version_id,segmentation_id,ord)`,
+	`JOIN storage_organizations o ON o.organization=$7`,
+	`JOIN embedding_files f ON f.id=e.file_id AND f.version_id=req.version_id AND f.segmentation_id=req.segmentation_id`,
+)
 
 const lockCompactCoverageFilesSQL = `SELECT id,organization_id,row_count
 FROM embedding_files
@@ -42,26 +59,41 @@ ORDER BY x.organization_id,x.file_id
 ON CONFLICT(organization_id,file_id,generation_id) DO UPDATE SET covered=EXCLUDED.covered`
 
 type compactCoverageBatch struct {
-	FileIDs       []int64
-	Ordinals      []int
-	SegmentIDs    []string
-	SpaceIDs      []string
-	ByFile        map[int64][]byte
-	SortedFileIDs []int64
+	FileIDs         []int64
+	Ordinals        []int
+	SegmentIDs      []string
+	SpaceIDs        []string
+	VersionIDs      []string
+	SegmentationIDs []string
+	ByFile          map[int64][]byte
+	SortedFileIDs   []int64
 }
 
 func prepareCompactCoverageBatch(org string, seg content.Segmentation, g content.Generation, artifacts []content.Embedding) (compactCoverageBatch, error) {
+	return prepareCompactCoverage(org, &seg, g, artifacts)
+}
+
+func prepareCompactCoverage(org string, seg *content.Segmentation, g content.Generation, artifacts []content.Embedding) (compactCoverageBatch, error) {
 	n := len(artifacts)
 	batch := compactCoverageBatch{
-		FileIDs:    make([]int64, n),
-		Ordinals:   make([]int, n),
-		SegmentIDs: make([]string, n),
-		SpaceIDs:   make([]string, n),
-		ByFile:     make(map[int64][]byte),
+		FileIDs:         make([]int64, n),
+		Ordinals:        make([]int, n),
+		SegmentIDs:      make([]string, n),
+		SpaceIDs:        make([]string, n),
+		VersionIDs:      make([]string, n),
+		SegmentationIDs: make([]string, n),
+		ByFile:          make(map[int64][]byte),
 	}
 	rowCounts := make(map[int64]int)
 	for i, e := range artifacts {
-		if e.File == nil || e.File.ID == 0 || e.Organization != org || e.VersionID != seg.VersionID || e.SegmentationID != seg.ID || !g.Carries(e.SpaceID) || e.Ordinal < 0 || e.Ordinal >= e.File.RowCount {
+		if e.File == nil || e.File.ID == 0 || e.Organization != org || !g.Carries(e.SpaceID) || e.Ordinal < 0 || e.Ordinal >= e.File.RowCount {
+			return compactCoverageBatch{}, content.ErrInvalid
+		}
+		if seg != nil {
+			if e.VersionID != seg.VersionID || e.SegmentationID != seg.ID {
+				return compactCoverageBatch{}, content.ErrInvalid
+			}
+		} else if e.VersionID == "" || e.SegmentationID == "" {
 			return compactCoverageBatch{}, content.ErrInvalid
 		}
 		if prev, ok := rowCounts[e.File.ID]; ok && prev != e.File.RowCount {
@@ -78,6 +110,8 @@ func prepareCompactCoverageBatch(org string, seg content.Segmentation, g content
 		batch.Ordinals[i] = e.Ordinal
 		batch.SegmentIDs[i] = e.SegmentID
 		batch.SpaceIDs[i] = e.SpaceID
+		batch.VersionIDs[i] = e.VersionID
+		batch.SegmentationIDs[i] = e.SegmentationID
 	}
 	batch.SortedFileIDs = sortedFileIDs(batch.ByFile)
 	return batch, nil
@@ -87,14 +121,30 @@ func prepareCompactCoverageBatch(org string, seg content.Segmentation, g content
 // index and merges generation coverage once per file. Its caller owns the
 // pre-journal savepoint and final routing/currentness fence.
 func insertCompactCoverage(ctx context.Context, tx pgx.Tx, org string, seg content.Segmentation, g content.Generation, artifacts []content.Embedding) (int64, error) {
+	return insertCompactCoverageArtifacts(ctx, tx, org, &seg, g, artifacts)
+}
+
+// insertCompactCoverageBatch validates and merges generation coverage across
+// multiple Versions and Segmentations in one batched pass, sharing all
+// validation, mask-building and merge rules with insertCompactCoverage.
+func insertCompactCoverageBatch(ctx context.Context, tx pgx.Tx, org string, g content.Generation, artifacts []content.Embedding) (int64, error) {
+	return insertCompactCoverageArtifacts(ctx, tx, org, nil, g, artifacts)
+}
+
+func insertCompactCoverageArtifacts(ctx context.Context, tx pgx.Tx, org string, seg *content.Segmentation, g content.Generation, artifacts []content.Embedding) (int64, error) {
 	if len(artifacts) == 0 {
 		return 0, nil
 	}
-	batch, err := prepareCompactCoverageBatch(org, seg, g, artifacts)
+	batch, err := prepareCompactCoverage(org, seg, g, artifacts)
 	if err != nil {
 		return 0, err
 	}
-	rows, err := tx.Query(ctx, validateCompactCoverageSQL, batch.FileIDs, batch.Ordinals, batch.SegmentIDs, batch.SpaceIDs, org, seg.VersionID, seg.ID)
+	var rows pgx.Rows
+	if seg != nil {
+		rows, err = tx.Query(ctx, validateCompactCoverageSQL, batch.FileIDs, batch.Ordinals, batch.SegmentIDs, batch.SpaceIDs, org, seg.VersionID, seg.ID)
+	} else {
+		rows, err = tx.Query(ctx, validateCompactCoverageBatchSQL, batch.FileIDs, batch.Ordinals, batch.SegmentIDs, batch.SpaceIDs, batch.VersionIDs, batch.SegmentationIDs, org)
+	}
 	if err != nil {
 		return 0, err
 	}

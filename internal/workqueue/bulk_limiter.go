@@ -6,7 +6,7 @@ import (
 )
 
 type bulkWaiter struct {
-	ch chan struct{}
+	ch chan uint64
 }
 
 // BulkLimiterStats snapshots the state of a BulkLimiter.
@@ -111,20 +111,21 @@ func (l *BulkLimiter) Acquire(ctx context.Context) (func(error), error) {
 	l.mu.Lock()
 	if l.liveActive == 0 && l.bulkInUse < l.aimd.limit && len(l.waiters) == 0 {
 		l.bulkInUse++
+		epoch := l.aimd.epoch
 		l.mu.Unlock()
-		return l.bulkReleaser(), nil
+		return l.bulkReleaser(epoch), nil
 	}
-	w := &bulkWaiter{ch: make(chan struct{}, 1)}
+	w := &bulkWaiter{ch: make(chan uint64, 1)}
 	l.waiters = append(l.waiters, w)
 	l.mu.Unlock()
 
 	select {
-	case <-w.ch:
+	case epoch := <-w.ch:
 		if err := ctx.Err(); err != nil {
-			l.releaseBulk(nil, false)
+			l.releaseBulk(epoch, nil, false)
 			return nil, err
 		}
-		return l.bulkReleaser(), nil
+		return l.bulkReleaser(epoch), nil
 	case <-ctx.Done():
 		l.mu.Lock()
 		if !l.removeWaiterLocked(w) {
@@ -137,19 +138,19 @@ func (l *BulkLimiter) Acquire(ctx context.Context) (func(error), error) {
 	}
 }
 
-func (l *BulkLimiter) bulkReleaser() func(error) {
+func (l *BulkLimiter) bulkReleaser(admittedEpoch uint64) func(error) {
 	var once sync.Once
 	return func(err error) {
 		once.Do(func() {
-			l.releaseBulk(err, true)
+			l.releaseBulk(admittedEpoch, err, true)
 		})
 	}
 }
 
-func (l *BulkLimiter) releaseBulk(err error, recordOutcome bool) {
+func (l *BulkLimiter) releaseBulk(admittedEpoch uint64, err error, recordOutcome bool) {
 	l.mu.Lock()
 	if recordOutcome {
-		l.recordOutcomeLocked(err)
+		l.recordOutcomeLocked(admittedEpoch, err)
 	}
 	l.releaseBulkLocked()
 	l.mu.Unlock()
@@ -162,12 +163,12 @@ func (l *BulkLimiter) releaseBulkLocked() {
 	l.wakeLocked()
 }
 
-func (l *BulkLimiter) recordOutcomeLocked(err error) {
+func (l *BulkLimiter) recordOutcomeLocked(admittedEpoch uint64, err error) {
 	switch {
 	case err == nil:
-		l.aimd.onSuccess()
+		l.aimd.onSuccess(admittedEpoch)
 	case IsSaturationError(err):
-		l.aimd.onBackoff()
+		l.aimd.onBackoff(admittedEpoch)
 	}
 }
 
@@ -175,7 +176,7 @@ func (l *BulkLimiter) recordOutcomeLocked(err error) {
 // controller without releasing a slot.
 func (l *BulkLimiter) RecordOutcome(err error) {
 	l.mu.Lock()
-	l.recordOutcomeLocked(err)
+	l.recordOutcomeLocked(l.aimd.epoch, err)
 	l.wakeLocked()
 	l.mu.Unlock()
 }
@@ -228,6 +229,6 @@ func (l *BulkLimiter) wakeLocked() {
 			l.waiters = nil
 		}
 		l.bulkInUse++
-		w.ch <- struct{}{}
+		w.ch <- l.aimd.epoch
 	}
 }
