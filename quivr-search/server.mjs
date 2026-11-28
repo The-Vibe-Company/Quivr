@@ -20,6 +20,7 @@ import { activePlugins } from "./admin-plugins.mjs";
 import { corporaPicker, createViews } from "./views.mjs";
 import { demoCorpora } from "./corpora.mjs";
 import { createExplorer, createHistory } from "./explore.mjs";
+import { createImages } from "./images.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "dist");
 const core = process.env.QUIVR_API_URL?.replace(/\/$/, "");
@@ -186,6 +187,11 @@ const explorer = createExplorer({
   readable,
   picked,
   demo: corpora.demo,
+  history,
+});
+const images = createImages({
+  upstream: (...args) => upstream(...args),
+  readable,
   history,
 });
 // The plugins the engine runs, for the Admin tab's Plugins section (THE-797).
@@ -949,6 +955,8 @@ async function handle(req, res) {
       path === "/demo/corpora" ||
       path === "/demo/explore" ||
       path.startsWith("/demo/explore/") ||
+      path === "/demo/images/feed" ||
+      path === "/demo/images/search" ||
       path === "/demo/sources/stats" ||
       path === "/demo/alerts" ||
       path.startsWith("/demo/alerts/") ||
@@ -1113,6 +1121,31 @@ async function handle(req, res) {
           return;
         }
         await pipeline(Readable.fromWeb(upstreamRes.body), res);
+        return;
+      }
+      if (path === "/demo/images/feed" && req.method === "GET") {
+        const left = new AbortController();
+        res.on("close", () => {
+          if (!res.writableEnded) left.abort();
+        });
+        if (res.destroyed) left.abort();
+        await send(res, 200, await images.feed(url.searchParams, left.signal));
+        return;
+      }
+      if (path === "/demo/images/search" && req.method === "POST") {
+        const left = new AbortController();
+        res.on("close", () => {
+          if (!res.writableEnded) left.abort();
+        });
+        if (res.destroyed) left.abort();
+        const result = await images.search(await jsonBody(req), left.signal);
+        if (result.serverTiming) searchPhases.record(result.serverTiming);
+        await send(
+          res,
+          200,
+          result.data,
+          result.serverTiming ? { "Server-Timing": result.serverTiming } : {},
+        );
         return;
       }
       if (path === "/demo/sources/stats" && req.method === "GET") {

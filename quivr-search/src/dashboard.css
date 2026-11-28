@@ -2380,6 +2380,7 @@ button.moment-pill:hover {
     left: 50%;
     bottom: 14px;
     width: auto;
+    max-width: calc(100vw - 12px);
     height: 60px;
     transform: translateX(-50%);
     flex-direction: row;
@@ -2392,7 +2393,7 @@ button.moment-pill:hover {
     display: none;
   }
   .rail-tab {
-    width: 44px;
+    width: 40px;
     height: 46px;
     border-radius: 14px;
   }
@@ -2424,7 +2425,7 @@ button.moment-pill:hover {
     gap: 2px;
   }
   .rail-tool {
-    width: 42px;
+    width: 38px;
     height: 46px;
   }
   /* The title and the page's action on one line, the search under them. */
