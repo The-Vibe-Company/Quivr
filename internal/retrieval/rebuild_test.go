@@ -438,7 +438,8 @@ func TestRebuildQuarantinesAnEligibleItemThatCannotBeHydrated(t *testing.T) {
 			store := &fakeRebuildStore{candidates: []retrieval.RebuildCandidate{{RecordID: "r1", VersionID: "v1"}}, covered: map[string][]content.Embedding{}}
 			canonical := &fakeRebuildContent{versionErr: corpus.ErrNotFound}
 			if withdrawn {
-				canonical.onRead = func() { store.candidates = nil }
+				// Candidate pages are listed while canonical reads run.
+				canonical.onRead = func() { store.mu.Lock(); store.candidates = nil; store.mu.Unlock() }
 			}
 			run(t, rebuilder(store, canonical, &fakeRebuildProjection{}))
 			if withdrawn {
@@ -979,4 +980,110 @@ func TestRebuildJoinsCanceledCandidatesBeforeSettling(t *testing.T) {
 			}
 		})
 	}
+}
+
+// batchedRebuildContent reads a batch at once and omits one Version, which
+// must be read again with TrustedVersion to get its exact error.
+type batchedRebuildContent struct {
+	fakeRebuildContent
+	omitted string
+	batched []string
+}
+
+func (c *batchedRebuildContent) TrustedVersionsContent(_ context.Context, _, _ string, ids []string) (map[string]content.Version, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := map[string]content.Version{}
+	for _, id := range ids {
+		c.batched = append(c.batched, id)
+		if id != c.omitted {
+			out[id] = content.Version{ID: id, RecordID: "r" + id}
+		}
+	}
+	return out, nil
+}
+
+// batchedRebuildProjection publishes whole batches; the first one waits until
+// every other Version is derived and queued behind it.
+type batchedRebuildProjection struct {
+	fakeRebuildProjection
+	hold    chan struct{}
+	batches [][]string
+}
+
+func (p *batchedRebuildProjection) PublishDocuments(_ context.Context, _ content.Generation, _, _ string, docs []retrieval.DocumentProjection) error {
+	p.mu.Lock()
+	ids := []string{}
+	for _, d := range docs {
+		ids = append(ids, d.Version.ID)
+	}
+	p.batches = append(p.batches, ids)
+	first := len(p.batches) == 1
+	p.mu.Unlock()
+	if first {
+		<-p.hold
+	}
+	return nil
+}
+
+type batchedRebuildStore struct {
+	*fakeRebuildStore
+	conflict string
+	batches  [][]string
+}
+
+func (s *batchedRebuildStore) CoverRebuildBatch(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) []retrieval.RebuildCovered {
+	out := make([]retrieval.RebuildCovered, len(items))
+	ids := []string{}
+	for i, item := range items {
+		ids = append(ids, item.Segmentation.VersionID)
+		if item.Segmentation.VersionID == s.conflict {
+			out[i].Err = content.ErrConflict
+			continue
+		}
+		out[i].Covered, out[i].Err = s.CoverRebuild(ctx, org, id, item.Segmentation, item.Artifacts)
+	}
+	s.mu.Lock()
+	s.batches = append(s.batches, ids)
+	s.mu.Unlock()
+	return out
+}
+
+// Owns the batch capabilities of the pipeline: canonical content is read per
+// batch with the per-Version fallback for omitted Versions, and derived
+// Versions are published and covered in batches whose per-item outcomes stay
+// isolated. Synctest makes the second batch carry every queued Version.
+func TestRebuildPublishesAndCoversInBatches(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const versions = 20
+		base := &fakeRebuildStore{covered: map[string][]content.Embedding{}}
+		for i := range versions {
+			id := fmt.Sprintf("v%03d", i)
+			base.candidates = append(base.candidates, retrieval.RebuildCandidate{RecordID: "r" + id, VersionID: id, VectorsRequired: true})
+		}
+		store := &batchedRebuildStore{fakeRebuildStore: base, conflict: "v007"}
+		canonical := &batchedRebuildContent{fakeRebuildContent: fakeRebuildContent{versionErr: content.ErrArtifactCorrupt, missingID: "v003"}, omitted: "v003"}
+		projection := &batchedRebuildProjection{hold: make(chan struct{})}
+		r := retrieval.Rebuilder{Concurrency: 4, Store: store, Cancellation: base, Content: canonical, Projection: projection, Plugin: &fakeDeriver{}, Routing: routedTo("space")}
+		finished := make(chan error, 1)
+		go func() { _, err := r.Step(t.Context(), "org", "op"); finished <- err }()
+		synctest.Wait()
+		close(projection.hold)
+		if err := <-finished; err != nil {
+			t.Fatal(err)
+		}
+		if canonical.reads != 1 || len(canonical.batched) != versions {
+			t.Fatalf("per-Version reads=%d batched=%v; want only omitted v003 read alone", canonical.reads, canonical.batched)
+		}
+		if base.quarantined["v003"].Code != "canonical_content_unavailable" || base.quarantined["v007"].Code != "segmentation_mismatch" || len(base.quarantined) != 2 {
+			t.Fatalf("held=%v; want omitted corrupt v003 and conflicting v007", base.quarantined)
+		}
+		if len(base.covered) != versions-2 {
+			t.Fatalf("covered %d Versions, want %d", len(base.covered), versions-2)
+		}
+		published := len(projection.batches[0]) + len(projection.batches[1])
+		if len(projection.batches) != 2 || published != versions-1 || len(store.batches) != 2 || len(store.batches[1]) != len(projection.batches[1]) {
+			t.Fatalf("publication batches=%v coverage batches=%v; want the held batch and one batch of every queued Version", projection.batches, store.batches)
+		}
+	})
 }

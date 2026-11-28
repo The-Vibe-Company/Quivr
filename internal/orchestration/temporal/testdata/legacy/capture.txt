@@ -17,3 +17,9 @@ and a shutdown channel. Cancellation is requested while acquisition is running;
 the pin is checked before shutdown returns, then cleanup releases it before the
 workflow reports cancellation. Replay also cuts this history at every started
 workflow task, including the task between cancellation request and acknowledgement.
+
+rebuild-no-step-sleep.json.gz was captured with Temporal CLI v1.10.1 / Server
+v1.32.2 and Go SDK v1.50.0, without provider APIs, from the workflow that adds
+rebuild-no-step-sleep=1: two steps with Version work start the next step at
+once, an idle step waits 200ms, and the last step activates. Worker identity
+and the sticky queue host are neutral.

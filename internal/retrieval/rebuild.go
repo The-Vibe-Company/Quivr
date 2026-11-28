@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -65,9 +66,37 @@ type RebuildStore interface {
 	QuarantineRebuild(ctx context.Context, org, operationID, versionID string, reason content.Diagnostic) error
 }
 
+// RebuildCoverage is one Version's verified segmentation and the artifacts
+// its target coverage reuses, as CoverRebuild takes them.
+type RebuildCoverage struct {
+	Segmentation content.Segmentation
+	Artifacts    []content.Embedding
+}
+
+// RebuildCovered is what CoverRebuild returns for one Version of a batch.
+type RebuildCovered struct {
+	Covered bool
+	Err     error
+}
+
+// BatchRebuildStore is an optional RebuildStore capability that records the
+// coverage of several Versions of one Operation in one canonical transaction.
+// The result has one entry per item, in order, equal to what CoverRebuild
+// returns for that item.
+type BatchRebuildStore interface {
+	CoverRebuildBatch(ctx context.Context, org, operationID string, items []RebuildCoverage) []RebuildCovered
+}
+
 // RebuildContent reads canonical Versions.
 type RebuildContent interface {
 	TrustedVersion(ctx context.Context, org, corpusID, recordID, versionID string) (content.Version, error)
+}
+
+// BatchRebuildContent is an optional RebuildContent capability that reads the
+// canonical content of many Versions of one Corpus at once. A Version absent
+// from the result is read again with TrustedVersion, whose error classifies it.
+type BatchRebuildContent interface {
+	TrustedVersionsContent(ctx context.Context, org, corpusID string, ids []string) (map[string]content.Version, error)
 }
 
 // SpaceDeriver derives a Version's segmentation and its vectors through the
@@ -93,8 +122,13 @@ type GenerationRouter interface {
 	Generation(ctx context.Context, org, corpusID string) (content.Generation, error)
 }
 
-// rebuildBatch bounds candidate buffering and the checkpoint completion interval.
+// rebuildBatch bounds candidate buffering, the checkpoint completion interval
+// and the Versions one canonical read or one publication batch carries.
 const rebuildBatch = 25
+
+// rebuildPipelineDepth is how many batches may wait around the derivation
+// stage: one being read ahead of it and one being published behind it.
+const rebuildPipelineDepth = 2
 
 // Rebuild concurrency bounds Version work inside one activity. Plugin/provider
 // limits remain authoritative; activity slots are configured independently.
@@ -111,8 +145,9 @@ type Cancellation interface {
 // Rebuilder reconstructs a Corpus projection from canonical text and stored
 // vectors, then activates it through canonical PostgreSQL routing.
 type Rebuilder struct {
-	// Concurrency bounds Versions in flight per Step; zero selects 8.
-	// The supported range is 1–256; 1 restores serial coverage.
+	// Concurrency bounds Versions deriving at once per Step; zero selects 8.
+	// The supported range is 1–256; 1 derives one Version at a time. Up to
+	// two batches more are read ahead of derivation or published behind it.
 	Concurrency  int
 	Cancellation Cancellation
 	Store        RebuildStore
@@ -133,10 +168,48 @@ type terminal struct {
 
 func (t terminal) Error() string { return t.failure.Code }
 
-// Step streams bounded pages through a sliding window of Version work. The
-// durable cursor trails unfinished work while dispatch can continue ahead.
-// A turn stops admission after one minute and joins existing document work.
+// errNotStarted reports an admitted Version whose derivation had not started
+// when its turn ended. It made no effect and stays unfinished for the next turn.
+var errNotStarted = errors.New("rebuild turn ended before the Version started")
+
+// RebuildIdleWait paces the Step after one that found no Version work while
+// activation still waits for validation or the publication fence.
+const RebuildIdleWait = 200 * time.Millisecond
+
+// RebuildProgress is a Step's outcome with the pause before the next Step:
+// none after a page of Version work, RebuildIdleWait after an idle Step.
+type RebuildProgress struct {
+	Done bool
+	Wait time.Duration
+}
+
+// Advance runs one Step and reports how long to wait before the next.
+func (r Rebuilder) Advance(ctx context.Context, org, operationID string) (RebuildProgress, error) {
+	idle := false
+	done, err := r.step(ctx, org, operationID, &idle)
+	progress := RebuildProgress{Done: done}
+	if idle && !done && err == nil {
+		progress.Wait = RebuildIdleWait
+	}
+	return progress, err
+}
+
+// Step runs one Step and reports whether the Operation reached a terminal state.
 func (r Rebuilder) Step(ctx context.Context, org, operationID string) (bool, error) {
+	return r.step(ctx, org, operationID, new(bool))
+}
+
+// step streams bounded pages through a sliding window of Version work. The
+// durable cursor trails unfinished work while dispatch can continue ahead.
+// A turn stops admission after one minute and joins existing document work;
+// admitted Versions whose derivation has not started then stay unfinished.
+//
+// Version work is a three-stage pipeline: canonical content is read in
+// batches, Concurrency workers derive segmentations and vectors, and derived
+// Versions are published and covered in batches. The stages overlap, while
+// every Version still reports its own outcome. It sets idle when the page
+// had no Version work to admit.
+func (r Rebuilder) step(ctx context.Context, org, operationID string, idle *bool) (bool, error) {
 	concurrency := r.Concurrency
 	if concurrency == 0 {
 		concurrency = DefaultRebuildConcurrency
@@ -180,6 +253,7 @@ func (r Rebuilder) Step(ctx context.Context, org, operationID string) (bool, err
 		return interrupted(err)
 	}
 	if len(page) == 0 {
+		*idle = true
 		activated, err := r.Store.ActivateRebuild(work, org, operationID)
 		if errors.Is(err, operations.ErrNotRunning) {
 			return r.stop(ctx, org, operationID)
@@ -201,8 +275,13 @@ func (r Rebuilder) Step(ctx context.Context, org, operationID string) (bool, err
 		candidate unfinished
 		err       error
 	}
-	pending := make(map[string]unfinished, concurrency)
-	results := make(chan result, concurrency)
+	// Admission keeps the derivation workers busy while a batch is read ahead
+	// and another is published behind them.
+	window := concurrency + rebuildPipelineDepth*rebuildBatch
+	pending := make(map[string]unfinished, window)
+	results := make(chan result, window)
+	pipe := r.startPipeline(work, admission, cancel, org, target, concurrency, window)
+	defer pipe.stop()
 	admissionDone := admission.Done()
 	checkpoints := time.NewTicker(5 * time.Second)
 	defer checkpoints.Stop()
@@ -276,7 +355,7 @@ func (r Rebuilder) Step(ctx context.Context, org, operationID string) (bool, err
 				yielded = true
 			}
 		}
-		for !stopped && len(pending) < concurrency {
+		for !stopped && len(pending) < window {
 			if admission.Err() != nil {
 				stopAdmission(context.Cause(admission))
 				break
@@ -301,12 +380,11 @@ func (r Rebuilder) Step(ctx context.Context, org, operationID string) (bool, err
 			u := unfinished{id: c.VersionID, before: scan}
 			scan = c.VersionID
 			pending[u.id] = u
+			// Admission order is pipeline order, so Versions derive in order.
+			job := pipe.admit(c)
 			go func() {
-				err := work.Err()
-				if err == nil {
-					err = r.coverCandidate(work, ctx, org, target, c)
-				}
-				if err != nil {
+				err := r.coverCandidate(work, ctx, org, target, c, job)
+				if err != nil && !errors.Is(err, errNotStarted) {
 					cancel(err)
 				}
 				results <- result{candidate: u, err: err}
@@ -318,10 +396,14 @@ func (r Rebuilder) Step(ctx context.Context, org, operationID string) (bool, err
 		select {
 		case out := <-results:
 			delete(pending, out.candidate.id)
-			if out.err != nil {
+			switch {
+			case errors.Is(out.err, errNotStarted):
+				// The turn already yielded; the next one resumes at this Version.
+				remember(out.candidate)
+			case out.err != nil:
 				remember(out.candidate)
 				stop(out.err)
-			} else {
+			default:
 				completed++
 			}
 			if !stopped && completed >= rebuildBatch {
@@ -384,8 +466,28 @@ func (r Rebuilder) Step(ctx context.Context, org, operationID string) (bool, err
 // coverCandidate isolates a terminal item without canceling healthy siblings.
 // Quarantine uses the parent context so another candidate's outage cannot hide
 // a deterministic refusal already observed before the join.
-func (r Rebuilder) coverCandidate(work, parent context.Context, org string, target RebuildTarget, c RebuildCandidate) error {
-	err := r.cover(work, org, target, c)
+func (r Rebuilder) coverCandidate(work, parent context.Context, org string, target RebuildTarget, c RebuildCandidate, job *rebuildJob) error {
+	// The outcome is always the job's own: a Version derived before a
+	// sibling canceled the work still reports its terminal refusal. Work
+	// already canceled needs no lease; the pipeline drops what has not started.
+	var err error
+	if err = work.Err(); err != nil {
+		err = <-job.done
+	} else {
+		// A tracker runs its function with the context it received, so the
+		// pipeline's work context is this Version's tracked context.
+		waited := false
+		err = workqueue.Track(work, org, "operation", target.Operation.ID, c.VersionID, func(context.Context) error {
+			waited = true
+			return <-job.done
+		})
+		if !waited {
+			// The Version's effects still join before it reports.
+			if out := <-job.done; err == nil {
+				err = out
+			}
+		}
+	}
 	var item terminal
 	if errors.As(err, &item) {
 		reason := content.Diagnostic{Code: item.failure.Code, Message: item.failure.Message}
@@ -407,39 +509,231 @@ func (r Rebuilder) stop(ctx context.Context, org, operationID string) (bool, err
 	return true, nil
 }
 
-func (r Rebuilder) cover(ctx context.Context, org string, target RebuildTarget, c RebuildCandidate) error {
-	return workqueue.Track(ctx, org, "operation", target.Operation.ID, c.VersionID, func(ctx context.Context) error { return r.coverDocument(ctx, org, target, c) })
+// rebuildJob is one admitted Version moving through the pipeline. Exactly one
+// stage reports its outcome on done, after every effect of that stage joined.
+type rebuildJob struct {
+	candidate RebuildCandidate
+	version   content.Version
+	read      bool
+	seg       content.Segmentation
+	data      []content.EmbeddingData
+	done      chan error
 }
 
-func (r Rebuilder) coverDocument(ctx context.Context, org string, target RebuildTarget, c RebuildCandidate) error {
+// rebuildPipeline reads, derives and publishes the admitted Versions of one
+// Step, in admission order, under the Step's work context.
+type rebuildPipeline struct {
+	r               Rebuilder
+	work, admission context.Context
+	abort           context.CancelCauseFunc
+	org             string
+	target          RebuildTarget
+	read            chan *rebuildJob
+	derive          chan *rebuildJob
+	publish         chan *rebuildJob
+	stages          sync.WaitGroup
+}
+
+// startPipeline starts the stages. window bounds admitted Versions, so
+// admission never blocks on the read queue.
+func (r Rebuilder) startPipeline(work, admission context.Context, abort context.CancelCauseFunc, org string, target RebuildTarget, concurrency, window int) *rebuildPipeline {
+	p := &rebuildPipeline{r: r, work: work, admission: admission, abort: abort, org: org, target: target,
+		read: make(chan *rebuildJob, window), derive: make(chan *rebuildJob, rebuildBatch), publish: make(chan *rebuildJob, rebuildBatch)}
+	var derivers sync.WaitGroup
+	for range concurrency {
+		derivers.Go(p.deriveStage)
+	}
+	p.stages.Go(p.readStage)
+	p.stages.Go(func() {
+		derivers.Wait()
+		close(p.publish)
+	})
+	p.stages.Go(p.publishStage)
+	return p
+}
+
+// stop joins every stage. Callers stop only after all admitted jobs reported.
+func (p *rebuildPipeline) stop() {
+	close(p.read)
+	p.stages.Wait()
+}
+
+// admit queues one admitted Version. Its outcome arrives on the job's done
+// channel, after all of its effects joined.
+func (p *rebuildPipeline) admit(c RebuildCandidate) *rebuildJob {
+	job := &rebuildJob{candidate: c, done: make(chan error, 1)}
+	p.read <- job
+	return job
+}
+
+// finish reports a job. Like a failed Version before, an outage stops sibling
+// work before a free worker can start another Version.
+func (p *rebuildPipeline) finish(job *rebuildJob, err error) {
+	var item terminal
+	if err != nil && !errors.Is(err, errNotStarted) && !errors.As(err, &item) {
+		p.abort(err)
+	}
+	job.done <- err
+}
+
+// takeRebuildBatch receives one job, then whatever is already waiting, up to a batch.
+func takeRebuildBatch(first *rebuildJob, queue <-chan *rebuildJob) []*rebuildJob {
+	out := []*rebuildJob{first}
+	for len(out) < rebuildBatch {
+		select {
+		case job, ok := <-queue:
+			if !ok {
+				return out
+			}
+			out = append(out, job)
+		default:
+			return out
+		}
+	}
+	return out
+}
+
+// readStage reads the canonical content of a batch at once. A Version the
+// batch omits, or a failed batch read, falls back to TrustedVersion during
+// derivation, which keeps its error classification exact.
+func (p *rebuildPipeline) readStage() {
+	defer close(p.derive)
+	reader, batched := p.r.Content.(BatchRebuildContent)
+	for first := range p.read {
+		jobs := takeRebuildBatch(first, p.read)
+		if batched && p.admission.Err() == nil {
+			ids := make([]string, len(jobs))
+			for i, job := range jobs {
+				ids[i] = job.candidate.VersionID
+			}
+			if versions, err := reader.TrustedVersionsContent(p.work, p.org, p.target.Operation.CorpusID, ids); err == nil {
+				for _, job := range jobs {
+					if v, ok := versions[job.candidate.VersionID]; ok && v.RecordID == job.candidate.RecordID {
+						job.version, job.read = v, true
+					}
+				}
+			}
+		}
+		for _, job := range jobs {
+			p.derive <- job
+		}
+	}
+}
+
+func (p *rebuildPipeline) deriveStage() {
+	for job := range p.derive {
+		ready, err := p.prepare(job)
+		if ready {
+			p.publish <- job
+			continue
+		}
+		p.finish(job, err)
+	}
+}
+
+// prepare derives one Version unless its turn already ended before it started.
+func (p *rebuildPipeline) prepare(job *rebuildJob) (bool, error) {
+	if err := p.work.Err(); err != nil {
+		return false, err
+	}
+	if p.admission.Err() != nil {
+		return false, errNotStarted
+	}
+	return p.r.deriveDocument(p.work, p.org, p.target, job)
+}
+
+func (p *rebuildPipeline) publishStage() {
+	for first := range p.publish {
+		p.publishBatch(takeRebuildBatch(first, p.publish))
+	}
+}
+
+// publishBatch projects derived Versions together, then records their target
+// coverage together. A failed publication leaves every Version of the batch
+// unfinished, as a failed Publish left its own.
+func (p *rebuildPipeline) publishBatch(jobs []*rebuildJob) {
+	fail := func(err error) {
+		for _, job := range jobs {
+			p.finish(job, err)
+		}
+	}
+	if err := p.work.Err(); err != nil {
+		fail(err)
+		return
+	}
+	docs := make([]DocumentProjection, len(jobs))
+	items := make([]RebuildCoverage, len(jobs))
+	for i, job := range jobs {
+		docs[i] = DocumentProjection{Namespace: job.candidate.SourceNamespace, Version: job.version, Segmentation: job.seg, Embeddings: job.data}
+		artifacts := make([]content.Embedding, 0, len(job.data))
+		for _, d := range job.data {
+			artifacts = append(artifacts, d.Artifact)
+		}
+		items[i] = RebuildCoverage{Segmentation: job.seg, Artifacts: artifacts}
+	}
+	if err := PublishDocuments(p.work, p.r.Projection, p.target.Generation, p.org, p.target.Operation.CorpusID, docs); err != nil {
+		fail(err)
+		return
+	}
+	for i, out := range p.r.coverRebuild(p.work, p.org, p.target.Operation.ID, items) {
+		err := out.Err
+		if errors.Is(err, content.ErrConflict) || errors.Is(err, content.ErrInvalid) {
+			err = terminal{failure: operations.Error{Code: "segmentation_mismatch", Message: "reconstructed segmentation differs from the durable artifact"}}
+		}
+		p.finish(jobs[i], err)
+	}
+}
+
+// coverRebuild records a batch through the store's batch capability when it
+// has one and otherwise one Version at a time.
+func (r Rebuilder) coverRebuild(ctx context.Context, org, operationID string, items []RebuildCoverage) []RebuildCovered {
+	if store, ok := r.Store.(BatchRebuildStore); ok {
+		return store.CoverRebuildBatch(ctx, org, operationID, items)
+	}
+	out := make([]RebuildCovered, len(items))
+	for i, item := range items {
+		out[i].Covered, out[i].Err = r.Store.CoverRebuild(ctx, org, operationID, item.Segmentation, item.Artifacts)
+	}
+	return out
+}
+
+// deriveDocument reads one Version unless its batch already did, and derives
+// its segmentation and vectors. It reports ready when the Version must be
+// published and covered; a withdrawn Version is finished without effects.
+func (r Rebuilder) deriveDocument(ctx context.Context, org string, target RebuildTarget, job *rebuildJob) (bool, error) {
 	corpusID := target.Operation.CorpusID
-	v, err := r.Content.TrustedVersion(ctx, org, corpusID, c.RecordID, c.VersionID)
-	if errors.Is(err, corpus.ErrNotFound) {
-		// A bounded candidate page can exclude this Version; classify against
-		// its actual canonical eligibility.
-		pending, checkErr := r.Store.RebuildCandidatePending(ctx, org, target.Operation.ID, c.VersionID)
-		if checkErr != nil {
-			return checkErr
+	c := job.candidate
+	v := job.version
+	if !job.read {
+		var err error
+		v, err = r.Content.TrustedVersion(ctx, org, corpusID, c.RecordID, c.VersionID)
+		if errors.Is(err, corpus.ErrNotFound) {
+			// A bounded candidate page can exclude this Version; classify against
+			// its actual canonical eligibility.
+			pending, checkErr := r.Store.RebuildCandidatePending(ctx, org, target.Operation.ID, c.VersionID)
+			if checkErr != nil {
+				return false, checkErr
+			}
+			if pending {
+				return false, terminal{failure: operations.Error{Code: "canonical_content_unavailable", Message: "an eligible rebuild Version cannot be read from canonical content"}}
+			}
+			return false, nil
 		}
-		if pending {
-			return terminal{failure: operations.Error{Code: "canonical_content_unavailable", Message: "an eligible rebuild Version cannot be read from canonical content"}}
+		if errors.Is(err, content.ErrArtifactMissing) || errors.Is(err, content.ErrArtifactCorrupt) {
+			return false, terminal{failure: operations.Error{Code: "canonical_content_unavailable", Message: "canonical content artifact is missing or failed verification"}}
 		}
-		return nil
-	}
-	if errors.Is(err, content.ErrArtifactMissing) || errors.Is(err, content.ErrArtifactCorrupt) {
-		return terminal{failure: operations.Error{Code: "canonical_content_unavailable", Message: "canonical content artifact is missing or failed verification"}}
-	}
-	if err != nil {
-		return err
+		if err != nil {
+			return false, err
+		}
 	}
 	if r.Plugin == nil || !r.Plugin.Owns(ctx, target.Generation.SpaceID) {
-		return processing.ErrSpaceUnowned
+		return false, processing.ErrSpaceUnowned
 	}
 	req := processing.DerivationRequest{CorpusID: corpusID, Version: v, Target: target.Generation, Kind: processing.Vectors}
 	if !c.VectorsRequired {
 		routed, routeErr := r.Routing.Generation(ctx, org, corpusID)
 		if routeErr != nil {
-			return routeErr
+			return false, routeErr
 		}
 		// A generation can already carry the next owner's space for
 		// evaluation. Only preserve lexical-only readiness when the served
@@ -466,27 +760,11 @@ func (r Rebuilder) coverDocument(ctx context.Context, org string, target Rebuild
 		if code == "derivation_conflict" {
 			code = "segmentation_mismatch"
 		}
-		return terminal{failure: operations.Error{Code: code, Message: out.Terminal.Message}, reason: out.Terminal}
+		return false, terminal{failure: operations.Error{Code: code, Message: out.Terminal.Message}, reason: out.Terminal}
 	}
 	if out.Retry != nil {
-		return out.Retry
+		return false, out.Retry
 	}
-	seg, data := out.Segmentation, out.Data
-	if err = r.Projection.Publish(ctx, target.Generation, org, corpusID, c.SourceNamespace, v, seg); err != nil {
-		return err
-	}
-	artifacts := make([]content.Embedding, 0, len(data))
-	if len(data) > 0 {
-		if err = r.Projection.PublishEmbeddings(ctx, target.Generation, org, data); err != nil {
-			return err
-		}
-		for _, d := range data {
-			artifacts = append(artifacts, d.Artifact)
-		}
-	}
-	_, err = r.Store.CoverRebuild(ctx, org, target.Operation.ID, seg, artifacts)
-	if errors.Is(err, content.ErrConflict) || errors.Is(err, content.ErrInvalid) {
-		return terminal{failure: operations.Error{Code: "segmentation_mismatch", Message: "reconstructed segmentation differs from the durable artifact"}}
-	}
-	return err
+	job.version, job.seg, job.data = v, out.Segmentation, out.Data
+	return true, nil
 }

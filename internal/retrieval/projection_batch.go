@@ -66,8 +66,8 @@ func PublishEmbeddingsBatch(ctx context.Context, p Projection, g content.Generat
 	return errs
 }
 
-// PublishDocuments batches the search projection and then records each
-// document's catalog metadata, as Publish does for one document.
+// PublishDocuments batches the search projection and then records the
+// documents' catalog metadata together, as Publish does for one document.
 func (p MetadataProjection) PublishDocuments(ctx context.Context, g content.Generation, org, corpusID string, docs []DocumentProjection) error {
 	if _, ok := p.Projection.(UnifiedBatchProjection); !ok {
 		// Publish here records metadata after each document's projection.
@@ -76,15 +76,7 @@ func (p MetadataProjection) PublishDocuments(ctx context.Context, g content.Gene
 	if err := PublishDocuments(ctx, p.Projection, g, org, corpusID, docs); err != nil {
 		return err
 	}
-	if !g.MetadataProjected {
-		return nil
-	}
-	for _, d := range docs {
-		if err := p.Metadata.SaveProjectionMetadata(ctx, org, d.Version.ID, g.ID, content.ProjectionMetadata(d.Version, g.Fields)); err != nil {
-			return err
-		}
-	}
-	return nil
+	return p.saveMetadata(ctx, g, org, docs)
 }
 
 // PublishEmbeddingsBatch forwards to the wrapped projection; embeddings carry

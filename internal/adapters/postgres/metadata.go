@@ -7,12 +7,42 @@ import (
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
 func (s RecordStore) SaveProjectionMetadata(ctx context.Context, org, versionID, generationID string, values map[string]any) error {
-	raw, err := json.Marshal(values)
-	if err != nil {
-		return err
+	return s.SaveProjectionMetadataBatch(ctx, org, generationID, []retrieval.VersionMetadata{{VersionID: versionID, Values: values}})
+}
+
+// projectionMetadataWritableSQL keeps, of Versions $2, those whose metadata
+// generation $3 may still record, in input order.
+var projectionMetadataWritableSQL = `SELECT COALESCE(array_agg(k.version_id ORDER BY k.ord),'{}') FROM unnest($2::text[]) WITH ORDINALITY k(version_id,ord)
+ WHERE EXISTS(
+ SELECT 1 FROM accepted_revisions a JOIN records r ON(r.organization,r.id)=(a.organization,a.record_id)
+ WHERE a.organization=$1 AND a.version_id=k.version_id AND NOT ` + recordGoneSQL + `
+ AND (a.version_id=r.current_version_id OR a.version_id=r.desired_version_id)
+ AND ($3=` + routedGenerationSQL("r.organization", "r.corpus_id") + ` OR EXISTS(
+  SELECT 1 FROM operations o WHERE o.organization=r.organization AND o.corpus_id=r.corpus_id
+   AND o.target_generation_id=$3 AND o.state NOT IN ('succeeded','failed','canceled'))))`
+
+// SaveProjectionMetadataBatch records the catalog metadata of several
+// Versions of one generation with one fenced writability read and one upsert.
+// A Version repeated in the batch keeps its last values, as sequential saves do.
+func (s RecordStore) SaveProjectionMetadataBatch(ctx context.Context, org, generationID string, items []retrieval.VersionMetadata) error {
+	if len(items) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(items))
+	data := map[string]string{}
+	for _, item := range items {
+		raw, err := json.Marshal(item.Values)
+		if err != nil {
+			return err
+		}
+		if _, seen := data[item.VersionID]; !seen {
+			ids = append(ids, item.VersionID)
+		}
+		data[item.VersionID] = string(raw)
 	}
 	tx, err := database(ctx, s.Pool).Begin(ctx)
 	if err != nil {
@@ -24,27 +54,29 @@ func (s RecordStore) SaveProjectionMetadata(ctx context.Context, org, versionID,
 	// for an abandoned generation after its purge has become terminal.
 	// Prepared ingestion publishes before materialization, so its accepted
 	// revision, rather than record_versions, supplies the reserved identity.
-	var writable bool
-	if err = readJournal(ctx, tx, org, `SELECT EXISTS(
- SELECT 1 FROM accepted_revisions a JOIN records r ON(r.organization,r.id)=(a.organization,a.record_id)
- WHERE a.organization=$1 AND a.version_id=$2 AND NOT `+recordGoneSQL+`
- AND (a.version_id=r.current_version_id OR a.version_id=r.desired_version_id)
- AND ($3=`+routedGenerationSQL("r.organization", "r.corpus_id")+` OR EXISTS(
-  SELECT 1 FROM operations o WHERE o.organization=r.organization AND o.corpus_id=r.corpus_id
-   AND o.target_generation_id=$3 AND o.state NOT IN ('succeeded','failed','canceled'))))`, []any{org, versionID, generationID}, &writable); err != nil {
+	var writable []string
+	if err = readJournal(ctx, tx, org, projectionMetadataWritableSQL, []any{org, ids, generationID}, &writable); err != nil {
 		return err
 	}
-	if !writable {
+	if len(writable) == 0 {
 		return tx.Commit(ctx)
+	}
+	values := make([]string, len(writable))
+	for i, id := range writable {
+		values[i] = data[id]
 	}
 	// Each generation pins immutable mappings and Version input. Repeating a
 	// publish repeats exactly these values, including when a plugin adds vectors.
-	_, err = tx.Exec(ctx, `INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES($1,$2,$3,$4) ON CONFLICT(organization,version_id,generation_id) DO UPDATE SET data=EXCLUDED.data`, org, versionID, generationID, raw)
+	_, err = tx.Exec(ctx, `INSERT INTO projection_metadata(organization,version_id,generation_id,data)
+ SELECT $1,k.version_id,$2,k.data::jsonb FROM unnest($3::text[],$4::text[]) k(version_id,data) ORDER BY k.version_id
+ ON CONFLICT(organization,version_id,generation_id) DO UPDATE SET data=EXCLUDED.data`, org, generationID, writable, values)
 	if err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
 }
+
+var _ retrieval.BatchMetadataWriter = RecordStore{}
 
 // catalogMetadata applies predicates before ORDER BY/LIMIT and uses the same
 // normalized typed values the search projection received.

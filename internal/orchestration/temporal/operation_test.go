@@ -14,6 +14,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/backfill"
 	"github.com/The-Vibe-Company/quivr/internal/quarantine"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/stretchr/testify/mock"
 	enumspb "go.temporal.io/api/enums/v1"
 	historypb "go.temporal.io/api/history/v1"
@@ -60,7 +61,10 @@ func TestBackgroundWorkflowRetriesInterruptedStep(t *testing.T) {
 			in := RebuildInput{Organization: "org_a", OperationID: "operation_1"}
 			switch kind {
 			case "rebuild":
-				env.RegisterActivityWithOptions(func(context.Context, RebuildInput) (bool, error) { err := attempt(); return err == nil, err }, activity.RegisterOptions{Name: "rebuild-projection-step"})
+				env.RegisterActivityWithOptions(func(context.Context, RebuildInput) (retrieval.RebuildProgress, error) {
+					err := attempt()
+					return retrieval.RebuildProgress{Done: err == nil}, err
+				}, activity.RegisterOptions{Name: "rebuild-projection-step-v2"})
 				env.ExecuteWorkflow(rebuildWorkflow, in)
 			case "backfill":
 				env.RegisterActivityWithOptions(func(context.Context, RebuildInput) (backfill.Progress, error) {
@@ -93,7 +97,7 @@ func TestBackgroundWorkflowRetriesInterruptedStep(t *testing.T) {
 // rollover. Completed activity results come from history, never fake execution.
 func TestBackgroundWorkflowReplaysHistories(t *testing.T) {
 	files, err := filepath.Glob("testdata/legacy/*.json.gz")
-	if err != nil || len(files) != 7 {
+	if err != nil || len(files) != 8 {
 		t.Fatalf("legacy histories %v: %v", files, err)
 	}
 	for _, path := range files {

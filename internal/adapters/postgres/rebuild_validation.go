@@ -13,8 +13,10 @@ import (
 )
 
 // Bound input records before applying coverage predicates. LIMIT on the missing
-// output alone can still walk every covered record in a large corpus.
-const rebuildValidationBatch = 256
+// output alone can still walk every covered record in a large corpus. Every
+// check of a page is one set-based statement, so a page costs the same round
+// trips at any size.
+const rebuildValidationBatch = 2048
 
 const markRebuildRecordsSQL = `INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id,version_id)
  SELECT DISTINCT r.organization,s.operation_id,r.id,COALESCE(r.current_version_id,'')
@@ -238,17 +240,25 @@ func (s RebuildStore) checkRebuildRecords(ctx context.Context, tx pgx.Tx, org, i
 	// Rows disappeared from canonical state are clean; no foreign-key cascade
 	// or mutable record lock is needed while owning their observation rows.
 	gaps := make([]string, 0, len(checked))
+	versions := make([]string, 0, len(checked))
+	owners := make([]bool, 0, len(checked))
 	for _, r := range checked {
 		if r.gap || r.ownerGap {
 			gaps = append(gaps, r.record)
-			if _, err = tx.Exec(ctx, `UPDATE projection_rebuild_dirty_records SET checked=true,version_id=$4,owner_gap=$5 WHERE organization=$1 AND operation_id=$2 AND record_id=$3`, org, id, r.record, r.version, r.ownerGap); err != nil {
-				return err
-			}
+			versions = append(versions, r.version)
+			owners = append(owners, r.ownerGap)
 		}
 	}
-
-	_, err = tx.Exec(ctx, `DELETE FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND record_id=ANY($3::text[]) AND NOT(record_id=ANY($4::text[]))`, org, id, ids, gaps)
-	return err
+	// Known gaps stay queued as checked; every other observed row is clean.
+	// Both statements share one round trip over rows this transaction owns.
+	writes := &pgx.Batch{}
+	if len(gaps) > 0 {
+		writes.Queue(`UPDATE projection_rebuild_dirty_records d SET checked=true,version_id=k.version_id,owner_gap=k.owner_gap
+ FROM unnest($3::text[],$4::text[],$5::bool[]) k(record_id,version_id,owner_gap)
+ WHERE d.organization=$1 AND d.operation_id=$2 AND d.record_id=k.record_id`, org, id, gaps, versions, owners)
+	}
+	writes.Queue(`DELETE FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND record_id=ANY($3::text[]) AND NOT(record_id=ANY($4::text[]))`, org, id, ids, gaps)
+	return tx.SendBatch(ctx, writes).Close()
 }
 
 // Select bounded ledger inputs before canonical checks. Forward ordering still
@@ -293,7 +303,11 @@ func (s OperationStore) cleanupRebuildValidation(parent context.Context) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `WITH batch AS (SELECT record_id FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 ORDER BY record_id LIMIT $3 FOR UPDATE SKIP LOCKED) DELETE FROM projection_rebuild_dirty_records d USING batch b WHERE d.organization=$1 AND d.operation_id=$2 AND d.record_id=b.record_id`, org, id, rebuildValidationBatch)
+	// Delete the rows this transaction locked by tuple identity: a TID scan
+	// linear in the page. Joining the locked batch can plan as a nested loop
+	// on fresh scratch statistics, quadratic in the page size.
+	_, err = tx.Exec(ctx, `DELETE FROM projection_rebuild_dirty_records WHERE ctid=ANY(ARRAY(
+ SELECT ctid FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 ORDER BY record_id LIMIT $3 FOR UPDATE SKIP LOCKED))`, org, id, rebuildValidationBatch)
 	if err != nil {
 		return err
 	}
