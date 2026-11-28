@@ -14,17 +14,18 @@ import (
 // reuse the primary part's blob when part_key matches, and preserve ErrConflict
 // on missing source parts.
 func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
+	hydrateSQL := hydrateSQL("")
 	for _, fragment := range []string{
 		"WHERE $6::boolean OR corpus_id=ANY($7::text[])",
 		"AND ($6::boolean OR r.corpus_id=ANY($7::text[]))",
 		"jsonb_typeof(c.derivation->'source_ranges')='array'",
 		"ORDER BY sr.ordinality",
-		"WHERE sr.part_key<>c.part_key AND (vp.organization,vp.version_id,vp.part_key)>=(c.organization,sg.version_id,sr.part_key)",
+		"WHERE sr.part_key<>c.part_key AND (vp.organization,vp.version_id,vp.part_key)>=(c.organization,c.version_id,sr.part_key)",
 		"WHERE sr.part_key<>c.part_key AND sp.blob_id IS NOT NULL AND (cb.organization,cb.blob_id)>=(c.organization,sp.blob_id)",
 		"WHERE (sr.part_key=c.part_key AND b.blob_id IS NOT NULL) OR sb.blob_id IS NOT NULL",
 		"'ordinal',coalesce((c.derivation->>'ordinal')::integer,0)",
 		"v.extensions->'quivr.metadata'->'data' AS common_metadata",
-		"coalesce(ar.title,'')",
+		"coalesce(c.title,'')",
 		"FROM accepted_revisions ar",
 		"FROM segmentations s",
 		"coalesce(s.segment_count,0)",
@@ -32,6 +33,36 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 		if !strings.Contains(hydrateSQL, fragment) {
 			t.Fatalf("hydrateSQL missing expected clause %q", fragment)
 		}
+	}
+
+	// One statement serves hits and leads: each hit's accepted revision is
+	// sought once, for its title and its serving owner; its rollback gap is
+	// one primary-key probe behind the batch's gap check; the served-space
+	// scan runs once per generation; leads reuse the hits' fences.
+	for fragment, want := range map[string]int{
+		"FROM accepted_revisions ar":     1,
+		"FROM routing_coverage_gaps gap": 2, // batch check, per-hit probe
+		"jsonb_array_elements(":          2, // served spaces, packed source ranges
+		"FROM projection_coverage pc":    1,
+		"FROM segments sg":               2, // hits, leads
+	} {
+		if got := strings.Count(hydrateSQL, fragment); got != want {
+			t.Fatalf("hydrateSQL has %d of %q, want %d", got, fragment, want)
+		}
+	}
+	if !strings.Contains(hydrateSQL, "(gap.epoch,gap.organization,gap.record_id)=(gaps.epoch,c.organization,v.record_id)") ||
+		!strings.Contains(hydrateSQL, "ORDER BY sg.organization,sg.segmentation_id,coalesce((sg.derivation->>'ordinal')::integer,0),sg.id LIMIT 1) lead") ||
+		!strings.Contains(hydrateSQL, "WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0 AND lead.id<>h.segment_id") ||
+		!strings.Contains(hydrateSQL, "WHERE NOT c.lead AND ec.generation_id=c.generation_id AND ec.space_id=c.embedding_space") {
+		t.Fatal("hydrateSQL must probe gaps by primary key, seek leads in segments_lead order from authorized hits and skip embedding coverage for leads")
+	}
+	// The access predicate fences hits, before leads are derived from them.
+	withACL := hydrateHeadSQL + " AND ACL" + hydrateTailSQL
+	if acl, leads := strings.Index(withACL, " AND ACL"), strings.Index(withACL, "), leads AS MATERIALIZED ("); acl < 0 || leads < 0 || acl > leads {
+		t.Fatal("hydrateSQL must apply the access predicate inside hits, before leads")
+	}
+	if strings.Contains(recheckSQL, "$8") || !strings.Contains(hydrateSQL, "$8::boolean[]") {
+		t.Fatal("only hydrateSQL binds per-candidate lead requests")
 	}
 
 	// hydrationArgs binds scope wildcard vs explicit corpus allowlist cleanly.
@@ -73,8 +104,9 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 		t.Fatalf("hydrateSQL must resolve manifest_blob before gating primary content_blobs on mb.blob_id IS NULL")
 	}
 
-	// Shard sizing keeps small batches and tiny pools single-statement while
-	// capping large batches to at most 4 shards and a quarter of MaxConns.
+	// Shard sizing keeps search pages (up to hydrateAtomicMax candidates) and
+	// tiny pools single-statement, so HydrateIsAtomic holds for them, while
+	// capping larger batches to at most 4 shards and a quarter of MaxConns.
 	for _, tc := range []struct {
 		candidates int
 		maxConns   int32
@@ -82,13 +114,16 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 	}{
 		{candidates: 1, maxConns: 16, want: 1},
 		{candidates: 12, maxConns: 16, want: 1},
-		{candidates: 50, maxConns: 1, want: 1},
-		{candidates: 50, maxConns: 3, want: 1},
-		{candidates: 50, maxConns: 4, want: 1},
-		{candidates: 50, maxConns: 8, want: 2},
-		{candidates: 25, maxConns: 16, want: 3},
-		{candidates: 50, maxConns: 16, want: 4},
-		{candidates: 50, maxConns: 100, want: 4},
+		{candidates: 50, maxConns: 16, want: 1},
+		{candidates: 200, maxConns: 100, want: 1},
+		{candidates: 256, maxConns: 100, want: 1},
+		{candidates: 257, maxConns: 1, want: 1},
+		{candidates: 257, maxConns: 3, want: 1},
+		{candidates: 257, maxConns: 4, want: 1},
+		{candidates: 257, maxConns: 8, want: 2},
+		{candidates: 257, maxConns: 12, want: 3},
+		{candidates: 257, maxConns: 16, want: 4},
+		{candidates: 1000, maxConns: 100, want: 4},
 	} {
 		if got := hydrateShards(tc.candidates, tc.maxConns); got != tc.want {
 			t.Fatalf("hydrateShards(%d, %d) = %d, want %d", tc.candidates, tc.maxConns, got, tc.want)

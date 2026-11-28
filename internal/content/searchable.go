@@ -335,6 +335,9 @@ type Candidate struct {
 	// EvaluationPlugin explicitly selects a separate owner's projection.
 	EvaluationPlugin string
 	EvaluationSpace  string
+	// IncludeLead asks a LeadHydrator to resolve, in the same lookup, the
+	// opening text segment of the candidate's segmentation (Hydrated.Lead).
+	IncludeLead bool
 }
 type Hydrated struct {
 	RecordID, VersionID, SegmentationID string
@@ -346,6 +349,16 @@ type Hydrated struct {
 	TotalPassages                       int
 	Segment                             Segment
 	Availability                        Availability
+	// Lead is set when the candidate asked for its lead (Candidate.IncludeLead),
+	// its passage ordinal is positive and the repository is a LeadHydrator.
+	// A Lead with an empty SegmentID means the segmentation has no other lead.
+	Lead *Lead
+}
+
+// Lead is the opening (lowest-ordinal) text segment of a hit's segmentation,
+// cut from canonical storage under the hit's own serving and access fences.
+type Lead struct {
+	SegmentID, Text string
 }
 
 // LeadSegmentRef identifies a Version's segmentation whose opening text
@@ -359,6 +372,16 @@ type LeadSegmentRef struct {
 // each requested segmentation.
 type LeadSegmentLocator interface {
 	LeadSegments(ctx context.Context, org string, refs []LeadSegmentRef) (map[string]string, error)
+}
+
+// LeadHydrator is a BaselineRepository whose Hydrate resolves Candidate.IncludeLead
+// inline: a located candidate with a positive ordinal carries, in Located.Lead,
+// the opening text segment of its segmentation when that is another segment.
+// The lead shares the candidate's Version, Record and projection coverage, so
+// it is fenced by the same lookup; candidates sharing a lead may share one
+// *Located.
+type LeadHydrator interface {
+	HydratesLeads() bool
 }
 
 // Quarantine stages: the step a quarantined Version failed at, which a
@@ -399,6 +422,8 @@ type Located struct {
 	Pack         PackRange
 	ManifestBlob Blob
 	Sources      []LocatedSource
+	// Lead is the candidate's inline lead segment (see LeadHydrator).
+	Lead *Located
 }
 type LocatedSource struct {
 	Range SourceRange
@@ -984,6 +1009,8 @@ type HydrationAtomicityChecker interface {
 // while bytes are fetched or between shards. When every blob is served
 // synchronously from BlobCache under a single atomic lookup, the initial
 // Baseline.Hydrate already enforces every visibility and currentness fence.
+// A LeadHydrator's inline leads are cut in the same excerpt pass as their
+// candidates and share their candidates' fences and recheck.
 // The result holds, at each candidate's index, its hydration, or nothing when
 // the caller may not read it or it is no longer current.
 func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate) (map[int]Hydrated, error) {
@@ -997,6 +1024,26 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 	if err != nil {
 		return nil, err
 	}
+	inlineLeads := s.HydratesLeads()
+	// Distinct inline leads are cut with the candidates, at indexes after them.
+	var leadAt map[*Located]int
+	if inlineLeads {
+		for i := range cs {
+			lead := located[i].Lead
+			if lead == nil {
+				continue
+			}
+			if _, ok := leadAt[lead]; ok {
+				continue
+			}
+			if leadAt == nil {
+				leadAt = map[*Located]int{}
+			}
+			at := len(cs) + len(leadAt)
+			leadAt[lead] = at
+			located[at] = *lead
+		}
+	}
 	excerpts, readBlobs, err := s.excerpts(ctx, scope.Organization, located)
 	if err != nil {
 		return nil, err
@@ -1009,6 +1056,13 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 			continue
 		}
 		l.Hydrated.Segment.Text = excerpts[i]
+		if inlineLeads && cs[i].IncludeLead && l.Segment.Derivation.Ordinal > 0 {
+			lead := &Lead{}
+			if l.Lead != nil && l.Lead.Segment.ID != l.Segment.ID {
+				lead = &Lead{SegmentID: l.Lead.Segment.ID, Text: excerpts[leadAt[l.Lead]]}
+			}
+			l.Hydrated.Lead = lead
+		}
 		out[i] = l.Hydrated
 		found = append(found, i)
 	}
@@ -1033,6 +1087,13 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 		}
 	}
 	return out, nil
+}
+
+// HydratesLeads reports whether Hydrate resolves Candidate.IncludeLead inline,
+// so callers need no separate LeadSegments lookup and lead hydration.
+func (s Service) HydratesLeads() bool {
+	h, ok := s.Baseline.(LeadHydrator)
+	return ok && h.HydratesLeads()
 }
 
 // RecheckHydration verifies currentness and access without rereading Parts.

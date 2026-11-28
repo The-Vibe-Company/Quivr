@@ -1153,6 +1153,9 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 		indices    []int
 	}
 
+	// Lead passages of opted-in legs resolve inside the wave's own hydration
+	// lookup when the repository inlines them.
+	inlineLeads := sv.s.Ranker.Manifest().SupportsRichRetrievalCandidates() && sv.s.Content.HydratesLeads()
 	for batch := 1; ; batch++ {
 		waves := make([]legWave, len(requests))
 		var combined []content.Candidate
@@ -1189,6 +1192,9 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 					idx = len(combined)
 					dedup[key] = idx
 					combined = append(combined, f)
+				}
+				if inlineLeads && c.IncludeLead {
+					combined[idx].IncludeLead = true
 				}
 				idxs[j] = idx
 			}
@@ -1278,9 +1284,11 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 	_, enforced := visibility.Principals(ctx)
 	var batch []content.Candidate
 	var at []int
+	inlineLeads := sv.s.Content.HydratesLeads()
 	sv.mu.Lock()
 	for i, f := range found {
-		if h, cached := sv.hydrated[f.SegmentID]; cached && !enforced {
+		// A hit hydrated without its lead is hydrated again when one is asked for.
+		if h, cached := sv.hydrated[f.SegmentID]; cached && !enforced && (!f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0) {
 			out[i] = h
 			continue
 		}
@@ -1483,9 +1491,11 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(runes[:maxRunes])
 }
 
-// attachLeads hydrates the opening (ordinal 0) text segment for each served
-// candidate whose passage_ordinal > 0, reusing the search's hydration cache and
-// enforcing every canonical authorization, currentness, and routing fence.
+// attachLeads attaches the opening (ordinal 0) text segment of each served
+// candidate whose passage_ordinal > 0. A lead hydrated inline with its hit
+// (content.LeadHydrator) is used as is; others are located and hydrated here,
+// reusing the search's hydration cache and enforcing every canonical
+// authorization, currentness, and routing fence.
 // It returns the hydration time spent rather than mutating sv.timing so callers
 // running in concurrent round goroutines (such as serveProfile) stay race-free.
 func (sv *server) attachLeads(ctx context.Context, q Request, out []plugins.Candidate, hydrated []content.Hydrated) (time.Duration, error) {
@@ -1499,14 +1509,28 @@ func (sv *server) attachLeadsBatch(ctx context.Context, q Request, outs [][]plug
 	if len(outs) == 0 || len(outs) != len(hydrateds) {
 		return 0, nil
 	}
+	setLead := func(c *plugins.Candidate, text string) {
+		if text = truncateRunes(text, maxCandidateLeadPassageRunes); text != "" {
+			c.LeadPassage = text
+		}
+	}
 	var refs []content.LeadSegmentRef
 	seenSeg := map[string]bool{}
 	for leg, hydrated := range hydrateds {
 		if len(outs[leg]) == 0 || len(outs[leg]) != len(hydrated) {
 			continue
 		}
-		for _, h := range hydrated {
-			if h.Segment.Derivation.Ordinal <= 0 || h.SegmentationID == "" || h.VersionID == "" || seenSeg[h.SegmentationID] {
+		for i, h := range hydrated {
+			if h.Segment.Derivation.Ordinal <= 0 {
+				continue
+			}
+			if h.Lead != nil {
+				if h.Lead.SegmentID != "" && h.Lead.SegmentID != h.Segment.ID {
+					setLead(&outs[leg][i], h.Lead.Text)
+				}
+				continue
+			}
+			if h.SegmentationID == "" || h.VersionID == "" || seenSeg[h.SegmentationID] {
 				continue
 			}
 			seenSeg[h.SegmentationID] = true
@@ -1537,7 +1561,7 @@ func (sv *server) attachLeadsBatch(ctx context.Context, q Request, outs [][]plug
 			continue
 		}
 		for _, h := range hydrated {
-			if h.Segment.Derivation.Ordinal <= 0 {
+			if h.Segment.Derivation.Ordinal <= 0 || h.Lead != nil {
 				continue
 			}
 			leadID, ok := leadIDs[h.SegmentationID]
@@ -1571,7 +1595,7 @@ func (sv *server) attachLeadsBatch(ctx context.Context, q Request, outs [][]plug
 			continue
 		}
 		for i, h := range hydrated {
-			if h.Segment.Derivation.Ordinal <= 0 {
+			if h.Segment.Derivation.Ordinal <= 0 || h.Lead != nil {
 				continue
 			}
 			idx, ok := segToLeadIdx[h.SegmentationID]
@@ -1582,9 +1606,7 @@ func (sv *server) attachLeadsBatch(ctx context.Context, q Request, outs [][]plug
 			if !ok || lh.Segment.ID == h.Segment.ID {
 				continue
 			}
-			if text := truncateRunes(lh.Segment.Text, maxCandidateLeadPassageRunes); text != "" {
-				out[i].LeadPassage = text
-			}
+			setLead(&out[i], lh.Segment.Text)
 		}
 	}
 	return elapsed, nil

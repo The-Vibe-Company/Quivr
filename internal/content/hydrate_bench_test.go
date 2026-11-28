@@ -85,3 +85,70 @@ func BenchmarkHydrateBigBlobs(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkHydrateLeads hydrates a warm 200-candidate search page whose hits
+// ask for their leads: four passages of each of 50 cached ~4 KB articles,
+// three after the lead. inline resolves leads in the hits' lookup and cuts
+// them in the same excerpt pass (content.LeadHydrator); two_step is the former
+// path, a second hydration of the lead segments as candidates.
+func BenchmarkHydrateLeads(b *testing.B) {
+	const articles, passages = 50, 4
+	blobs := &fixtureBlobStore{data: map[string][]byte{}}
+	repo := &fixtureHydrationRepo{located: map[string]content.Located{}, withdrawn: map[string]bool{}, deniedOrg: map[string]bool{}}
+	leadsOf := map[string]string{}
+	var page, leadPage []content.Candidate
+	for n := range articles {
+		text := bigBlobText(n, 4<<10, true)
+		runes := []rune(text)
+		blob := content.Blob{Key: fmt.Sprintf("org/sha256/article-%d", n), SHA256: content.Hash([]byte(text)), Size: int64(len(text))}
+		blobs.data[blob.Key] = []byte(text)
+		step := len(runes) / passages
+		lead := fmt.Sprintf("article-%d-0", n)
+		for k := range passages {
+			id := fmt.Sprintf("article-%d-%d", n, k)
+			start, end := k*step, (k+1)*step
+			repo.located[id] = content.Located{
+				Hydrated: content.Hydrated{RecordID: fmt.Sprintf("rec-%d", n), VersionID: fmt.Sprintf("ver-%d", n), SegmentationID: fmt.Sprintf("seg-%d", n), TextSHA256: content.Hash([]byte(string(runes[start:end]))),
+					Segment: content.Segment{ID: id, PartKey: "body", Start: start, End: end, Derivation: content.SegmentDerivation{Ordinal: k}}},
+				Blob: blob,
+			}
+			leadsOf[id] = lead
+			page = append(page, content.Candidate{SegmentID: id, GenerationID: "gen-1", IncludeLead: true})
+		}
+		leadPage = append(leadPage, content.Candidate{SegmentID: lead, GenerationID: "gen-1"})
+	}
+	scope := corpus.Scope{Organization: "bench-org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
+	ctx := context.Background()
+	for _, mode := range []string{"inline", "two_step"} {
+		b.Run(mode, func(b *testing.B) {
+			svc := content.Service{Baseline: &leadRepo{fixtureHydrationRepo: repo, leads: leadsOf, inline: mode == "inline"}, Blobs: blobs, BlobCache: content.NewHydrationBlobCache(content.DefaultHydrationBlobCacheBytes)}
+			run := func() {
+				got, err := svc.Hydrate(ctx, scope, page)
+				if err != nil || len(got) != len(page) {
+					b.Fatalf("hydrate failed: %d, %v", len(got), err)
+				}
+				if mode == "inline" {
+					if got[1].Lead == nil || got[1].Lead.SegmentID != page[0].SegmentID {
+						b.Fatalf("inline lead missing: %+v", got[1].Lead)
+					}
+					return
+				}
+				if leads, err := svc.Hydrate(ctx, scope, leadPage); err != nil || len(leads) != len(leadPage) {
+					b.Fatalf("lead hydrate failed: %d, %v", len(leads), err)
+				}
+			}
+			run()
+			reads, lookups := blobs.reads.Load(), repo.lookups.Load()
+			b.ReportAllocs()
+			b.ResetTimer()
+			for range b.N {
+				run()
+			}
+			b.StopTimer()
+			if blobs.reads.Load() != reads {
+				b.Fatalf("warm benchmark triggered %d blob reads", blobs.reads.Load()-reads)
+			}
+			b.ReportMetric(float64(repo.lookups.Load()-lookups)/float64(b.N), "lookups/op")
+		})
+	}
+}

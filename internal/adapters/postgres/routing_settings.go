@@ -76,25 +76,61 @@ func materializeRoutingGeneration(ctx context.Context, tx pgx.Tx, id string) err
 // effectiveServingSQL selects the preferred owner by accepted source format.
 // A rollback gap keeps its exact outgoing owner until complete recovery removes
 // the gap. Stored roles describe only generations without routing metadata.
-func effectiveServingSQL(pc, generation string, version ...string) string {
+func effectiveServingSQL(pc, generation string) string {
 	record := `(SELECT record_id FROM record_versions WHERE organization=` + pc + `.organization AND id=` + pc + `.version_id)`
 	source := `(SELECT COALESCE(` + generation + `.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),` + generation + `.ingestion_routing->>'default','')
  FROM record_versions rv JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(rv.organization,rv.record_id,rv.slot)
  WHERE rv.organization=` + pc + `.organization AND rv.id=` + pc + `.version_id)`
-	// Hydration already sought the immutable Version; reuse its keys rather
-	// than paying two more Version seeks per hit for the same serving decision.
-	if len(version) > 0 {
-		record = version[0] + `.record_id`
-		source = `(SELECT COALESCE(` + generation + `.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),` + generation + `.ingestion_routing->>'default','')
- FROM (SELECT ar.organization,ar.record_id,ar.slot,ar.source_media_type FROM accepted_revisions ar
- WHERE (ar.organization,ar.record_id,ar.slot)>=(` + version[0] + `.organization,` + version[0] + `.record_id,` + version[0] + `.slot)
- ORDER BY ar.organization,ar.record_id,ar.slot LIMIT 1) ar
- WHERE (ar.organization,ar.record_id,ar.slot)=(` + version[0] + `.organization,` + version[0] + `.record_id,` + version[0] + `.slot))`
-	}
+	gap := `(SELECT NULLIF(gap.fallback_owner,'') FROM routing_coverage_gaps gap JOIN routing_switch_state st ON st.singleton AND st.epoch=gap.epoch
+ WHERE gap.organization=` + pc + `.organization AND gap.record_id=` + record + ` AND gap.version_id=` + pc + `.version_id)`
+	return servingOwnerSQL(pc, generation, gap, source)
+}
+
+// servingOwnerSQL is the serving decision of effectiveServingSQL for a gap
+// owner and accepted-source owner already resolved as SQL expressions.
+func servingOwnerSQL(pc, generation, gapOwner, sourceOwner string) string {
 	return `(` + generation + `.coverage_routed=false AND ` + pc + `.role='served' OR ` + generation + `.coverage_routed=true AND ` + pc + `.plugin_id=COALESCE(
- (SELECT NULLIF(gap.fallback_owner,'') FROM routing_coverage_gaps gap JOIN routing_switch_state st ON st.singleton AND st.epoch=gap.epoch
- WHERE gap.organization=` + pc + `.organization AND gap.record_id=` + record + ` AND gap.version_id=` + pc + `.version_id),
- ` + source + `))`
+ ` + gapOwner + `,
+ ` + sourceOwner + `))`
+}
+
+// resolvedRoutingSQL lists, for hydration row r (alias r of the joined
+// Version v), the routing facts effectiveServingSQL and selectedVectorSpaceSQL
+// would otherwise probe again per coverage row: the Record's rollback gap for
+// this Version (gap_owner and gap_space, NULL without one) and its accepted
+// revision (accepted, title and source_media_type). Hydration seeks the
+// accepted revision once for both its title and the serving decision. The gap
+// is one primary-key probe, made only when the batch's Organization has gaps
+// in the current epoch (gaps.epoch from gapsSQL, NULL otherwise). A recheck
+// without a response resolves them only for the served, coverage-routed rows
+// that read them.
+func resolvedRoutingSQL(response bool) (columns, joins string) {
+	gate := ""
+	if !response {
+		gate = `g.coverage_routed AND c.evaluation_plugin='' AND `
+	}
+	columns = `,gap.gap_owner,gap.gap_space,ar.record_id IS NOT NULL AS accepted,ar.title,ar.source_media_type`
+	joins = `
+LEFT JOIN LATERAL (SELECT gap.fallback_owner AS gap_owner,gap.fallback_space AS gap_space FROM routing_coverage_gaps gap
+ WHERE c.evaluation_plugin='' AND ` + gate + `(gap.epoch,gap.organization,gap.record_id)=(gaps.epoch,c.organization,v.record_id) AND gap.version_id=sg.version_id) gap ON true
+LEFT JOIN LATERAL (SELECT ar.organization,ar.record_id,ar.slot,ar.title,ar.source_media_type FROM accepted_revisions ar
+ WHERE ` + gate + `(ar.organization,ar.record_id,ar.slot)>=(c.organization,v.record_id,v.slot)
+ ORDER BY ar.organization,ar.record_id,ar.slot LIMIT 1) ar ON (ar.organization,ar.record_id,ar.slot)=(c.organization,v.record_id,v.slot)`
+	return columns, joins
+}
+
+// gapsSQL is the current routing epoch when an Organization of the hydration
+// candidates has a rollback gap in it, and no row otherwise, so batches
+// without one skip every per-candidate gap probe.
+const gapsSQL = `gaps AS MATERIALIZED (
+ SELECT st.epoch FROM routing_switch_state st WHERE st.singleton AND EXISTS(SELECT FROM routing_coverage_gaps gap
+ WHERE gap.epoch=st.epoch AND gap.organization IN (SELECT DISTINCT organization FROM candidates))
+)`
+
+// resolvedServingSQL is effectiveServingSQL for a row of resolvedRoutingSQL.
+func resolvedServingSQL(pc, generation, row string) string {
+	return servingOwnerSQL(pc, generation, `NULLIF(`+row+`.gap_owner,'')`,
+		`CASE WHEN `+row+`.accepted THEN COALESCE(`+generation+`.ingestion_routing->'routes'->>COALESCE(NULLIF(`+row+`.source_media_type,''),'text/plain'),`+generation+`.ingestion_routing->>'default','') END`)
 }
 
 func effectiveCoverageSQL(pc string) string {
@@ -103,12 +139,25 @@ func effectiveCoverageSQL(pc string) string {
 
 // A retained rollback projection is tied to its original named vector space,
 // even when a later command changes that owner's preferred model.
-func selectedVectorSpaceSQL(pc, generation string, version ...string) string {
+func selectedVectorSpaceSQL(pc, generation string) string {
 	record := `(SELECT record_id FROM record_versions WHERE organization=` + pc + `.organization AND id=` + pc + `.version_id)`
-	if len(version) > 0 {
-		record = version[0] + `.record_id`
-	}
 	return `COALESCE((SELECT NULLIF(gap.fallback_space,'') FROM routing_coverage_gaps gap JOIN routing_switch_state st ON st.singleton AND st.epoch=gap.epoch
  WHERE gap.organization=` + pc + `.organization AND gap.version_id=` + pc + `.version_id AND gap.record_id=` + record + ` AND gap.fallback_owner=` + pc + `.plugin_id),
  (SELECT sp->>'id' FROM jsonb_array_elements(` + generation + `.spaces) sp WHERE sp->>'owner_plugin_id'=` + pc + `.plugin_id AND sp->>'role'='served' LIMIT 1),` + generation + `.space_id)`
+}
+
+// servedSpacesSQL maps each owner plugin of generation g to the id of its
+// first served space, the space selectedVectorSpaceSQL's array scan selects,
+// so hydration resolves it once per generation rather than once per hit.
+const servedSpacesSQL = `(SELECT jsonb_object_agg(first.owner,first.id) FROM (
+ SELECT DISTINCT ON (sp.value->>'owner_plugin_id') sp.value->>'owner_plugin_id' AS owner,sp.value->'id' AS id
+ FROM jsonb_array_elements(CASE WHEN jsonb_typeof(g.spaces)='array' THEN g.spaces END) WITH ORDINALITY sp
+ WHERE sp.value->>'role'='served' AND sp.value->>'owner_plugin_id' IS NOT NULL
+ ORDER BY sp.value->>'owner_plugin_id',sp.ordinality) first)`
+
+// resolvedVectorSpaceSQL is selectedVectorSpaceSQL for a row of
+// resolvedRoutingSQL and a generation carrying served_spaces (servedSpacesSQL).
+func resolvedVectorSpaceSQL(pc, generation, row string) string {
+	return `COALESCE(CASE WHEN ` + row + `.gap_owner=` + pc + `.plugin_id THEN NULLIF(` + row + `.gap_space,'') END,
+ ` + generation + `.served_spaces->>` + pc + `.plugin_id,` + generation + `.space_id)`
 }

@@ -939,3 +939,182 @@ func TestHydrationBlobCacheChargesRuneIndex(t *testing.T) {
 		t.Fatalf("after indexing two blobs that fit only unindexed: %+v; want 1 entry charged for its index (> %d bytes) within budget", stats, entry)
 	}
 }
+
+// leadRepo is a fixtureHydrationRepo that resolves leads inline, as a
+// content.LeadHydrator: leads[segment] is the lead segment of its
+// segmentation, shared by every candidate of it that asks for its lead.
+type leadRepo struct {
+	*fixtureHydrationRepo
+	leads  map[string]string
+	inline bool
+}
+
+func (r *leadRepo) HydratesLeads() bool { return r.inline }
+
+func (r *leadRepo) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+	out, err := r.fixtureHydrationRepo.Hydrate(ctx, scope, cs)
+	if err != nil {
+		return nil, err
+	}
+	shared := map[string]*content.Located{}
+	for i, c := range cs {
+		l, ok := out[i]
+		lead := r.leads[c.SegmentID]
+		if !ok || !c.IncludeLead || lead == "" || l.Segment.Derivation.Ordinal == 0 {
+			continue
+		}
+		if shared[lead] == nil {
+			located := r.located[lead]
+			shared[lead] = &located
+		}
+		l.Lead = shared[lead]
+		out[i] = l
+	}
+	return out, nil
+}
+
+// Inline leads are cut with their candidates in one excerpt pass, from the
+// same cached blob when they share it, and share their candidates' fences: a
+// warm atomic batch needs no recheck, a lead read from canonical storage
+// forces one, and a lead that fails verification fails the batch.
+func TestInlineLeadsShareTheExcerptPassAndFences(t *testing.T) {
+	ctx := context.Background()
+	scope := corpus.Scope{Organization: "org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
+	article := "Lead paragraph opens. Second paragraph. Third paragraph ends."
+	other := "Another lead. Its later passage."
+	articleBlob := content.Blob{Key: "article", SHA256: content.Hash([]byte(article)), Size: int64(len(article))}
+	otherBlob := content.Blob{Key: "other", SHA256: content.Hash([]byte(other)), Size: int64(len(other))}
+	blobs := &fixtureBlobStore{data: map[string][]byte{articleBlob.Key: []byte(article), otherBlob.Key: []byte(other)}}
+	located := func(id, text string, start, ordinal int, blob content.Blob) content.Located {
+		end := start + len([]rune(text))
+		return content.Located{Hydrated: content.Hydrated{RecordID: "r-" + blob.Key, VersionID: "v-" + blob.Key, SegmentationID: "seg-" + blob.Key, TextSHA256: content.Hash([]byte(text)),
+			Segment: content.Segment{ID: id, PartKey: "body", Start: start, End: end, Derivation: content.SegmentDerivation{Ordinal: ordinal}}}, Blob: blob}
+	}
+	repo := &fixtureHydrationRepo{withdrawn: map[string]bool{}, deniedOrg: map[string]bool{}, located: map[string]content.Located{
+		"lead":       located("lead", "Lead paragraph opens.", 0, 0, articleBlob),
+		"second":     located("second", "Second paragraph.", 22, 1, articleBlob),
+		"third":      located("third", "Third paragraph ends.", 40, 2, articleBlob),
+		"other-lead": located("other-lead", "Another lead.", 0, 0, otherBlob),
+		"other-deep": located("other-deep", "Its later passage.", 14, 1, otherBlob),
+		"self":       located("self", "Second paragraph.", 22, 3, articleBlob),
+		// A later Part of a multi-Part Record, its lead in the first Part's blob.
+		"part-two": located("part-two", "Its later passage.", 14, 4, otherBlob),
+	}}
+	leads := &leadRepo{fixtureHydrationRepo: repo, inline: true, leads: map[string]string{
+		"lead": "lead", "second": "lead", "third": "lead", "other-deep": "other-lead", "self": "self", "part-two": "lead",
+	}}
+	cs := []content.Candidate{
+		{SegmentID: "second", IncludeLead: true},
+		{SegmentID: "third", IncludeLead: true},
+		{SegmentID: "lead", IncludeLead: true},
+		{SegmentID: "other-deep", IncludeLead: true},
+		{SegmentID: "self", IncludeLead: true},
+		{SegmentID: "third"},
+	}
+	want := map[int]*content.Lead{
+		0: {SegmentID: "lead", Text: "Lead paragraph opens."},
+		1: {SegmentID: "lead", Text: "Lead paragraph opens."},
+		3: {SegmentID: "other-lead", Text: "Another lead."},
+		4: {},
+	}
+	check := func(name string, got map[int]content.Hydrated) {
+		t.Helper()
+		if len(got) != len(cs) {
+			t.Fatalf("%s: hydrated %d of %d", name, len(got), len(cs))
+		}
+		for i, c := range cs {
+			if got[i].Segment.ID != c.SegmentID || got[i].Segment.Text != repoText(repo, article, other, c.SegmentID) {
+				t.Fatalf("%s: candidate %d = %+v", name, i, got[i].Segment)
+			}
+			if w := want[i]; (w == nil) != (got[i].Lead == nil) || w != nil && *w != *got[i].Lead {
+				t.Fatalf("%s: candidate %d lead = %+v, want %+v", name, i, got[i].Lead, w)
+			}
+		}
+	}
+	svc := content.Service{Baseline: leads, Blobs: blobs, BlobCache: content.NewHydrationBlobCache(1 << 20)}
+	if !svc.HydratesLeads() {
+		t.Fatal("a LeadHydrator's Service must report inline leads")
+	}
+	got, err := svc.Hydrate(ctx, scope, cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("cold", got)
+	if reads, rechecks := blobs.reads.Load(), repo.rechecks.Load(); reads != 2 || rechecks != 1 {
+		t.Fatalf("cold: %d blob reads, %d rechecks; want one read per distinct blob, leads included, and one recheck", reads, rechecks)
+	}
+	got, err = svc.Hydrate(ctx, scope, cs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check("warm", got)
+	if reads, rechecks := blobs.reads.Load(), repo.rechecks.Load(); reads != 2 || rechecks != 1 {
+		t.Fatalf("warm: %d blob reads, %d rechecks; want no read and no recheck", reads, rechecks)
+	}
+
+	// Only a lead's blob is cold: its read still forces the recheck, which
+	// drops a candidate withdrawn meanwhile, lead and all.
+	cold := content.Service{Baseline: leads, Blobs: blobs, BlobCache: content.NewHydrationBlobCache(1 << 20)}
+	if _, err = cold.Hydrate(ctx, scope, []content.Candidate{{SegmentID: "part-two"}}); err != nil {
+		t.Fatal(err)
+	}
+	reads, rechecks := blobs.reads.Load(), repo.rechecks.Load()
+	cold.Blobs = withdrawOnArticleRead{fixtureBlobStore: blobs, repo: repo, segment: "part-two"}
+	got, err = cold.Hydrate(ctx, scope, []content.Candidate{{SegmentID: "part-two", IncludeLead: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blobs.reads.Load() != reads+1 || repo.rechecks.Load() != rechecks+1 || len(got) != 0 {
+		t.Fatalf("lead-only miss: %d reads, %d rechecks, %+v; want the lead's blob read, one recheck and the withdrawn candidate dropped", blobs.reads.Load()-reads, repo.rechecks.Load()-rechecks, got)
+	}
+
+	// A repository that does not inline leads never yields one.
+	plain := content.Service{Baseline: &leadRepo{fixtureHydrationRepo: repo, leads: leads.leads}, Blobs: blobs, BlobCache: content.NewHydrationBlobCache(1 << 20)}
+	if plain.HydratesLeads() {
+		t.Fatal("a repository without inline leads must not report them")
+	}
+	if got, err = plain.Hydrate(ctx, scope, cs); err != nil {
+		t.Fatal(err)
+	}
+	for i, h := range got {
+		if h.Lead != nil {
+			t.Fatalf("candidate %d has an inline lead from a repository that does not inline them", i)
+		}
+	}
+
+	// A lead that fails verification fails its batch like a candidate would.
+	repo.mu.Lock()
+	corrupt := repo.located["lead"]
+	corrupt.TextSHA256 = content.Hash([]byte("tampered"))
+	repo.located["lead"] = corrupt
+	repo.mu.Unlock()
+	if _, err = svc.Hydrate(ctx, scope, []content.Candidate{{SegmentID: "second", IncludeLead: true}}); !errors.Is(err, content.ErrArtifactCorrupt) {
+		t.Fatalf("corrupt lead: %v; want ErrArtifactCorrupt", err)
+	}
+}
+
+// repoText is the canonical text of a fixture segment of TestInlineLeadsShareTheExcerptPassAndFences.
+func repoText(repo *fixtureHydrationRepo, article, other, id string) string {
+	l := repo.located[id]
+	text := article
+	if l.Blob.Key == "other" {
+		text = other
+	}
+	return string([]rune(text)[l.Segment.Start:l.Segment.End])
+}
+
+// withdrawOnArticleRead withdraws segment while the article blob is read.
+type withdrawOnArticleRead struct {
+	*fixtureBlobStore
+	repo    *fixtureHydrationRepo
+	segment string
+}
+
+func (b withdrawOnArticleRead) Read(ctx context.Context, blob content.Blob) ([]byte, error) {
+	if blob.Key == "article" {
+		b.repo.mu.Lock()
+		b.repo.withdrawn[b.segment] = true
+		b.repo.mu.Unlock()
+	}
+	return b.fixtureBlobStore.Read(ctx, blob)
+}
