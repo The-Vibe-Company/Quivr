@@ -8,6 +8,8 @@ MAX_BODY = 8 * 1024 * 1024
 MAX_TEXT_BYTES = 8 * 1024
 MAX_TEXTS = 128
 MAX_INSTRUCTION_BYTES = 2048
+DEFAULT_MAX_BATCH_TOKENS = 12288
+DEFAULT_MAX_BATCH_SIZE = 32
 
 # Prompt protocol from the Qwen3-Reranker model card.
 QWEN_PREFIX = (
@@ -87,6 +89,95 @@ def qwen_pair(query, text, instruction):
 
 def classifier_query(query, instruction):
     return f'{instruction}\n{query}' if instruction is not None else query
+
+
+def estimate_token_length(item):
+    """Exact token count for tokenized features/sequences, or conservative UTF-8 byte bound for raw text."""
+    if isinstance(item, dict) and 'input_ids' in item:
+        return len(item['input_ids'])
+    if isinstance(item, str):
+        return max(1, len(item.encode('utf-8')))
+    return len(item)
+
+
+def plan_dynamic_batches(items, *, max_batch_tokens=DEFAULT_MAX_BATCH_TOKENS,
+                         max_batch_size=DEFAULT_MAX_BATCH_SIZE, length_fn=estimate_token_length):
+    """Group item indices ascending by length within padded-token and batch-size budgets.
+
+    Each returned batch is a list of original 0-based indices. Because items are sorted ascending,
+    adding an item of length L to a batch of size k gives a padded tensor footprint of (k + 1) * L.
+    A single item whose own length exceeds max_batch_tokens forms a singleton batch.
+    """
+    if type(max_batch_tokens) is not int or max_batch_tokens < 1:
+        raise ValueError('max_batch_tokens must be a positive integer')
+    if type(max_batch_size) is not int or max_batch_size < 1:
+        raise ValueError('max_batch_size must be a positive integer')
+    if not items:
+        return []
+    ordered = []
+    for index, item in enumerate(items):
+        length = length_fn(item)
+        if type(length) is not int or length < 0:
+            raise ValueError('item token length must be a non-negative integer')
+        ordered.append((length, index))
+    ordered.sort()
+
+    batches = []
+    current = []
+    for length, index in ordered:
+        next_size = len(current) + 1
+        if current and (next_size > max_batch_size or next_size * length > max_batch_tokens):
+            batches.append(current)
+            current = []
+        current.append(index)
+    if current:
+        batches.append(current)
+    return batches
+
+
+def unsort_scores(batches, batch_scores):
+    """Restore per-batch scores back to original 0..N-1 input order."""
+    if len(batches) != len(batch_scores):
+        raise ValueError('batch_scores count must match batches count')
+    total = sum(len(batch) for batch in batches)
+    restored = [None] * total
+    for indices, scores in zip(batches, batch_scores):
+        if len(indices) != len(scores):
+            raise ValueError('score batch length must match index batch length')
+        for index, score in zip(indices, scores):
+            if type(index) is not int or not 0 <= index < total or restored[index] is not None:
+                raise ValueError('batches must be a permutation of 0..N-1')
+            restored[index] = score
+    return restored
+
+
+def score_dynamic_batches(items, score_batch, *, max_batch_tokens=DEFAULT_MAX_BATCH_TOKENS,
+                          max_batch_size=DEFAULT_MAX_BATCH_SIZE, length_fn=estimate_token_length):
+    """Score items in length-sorted token-budget batches and restore original request order."""
+    batches = plan_dynamic_batches(
+        items, max_batch_tokens=max_batch_tokens, max_batch_size=max_batch_size, length_fn=length_fn,
+    )
+    batch_scores = [score_batch([items[index] for index in indices]) for indices in batches]
+    return unsort_scores(batches, batch_scores)
+
+
+def shared_token_prefix_len(sequences, *, min_suffix_len=1):
+    """Longest common token prefix length across sequences while retaining min_suffix_len tokens."""
+    if type(min_suffix_len) is not int or min_suffix_len < 0:
+        raise ValueError('min_suffix_len must be a non-negative integer')
+    if len(sequences) < 2:
+        return 0
+    limit = min(len(seq) for seq in sequences) - min_suffix_len
+    if limit <= 0:
+        return 0
+    first = sequences[0]
+    prefix_len = 0
+    while prefix_len < limit:
+        token = first[prefix_len]
+        if any(seq[prefix_len] != token for seq in sequences[1:]):
+            break
+        prefix_len += 1
+    return prefix_len
 
 
 def logit_margin(logits):

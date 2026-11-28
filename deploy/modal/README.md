@@ -106,13 +106,20 @@ modal deploy deploy/modal/reranker.py
 ```
 
 The app defaults to [Qwen3-Reranker-4B](https://huggingface.co/Qwen/Qwen3-Reranker-4B/tree/22e683669bc0f0bd69640a1354a6d0aebcfeede5)
-(Apache-2.0, 4,096 tokens per pair). Set `RERANKER_MODEL=BAAI/bge-reranker-base`
-before deployment to select [the sequence classifier](https://huggingface.co/BAAI/bge-reranker-base/tree/2cfc18c9415c912f9d8155881c133215df768a70)
-(MIT, 512 tokens per pair). The image verifies the pinned model card license
-and bakes safetensors weights for offline inference. GPU capacity falls back
-from L4 to A10G to L40S. Set `RERANKER_MIN_CONTAINERS=1` to keep a GPU warm.
-The defaults are zero warm containers and a maximum of two, set by
-`RERANKER_MAX_CONTAINERS`. Only the CPU gateway receives the bearer secret.
+(Apache-2.0, 4,096 tokens per pair). Set `RERANKER_MODEL` before deployment to
+select [Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B/tree/e61197ed45024b0ed8a2d74b80b4d909f1255473)
+(Apache-2.0, 4,096 tokens), [bge-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3/tree/953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e)
+(Apache-2.0, 8,192 tokens), or [bge-reranker-base](https://huggingface.co/BAAI/bge-reranker-base/tree/2cfc18c9415c912f9d8155881c133215df768a70)
+(MIT, 512 tokens). The image verifies the pinned model card license, bakes
+safetensors weights for offline inference, and enables CPU memory snapshots on
+the GPU class (attaching CUDA after restore). Requests use length-sorted dynamic
+token-budget batching (`RERANKER_MAX_BATCH_TOKENS=12288`,
+`RERANKER_MAX_BATCH_SIZE=32`) and reuse the shared Qwen prompt KV prefix across
+batches with automatic standard-pass fallback. GPU capacity falls back from L4
+to A10G to L40S. Set `RERANKER_MIN_CONTAINERS=1` to keep both a GPU container
+and the CPU gateway warm (defaults: zero warm containers, maximum two via
+`RERANKER_MAX_CONTAINERS`, and `RERANKER_SCALEDOWN_WINDOW=300` s). Only the CPU
+gateway receives the bearer secret.
 
 Replace the example origin with the HTTPS URL printed by Modal. Load
 `RERANKER_API_KEY` into the shell through your secret manager before testing.
