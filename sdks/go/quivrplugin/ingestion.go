@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -72,6 +73,26 @@ type IngestBlobPart struct {
 	SizeBytes int64         `json:"size_bytes"`
 	SHA256    string        `json:"sha256"`
 	Reference BlobReference `json:"reference"`
+	// Width and Height are the intrinsic pixel dimensions of an image, when
+	// the core knows them (Plugin API 0.23); zero otherwise.
+	Width  int `json:"width,omitempty"`
+	Height int `json:"height,omitempty"`
+}
+
+// QueryBlob is the verified query Blob of an image embed_query (Plugin API
+// 0.23), passed by reference like a Blob Part.
+type QueryBlob struct {
+	BlobID    string        `json:"blob_id"`
+	MediaType string        `json:"media_type"`
+	SizeBytes int64         `json:"size_bytes"`
+	SHA256    string        `json:"sha256"`
+	Reference BlobReference `json:"reference"`
+}
+
+// ReadBlob reads the query Blob up to maxBytes (or its declared size) with
+// the checks of IngestBlobPart.ReadBlob.
+func (b QueryBlob) ReadBlob(ctx context.Context, maxBytes int64) ([]byte, error) {
+	return IngestBlobPart{Key: "query", BlobID: b.BlobID, MediaType: b.MediaType, SizeBytes: b.SizeBytes, SHA256: b.SHA256, Reference: b.Reference}.ReadBlob(ctx, maxBytes)
 }
 
 // ReadBlob reads a verified Blob Part up to maxBytes (or its declared size),
@@ -159,6 +180,20 @@ type ImageRegion struct {
 	Label            string  `json:"label,omitempty"`
 }
 
+// TemporalAnchor addresses an instant (StartMS == EndMS, a video keyframe)
+// or a window (a clip or an audio span) of a time-based Blob Part, in integer
+// milliseconds (Plugin API 0.23).
+type TemporalAnchor struct {
+	Unit              string `json:"unit"`
+	StartMS           int64  `json:"start_ms"`
+	EndMS             int64  `json:"end_ms"`
+	FrameIndex        *int64 `json:"frame_index,omitempty"`
+	DerivativeVariant string `json:"derivative_variant,omitempty"`
+}
+
+// Milliseconds is a TemporalAnchor's only unit.
+const Milliseconds = "milliseconds"
+
 // IngestRequest is a validated segment_and_embed request.
 type IngestRequest struct {
 	InvocationID   string          `json:"invocation_id"`
@@ -212,7 +247,12 @@ type Segment struct {
 	Vectors         map[string][]float32 `json:"vectors"`
 	LexicalText     string               `json:"lexical_text,omitempty"`
 	Region          *ImageRegion         `json:"region,omitempty"`
-	Provenance      map[string]any       `json:"provenance,omitempty"`
+	// Modality (Plugin API 0.23) is text, image, video or audio; omitted it
+	// is image with a Region and text otherwise. Temporal anchors a video
+	// (optionally with a Region) or audio segment of a Blob Part.
+	Modality   string          `json:"modality,omitempty"`
+	Temporal   *TemporalAnchor `json:"temporal,omitempty"`
+	Provenance map[string]any  `json:"provenance,omitempty"`
 }
 
 // QueryRequest is a validated embed_query request.
@@ -222,9 +262,12 @@ type QueryRequest struct {
 	OrganizationID string          `json:"organization_id"`
 	Configuration  json.RawMessage `json:"configuration"`
 	Space          string          `json:"space"`
-	Query          struct {
-		Modality string `json:"modality"`
-		Text     string `json:"text"`
+	// Query is a text query (Modality text, Text) or, since Plugin API 0.23,
+	// an image query (Modality image, Blob read with Blob.ReadBlob).
+	Query struct {
+		Modality string     `json:"modality"`
+		Text     string     `json:"text,omitempty"`
+		Blob     *QueryBlob `json:"blob,omitempty"`
 	} `json:"query"`
 	logger *slog.Logger
 }
@@ -440,8 +483,11 @@ func (p *Plugin) encodeSegments(req *IngestRequest, segments []Segment) ([]byte,
 			if s.Start != 0 || s.End != 0 {
 				return nil, fmt.Sprintf("segment %d: Blob Part %q offsets must be [0, 0)", i, s.PartKey)
 			}
-			if s.Region == nil {
-				return nil, fmt.Sprintf("segment %d: Blob Part %q requires region provenance", i, s.PartKey)
+			if s.Region == nil && s.Temporal == nil {
+				return nil, fmt.Sprintf("segment %d: Blob Part %q requires region provenance or a temporal anchor", i, s.PartKey)
+			}
+			if problem := blobAnchorProblem(s); problem != "" {
+				return nil, fmt.Sprintf("segment %d: Blob Part %q: %s", i, s.PartKey, problem)
 			}
 			if len(s.SourceRanges) > 0 || s.SourceSeparator != "" {
 				return nil, fmt.Sprintf("segment %d: Blob Part %q may not carry source ranges or separator", i, s.PartKey)
@@ -453,9 +499,15 @@ func (p *Plugin) encodeSegments(req *IngestRequest, segments []Segment) ([]byte,
 			if s.Start == s.End && !hasTitle {
 				return nil, fmt.Sprintf("segment %d is empty without a title Part", i)
 			}
-			if s.Region != nil {
-				return nil, fmt.Sprintf("segment %d: region applies only to Blob Parts", i)
+			if s.Region != nil || s.Temporal != nil {
+				return nil, fmt.Sprintf("segment %d: region and temporal apply only to Blob Parts", i)
 			}
+			if s.Modality != "" && s.Modality != "text" {
+				return nil, fmt.Sprintf("segment %d: a text Part segment has modality text, not %q", i, s.Modality)
+			}
+		}
+		if (s.Modality != "" || s.Temporal != nil) && compareVersions(p.m.pluginAPI, "0.23.0") < 0 {
+			return nil, fmt.Sprintf("segment %d uses modality or temporal, which requires Plugin API 0.23.0", i)
 		}
 		if s.Region != nil {
 			if compareVersions(p.m.pluginAPI, "0.20.0") < 0 {
@@ -545,6 +597,30 @@ func imageRegionProblem(r *ImageRegion) string {
 	return ""
 }
 
+// blobAnchorProblem mirrors the core: a region alone is an image; a temporal
+// anchor is a video segment, optionally with a region, or an audio segment
+// without one.
+func blobAnchorProblem(s Segment) string {
+	if t := s.Temporal; t != nil {
+		if t.Unit != Milliseconds || t.StartMS < 0 || t.EndMS < t.StartMS || t.FrameIndex != nil && *t.FrameIndex < 0 || !variantPattern.MatchString(t.DerivativeVariant) {
+			return "temporal must be in milliseconds with 0 <= start_ms <= end_ms, a non-negative frame_index and a lower-case derivative_variant"
+		}
+		switch {
+		case s.Modality != "video" && s.Modality != "audio":
+			return fmt.Sprintf("a temporal segment has modality video or audio, not %q", s.Modality)
+		case s.Modality == "audio" && s.Region != nil:
+			return "an audio segment carries no region"
+		}
+		return ""
+	}
+	if s.Region != nil && s.Modality != "" && s.Modality != "image" {
+		return fmt.Sprintf("a region segment without a temporal anchor is an image, not %q", s.Modality)
+	}
+	return ""
+}
+
+var variantPattern = regexp.MustCompile(`^(?:[a-z][a-z0-9_]{0,31})?$`)
+
 func canonicalFloat(v float64) string {
 	if v == 0 {
 		v = 0
@@ -553,6 +629,18 @@ func canonicalFloat(v float64) string {
 }
 
 func sourceSegmentIdentity(s Segment) string {
+	if t := s.Temporal; t != nil {
+		frame := int64(-1)
+		if t.FrameIndex != nil {
+			frame = *t.FrameIndex
+		}
+		identity := fmt.Sprintf("%s\x00temporal\x00%s\x00%d\x00%d\x00%d\x00%s", s.PartKey, s.Modality, t.StartMS, t.EndMS, frame, t.DerivativeVariant)
+		if s.Region != nil {
+			s.Temporal = nil
+			identity += "\x00" + sourceSegmentIdentity(s)
+		}
+		return identity
+	}
 	if s.Region != nil {
 		return fmt.Sprintf("%s\x00region\x00%s\x00%s\x00%s\x00%s\x00%s\x00%s",
 			s.PartKey, s.Region.CoordinateSystem,
@@ -628,6 +716,10 @@ func (p *Plugin) serveEmbedQuery(w http.ResponseWriter, r *http.Request) {
 	defer p.ingestPanic(w, req.logger)
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(p.m.Ingestion.QueryTimeoutMS)*time.Millisecond)
 	defer cancel()
+	if !slices.Contains(p.m.Ingestion.Spaces[req.Space].QueryModalities, req.Query.Modality) {
+		refuse(w, 400, "unsupported_modality", fmt.Sprintf("space %q does not accept %q queries", req.Space, req.Query.Modality), Credential{})
+		return
+	}
 	vector, err := p.ingester.EmbedQuery(ctx, &req)
 	if err != nil {
 		p.ingestFail(w, req.logger, err)

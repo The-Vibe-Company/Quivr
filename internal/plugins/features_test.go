@@ -80,45 +80,30 @@ func TestManifestSupportsMultiPartSegmentsOnlyForStrictNewRanges(t *testing.T) {
 	}
 }
 
-func TestManifestSupportsMultimodalIngestionOnlyForStrictNewRanges(t *testing.T) {
-	for _, tc := range []struct {
+// A gate that sends members older schemas reject holds only for a range that
+// admits nothing before the feature: new true, old, wide and malformed false.
+func TestManifestFeatureGatesOnlyForStrictNewRanges(t *testing.T) {
+	for _, gate := range []struct {
 		name     string
-		apiRange string
-		want     bool
+		newRange string
+		old      string
+		wide     string
+		supports []func(*plugins.Manifest) bool
 	}{
-		{name: "new range", apiRange: ">=0.20.0 <0.21.0", want: true},
-		{name: "old range", apiRange: ">=0.6.0 <0.20.0", want: false},
-		{name: "wide range", apiRange: ">=0.6.0 <0.21.0", want: false},
-		{name: "malformed range", apiRange: "not-a-range", want: false},
+		{"multimodal ingestion", ">=0.20.0 <0.21.0", ">=0.6.0 <0.20.0", ">=0.6.0 <0.21.0",
+			[]func(*plugins.Manifest) bool{(*plugins.Manifest).SupportsMultimodalIngestion}},
+		{"0.21 retrieval", ">=0.21.0 <0.22.0", ">=0.7.0 <0.21.0", ">=0.7.0 <0.22.0",
+			[]func(*plugins.Manifest) bool{(*plugins.Manifest).SupportsRichRetrievalCandidates, (*plugins.Manifest).SupportsDeepCandidatePools}},
+		{"multimodal retrieval", ">=0.23.0 <0.24.0", ">=0.7.0 <0.23.0", ">=0.22.0 <0.24.0",
+			[]func(*plugins.Manifest) bool{(*plugins.Manifest).SupportsMultimodalRetrieval}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := &plugins.Manifest{Compatibility: plugins.Compatibility{PluginAPI: tc.apiRange}}
-			if got := m.SupportsMultimodalIngestion(); got != tc.want {
-				t.Fatalf("SupportsMultimodalIngestion() = %v, want %v for %q", got, tc.want, tc.apiRange)
+		for apiRange, want := range map[string]bool{gate.newRange: true, gate.old: false, gate.wide: false, "not-a-range": false} {
+			m := &plugins.Manifest{Compatibility: plugins.Compatibility{PluginAPI: apiRange}}
+			for i, supports := range gate.supports {
+				if got := supports(m); got != want {
+					t.Errorf("%s gate %d = %v, want %v for %q", gate.name, i, got, want, apiRange)
+				}
 			}
-		})
-	}
-}
-
-func TestManifestSupportsPluginAPI021RetrievalFeaturesOnlyForStrictNewRanges(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		apiRange string
-		want     bool
-	}{
-		{name: "new range", apiRange: ">=0.21.0 <0.22.0", want: true},
-		{name: "old range", apiRange: ">=0.7.0 <0.21.0", want: false},
-		{name: "wide range", apiRange: ">=0.7.0 <0.22.0", want: false},
-		{name: "malformed range", apiRange: "not-a-range", want: false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := &plugins.Manifest{Compatibility: plugins.Compatibility{PluginAPI: tc.apiRange}}
-			if got := m.SupportsRichRetrievalCandidates(); got != tc.want {
-				t.Fatalf("SupportsRichRetrievalCandidates() = %v, want %v for %q", got, tc.want, tc.apiRange)
-			}
-			if got := m.SupportsDeepCandidatePools(); got != tc.want {
-				t.Fatalf("SupportsDeepCandidatePools() = %v, want %v for %q", got, tc.want, tc.apiRange)
-			}
-		})
+		}
 	}
 }

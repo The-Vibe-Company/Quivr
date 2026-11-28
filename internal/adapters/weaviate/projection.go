@@ -542,6 +542,65 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 // sourceNamespaceProperty holds the Record's Source Namespace for filtering.
 const sourceNamespaceProperty = "sourceNamespace"
 
+// modalityProperty holds the modality a segment object addresses ("text",
+// "image", "video" or "audio") and modalitiesProperty the sorted distinct
+// modalities of an item anchor's segments, both for filtering. Only
+// modality-projected generations write them.
+const (
+	modalityProperty   = "modality"
+	modalitiesProperty = "modalities"
+)
+
+var modalityPropertyNames = []string{modalityProperty, modalitiesProperty}
+
+// modalityProperties declares the exact-match keyword properties a
+// modality-projected generation filters on.
+func modalityProperties() []map[string]any {
+	list := filterable(modalitiesProperty)
+	list["dataType"] = []string{"text[]"}
+	return []map[string]any{filterable(modalityProperty), list}
+}
+
+// ensureModalitySchema reconciles the modality properties before a
+// modality-projected generation writes or filters on them.
+func (s *Store) ensureModalitySchema(ctx context.Context, g content.Generation) error {
+	if !g.ModalityProjected {
+		return nil
+	}
+	return s.ensurePropertiesLazy(ctx, g.Collection, modalityPropertyNames, modalityProperties)
+}
+
+// modalityFilter keeps segment objects (property modalityProperty) or item
+// anchors (modalitiesProperty) of the requested modalities. Every route must
+// be modality projected and its schema reconciled, since an empty generation
+// may be routed before its first publication.
+func (s *Store) modalityFilter(ctx context.Context, routes []retrieval.Route, modalities []string, property string) (filter, error) {
+	if len(modalities) == 0 {
+		return filter{}, nil
+	}
+	for _, r := range routes {
+		if !r.Generation.ModalityProjected {
+			return filter{}, retrieval.ErrModalityFilterUnavailable
+		}
+		if err := s.ensureModalitySchema(ctx, r.Generation); err != nil {
+			return filter{}, err
+		}
+	}
+	return containsAny(property, modalities), nil
+}
+
+// segmentModalities lists the distinct modalities of a segmentation, sorted.
+func segmentModalities(seg content.Segmentation) []string {
+	var out []string
+	for _, p := range seg.Segments {
+		if m := p.Derivation.InferredModality(); !slices.Contains(out, m) {
+			out = append(out, m)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 // projectionPluginProperty identifies the ingestion plugin that made a
 // plugin segmentation. Empty for legacy anchors projected before ownership
 // was recorded.
@@ -578,7 +637,7 @@ func enrichedID(org, generation, segment, payloadSHA string) string {
 	return uuidOf(content.StableID("projection-embedding", org, generation, segment, payloadSHA))
 }
 
-var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText}
+var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, modalityProperty}
 
 type storedObject struct {
 	Properties map[string]any       `json:"properties"`
@@ -962,11 +1021,15 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 			}
 			if found {
 				item := object.Properties[itemKind] == "item"
+				// Objects a previous binary wrote may lack properties added
+				// since; their immutable bytes stay as written.
+				tolerated := []string{modalitiesProperty}
 				if !item {
-					for _, key := range []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty} {
-						if stored.Properties[key] == nil {
-							delete(object.Properties, key)
-						}
+					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty}
+				}
+				for _, key := range tolerated {
+					if stored.Properties[key] == nil {
+						delete(object.Properties, key)
 					}
 				}
 				// A replay can encounter a legacy passage at this segment ID.
@@ -1027,7 +1090,7 @@ func (s *Store) Publish(ctx context.Context, g content.Generation, org, corpusID
 		objects = append(objects, segmentAnchor(g, org, corpusID, namespace, v, seg, i, texts[i], metadata))
 	}
 	if g.ItemKeywordsProjected {
-		objects = append(objects, itemAnchor(g, org, corpusID, namespace, v, metadata))
+		objects = append(objects, itemAnchor(g, org, corpusID, namespace, v, seg, metadata))
 	}
 	return flush()
 }
@@ -1089,12 +1152,19 @@ func segmentAnchor(g content.Generation, org, corpusID, namespace string, v cont
 	if g.SpacesProjected && p.Derivation.LexicalText != "" {
 		properties[lexicalProperty] = p.Derivation.LexicalText
 	}
+	if g.ModalityProjected {
+		properties[modalityProperty] = p.Derivation.InferredModality()
+	}
 	return projectionObject{Class: g.Collection, ID: objectID(org, g.ID, p.ID), Properties: properties}
 }
 
-func itemAnchor(g content.Generation, org, corpusID, namespace string, v content.Version, metadata map[string]any) projectionObject {
+func itemAnchor(g content.Generation, org, corpusID, namespace string, v content.Version, seg content.Segmentation, metadata map[string]any) projectionObject {
 	props := map[string]any{"organization": org, "corpusId": corpusID, "generationId": g.ID, "versionId": v.ID, "recordId": v.RecordID, sourceNamespaceProperty: namespace, itemKind: "item"}
 	addRecordACL(props, v.RecordACL)
+	// An empty list reads back absent, so a Version without segments omits it.
+	if modalities := segmentModalities(seg); g.ModalityProjected && len(modalities) > 0 {
+		props[modalitiesProperty] = modalities
+	}
 	for k, value := range metadata {
 		props[k] = value
 	}
@@ -1237,6 +1307,11 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 	if len(q.SourceNamespaces) > 0 {
 		operands = append(operands, containsAny(sourceNamespaceProperty, q.SourceNamespaces))
 	}
+	modality, err := s.modalityFilter(ctx, routes, q.Modalities, modalityProperty)
+	if err != nil {
+		return nil, err
+	}
+	operands = append(operands, modality)
 	operands = append(operands, identityConditions(q)...)
 	where := and(operands...)
 	// For a vector search, every route names the space's vectors the same

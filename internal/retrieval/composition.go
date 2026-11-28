@@ -195,6 +195,7 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 	origMode := q.Mode
 	origLimit := q.Limit
 	origNamespaces := q.SourceNamespaces
+	origModalities := q.Modalities
 	q.Profile, q.Limit = local, c.Profile.Limit
 	if c.Profile.Query != "" {
 		q.Query = c.Profile.Query
@@ -209,6 +210,19 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 		for _, route := range sv.routes {
 			if !route.Generation.SourceNamespaceProjected {
 				return nil, nil, Phases{}, ErrSourceFilterUnavailable
+			}
+		}
+	}
+	if c.Filter != nil && len(c.Filter.Modalities) > 0 {
+		if !validModalities(c.Filter.Modalities) {
+			return nil, nil, Phases{}, fmt.Errorf("%w: invalid modality filter", ErrPluginInvalid)
+		}
+		q.Modalities = c.Filter.Modalities
+	}
+	if len(q.Modalities) > 0 {
+		for _, route := range sv.routes {
+			if !route.Generation.ModalityProjected {
+				return nil, nil, Phases{}, ErrModalityFilterUnavailable
 			}
 		}
 	}
@@ -233,7 +247,8 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 	sameQuery := c.Profile.Query == "" || c.Profile.Query == origQuery
 	sameMode := c.Profile.Mode == "" || c.Profile.Mode == origMode || c.Profile.Mode == "hybrid"
 	enoughLimit := c.Profile.Limit >= origLimit
-	sameNamespaces := c.Filter == nil || len(c.Filter.SourceNamespaces) == 0 || slices.Equal(c.Filter.SourceNamespaces, origNamespaces)
+	sameNamespaces := c.Filter == nil || (len(c.Filter.SourceNamespaces) == 0 || slices.Equal(c.Filter.SourceNamespaces, origNamespaces)) &&
+		(len(c.Filter.Modalities) == 0 || slices.Equal(c.Filter.Modalities, origModalities))
 	if hasDefault && len(sv.frames) == 1 && sv.canFallback &&
 		sameQuery && sameMode && enoughLimit && sameNamespaces &&
 		ranker.Manifest().ID == defaultRanker.Manifest().ID && ranker.Manifest().Version == defaultRanker.Manifest().Version && local == defaultLocal {

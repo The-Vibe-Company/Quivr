@@ -99,7 +99,15 @@
           },
           "region": {
             "$ref": "plugin-manifest.schema.json#/$defs/ImageRegion",
-            "description": "Since Plugin API 0.20. Required on segments referencing a Blob Part (start = end = 0); normalized bounding-box provenance with 0 <= x, y <= 1, 0 < width, height <= 1, x + width <= 1 and y + height <= 1."
+            "description": "Since Plugin API 0.20. Required on segments referencing a Blob Part (start = end = 0) unless they carry temporal; normalized bounding-box provenance with 0 <= x, y <= 1, 0 < width, height <= 1, x + width <= 1 and y + height <= 1."
+          },
+          "modality": {
+            "$ref": "plugin-manifest.schema.json#/$defs/SegmentModality",
+            "description": "Since Plugin API 0.23. text on a text Part; image (with region), video (with temporal, optionally region) or audio (with temporal, no region) on a Blob Part. Omitted, it is image with a region and text otherwise."
+          },
+          "temporal": {
+            "$ref": "plugin-manifest.schema.json#/$defs/TemporalAnchor",
+            "description": "Since Plugin API 0.23. Temporal anchor of a video or audio segment on a Blob Part (start = end = 0); requires modality video or audio."
           },
           "provenance": {
             "type": "object",

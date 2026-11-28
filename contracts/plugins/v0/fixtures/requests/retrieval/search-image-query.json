@@ -1,0 +1,86 @@
+{
+  "invocation_id": "inv-search-image-2",
+  "contribution": "retrieval",
+  "organization_id": "org_example",
+  "configuration": {},
+  "profile": "default",
+  "round": 2,
+  "query": {
+    "mode": "semantic",
+    "modality": "image",
+    "blob_id": "blob-query-1"
+  },
+  "limit": 5,
+  "scope": {
+    "corpus_ids": [
+      "corpus_photos"
+    ],
+    "modalities": [
+      "image",
+      "text"
+    ]
+  },
+  "spaces": [
+    {
+      "id": "example.crossmodal.unified@1",
+      "owner": {
+        "kind": "plugin",
+        "plugin_id": "example.crossmodal",
+        "plugin_version": "0.1.0"
+      },
+      "model": "example/crossmodal-4",
+      "dimensions": 4,
+      "metric": "cosine",
+      "indexes": [
+        "text",
+        "image"
+      ],
+      "query_modalities": [
+        "text",
+        "image"
+      ],
+      "role": "served",
+      "coverage": {
+        "segments": 6,
+        "total": 6
+      }
+    }
+  ],
+  "served": [
+    {
+      "round": 1,
+      "request_index": 0,
+      "request": {
+        "primitive": "near_vector",
+        "space": "example.crossmodal.unified@1",
+        "query_blob_id": "blob-query-1",
+        "k": 5,
+        "filter": {
+          "modalities": [
+            "image"
+          ]
+        }
+      },
+      "candidates": [
+        {
+          "segment_id": "seg_harbour_image",
+          "record_id": "rec_harbour",
+          "version_id": "ver_harbour",
+          "part_key": "image",
+          "text": "",
+          "start": 0,
+          "end": 0,
+          "region": {
+            "coordinate_system": "normalized_bbox",
+            "x": 0.0,
+            "y": 0.0,
+            "width": 1.0,
+            "height": 1.0
+          },
+          "modality": "image",
+          "score": 0.87
+        }
+      ]
+    }
+  ]
+}

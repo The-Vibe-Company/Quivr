@@ -159,7 +159,7 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 		// anchor lookup PublishEmbeddings performs.
 		plan.legacy = true
 	}
-	item := itemAnchor(g, org, corpusID, d.Namespace, v, metadata)
+	item := itemAnchor(g, org, corpusID, d.Namespace, v, seg, metadata)
 	plan.itemID = item.ID
 	plan.objects = append(plan.objects, item)
 	return plan, nil

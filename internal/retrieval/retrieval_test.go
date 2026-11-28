@@ -23,7 +23,7 @@ type fakeRouting struct{ unprojected bool }
 
 func (fakeRouting) Authorize(context.Context, corpus.Scope, []string) error { return nil }
 func (f fakeRouting) Generation(context.Context, string, string) (content.Generation, error) {
-	return content.Generation{ID: "gen", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space", SourceNamespaceProjected: !f.unprojected}, nil
+	return content.Generation{ID: "gen", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space", SourceNamespaceProjected: !f.unprojected, ModalityProjected: !f.unprojected}, nil
 }
 
 type fakeEmbedder struct{}
@@ -246,34 +246,52 @@ func TestServingAsksTheSameIndexQueryAndReadsOnlyWhatItKeeps(t *testing.T) {
 	}
 }
 
-// A source filter reaches the projection query, and is refused rather than
-// silently narrowed when the routed generation's objects lack Source Namespaces.
-func TestSearchSourceFilterNeedsProjectedGeneration(t *testing.T) {
-	q := retrieval.Request{Query: "lanterne", Mode: "lexical", CorpusIDs: []string{"corpus"}, SourceNamespaces: []string{"feed-a", "feed-b"}}
-	p := &fakeProjection{candidates: []content.Candidate{{SegmentID: "segment", GenerationID: "gen"}}}
-	if _, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, q); err != nil {
-		t.Fatal(err)
-	}
-	if len(p.searched) != 1 || strings.Join(p.searched[0].SourceNamespaces, ",") != "feed-a,feed-b" {
-		t.Fatalf("projection queried with %+v, want the source filter feed-a,feed-b", p.searched)
-	}
-	legacy := service(p, &fakeEmbeddings{})
-	legacy.Routing = fakeRouting{unprojected: true}
-	if _, err := legacy.Search(context.Background(), searchScope, q); !errors.Is(err, retrieval.ErrSourceFilterUnavailable) {
-		t.Fatalf("filtered search on an unprojected generation = %v, want ErrSourceFilterUnavailable", err)
-	}
-	if len(p.searched) != 1 {
-		t.Fatal("a refused filtered search must not query the projection")
-	}
-	q.SourceNamespaces = nil
-	if _, err := legacy.Search(context.Background(), searchScope, q); err != nil {
-		t.Fatalf("unfiltered search on an unprojected generation = %v, want it served", err)
-	}
-	for _, namespaces := range [][]string{{"feed-a", "feed-a"}, {""}} {
-		q.SourceNamespaces = namespaces
-		if _, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, q); !errors.Is(err, retrieval.ErrUnsupported) {
-			t.Errorf("source filter %q = %v, want ErrUnsupported", namespaces, err)
-		}
+// A source or modality filter reaches the projection query, and is refused
+// rather than silently narrowed when the routed generation's objects lack
+// Source Namespaces or modalities.
+func TestSearchFiltersNeedProjectedGeneration(t *testing.T) {
+	for _, c := range []struct {
+		name        string
+		set         func(*retrieval.Request, []string)
+		get         func(retrieval.Request) []string
+		values      []string
+		unprojected error
+		invalid     [][]string
+	}{
+		{"source", func(q *retrieval.Request, v []string) { q.SourceNamespaces = v }, func(q retrieval.Request) []string { return q.SourceNamespaces },
+			[]string{"feed-a", "feed-b"}, retrieval.ErrSourceFilterUnavailable, [][]string{{"feed-a", "feed-a"}, {""}}},
+		{"modality", func(q *retrieval.Request, v []string) { q.Modalities = v }, func(q retrieval.Request) []string { return q.Modalities },
+			[]string{"image", "video"}, retrieval.ErrModalityFilterUnavailable, [][]string{{"image", "image"}, {""}, {"hologram"}}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			q := retrieval.Request{Query: "lanterne", Mode: "lexical", CorpusIDs: []string{"corpus"}}
+			c.set(&q, c.values)
+			p := &fakeProjection{candidates: []content.Candidate{{SegmentID: "segment", GenerationID: "gen"}}}
+			if _, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, q); err != nil {
+				t.Fatal(err)
+			}
+			if len(p.searched) != 1 || !slices.Equal(c.get(p.searched[0]), c.values) {
+				t.Fatalf("projection queried with %+v, want the %s filter %v", p.searched, c.name, c.values)
+			}
+			legacy := service(p, &fakeEmbeddings{})
+			legacy.Routing = fakeRouting{unprojected: true}
+			if _, err := legacy.Search(context.Background(), searchScope, q); !errors.Is(err, c.unprojected) {
+				t.Fatalf("filtered search on an unprojected generation = %v, want %v", err, c.unprojected)
+			}
+			if len(p.searched) != 1 {
+				t.Fatal("a refused filtered search must not query the projection")
+			}
+			c.set(&q, nil)
+			if _, err := legacy.Search(context.Background(), searchScope, q); err != nil {
+				t.Fatalf("unfiltered search on an unprojected generation = %v, want it served", err)
+			}
+			for _, values := range c.invalid {
+				c.set(&q, values)
+				if _, err := service(p, &fakeEmbeddings{}).Search(context.Background(), searchScope, q); !errors.Is(err, retrieval.ErrUnsupported) {
+					t.Errorf("%s filter %q = %v, want ErrUnsupported", c.name, values, err)
+				}
+			}
+		})
 	}
 }
 

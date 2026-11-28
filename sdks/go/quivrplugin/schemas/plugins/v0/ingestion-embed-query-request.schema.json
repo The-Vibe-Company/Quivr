@@ -37,23 +37,67 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "modality",
-        "text"
+        "modality"
       ],
       "properties": {
         "modality": {
           "enum": [
-            "text"
+            "text",
+            "image"
           ],
-          "description": "One of the space's query_modalities. Plugin API 0.6 knows only text."
+          "description": "One of the space's query_modalities. Plugin API 0.6 knows text; Plugin API 0.23 adds image, sent only to a space that declares it."
         },
         "text": {
           "type": "string",
           "minLength": 1,
           "maxLength": 32768,
-          "description": "The query, trimmed, with line breaks normalized to LF."
+          "description": "text queries: the query, trimmed, with line breaks normalized to LF."
+        },
+        "blob": {
+          "$ref": "normalizer-request.schema.json#/properties/input",
+          "description": "image queries, since Plugin API 0.23: the verified query Blob of the caller's Organization with a short-lived read reference; its bytes are never inline."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "modality": {
+                "const": "text"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "text"
+            ],
+            "not": {
+              "required": [
+                "blob"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "modality": {
+                "const": "image"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "blob"
+            ],
+            "not": {
+              "required": [
+                "text"
+              ]
+            }
+          }
+        }
+      ]
     }
   }
 }

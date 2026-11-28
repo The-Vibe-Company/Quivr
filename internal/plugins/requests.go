@@ -3,6 +3,7 @@ package plugins
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"sort"
 
@@ -94,10 +95,19 @@ func BuildSegmentAndEmbedRequest(r SegmentAndEmbedRequest) ([]byte, error) {
 	return json.Marshal(r)
 }
 
-// EmbedQuery is the query member of an EmbedQueryRequest.
+// Query modalities of embed_query.
+const (
+	QueryModalityText  = "text"
+	QueryModalityImage = "image"
+)
+
+// EmbedQuery is the query member of an EmbedQueryRequest: Text for a text
+// query, or Blob, a verified Blob passed by reference, for an image query
+// (Plugin API 0.23, multimodal_query).
 type EmbedQuery struct {
-	Modality string `json:"modality"`
-	Text     string `json:"text"`
+	Modality string           `json:"modality"`
+	Text     string           `json:"text,omitempty"`
+	Blob     *NormalizerInput `json:"blob,omitempty"`
 }
 
 // EmbedQueryRequest is the ingestion embed_query wire request.
@@ -113,6 +123,13 @@ type EmbedQueryRequest struct {
 // BuildEmbedQueryRequest applies the ingestion Contribution and shared empty-
 // configuration default.
 func BuildEmbedQueryRequest(r EmbedQueryRequest) ([]byte, error) {
+	// Each modality carries exactly its own payload, as the schema requires.
+	switch q := r.Query; {
+	case q.Modality == QueryModalityText && q.Text != "" && q.Blob == nil:
+	case q.Modality == QueryModalityImage && q.Blob != nil && q.Text == "":
+	default:
+		return nil, fmt.Errorf("embed_query %q query needs exactly its own payload", q.Modality)
+	}
 	r.Contribution = "ingestion"
 	r.Configuration = defaultConfiguration(r.Configuration)
 	return json.Marshal(r)

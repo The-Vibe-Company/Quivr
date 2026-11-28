@@ -1,0 +1,10 @@
+{
+  "requests": [
+    {
+      "primitive": "near_vector",
+      "space": "example.crossmodal.unified@1",
+      "query_blob_id": "blob-other",
+      "k": 5
+    }
+  ]
+}

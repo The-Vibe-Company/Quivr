@@ -26,7 +26,8 @@ const effectiveGenerationsSQL = `(SELECT g.id,
  COALESCE((SELECT o.ingestion_routing FROM routing_generation_settings o WHERE o.generation_id=g.id AND o.epoch=(SELECT epoch FROM routing_switch_state WHERE singleton)),g.ingestion_routing) AS ingestion_routing,
  COALESCE((SELECT o.coverage_routed FROM routing_generation_settings o WHERE o.generation_id=g.id AND o.epoch=(SELECT epoch FROM routing_switch_state WHERE singleton)),g.coverage_routed) AS coverage_routed,
  g.metadata_projected,
- g.item_keywords_projected FROM projection_generations g)`
+ g.item_keywords_projected,
+ g.modality_projected FROM projection_generations g)`
 
 const markRoutingRecordsSQL = `INSERT INTO routing_dirty_records(epoch,organization,record_id)
  SELECT o.id,k.organization,k.record_id FROM routing_operations o

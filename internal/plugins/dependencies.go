@@ -102,6 +102,13 @@ func (m *Manifest) SupportsRichRetrievalCandidates() bool {
 	return m.strictlySpeaks(FeatureRichRetrievalCandidates)
 }
 
+// SupportsMultimodalRetrieval requires the declared range to exclude older
+// retrieval request schemas that reject query modality, query_blob_id, scope
+// and filter modalities, or candidate modality.
+func (m *Manifest) SupportsMultimodalRetrieval() bool {
+	return m.strictlySpeaks(FeatureMultimodalRetrieval)
+}
+
 func dependencyIssues(pins []*Pin) []Issue {
 	byID := map[string]*Pin{}
 	for _, p := range pins {

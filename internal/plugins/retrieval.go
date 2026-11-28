@@ -57,6 +57,7 @@ const (
 	CodeUnknownSpace       = "unknown_space"
 	CodeFilterOutsideScope = "filter_outside_scope"
 	CodeOverBudget         = "over_budget"
+	CodeUnknownQueryBlob   = "unknown_query_blob"
 )
 
 // Retrieval answers searches in rounds: each round asks the core for
@@ -163,6 +164,7 @@ type CandidateRequest struct {
 	Primitive   string             `json:"primitive"`
 	QueryText   string             `json:"query_text,omitempty"`
 	Vector      []float64          `json:"vector,omitempty"`
+	QueryBlobID string             `json:"query_blob_id,omitempty"`
 	Space       string             `json:"space,omitempty"`
 	Field       string             `json:"field,omitempty"`
 	Alpha       *float64           `json:"alpha,omitempty"`
@@ -192,6 +194,8 @@ func (c CandidateRequest) Limit() int {
 // CandidateFilter narrows a request within the search's scope.
 type CandidateFilter struct {
 	SourceNamespaces []string `json:"source_namespaces,omitempty"`
+	// Modalities keeps segments of these modalities (Plugin API 0.23).
+	Modalities []string `json:"modalities,omitempty"`
 }
 
 // EffectiveField is the request's field, source by default.
@@ -231,6 +235,7 @@ type Candidate struct {
 	SourceRanges    []SourceRange   `json:"source_ranges,omitempty"`
 	SourceSeparator string          `json:"source_separator,omitempty"`
 	Region          *ImageRegion    `json:"region,omitempty"`
+	Modality        string          `json:"modality,omitempty"`
 	Score           float64         `json:"score"`
 	Explanation     string          `json:"explanation,omitempty"`
 	Title           string          `json:"title,omitempty"`
@@ -364,6 +369,10 @@ func appendCandidateJSON(dst []byte, c *Candidate, compactBuf, htmlBuf *bytes.Bu
 		}
 		dst = append(dst, `,"region":`...)
 		dst = append(dst, raw...)
+	}
+	if c.Modality != "" {
+		dst = append(dst, `,"modality":`...)
+		dst = appendJSONString(dst, c.Modality)
 	}
 	dst = append(dst, `,"score":`...)
 	var ok bool
@@ -542,16 +551,23 @@ type SearchSpace struct {
 	Coverage        SpaceCoverage `json:"coverage"`
 }
 
-// SearchQuery is the client's query and mode.
+// SearchQuery is the client's query and mode. Since Plugin API 0.23 an
+// image query has Modality image and the verified query Blob's BlobID, which
+// a near_vector request names as query_blob_id; Text is then empty.
 type SearchQuery struct {
-	Text string `json:"text"`
-	Mode string `json:"mode"`
+	Text     string `json:"text,omitempty"`
+	Mode     string `json:"mode"`
+	Modality string `json:"modality,omitempty"`
+	BlobID   string `json:"blob_id,omitempty"`
 }
 
 // SearchScope is what every candidate stays within.
 type SearchScope struct {
 	CorpusIDs        []string `json:"corpus_ids"`
 	SourceNamespaces []string `json:"source_namespaces,omitempty"`
+	// Modalities, when present, keeps every candidate to these segment
+	// modalities (Plugin API 0.23).
+	Modalities []string `json:"modalities,omitempty"`
 }
 
 // SearchRequest is one round of one search.
@@ -652,6 +668,18 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 					Message: fmt.Sprintf("k above %d requires a plugin_api range admitting only Plugin API %s or later", LegacyMaxRetrievalCandidates, FeatureSince(FeatureDeepCandidatePools))})
 			}
 		}
+		if (c.QueryBlobID != "" || c.Filter != nil && len(c.Filter.Modalities) > 0) && !m.SupportsMultimodalRetrieval() {
+			field := "query_blob_id"
+			if c.QueryBlobID == "" {
+				field = "filter/modalities"
+			}
+			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/" + field,
+				Message: fmt.Sprintf("%s requires a plugin_api range admitting only Plugin API %s or later", field, FeatureSince(FeatureMultimodalRetrieval))})
+		}
+		if c.QueryBlobID != "" && (request.Query.Modality != QueryModalityImage || c.QueryBlobID != request.Query.BlobID) {
+			issues = append(issues, Issue{Code: CodeUnknownQueryBlob, Path: path + "/query_blob_id",
+				Message: fmt.Sprintf("query Blob %q is not the search's query Blob; a request may only rank by the Blob the caller searched with", c.QueryBlobID)})
+		}
 		if c.IncludeLead && !m.SupportsRichRetrievalCandidates() {
 			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/include_lead",
 				Message: fmt.Sprintf("include_lead requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureRichRetrievalCandidates))})
@@ -677,7 +705,10 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 			case c.Vector != nil && len(c.Vector) != space.Dimensions:
 				issues = append(issues, Issue{Code: CodeDimensionMismatch, Path: path + "/vector",
 					Message: fmt.Sprintf("%d numbers; space %q has %d dimensions", len(c.Vector), c.Space, space.Dimensions)})
-			case c.Vector == nil && !slices.Contains(space.QueryModalities, "text"):
+			case c.QueryBlobID != "" && !slices.Contains(space.QueryModalities, QueryModalityImage):
+				issues = append(issues, Issue{Code: CodeUnknownSpace, Path: path + "/space",
+					Message: fmt.Sprintf("space %q encodes no image query (query modalities %v)", c.Space, space.QueryModalities)})
+			case c.Vector == nil && c.QueryBlobID == "" && !slices.Contains(space.QueryModalities, QueryModalityText):
 				issues = append(issues, Issue{Code: CodeUnknownSpace, Path: path + "/space",
 					Message: fmt.Sprintf("space %q encodes no text query (query modalities %v)", c.Space, space.QueryModalities)})
 			}
@@ -685,6 +716,14 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 				if math.IsInf(float64(float32(x)), 0) {
 					issues = append(issues, Issue{Code: CodeInvalidVector, Path: fmt.Sprintf("%s/vector/%d", path, j), Message: fmt.Sprintf("%v does not fit a finite 32-bit float", x)})
 					break
+				}
+			}
+		}
+		if c.Filter != nil && len(request.Scope.Modalities) > 0 {
+			for j, modality := range c.Filter.Modalities {
+				if !slices.Contains(request.Scope.Modalities, modality) {
+					issues = append(issues, Issue{Code: CodeFilterOutsideScope, Path: fmt.Sprintf("%s/filter/modalities/%d", path, j),
+						Message: fmt.Sprintf("modality %q is outside the search's scope %v; a filter narrows the scope, never widens it", modality, request.Scope.Modalities)})
 				}
 			}
 		}

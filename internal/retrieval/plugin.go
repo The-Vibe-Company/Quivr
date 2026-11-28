@@ -406,10 +406,16 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 	if q.Mode == "semantic" && s.Registry != nil && q.EvaluationPlugin == "" && (len(plan.fallback) > 0 || !slices.ContainsFunc(spaces, func(sp plugins.SearchSpace) bool { return sp.Role == content.SpaceServed })) {
 		return out, ErrUnsupported
 	}
+	searchScope := plugins.SearchScope{CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces}
+	if m.SupportsMultimodalRetrieval() {
+		// Older request schemas reject the member; the core enforces the
+		// modality scope on every candidate request either way.
+		searchScope.Modalities = q.Modalities
+	}
 	session := plugins.NewRetrievalSession(m, plugins.SearchRequest{
 		InvocationID: invocationID(), OrganizationID: scope.Organization, Configuration: s.Ranker.Configuration(),
 		Profile: q.Profile, Query: plugins.SearchQuery{Text: query, Mode: q.Mode}, Limit: q.Limit,
-		Scope: plugins.SearchScope{CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces}, Spaces: spaces,
+		Scope: searchScope, Spaces: spaces,
 	})
 	// Narrow hydration to the requested scope as well as the caller's grants.
 	scope.Corpora = q.CorpusIDs
@@ -985,12 +991,23 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 		}
 		text = normalized
 	}
-	pq := Request{EvaluationPlugin: q.EvaluationPlugin, Query: text, CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces, Metadata: q.Metadata, RecordIDs: q.RecordIDs, VersionIDs: q.VersionIDs, GroupBy: c.GroupBy, Space: c.Space, Field: c.EffectiveField(), Limit: c.K, K: fetch(c.K)}
+	pq := Request{EvaluationPlugin: q.EvaluationPlugin, Query: text, CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces, Modalities: q.Modalities, Metadata: q.Metadata, RecordIDs: q.RecordIDs, VersionIDs: q.VersionIDs, GroupBy: c.GroupBy, Space: c.Space, Field: c.EffectiveField(), Limit: c.K, K: fetch(c.K)}
 	if c.Filter != nil && len(c.Filter.SourceNamespaces) > 0 {
 		pq.SourceNamespaces = c.Filter.SourceNamespaces
 		for _, r := range sv.routes {
 			if !r.Generation.SourceNamespaceProjected {
 				return fc, ErrSourceFilterUnavailable
+			}
+		}
+	}
+	if c.Filter != nil && len(c.Filter.Modalities) > 0 {
+		if !validModalities(c.Filter.Modalities) {
+			return fc, fmt.Errorf("%w: invalid modality filter", ErrPluginInvalid)
+		}
+		pq.Modalities = c.Filter.Modalities
+		for _, r := range sv.routes {
+			if !r.Generation.ModalityProjected {
+				return fc, ErrModalityFilterUnavailable
 			}
 		}
 	}
@@ -1455,6 +1472,9 @@ func (sv *server) candidate(h content.Hydrated, score float64, explanation strin
 			ImageHeight:      r.ImageHeight,
 			Label:            r.Label,
 		}
+	}
+	if sv.s.Ranker.Manifest().SupportsMultimodalRetrieval() {
+		c.Modality = h.Segment.Derivation.InferredModality()
 	}
 	if sv.s.Ranker.Manifest().SupportsRichRetrievalCandidates() {
 		if title := truncateRunes(h.Title, maxCandidateTitleRunes); title != "" {

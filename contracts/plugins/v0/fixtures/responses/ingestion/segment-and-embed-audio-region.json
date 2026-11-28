@@ -1,0 +1,30 @@
+{
+  "segments": [
+    {
+      "part_key": "clip",
+      "start": 0,
+      "end": 0,
+      "modality": "audio",
+      "region": {
+        "coordinate_system": "normalized_bbox",
+        "x": 0.25,
+        "y": 0.25,
+        "width": 0.5,
+        "height": 0.5
+      },
+      "temporal": {
+        "unit": "milliseconds",
+        "start_ms": 0,
+        "end_ms": 1000
+      },
+      "vectors": {
+        "example.crossmodal.unified": [
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    }
+  ]
+}

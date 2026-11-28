@@ -236,6 +236,11 @@ type Generation struct {
 	MetadataProjected        bool
 	// ItemKeywordsProjected pins item BM25 independently of legacy passage indexes.
 	ItemKeywordsProjected bool
+	// ModalityProjected reports that every segment object of the generation
+	// carries its modality and every item anchor its distinct segment
+	// modalities, so search can filter on them. Generations built before
+	// multimodal segments leave it false until they are rebuilt.
+	ModalityProjected bool
 	// Spaces are the vector spaces whose named vectors the generation's
 	// objects carry, the served one first. SpacesProjected is false for a
 	// generation built before named spaces: it serves SpaceID only and

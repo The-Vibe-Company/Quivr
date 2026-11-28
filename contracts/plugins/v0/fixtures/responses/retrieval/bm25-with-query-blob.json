@@ -1,0 +1,10 @@
+{
+  "requests": [
+    {
+      "primitive": "bm25",
+      "query_text": "harbour",
+      "query_blob_id": "blob-query-1",
+      "k": 5
+    }
+  ]
+}

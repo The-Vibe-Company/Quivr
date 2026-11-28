@@ -260,7 +260,11 @@ func (i Ingestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v c
 				Label:            s.Region.Label,
 			}
 		}
-		out[n] = processing.PluginSegment{SegmentInput: content.SegmentInput{PartKey: s.PartKey, Start: s.Start, End: s.End, LexicalText: s.LexicalText, Provenance: s.Provenance, SourceRanges: ranges, SourceSeparator: s.SourceSeparator, Region: region}, Vectors: vectors}
+		var temporal *content.TemporalAnchor
+		if s.Temporal != nil {
+			temporal = &content.TemporalAnchor{Unit: s.Temporal.Unit, StartMS: s.Temporal.StartMS, EndMS: s.Temporal.EndMS, FrameIndex: s.Temporal.FrameIndex, DerivativeVariant: s.Temporal.DerivativeVariant}
+		}
+		out[n] = processing.PluginSegment{SegmentInput: content.SegmentInput{PartKey: s.PartKey, Start: s.Start, End: s.End, LexicalText: s.LexicalText, Provenance: s.Provenance, SourceRanges: ranges, SourceSeparator: s.SourceSeparator, Region: region, Temporal: temporal, Modality: s.Modality}, Vectors: vectors}
 	}
 	return out, nil
 }
@@ -314,8 +318,13 @@ func (i Ingestor) EncodeQuery(ctx context.Context, org, key, text string) ([]flo
 	if !ok {
 		return nil, fmt.Errorf("%w: space %s is not declared by the pinned ingestion plugin", ErrUnavailable, key)
 	}
+	return i.encode(ctx, org, id, plugins.EmbedQuery{Modality: plugins.QueryModalityText, Text: text})
+}
+
+// encode posts one observed embed_query and reads its checked vector.
+func (i Ingestor) encode(ctx context.Context, org, space string, query plugins.EmbedQuery) ([]float32, error) {
 	started := time.Now()
-	result, err := i.embedQuery(ctx, plugins.InvocationID(), org, id, text)
+	result, err := i.embedQuery(ctx, plugins.InvocationID(), org, space, query)
 	observe(i.Pin, org, OpEmbedQuery, started, result, err)
 	if err != nil {
 		return nil, err
@@ -330,8 +339,8 @@ func (i Ingestor) EncodeQuery(ctx context.Context, org, key, text string) ([]flo
 }
 
 // embedQuery posts one embed_query within the contribution's query_timeout_ms.
-func (i Ingestor) embedQuery(ctx context.Context, invocation, org, space, text string) (*devhost.Result, error) {
-	body, err := plugins.BuildEmbedQueryRequest(plugins.EmbedQueryRequest{InvocationID: invocation, Contribution: "ingestion", OrganizationID: org, Configuration: i.Pin.Configuration, Space: space, Query: plugins.EmbedQuery{Modality: "text", Text: text}})
+func (i Ingestor) embedQuery(ctx context.Context, invocation, org, space string, query plugins.EmbedQuery) (*devhost.Result, error) {
+	body, err := plugins.BuildEmbedQueryRequest(plugins.EmbedQueryRequest{InvocationID: invocation, Contribution: "ingestion", OrganizationID: org, Configuration: i.Pin.Configuration, Space: space, Query: query})
 	if err != nil {
 		return nil, err
 	}
@@ -351,7 +360,10 @@ const WarmUpOrganization = "engine.warm-up"
 // so they are not observed.
 func (i Ingestor) Warm(ctx context.Context) error {
 	for _, space := range i.Pin.EnabledSpaces() {
-		if _, err := i.embedQuery(ctx, "warm-up-"+plugins.InvocationID(), WarmUpOrganization, space.ID, "warm-up"); err != nil {
+		if !slices.Contains(space.Space.QueryModalities, plugins.QueryModalityText) {
+			continue // an image-only query space has no text to warm up with
+		}
+		if _, err := i.embedQuery(ctx, "warm-up-"+plugins.InvocationID(), WarmUpOrganization, space.ID, plugins.EmbedQuery{Modality: plugins.QueryModalityText, Text: "warm-up"}); err != nil {
 			return fmt.Errorf("%w: %v", ErrUnavailable, err)
 		}
 	}

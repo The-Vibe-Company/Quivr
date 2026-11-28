@@ -1,0 +1,23 @@
+{
+  "segments": [
+    {
+      "part_key": "clip",
+      "start": 0,
+      "end": 0,
+      "modality": "video",
+      "temporal": {
+        "unit": "milliseconds",
+        "start_ms": 3000,
+        "end_ms": 1000
+      },
+      "vectors": {
+        "example.crossmodal.unified": [
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ]
+      }
+    }
+  ]
+}

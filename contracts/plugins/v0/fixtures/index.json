@@ -1453,7 +1453,7 @@
       "errors": [
         "schema_violation"
       ],
-      "description": "Plugin API 0.6 queries are text only."
+      "description": "An image query carries a query Blob, never text."
     },
     {
       "file": "requests/ingestion/embed-query-missing-space.json",
@@ -2065,6 +2065,88 @@
       "manifest": "manifests/valid/retrieval.yaml",
       "request": "requests/retrieval/search-round-1.json",
       "description": "A filter that widens the search's scope."
+    },
+    {
+      "file": "manifests/valid/retrieval-multimodal.yaml",
+      "schema": "plugin-manifest.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "description": "Plugin API 0.23 retrieval manifest."
+    },
+    {
+      "file": "manifests/valid/retrieval-multimodal-wide.yaml",
+      "schema": "plugin-manifest.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "description": "Retrieval manifest whose plugin_api range also admits versions before Plugin API 0.23."
+    },
+    {
+      "file": "requests/retrieval/search-image-query.json",
+      "schema": "retrieval-search-request.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "description": "Plugin API 0.23 round 2 of an image query: query modality and Blob, scope modalities, and served candidates with their modality."
+    },
+    {
+      "file": "responses/retrieval/near-vector-query-blob.json",
+      "schema": "retrieval-search-response.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "manifest": "manifests/valid/retrieval-multimodal.yaml",
+      "request": "requests/retrieval/search-image-query.json",
+      "description": "near_vector ranking by the search's query Blob, narrowed to image segments."
+    },
+    {
+      "file": "responses/retrieval/query-blob-wide-range.json",
+      "schema": "retrieval-search-response.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "incompatible_plugin_api"
+      ],
+      "manifest": "manifests/valid/retrieval-multimodal-wide.yaml",
+      "request": "requests/retrieval/search-image-query.json",
+      "description": "query_blob_id and modality filters require a plugin_api range admitting only Plugin API 0.23 or later."
+    },
+    {
+      "file": "responses/retrieval/query-blob-unknown.json",
+      "schema": "retrieval-search-response.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "unknown_query_blob"
+      ],
+      "manifest": "manifests/valid/retrieval-multimodal.yaml",
+      "request": "requests/retrieval/search-image-query.json",
+      "description": "A request ranks only by the Blob the caller searched with."
+    },
+    {
+      "file": "responses/retrieval/filter-modality-outside-scope.json",
+      "schema": "retrieval-search-response.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "filter_outside_scope"
+      ],
+      "manifest": "manifests/valid/retrieval-multimodal.yaml",
+      "request": "requests/retrieval/search-image-query.json",
+      "description": "A modality filter that widens the search's scope."
+    },
+    {
+      "file": "responses/retrieval/bm25-with-query-blob.json",
+      "schema": "retrieval-search-response.schema.json",
+      "valid": false,
+      "schema_valid": false,
+      "errors": [
+        "schema_violation"
+      ],
+      "manifest": "manifests/valid/retrieval-multimodal.yaml",
+      "request": "requests/retrieval/search-image-query.json",
+      "description": "Only near_vector ranks by a query Blob."
     },
     {
       "file": "responses/retrieval/requests-and-ranking.json",
@@ -2813,6 +2895,108 @@
       "manifest": "manifests/valid/ingestion-multimodal.yaml",
       "request": "requests/ingestion/segment-and-embed-blob.json",
       "description": "Image region extending past x + width = 1 is rejected semantically."
+    },
+    {
+      "file": "manifests/valid/ingestion-crossmodal.yaml",
+      "schema": "plugin-manifest.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "description": "Plugin API 0.23 ingestion manifest declaring one Cross-modal Vector Space that indexes text and images and encodes text and image queries."
+    },
+    {
+      "file": "manifests/invalid/ingestion-image-query-plugin-api-0.22.yaml",
+      "schema": "plugin-manifest.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "incompatible_plugin_api"
+      ],
+      "description": "Image query modalities require a plugin_api range admitting Plugin API 0.23."
+    },
+    {
+      "file": "requests/ingestion/embed-query-blob.json",
+      "schema": "ingestion-embed-query-request.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "description": "Plugin API 0.23 image query: a verified query Blob passed by a signed reference."
+    },
+    {
+      "file": "responses/ingestion/embed-query-crossmodal.json",
+      "schema": "ingestion-embed-query-response.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "manifest": "manifests/valid/ingestion-crossmodal.yaml",
+      "request": "requests/ingestion/embed-query-blob.json",
+      "description": "One vector for an image query in the Cross-modal Vector Space."
+    },
+    {
+      "file": "requests/ingestion/segment-and-embed-crossmodal.json",
+      "schema": "ingestion-segment-and-embed-request.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "description": "Plugin API 0.23 segment_and_embed request with a caption text Part, an image Blob Part with its pixel dimensions and a video Blob Part."
+    },
+    {
+      "file": "responses/ingestion/segment-and-embed-crossmodal.json",
+      "schema": "ingestion-segment-and-embed-response.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "manifest": "manifests/valid/ingestion-crossmodal.yaml",
+      "request": "requests/ingestion/segment-and-embed-crossmodal.json",
+      "description": "Text, image, video keyframe (whole and localized) and audio window segments with explicit modality and temporal anchors."
+    },
+    {
+      "file": "responses/ingestion/segment-and-embed-temporal-old-api.json",
+      "schema": "ingestion-segment-and-embed-response.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "multimodal_ingestion_unsupported"
+      ],
+      "manifest": "manifests/valid/ingestion-multimodal.yaml",
+      "request": "requests/ingestion/segment-and-embed-blob.json",
+      "description": "Segment modality and temporal anchors require Plugin API 0.23."
+    },
+    {
+      "file": "responses/ingestion/segment-and-embed-modality-mismatch.json",
+      "schema": "ingestion-segment-and-embed-response.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "invalid_modality"
+      ],
+      "manifest": "manifests/valid/ingestion-crossmodal.yaml",
+      "request": "requests/ingestion/segment-and-embed-crossmodal.json",
+      "description": "A text Part segment is text, and a temporal segment is video or audio."
+    },
+    {
+      "file": "responses/ingestion/segment-and-embed-temporal-reversed.json",
+      "schema": "ingestion-segment-and-embed-response.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "invalid_temporal"
+      ],
+      "manifest": "manifests/valid/ingestion-crossmodal.yaml",
+      "request": "requests/ingestion/segment-and-embed-crossmodal.json",
+      "description": "A temporal window ends at or after its start."
+    },
+    {
+      "file": "responses/ingestion/segment-and-embed-audio-region.json",
+      "schema": "ingestion-segment-and-embed-response.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "invalid_region"
+      ],
+      "manifest": "manifests/valid/ingestion-crossmodal.yaml",
+      "request": "requests/ingestion/segment-and-embed-crossmodal.json",
+      "description": "An audio segment carries no image region."
     },
     {
       "file": "manifests/valid/retrieval-deep-pool.yaml",

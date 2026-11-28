@@ -221,7 +221,27 @@
         },
         "reference": {
           "$ref": "normalizer-request.schema.json#/properties/input/properties/reference"
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Since Plugin API 0.23. Intrinsic pixel width of an image Blob Part as stored, before any EXIF rotation, when the engine knows it; sent with height."
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Since Plugin API 0.23. Intrinsic pixel height of an image Blob Part as stored, before any EXIF rotation, when the engine knows it; sent with width."
         }
+      },
+      "dependentRequired": {
+        "width": [
+          "height"
+        ],
+        "height": [
+          "width"
+        ]
       }
     }
   }
