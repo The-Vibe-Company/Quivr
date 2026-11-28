@@ -9,6 +9,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import zlib from "node:zlib";
+import { describe as describeRecord } from "../feed.mjs";
 
 test("upstream read failures remain retryable; out-of-corpus resources stay hidden", async (t) => {
   const upstream = http.createServer((req, res) => {
@@ -955,6 +956,7 @@ test("the Veille feed and Admin routes need the demo session", async (t) => {
     "/demo/admin/search-phases",
     "/demo/admin/history",
     "/demo/sources/logo/connector_any",
+    "/demo/explore/records/rec_1/versions/ver_1/parts/image/content",
   ])
     assert.equal((await fetch(base + route)).status, 401, route);
   assert.deepEqual(seen, [], "nothing reaches the core without a session");
@@ -1810,4 +1812,350 @@ test("admin routes use QUIVR_ADMIN_URL and QUIVR_ADMIN_KEY when separated", asyn
     assert.notEqual(code, 0);
     assert.match(stderr.join(""), /QUIVR_ADMIN_URL and QUIVR_ADMIN_KEY/);
   }
+});
+
+test("part content proxy streams bytes with corpus fence, ETag 304, variant checks, and safe headers", async (t) => {
+  const thumbBytes = Buffer.from("ffd8ffe000104a464946", "hex");
+  // > 2 MiB payload proves the streaming route bypasses upstreamCall's 2 MiB JSON cap.
+  const largeOriginal = Buffer.alloc((2 << 20) + 1024, 0x42);
+  const svgBytes = Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>");
+  const rawBytes = Buffer.from([1, 2, 3, 4]);
+  const seen = [];
+  const upstream = http.createServer((req, res) => {
+    seen.push({
+      method: req.method,
+      url: req.url,
+      auth: req.headers.authorization,
+      ifNoneMatch: req.headers["if-none-match"],
+    });
+    const url = new URL(req.url, "http://x");
+    const json = (status, data) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    const rec = url.pathname.match(/^\/v0\/records\/([\w-]+)$/);
+    if (rec) {
+      if (rec[1] === "rec_img")
+        return json(200, { record_id: "rec_img", source: { corpus_id: "demo", namespace: "photos", record_key: "harbor.jpg" } });
+      if (rec[1] === "rec_other")
+        return json(200, { record_id: "rec_other", source: { corpus_id: "private-corpus", namespace: "photos", record_key: "secret.jpg" } });
+      return json(404, { code: "not_found", message: "Not found" });
+    }
+    const content = url.pathname.match(
+      /^\/v0\/records\/([^/]+)\/versions\/([^/]+)\/parts\/([^/]+)\/content$/,
+    );
+    if (content) {
+      const recordId = decodeURIComponent(content[1]);
+      const versionId = decodeURIComponent(content[2]);
+      const partKey = decodeURIComponent(content[3]);
+      const variant = url.searchParams.get("variant");
+      const matchesEtag = (header, target) =>
+        (header || "")
+          .split(",")
+          .some((candidate) => {
+            const cleaned = candidate.trim().replace(/^W\//, "");
+            return cleaned === "*" || cleaned === target;
+          });
+      if (recordId !== "rec_img" || versionId !== "v_1" || partKey === "missing")
+        return json(404, { code: "not_found", message: "Not found" });
+      if ((partKey === "image" || partKey === "image:0") && variant === "thumbnail") {
+        const etag = '"thumb-sha256"';
+        if (matchesEtag(req.headers["if-none-match"], etag)) {
+          res.writeHead(304, { ETag: etag });
+          return res.end();
+        }
+        res.writeHead(200, {
+          "Content-Type": "image/jpeg",
+          "Content-Length": String(thumbBytes.length),
+          ETag: etag,
+          "Cache-Control": "private, no-store",
+        });
+        return res.end(thumbBytes);
+      }
+      if (partKey === "image" && variant === "original") {
+        res.writeHead(200, {
+          "Content-Type": "image/png",
+          "Content-Length": String(largeOriginal.length),
+          ETag: '"orig-sha256"',
+        });
+        return res.end(largeOriginal);
+      }
+      if (partKey === "vector") {
+        res.writeHead(200, {
+          "Content-Type": "image/svg+xml; charset=utf-8",
+          ETag: '"svg-sha256"',
+        });
+        return res.end(svgBytes);
+      }
+      if (partKey === "mystery") {
+        res.writeHead(200, {});
+        return res.end(rawBytes);
+      }
+      return json(404, { code: "not_found", message: "Not found" });
+    }
+    json(404, { code: "not_found" });
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+  const base = await startDemo(t, upstream.address().port);
+  const expectedCsp =
+    "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+
+  // Default variant is thumbnail; safe raster image is served inline with strict CSP and ETag.
+  const thumb = await fetch(`${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content`);
+  assert.equal(thumb.status, 200);
+  assert.equal(thumb.headers.get("content-type"), "image/jpeg");
+  assert.equal(thumb.headers.get("content-disposition"), "inline");
+  assert.equal(thumb.headers.get("etag"), '"thumb-sha256"');
+  assert.equal(thumb.headers.get("cache-control"), "private, no-cache");
+  assert.equal(thumb.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(thumb.headers.get("content-security-policy"), expectedCsp);
+  assert.deepEqual(Buffer.from(await thumb.arrayBuffer()), thumbBytes);
+  const thumbCall = seen.find((r) => r.url.includes("/parts/image/content"));
+  assert.equal(thumbCall.url, "/v0/records/rec_img/versions/v_1/parts/image/content?variant=thumbnail");
+  assert.equal(thumbCall.auth, "Bearer fixture-server-key");
+
+  // If-None-Match is forwarded (exact and multi-value weak validators) and yields 304 Not Modified.
+  for (const validator of ['"thumb-sha256"', '"other-sha256", W/"thumb-sha256"']) {
+    const notModified = await fetch(
+      `${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content?variant=thumbnail`,
+      { headers: { "If-None-Match": validator } },
+    );
+    assert.equal(notModified.status, 304, validator);
+    assert.equal(notModified.headers.get("etag"), '"thumb-sha256"', validator);
+    assert.equal(notModified.headers.get("cache-control"), "private, no-cache", validator);
+    assert.equal(notModified.headers.get("x-content-type-options"), "nosniff", validator);
+    assert.equal(notModified.headers.get("content-security-policy"), expectedCsp, validator);
+    assert.equal((await notModified.arrayBuffer()).byteLength, 0, validator);
+    assert.equal(seen.at(-1).ifNoneMatch, validator);
+  }
+
+  // Encoded Part keys containing characters outside \w.- (e.g. colons) decode and proxy cleanly.
+  const encodedKey = await fetch(
+    `${base}/demo/explore/records/rec_img/versions/v_1/parts/${encodeURIComponent("image:0")}/content`,
+  );
+  assert.equal(encodedKey.status, 200);
+  assert.equal(
+    seen.at(-1).url,
+    "/v0/records/rec_img/versions/v_1/parts/image%3A0/content?variant=thumbnail",
+  );
+  assert.deepEqual(Buffer.from(await encodedKey.arrayBuffer()), thumbBytes);
+
+  // Original variant streams > 2 MiB binary payload without hitting JSON buffer caps.
+  const orig = await fetch(
+    `${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content?variant=original`,
+  );
+  assert.equal(orig.status, 200);
+  assert.equal(orig.headers.get("content-type"), "image/png");
+  assert.equal(orig.headers.get("content-disposition"), "inline");
+  assert.equal(orig.headers.get("content-length"), String(largeOriginal.length));
+  assert.deepEqual(Buffer.from(await orig.arrayBuffer()), largeOriginal);
+
+  // Non-raster types (SVG) and missing Content-Type are forced to attachment and safe defaults.
+  const svg = await fetch(
+    `${base}/demo/explore/records/rec_img/versions/v_1/parts/vector/content?variant=original`,
+  );
+  assert.equal(svg.status, 200);
+  assert.equal(svg.headers.get("content-type"), "image/svg+xml");
+  assert.equal(svg.headers.get("content-disposition"), "attachment");
+  assert.equal(svg.headers.get("content-security-policy"), expectedCsp);
+  assert.deepEqual(Buffer.from(await svg.arrayBuffer()), svgBytes);
+
+  const mystery = await fetch(
+    `${base}/demo/explore/records/rec_img/versions/v_1/parts/mystery/content?variant=preview`,
+  );
+  assert.equal(mystery.status, 200);
+  assert.equal(mystery.headers.get("content-type"), "application/octet-stream");
+  assert.equal(mystery.headers.get("content-disposition"), "attachment");
+  assert.deepEqual(Buffer.from(await mystery.arrayBuffer()), rawBytes);
+
+  // Cross-corpus records, unknown records, and missing parts stay hidden (404), never streaming content.
+  const beforeCross = seen.length;
+  assert.equal(
+    (await fetch(`${base}/demo/explore/records/rec_other/versions/v_1/parts/image/content`)).status,
+    404,
+  );
+  assert.ok(
+    seen.slice(beforeCross).every((r) => !r.url.includes("/parts/")),
+    "cross-corpus record must be fenced before fetching part content",
+  );
+  const beforeUnknown = seen.length;
+  assert.equal(
+    (await fetch(`${base}/demo/explore/records/rec_unknown/versions/v_1/parts/image/content`)).status,
+    404,
+  );
+  assert.ok(
+    seen.slice(beforeUnknown).every((r) => !r.url.includes("/parts/")),
+    "unknown record must be fenced before fetching part content",
+  );
+  assert.equal(
+    (await fetch(`${base}/demo/explore/records/rec_img/versions/v_1/parts/missing/content`)).status,
+    404,
+  );
+
+  // Invalid variant values and unsafe/malformed path segments are rejected before hitting upstream.
+  const beforeBad = seen.length;
+  for (const query of ["?variant=full", "?variant="]) {
+    const res = await fetch(
+      `${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content${query}`,
+    );
+    assert.equal(res.status, 422, query);
+  }
+  for (const badPart of ["bad%2Fkey", "bad%5Ckey", "bad%00key", "%ZZ"]) {
+    const res = await fetch(
+      `${base}/demo/explore/records/rec_img/versions/v_1/parts/${badPart}/content`,
+    );
+    assert.equal(res.status, 400, badPart);
+  }
+  assert.equal(
+    (await raw(`${base}/demo/explore/records/rec_img/versions/v_1/parts/%2e%2e/content`)).status,
+    404,
+  );
+  assert.equal(seen.length, beforeBad, "invalid variant or segment must not hit upstream");
+});
+
+test("describe handles normalized image versions with child text parts while excluding source_html", () => {
+  const imageBlob = {
+    key: "image",
+    role: "image",
+    content: { kind: "blob", blob_id: "blob_img_1", media_type: "image/jpeg" },
+  };
+  const child = (key, role, text) => ({
+    key,
+    role,
+    parent_key: "image",
+    content: { kind: "text", text },
+  });
+
+  // Full image-metadata normalized version: title + caption + metadata + excluded source_html.
+  const full = describeRecord(
+    {
+      record_id: "rec_1",
+      source: { corpus_id: "demo", namespace: "photos", record_key: "albums/2026/harbor.jpg" },
+    },
+    {
+      version_id: "v_1",
+      manifest: {
+        parts: [
+          imageBlob,
+          child("title", "title", "Harbor at dawn"),
+          child("metadata", "metadata", "Camera: ExampleCam\nImage: JPEG, 1600 x 1200 pixels"),
+          child("caption", "caption", "Fishing boats leaving the pier"),
+          child("body_html", "source_html", "<p>Raw markup</p>"),
+          {
+            key: "nested_note",
+            role: "body",
+            parent_key: "title",
+            content: { kind: "text", text: "Ignored child of non-blob part" },
+          },
+        ],
+      },
+      extensions: {
+        "image-metadata.image": {
+          schema_version: "1",
+          data: { width: 1600, height: 1200, format: "jpeg" },
+        },
+      },
+    },
+    "2026-10-05T08:00:00.000Z",
+  );
+  assert.deepEqual(full, {
+    record_id: "rec_1",
+    version_id: "v_1",
+    corpus_id: "demo",
+    namespace: "photos",
+    title: "Harbor at dawn",
+    excerpt: "Fishing boats leaving the pier",
+    media: {
+      part_key: "image",
+      media_type: "image/jpeg",
+      blob_id: "blob_img_1",
+      width: 1600,
+      height: 1200,
+    },
+    received_at: "2026-10-05T08:00:00.000Z",
+  });
+
+  // No title part, caption present: title falls back to caption snippet.
+  const captionFallback = describeRecord(
+    {
+      record_id: "rec_2",
+      source: { corpus_id: "demo", namespace: "photos", record_key: "albums/dawn.jpg" },
+    },
+    {
+      version_id: "v_2",
+      manifest: {
+        parts: [
+          imageBlob,
+          child("caption", "caption", "Sunrise over the breakwater\nCalm tide"),
+          child("metadata", "metadata", "Image: JPEG, 1600 x 1200 pixels"),
+        ],
+      },
+    },
+  );
+  assert.equal(captionFallback.title, "Sunrise over the breakwater");
+  assert.equal(captionFallback.excerpt, "Calm tide");
+
+  // No title and no caption, only metadata: title falls back to filename from record_key, excerpt keeps metadata.
+  const filenameFallback = describeRecord(
+    {
+      record_id: "rec_3",
+      source: { corpus_id: "demo", namespace: "photos", record_key: "uploads/2026/bridge%20view.png" },
+    },
+    {
+      version_id: "v_3",
+      manifest: {
+        parts: [
+          {
+            key: "image",
+            role: "image",
+            content: { kind: "blob", blob_id: "blob_img_3", media_type: "image/png" },
+          },
+          child("metadata", "metadata", "Image: PNG, 800 x 600 pixels"),
+          child("body_html", "source_html", "<div>Must never appear</div>"),
+        ],
+      },
+      extensions: {
+        "crossmodal.image.metadata": {
+          schema_version: "1",
+          data: { width: 800, height: 600 },
+        },
+      },
+    },
+  );
+  assert.equal(filenameFallback.title, "bridge view.png");
+  assert.equal(filenameFallback.excerpt, "Image: PNG, 800 x 600 pixels");
+  assert.deepEqual(filenameFallback.media, {
+    part_key: "image",
+    media_type: "image/png",
+    blob_id: "blob_img_3",
+    width: 800,
+    height: 600,
+  });
+
+  // Non-image text record with body_html child keeps source_html excluded and has no media descriptor.
+  const textOnly = describeRecord(
+    { record_id: "rec_4", source: { corpus_id: "demo", namespace: "wire", record_key: "doc-4" } },
+    {
+      version_id: "v_4",
+      manifest: {
+        parts: [
+          { key: "body", role: "body", content: { kind: "text", text: "Plain title\nPlain body" } },
+          {
+            key: "body_html",
+            role: "source_html",
+            parent_key: "body",
+            content: { kind: "text", text: "<p>HTML</p>" },
+          },
+        ],
+      },
+    },
+  );
+  assert.equal(textOnly.title, "Plain title");
+  assert.equal(textOnly.excerpt, "Plain body");
+  assert.equal(textOnly.media, undefined);
 });

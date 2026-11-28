@@ -59,15 +59,37 @@ const date = (value) =>
     ? new Date(value).toISOString()
     : undefined;
 
+const filenameFrom = (recordKey) => {
+  if (typeof recordKey !== "string") return "";
+  const clean = recordKey.trim().split(/[?#]/, 1)[0];
+  const last = clean.split(/[/\\]+/).filter(Boolean).at(-1) || "";
+  try {
+    return collapse(decodeURIComponent(last));
+  } catch {
+    return collapse(last);
+  }
+};
+const positiveDim = (value) =>
+  typeof value === "number" && Number.isFinite(value) && value > 0
+    ? value
+    : undefined;
+
 /**
- * The feed item of a Record's current Version: source, title, excerpt, and
- * the original article's address when its source gives one.
+ * The feed item of a Record's current Version: source, title, excerpt,
+ * compact image media descriptor when present, and the original article's
+ * address when its source gives one.
  */
 export function describe(record, version, receivedAt) {
-  const texts = (version.manifest?.parts || []).filter(
+  const parts = version.manifest?.parts || [];
+  const blobKeys = new Set(
+    parts
+      .filter((part) => part.content?.kind === "blob" && part.key)
+      .map((part) => part.key),
+  );
+  const texts = parts.filter(
     (part) =>
       part.content?.kind === "text" &&
-      !part.parent_key &&
+      (!part.parent_key || blobKeys.has(part.parent_key)) &&
       part.role !== "source_html" &&
       collapse(part.content.text),
   );
@@ -76,16 +98,26 @@ export function describe(record, version, receivedAt) {
   const bodyPart =
     rest.find((part) => part.role === "body") ||
     rest.find((part) => part.role === "summary") ||
-    rest[0];
+    rest.find((part) => part.role === "caption") ||
+    rest.find((part) => part.role !== "metadata") ||
+    rest.find((part) => part.role === "metadata");
   let title = collapse(titlePart?.content.text);
   let excerpt = collapse(bodyPart?.content.text);
   if (!title) {
-    // A pasted text has no title Part: its first line stands in for one.
-    const raw = (bodyPart?.content.text || "").trim();
-    const [first = "", ...others] = raw.split(/\n+/);
-    title = collapse(first);
-    excerpt = collapse(others.join(" "));
-    if (title.length > TITLE_CHARS && !excerpt) excerpt = title;
+    const fallbackToBodyLine = () => {
+      // A pasted text or caption without a title Part: its first line stands in for one.
+      const raw = (bodyPart?.content.text || "").trim();
+      const [first = "", ...others] = raw.split(/\n+/);
+      title = collapse(first);
+      excerpt = collapse(others.join(" "));
+      if (title.length > TITLE_CHARS && !excerpt) excerpt = title;
+    };
+    if (bodyPart && bodyPart.role !== "metadata") {
+      fallbackToBodyLine();
+    } else {
+      title = filenameFrom(record.source?.record_key);
+      if (!title && bodyPart) fallbackToBodyLine();
+    }
   }
   const rss = version.extensions?.[RSS_EXTENSION]?.data?.item;
   const item = {
@@ -96,6 +128,30 @@ export function describe(record, version, receivedAt) {
     title: clip(title, TITLE_CHARS),
     excerpt: clip(excerpt, EXCERPT_CHARS),
   };
+  const imagePart =
+    parts.find(
+      (part) => part.content?.kind === "blob" && part.role === "image",
+    ) ||
+    parts.find(
+      (part) =>
+        part.content?.kind === "blob" &&
+        typeof part.content.media_type === "string" &&
+        part.content.media_type.toLowerCase().startsWith("image/"),
+    );
+  if (imagePart?.key) {
+    const metaA = version.extensions?.["image-metadata.image"]?.data;
+    const metaB = version.extensions?.["crossmodal.image.metadata"]?.data;
+    const width = positiveDim(metaA?.width) ?? positiveDim(metaB?.width);
+    const height = positiveDim(metaA?.height) ?? positiveDim(metaB?.height);
+    const media = {
+      part_key: imagePart.key,
+      media_type: imagePart.content.media_type || "",
+      blob_id: imagePart.content.blob_id || "",
+    };
+    if (width !== undefined) media.width = width;
+    if (height !== undefined) media.height = height;
+    item.media = media;
+  }
   const published = date(rss?.published) || date(rss?.updated);
   if (published) item.published_at = published;
   const link = webLink(rss?.link) || webLink(rss?.links?.[0]);

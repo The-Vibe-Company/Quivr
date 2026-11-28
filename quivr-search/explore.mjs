@@ -21,6 +21,7 @@
 // The engine lists no Record's Versions: the history shows those the demo
 // read since it started (the feeds reread each new Version), bounded.
 import { describe } from "./feed.mjs";
+import { parseServerTiming } from "./phases.mjs";
 
 export const COMMON_FIELDS = [
   ["language", "string"],
@@ -490,12 +491,14 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       }),
     );
     signal?.throwIfAborted();
+    const timing = parseServerTiming(response.serverTiming);
     return {
       items: records.filter(Boolean),
       excluded_corpora: response.data.excluded_corpora,
       retrieval_profile: response.data.retrieval_profile,
       // As many passages as asked: more documents may match.
       bounded: (response.data.items || []).length >= SEARCH_LIMIT,
+      ...(Object.keys(timing).length ? { timing } : {}),
     };
   }
 
@@ -620,6 +623,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       if (data.excluded_corpora?.length) page.excluded_corpora = data.excluded_corpora;
       if (data.retrieval_profile) page.retrieval_profile = data.retrieval_profile;
       if (data.bounded) page.bounded = true;
+      if (data.timing) page.timing = data.timing;
       return page;
     },
     /**

@@ -3,6 +3,14 @@
 // reaches the browser.
 import { request } from "./search";
 
+export interface FeedMedia {
+  part_key: string;
+  media_type: string;
+  blob_id: string;
+  width?: number;
+  height?: number;
+}
+
 export interface FeedItem {
   record_id: string;
   version_id: string;
@@ -12,6 +20,8 @@ export interface FeedItem {
   namespace: string;
   title: string;
   excerpt: string;
+  /** Compact image descriptor when the Version carries an image Blob Part. */
+  media?: FeedMedia;
   /** When the facade saw this Version arrive. */
   received_at?: string;
   /** The source's own publication date, when it has one (RSS items). */
