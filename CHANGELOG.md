@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.4.1](https://github.com/The-Vibe-Company/quivr/compare/v2.4.0...v2.4.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* **web:** fall back to lexical search in Explorer on model_unavailable ([#4086](https://github.com/The-Vibe-Company/quivr/issues/4086)) ([67bba7c](https://github.com/The-Vibe-Company/quivr/commit/67bba7cf9a0df95526ec2c585b68e956017ca9f4))
+
 ## [2.4.0](https://github.com/The-Vibe-Company/quivr/compare/v2.3.1...v2.4.0) (2026-11-28)
 
 
