@@ -7,6 +7,10 @@ import {
   fetchRecordDetail,
   fetchVersion,
   fieldValues,
+  filenameFrom,
+  imageFactRows,
+  imageMetadataOf,
+  imagePartOf,
   textsOf,
   valueLabel,
   wordCount,
@@ -14,6 +18,7 @@ import {
   type VersionDetail,
 } from "../../lib/explore";
 import { Notice } from "../ui";
+import { ImagePreview } from "./ImagePreview";
 import { dayLabel, timeLabel } from "./WireList";
 
 // The history shows this many Versions, the newest.
@@ -106,20 +111,39 @@ export function Preview({
     const f = field(name);
     return f ? fieldValues(version, f) : [];
   };
-  const { title, texts } = textsOf(version);
-  const headline = title || texts[0]?.text.trim().split("\n")[0] || "Sans titre";
-  const lede = (title ? texts[0]?.text : texts[1]?.text)?.trim();
+  const { title, texts, captions, metadata } = textsOf(version);
+  const imageMeta = imageMetadataOf(version);
+  const imagePart = imagePartOf(version);
+  const rawCaption = captions[0]?.text.trim() || imageMeta?.caption?.trim();
+  const headline =
+    title ||
+    imageMeta?.headline ||
+    imageMeta?.title ||
+    rawCaption?.split("\n")[0] ||
+    texts[0]?.text.trim().split("\n")[0] ||
+    filenameFrom(record.source.record_key) ||
+    "Sans titre";
+  const captionBody =
+    rawCaption && !title && !imageMeta?.headline && !imageMeta?.title
+      ? rawCaption.split(/\n+/).slice(1).join(" ").trim()
+      : rawCaption;
+  const lede =
+    captionBody ||
+    (title || imageMeta?.headline || imageMeta?.title || rawCaption ? texts[0]?.text : texts[1]?.text)?.trim() ||
+    (!imageMeta ? metadata[0]?.text.trim() : undefined);
   const language = String(values("metadata.language")[0] || "");
-  const at = String(values("metadata.published_at")[0] || version.accepted_at || "");
+  const at = String(values("metadata.published_at")[0] || imageMeta?.captured_at || version.accepted_at || "");
   const corrected = detail.versions.length > 1;
   const list = (name: string) => values(name).map((v) => valueLabel(v, undefined, name)).join(", ");
+  const words = wordCount(version);
   const rows = [
     ["Lieu", list("metadata.place")],
     ["Pays", list("metadata.country")],
     ["Sujets", list("metadata.subjects")],
     ["Source", list("metadata.source")],
-    ["Mots", countLabel(wordCount(version))],
+    ...(words > 0 ? [["Mots", countLabel(words)]] : []),
   ].filter(([, v]) => v);
+  const exifRows = imageMeta ? imageFactRows(imageMeta) : [];
   const xml = blobs.some((b) => /xml/i.test(b.media_type));
   const sourceParts = version.manifest.parts.filter((p) => p.role === "source_html" || p.content.kind === "blob");
   const raw = {
@@ -150,10 +174,36 @@ export function Preview({
       <h2 id="preview-title" dir="auto">
         {headline}
       </h2>
+      {imagePart && (
+        <ImagePreview
+          key={`${record.record_id}:${version.version_id}:${imagePart.key}`}
+          compact
+          recordId={record.record_id}
+          versionId={version.version_id}
+          partKey={imagePart.key}
+          alt={headline}
+          width={imageMeta?.width}
+          height={imageMeta?.height}
+          format={imageMeta?.format}
+        />
+      )}
       {lede && (
         <p className="preview-lede" dir="auto">
           {lede}
         </p>
+      )}
+      {exifRows.length > 0 && (
+        <section className="preview-exif" aria-labelledby="preview-exif-title">
+          <h3 id="preview-exif-title">EXIF / IPTC</h3>
+          <dl className="preview-fields preview-exif-fields">
+            {exifRows.map(([label, value]) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd dir="auto">{value}</dd>
+              </div>
+            ))}
+          </dl>
+        </section>
       )}
       {rows.length > 0 && (
         <dl className="preview-fields">

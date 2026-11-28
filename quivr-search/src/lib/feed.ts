@@ -6,7 +6,8 @@ import { request } from "./search";
 export interface FeedMedia {
   part_key: string;
   media_type: string;
-  blob_id: string;
+  /** Omitted by the facade when the image Blob Part carries no blob_id. */
+  blob_id?: string;
   width?: number;
   height?: number;
 }

@@ -6,6 +6,10 @@ import {
   fetchRecordDetail,
   fetchVersion,
   fieldValues,
+  filenameFrom,
+  imageFactRows,
+  imageMetadataOf,
+  imagePartOf,
   sizeLabel,
   textsOf,
   valueLabel,
@@ -16,10 +20,11 @@ import { diffWords, summarize } from "../../lib/diff";
 import { formatAbsolute } from "../../lib/connectors";
 import { displayName } from "../../lib/sourceNames";
 import { LoadingState, Notice } from "../ui";
+import { ImagePreview } from "./ImagePreview";
 
 const fullText = (version: VersionDetail) => {
-  const { title, texts } = textsOf(version);
-  return [title, ...texts.map((t) => t.text)].filter(Boolean).join("\n\n");
+  const { title, captions, texts } = textsOf(version);
+  return [title, ...captions.map((c) => c.text), ...texts.map((t) => t.text)].filter(Boolean).join("\n\n");
 };
 
 /**
@@ -118,9 +123,29 @@ export function RecordPage({
   const { record, corpus, blobs } = detail;
   const current = detail.version;
   const shownText = version ? textsOf(version) : null;
+  const imageMeta = version ? imageMetadataOf(version) : null;
+  const imagePart = version ? imagePartOf(version) : undefined;
+  const exifRows = imageMeta ? imageFactRows(imageMeta, { includeKeywords: true }) : [];
+  const displayCaptions = shownText?.captions.length
+    ? shownText.captions
+    : imageMeta?.caption
+      ? [{ key: "image-meta-caption", role: "caption", text: imageMeta.caption }]
+      : [];
   // A text without a title Part (one added by hand) is titled by its first line.
   const title =
-    shownText?.title || shownText?.texts[0]?.text.trim().split("\n")[0] || "Sans titre";
+    shownText?.title ||
+    imageMeta?.headline ||
+    imageMeta?.title ||
+    displayCaptions[0]?.text.trim().split("\n")[0] ||
+    shownText?.texts[0]?.text.trim().split("\n")[0] ||
+    filenameFrom(record.source.record_key) ||
+    "Sans titre";
+  const bodyMetadata = !imageMeta ? shownText?.metadata || [] : [];
+  const hasReadableContent =
+    !!imagePart ||
+    !!displayCaptions.length ||
+    !!shownText?.texts.length ||
+    !!bodyMetadata.length;
   const fields = [...corpus.common, ...corpus.own];
   const values = version
     ? fields
@@ -163,7 +188,7 @@ export function RecordPage({
         )}
       </header>
       <div className="record-grid">
-        <section className="panel panel-pad record-text" aria-label="Texte">
+        <section className="panel panel-pad record-text" aria-label={imagePart ? "Image et texte" : "Texte"}>
           {!shown ? (
             <p className="muted">Ce document n’a plus de version lisible.</p>
           ) : failed.has(shown) ? (
@@ -172,12 +197,36 @@ export function RecordPage({
             </Notice>
           ) : !version ? (
             <LoadingState label="Chargement du texte…" rows={3} />
-          ) : shownText?.texts.length ? (
-            shownText.texts.map((t) => (
-              <p key={t.key} className="reader-text">
-                {t.text.trim()}
-              </p>
-            ))
+          ) : hasReadableContent ? (
+            <>
+              {imagePart && (
+                <ImagePreview
+                  key={`${record.record_id}:${version.version_id}:${imagePart.key}`}
+                  recordId={record.record_id}
+                  versionId={version.version_id}
+                  partKey={imagePart.key}
+                  alt={title}
+                  width={imageMeta?.width}
+                  height={imageMeta?.height}
+                  format={imageMeta?.format}
+                />
+              )}
+              {displayCaptions.map((c) => (
+                <p key={c.key} className="record-caption" dir="auto">
+                  {c.text.trim()}
+                </p>
+              ))}
+              {shownText?.texts.map((t) => (
+                <p key={t.key} className="reader-text" dir="auto">
+                  {t.text.trim()}
+                </p>
+              ))}
+              {bodyMetadata.map((m) => (
+                <p key={m.key} className="reader-text" dir="auto">
+                  {m.text.trim()}
+                </p>
+              ))}
+            </>
           ) : (
             <p className="muted">Ce document n’a pas de texte en dehors de son titre.</p>
           )}
@@ -215,6 +264,19 @@ export function RecordPage({
               )}
             </dl>
           </section>
+          {exifRows.length > 0 && (
+            <section className="panel panel-pad record-meta record-exif" aria-labelledby="exif-title">
+              <h3 id="exif-title">EXIF / IPTC</h3>
+              <dl>
+                {exifRows.map(([label, value]) => (
+                  <div key={label}>
+                    <dt>{label}</dt>
+                    <dd dir="auto">{value}</dd>
+                  </div>
+                ))}
+              </dl>
+            </section>
+          )}
           <section className="panel panel-pad record-versions" aria-labelledby="versions-title">
             <h3 id="versions-title">Versions</h3>
             <ol>
@@ -288,8 +350,9 @@ export function RecordPage({
               </ul>
             )}
             <p className="facets-note">
-              Ce que Quivr garde de la source : ses extensions, sa provenance et ses parties
-              d’origine. Quivr ne sert pas encore les octets des fichiers sources.
+              {imagePart
+                ? "Ce que Quivr garde de la source : ses extensions, sa provenance et ses parties d’origine. L’image est servie directement par le proxy de contenu."
+                : "Ce que Quivr garde de la source : ses extensions, sa provenance et ses parties d’origine. Quivr ne sert pas encore les octets des fichiers sources."}
             </p>
             <pre>{JSON.stringify(raw, null, 2)}</pre>
           </div>

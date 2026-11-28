@@ -7,14 +7,17 @@ import {
   countLabel,
   estimateLabel,
   fetchExplore,
+  formatTimingDetail,
   predicatesOf,
   rangeLabel,
   readState,
+  searchTimingMs,
   TIMELINE_FIELD,
   valueLabel,
   writeState,
   type ExplorePage,
   type ExplorerState,
+  type Modality,
   type Range,
 } from "../../lib/explore";
 import { EmptyState, InBar, Notice, type Bar } from "../ui";
@@ -134,9 +137,10 @@ export function ExplorerView({
       return { ...s, selection };
     });
   }, [corpora, types, state.selection]);
+  const modality: Modality = state.modality === "image" || state.modality === "text" ? state.modality : "all";
   const predicates = useMemo(
-    () => predicatesOf(state.selection, types, state.range),
-    [state.selection, state.range, types],
+    () => predicatesOf(state.selection, types, state.range, modality),
+    [state.selection, state.range, modality, types],
   );
   const listKey = JSON.stringify([picked, predicates, state.q]);
   // The list's current reads: a filter or corpus change aborts the page of
@@ -282,7 +286,8 @@ export function ExplorerView({
       return { selection };
     });
   const setRange = (range: Range | undefined) => filter(() => ({ range }));
-  const clearAll = () => filter(() => ({ selection: {}, range: undefined, window: undefined }));
+  const setModality = (next: Modality) => filter(() => ({ modality: next === "all" ? undefined : next }));
+  const clearAll = () => filter(() => ({ selection: {}, range: undefined, window: undefined, modality: undefined }));
   // On a narrow screen there is no preview: a click opens the document.
   const select = (id: string, by: "click" | "key") =>
     narrow && by === "click" ? onRecord(id) : setState((s) => ({ ...s, selected: id }));
@@ -304,7 +309,7 @@ export function ExplorerView({
   const picks = Object.entries(state.selection)
     .filter(([field]) => types.has(field))
     .flatMap(([field, values]) => values.map((value) => ({ field, value })));
-  const active = picks.length + (state.range ? 1 : 0);
+  const active = picks.length + (state.range ? 1 : 0) + (modality !== "all" ? 1 : 0);
   // The corpora left out, as the list and the common fields' counts of the
   // same filters report them.
   const excluded = mergeExclusions([
@@ -319,11 +324,13 @@ export function ExplorerView({
   const items = useMemo(() => (byDay ? byDate(page?.items || []) : page?.items || []), [page, byDay]);
   const first = lead?.key === listKey ? (byDay ? lead.byDate : lead.byRank) : undefined;
   const previewed = state.selected || first || items[0]?.record_id || null;
+  const timingMs = state.q && status === "ready" ? searchTimingMs(page?.timing) : undefined;
+  const timingDetail = timingMs !== undefined ? formatTimingDetail(page?.timing) : "";
   const count = state.q
     ? status === "ready" && page
       ? page.bounded
-        ? `${countLabel(page.items.length)} premier${page.items.length > 1 ? "s" : ""} résultat${page.items.length > 1 ? "s" : ""}`
-        : `${countLabel(page.items.length)} résultat${page.items.length > 1 ? "s" : ""}`
+        ? `${countLabel(items.length)} premier${items.length > 1 ? "s" : ""} résultat${items.length > 1 ? "s" : ""}`
+        : `${countLabel(items.length)} résultat${items.length > 1 ? "s" : ""}`
       : ""
     : !predicates.length && documents !== undefined
       ? `${countLabel(documents)} document${documents > 1 ? "s" : ""}`
@@ -456,33 +463,58 @@ export function ExplorerView({
           onRange={setRange}
           onWindow={(window) => setState((s) => ({ ...s, window }))}
         />
-        <div className="explorer-picks" role="group" aria-label="Filtres actifs">
-          <span className="explorer-count" role="status">
-            {count}
-            {state.q && count && <span className="explorer-query"> pour « {state.q} »</span>}
-          </span>
-          {state.range && (
-            <button type="button" className="pick-chip" onClick={() => filter(() => ({ range: undefined }))}>
-              <span className="pick-field">Période</span> {rangeLabel(state.range)}
-              <X size={12} aria-hidden="true" />
-              <span className="visually-hidden">, retirer ce filtre</span>
-            </button>
-          )}
-          {picks.map(({ field, value }) => (
-            <button key={`${field}:${value}`} type="button" className="pick-chip" onClick={() => toggle(field, value)}>
-              <span className="pick-field">{fieldLabel(field)}</span> {valueLabel(value, types.get(field), field)}
-              <X size={12} aria-hidden="true" />
-              <span className="visually-hidden">, retirer ce filtre</span>
-            </button>
-          ))}
-          {active === 0 && !state.q && (
-            <span className="explorer-hint">Aucun filtre : cochez une valeur à gauche ou glissez sur la chronologie.</span>
-          )}
-          {active > 0 && (
-            <button type="button" className="link-button explorer-clear" onClick={clearAll}>
-              Tout effacer
-            </button>
-          )}
+        <div className="explorer-toolbar">
+          <div className="explorer-modality" role="group" aria-label="Type de contenu">
+            {(
+              [
+                ["all", "Tous"],
+                ["text", "Textes"],
+                ["image", "Images"],
+              ] as const
+            ).map(([value, label]) => (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={modality === value}
+                onClick={() => setModality(value)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="explorer-picks" role="group" aria-label="Filtres actifs">
+            <span className="explorer-count" role="status">
+              {count}
+              {state.q && count && <span className="explorer-query"> pour « {state.q} »</span>}
+            </span>
+            {timingMs !== undefined && (
+              <span className="explorer-timing" title={timingDetail || undefined}>
+                {countLabel(timingMs)} ms
+              </span>
+            )}
+            {state.range && (
+              <button type="button" className="pick-chip" onClick={() => filter(() => ({ range: undefined }))}>
+                <span className="pick-field">Période</span> {rangeLabel(state.range)}
+                <X size={12} aria-hidden="true" />
+                <span className="visually-hidden">, retirer ce filtre</span>
+              </button>
+            )}
+            {picks.map(({ field, value }) => (
+              <button key={`${field}:${value}`} type="button" className="pick-chip" onClick={() => toggle(field, value)}>
+                <span className="pick-field">{fieldLabel(field)}</span> {valueLabel(value, types.get(field), field)}
+                <X size={12} aria-hidden="true" />
+                <span className="visually-hidden">, retirer ce filtre</span>
+              </button>
+            ))}
+            {active === 0 && !state.q && (
+              <span className="explorer-hint">Aucun filtre : cochez une valeur à gauche ou glissez sur la chronologie.</span>
+            )}
+            {active > 0 && (
+              <button type="button" className="link-button explorer-clear" onClick={clearAll}>
+                Tout effacer
+              </button>
+            )}
+          </div>
         </div>
         <div className="explorer-columns">
           {narrow ? (
@@ -532,6 +564,11 @@ export function ExplorerView({
                       {picks.length > 0 && (
                         <button type="button" className="button" onClick={() => filter(() => ({ selection: {} }))}>
                           Retirer les filtres
+                        </button>
+                      )}
+                      {modality !== "all" && (
+                        <button type="button" className="button" onClick={() => setModality("all")}>
+                          Tous les types
                         </button>
                       )}
                       {state.q && (

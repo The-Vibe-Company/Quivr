@@ -146,8 +146,8 @@ export function describe(record, version, receivedAt) {
     const media = {
       part_key: imagePart.key,
       media_type: imagePart.content.media_type || "",
-      blob_id: imagePart.content.blob_id || "",
     };
+    if (imagePart.content.blob_id) media.blob_id = imagePart.content.blob_id;
     if (width !== undefined) media.width = width;
     if (height !== undefined) media.height = height;
     item.media = media;
