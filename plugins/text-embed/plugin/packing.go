@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"strings"
 	"unicode"
@@ -10,7 +11,11 @@ import (
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
-const sourceSeparator = "\n\n"
+const (
+	sourceSeparator       = "\n\n"
+	maxTokenizerRows      = 512
+	maxTokenizerLineBytes = 4<<20 - 1 // leaves room for trailing '\n' under helper's 4 MiB line cap
+)
 
 type paragraph struct {
 	key        string
@@ -63,29 +68,63 @@ func (c configuration) documentInput(title, body string) string {
 	}
 	return strings.NewReplacer("{prefix}", c.DocumentPrefix, "{title}", title, "{text}", body).Replace(c.DocumentTemplate)
 }
-func encodeOne(ctx context.Context, t tokenCounter, text string, special bool) (tokenEncoding, error) {
-	out, err := t.Encode(ctx, []tokenInput{{Text: text, Special: special}})
-	if err != nil || len(out) != 1 {
-		return tokenEncoding{}, quivrplugin.RetryableIngestError("tokenizer_unavailable", "configured model tokenizer unavailable")
+func encodeBatch(ctx context.Context, t tokenCounter, inputs []tokenInput) ([]tokenEncoding, error) {
+	if len(inputs) == 0 {
+		return nil, nil
 	}
-	e := out[0]
-	if e.Tokens < 0 {
-		return e, quivrplugin.RetryableIngestError("tokenizer_unavailable", "invalid token count")
-	}
-	if !special {
-		previous := 0
-		n := utf8.RuneCountInString(text)
-		if len(e.Offsets) != e.Tokens {
-			return e, quivrplugin.RetryableIngestError("tokenizer_unavailable", "invalid tokenizer offsets")
-		}
-		for _, offset := range e.Offsets {
-			if offset[0] < previous || offset[1] < offset[0] || offset[1] > n {
-				return e, quivrplugin.RetryableIngestError("tokenizer_unavailable", "invalid tokenizer offsets")
+	results := make([]tokenEncoding, 0, len(inputs))
+	for start := 0; start < len(inputs); {
+		end := start
+		lineBytes := 2 // '[' and ']'
+		for end < len(inputs) && end-start < maxTokenizerRows {
+			rowRaw, err := json.Marshal(inputs[end])
+			if err != nil {
+				return nil, quivrplugin.RetryableIngestError("tokenizer_unavailable", "configured model tokenizer unavailable")
 			}
-			previous = offset[0]
+			add := len(rowRaw)
+			if end > start {
+				add++ // ',' separator
+			}
+			if end > start && lineBytes+add > maxTokenizerLineBytes {
+				break
+			}
+			lineBytes += add
+			end++
 		}
+		chunk := inputs[start:end]
+		out, err := t.Encode(ctx, chunk)
+		if err != nil || len(out) != len(chunk) {
+			return nil, quivrplugin.RetryableIngestError("tokenizer_unavailable", "configured model tokenizer unavailable")
+		}
+		for idx, e := range out {
+			if e.Tokens < 0 {
+				return nil, quivrplugin.RetryableIngestError("tokenizer_unavailable", "invalid token count")
+			}
+			if !chunk[idx].Special {
+				previous := 0
+				n := utf8.RuneCountInString(chunk[idx].Text)
+				if len(e.Offsets) != e.Tokens {
+					return nil, quivrplugin.RetryableIngestError("tokenizer_unavailable", "invalid tokenizer offsets")
+				}
+				for _, offset := range e.Offsets {
+					if offset[0] < previous || offset[1] < offset[0] || offset[1] > n {
+						return nil, quivrplugin.RetryableIngestError("tokenizer_unavailable", "invalid tokenizer offsets")
+					}
+					previous = offset[0]
+				}
+			}
+			results = append(results, e)
+		}
+		start = end
 	}
-	return e, nil
+	return results, nil
+}
+func encodeOne(ctx context.Context, t tokenCounter, text string, special bool) (tokenEncoding, error) {
+	out, err := encodeBatch(ctx, t, []tokenInput{{Text: text, Special: special}})
+	if err != nil {
+		return tokenEncoding{}, err
+	}
+	return out[0], nil
 }
 func paragraphText(group []paragraph) string {
 	var b strings.Builder
@@ -108,19 +147,30 @@ func paragraphRanges(group []paragraph) []quivrplugin.SourceRange {
 	}
 	return out
 }
-func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.IngestPart, t tokenCounter) ([]quivrplugin.Segment, []string, error) {
+func groupBounded(group []paragraph, text string) bool {
+	if utf8.RuneCountInString(text) > 16384 {
+		return false
+	}
+	for _, r := range paragraphRanges(group) {
+		if r.End-r.Start > 4096 {
+			return false
+		}
+	}
+	return true
+}
+func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.IngestPart, t tokenCounter) ([]quivrplugin.Segment, []string, []int, error) {
 	if len(parts) > 64 {
-		return nil, nil, quivrplugin.TerminalIngestError("segmentation_limit", "more than 64 Parts")
+		return nil, nil, nil, quivrplugin.TerminalIngestError("segmentation_limit", "more than 64 Parts")
 	}
 	total := 0
 	for _, p := range parts {
 		total += len(p.Text)
 		if !utf8.ValidString(p.Text) || strings.ContainsRune(p.Text, 0) {
-			return nil, nil, quivrplugin.TerminalIngestError("invalid_text", "text must be UTF-8 without NUL")
+			return nil, nil, nil, quivrplugin.TerminalIngestError("invalid_text", "text must be UTF-8 without NUL")
 		}
 	}
 	if total > 256<<10 {
-		return nil, nil, quivrplugin.TerminalIngestError("segmentation_limit", "more than 256 KiB of text")
+		return nil, nil, nil, quivrplugin.TerminalIngestError("segmentation_limit", "more than 256 KiB of text")
 	}
 	titleOnly := false
 	titleOnlyContext := false
@@ -132,7 +182,7 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 	}
 	title, err := c.documentTitle(parts, true)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var titlePart quivrplugin.IngestPart
 	titlePartIdx := -1
@@ -166,28 +216,53 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 		}
 		return c.documentInput(title, body)
 	}
+
+	encCache := make(map[tokenInput]tokenEncoding)
+	prefetch := func(keys []tokenInput) error {
+		missing := make([]tokenInput, 0, len(keys))
+		seen := make(map[tokenInput]struct{}, len(keys))
+		for _, k := range keys {
+			if _, ok := encCache[k]; ok {
+				continue
+			}
+			if _, ok := seen[k]; ok {
+				continue
+			}
+			seen[k] = struct{}{}
+			missing = append(missing, k)
+		}
+		if len(missing) == 0 {
+			return nil
+		}
+		out, encErr := encodeBatch(ctx, t, missing)
+		if encErr != nil {
+			return encErr
+		}
+		for i, k := range missing {
+			encCache[k] = out[i]
+		}
+		return nil
+	}
+
 	// Body budget is separate from the model's full templated-input window.
 	fitsBudget := func(group []paragraph, budget int, isLeadChunk bool) (bool, int, error) {
 		text := paragraphText(group)
-		e, err := encodeOne(ctx, t, modelBody(text), false)
-		if err != nil {
+		if !groupBounded(group, text) {
+			return false, 0, nil
+		}
+		bodyKey := tokenInput{Text: modelBody(text), Special: false}
+		fullKey := tokenInput{Text: inputForBody(text, isLeadChunk), Special: true}
+		if err := prefetch([]tokenInput{bodyKey, fullKey}); err != nil {
 			return false, 0, err
 		}
-		full, err := encodeOne(ctx, t, inputForBody(text, isLeadChunk), true)
-		if err != nil {
-			return false, 0, err
-		}
-		bounded := utf8.RuneCountInString(text) <= 16384
-		for _, r := range paragraphRanges(group) {
-			bounded = bounded && r.End-r.Start <= 4096
-		}
-		return e.Tokens <= budget && full.Tokens <= c.MaxTokens && bounded, e.Tokens, nil
+		e := encCache[bodyKey]
+		full := encCache[fullKey]
+		return e.Tokens <= budget && full.Tokens <= c.MaxTokens, e.Tokens, nil
 	}
 	fits := func(group []paragraph) (bool, int, error) {
 		return fitsBudget(group, c.BodyTokens, false)
 	}
-	units := []paragraph{}
-	run := 0
+
 	bodyParts := parts
 	hasBody := false
 	for _, part := range parts {
@@ -204,7 +279,7 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 			titleOnlyContext = c.TitleSource == "title"
 			title, err = c.documentTitle(parts, false)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 		}
 		bodyParts = nil
@@ -216,6 +291,9 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 			}
 		}
 	}
+
+	raws := []paragraph{}
+	run := 0
 	for _, part := range bodyParts {
 		if part.Role != "body" || strings.TrimSpace(part.Text) == "" {
 			run++
@@ -244,151 +322,237 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 					break
 				}
 			}
-			raw := paragraph{key: part.Key, start: start, end: end, text: string(runes[start:end]), run: run}
-			for raw.start < raw.end {
-				isFirstUnit := len(units) == 0 && !titleOnly
-				unitBudget := c.BodyTokens
-				if isFirstUnit && c.LeadMaxTokens > 0 {
-					unitBudget = c.LeadMaxTokens
-				} else if isFirstUnit && c.DualLeadSegment {
-					unitBudget = min(180, c.BodyTokens)
-				}
-				fitsUnit := func(ps []paragraph) (bool, int, error) {
-					if isFirstUnit {
-						return fitsBudget(ps, unitBudget, true)
-					}
-					return fits(ps)
-				}
-				ok, _, err := fitsUnit([]paragraph{raw})
-				if err != nil {
-					return nil, nil, err
-				}
-				if ok {
-					units = append(units, raw)
-					break
-				}
-				if titleOnly {
-					return nil, nil, quivrplugin.TerminalIngestError("segmentation_limit", "title-only input exceeds model or excerpt limit")
-				}
-				// Only an oversized paragraph is split. Binary search the longest
-				// safe token boundary that fits both body and full-model budgets,
-				// then prefer an existing sentence/line break in that window.
-				e, err := encodeOne(ctx, t, raw.text, false)
-				if err != nil {
-					return nil, nil, err
-				}
-				local := []rune(raw.text)
-				limit := min(e.Tokens, unitBudget)
-				validCuts := make([]int, 0, limit)
-				for k := 1; k <= limit; k++ {
-					candidate := e.Offsets[k-1][1]
-					if k < e.Tokens && candidate > e.Offsets[k][0] {
-						continue
-					}
-					if candidate <= 0 || candidate >= len(local) {
-						continue
-					}
-					if len(validCuts) == 0 || validCuts[len(validCuts)-1] != candidate {
-						validCuts = append(validCuts, candidate)
-					}
-				}
-				cut := 0
-				bestIdx := -1
-				lo, hi := 0, len(validCuts)-1
-				for lo <= hi {
-					mid := lo + (hi-lo)/2
-					cand := validCuts[mid]
-					piece := raw
-					piece.end = raw.start + cand
-					piece.text = string(local[:cand])
-					ok, _, err := fitsUnit([]paragraph{piece})
-					if err != nil {
-						return nil, nil, err
-					}
-					if ok {
-						cut = cand
-						bestIdx = mid
-						lo = mid + 1
-					} else {
-						hi = mid - 1
-					}
-				}
-				if c.NormalizeWireText && bestIdx+1 < len(validCuts) {
-					// Wire normalization can shorten a slightly longer prefix (e.g. a stripped URL/markdown span);
-					// scan a small bounded window past the binary-search boundary while keeping probe count O(log N).
-					scanHi := min(len(validCuts)-1, bestIdx+16)
-					for i := scanHi; i > bestIdx; i-- {
-						cand := validCuts[i]
-						piece := raw
-						piece.end = raw.start + cand
-						piece.text = string(local[:cand])
-						if ok, _, err := fitsUnit([]paragraph{piece}); err != nil {
-							return nil, nil, err
-						} else if ok {
-							cut = cand
-							break
-						}
-					}
-				}
-				if cut == 0 {
-					return nil, nil, quivrplugin.TerminalIngestError("segmentation_limit", "title/template leaves no safe body token boundary")
-				}
-				snapped := snap(local, 0, cut)
-				if snapped > 0 {
-					candidate := raw
-					candidate.end = raw.start + snapped
-					candidate.text = string(local[:snapped])
-					if ok, _, err := fitsUnit([]paragraph{candidate}); err != nil {
-						return nil, nil, err
-					} else if ok {
-						cut = snapped
-					}
-				}
-				piece := raw
-				piece.end = raw.start + cut
-				piece.text = string(local[:cut])
-				units = append(units, piece)
-				raw.start = piece.end
-				raw.text = string(local[cut:])
-			}
+			raws = append(raws, paragraph{key: part.Key, start: start, end: end, text: string(runes[start:end]), run: run})
 			start = end
 		}
 	}
-	if len(units) == 0 {
-		return nil, nil, quivrplugin.TerminalIngestError("no_indexable_text", "no title or body text")
+	if len(raws) == 0 {
+		return nil, nil, nil, quivrplugin.TerminalIngestError("no_indexable_text", "no title or body text")
 	}
+
+	// Batch all initial paragraph encodings (body + full template) into one
+	// tokenizer exchange (chunked at 512 rows).
+	initialKeys := make([]tokenInput, 0, len(raws)*2)
+	for idx, raw := range raws {
+		isFirst := idx == 0 && !titleOnly
+		initialKeys = append(initialKeys,
+			tokenInput{Text: modelBody(raw.text), Special: false},
+			tokenInput{Text: inputForBody(raw.text, isFirst), Special: true},
+		)
+	}
+	if err := prefetch(initialKeys); err != nil {
+		return nil, nil, nil, err
+	}
+
+	units := make([]paragraph, 0, len(raws))
+	for _, raw := range raws {
+		for raw.start < raw.end {
+			isFirstUnit := len(units) == 0 && !titleOnly
+			unitBudget := c.BodyTokens
+			if isFirstUnit && c.LeadMaxTokens > 0 {
+				unitBudget = c.LeadMaxTokens
+			} else if isFirstUnit && c.DualLeadSegment {
+				unitBudget = min(180, c.BodyTokens)
+			}
+			fitsUnit := func(ps []paragraph) (bool, int, error) {
+				if isFirstUnit {
+					return fitsBudget(ps, unitBudget, true)
+				}
+				return fits(ps)
+			}
+			ok, _, err := fitsUnit([]paragraph{raw})
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if ok {
+				units = append(units, raw)
+				break
+			}
+			if titleOnly {
+				return nil, nil, nil, quivrplugin.TerminalIngestError("segmentation_limit", "title-only input exceeds model or excerpt limit")
+			}
+			// Only an oversized paragraph is split. Binary search the longest
+			// safe token boundary that fits both body and full-model budgets,
+			// then prefer an existing sentence/line break in that window.
+			rawKey := tokenInput{Text: raw.text, Special: false}
+			if err := prefetch([]tokenInput{rawKey}); err != nil {
+				return nil, nil, nil, err
+			}
+			e := encCache[rawKey]
+			local := []rune(raw.text)
+			limit := min(e.Tokens, unitBudget)
+			validCuts := make([]int, 0, limit)
+			for k := 1; k <= limit; k++ {
+				candidate := e.Offsets[k-1][1]
+				if k < e.Tokens && candidate > e.Offsets[k][0] {
+					continue
+				}
+				if candidate <= 0 || candidate >= len(local) {
+					continue
+				}
+				if len(validCuts) == 0 || validCuts[len(validCuts)-1] != candidate {
+					validCuts = append(validCuts, candidate)
+				}
+			}
+			cut := 0
+			bestIdx := -1
+			lo, hi := 0, len(validCuts)-1
+			for lo <= hi {
+				mid := lo + (hi-lo)/2
+				cand := validCuts[mid]
+				piece := raw
+				piece.end = raw.start + cand
+				piece.text = string(local[:cand])
+				ok, _, err := fitsUnit([]paragraph{piece})
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				if ok {
+					cut = cand
+					bestIdx = mid
+					lo = mid + 1
+				} else {
+					hi = mid - 1
+				}
+			}
+			if c.NormalizeWireText && bestIdx+1 < len(validCuts) {
+				// Wire normalization can shorten a slightly longer prefix (e.g. a stripped URL/markdown span);
+				// scan a small bounded window past the binary-search boundary while keeping probe count O(log N).
+				scanHi := min(len(validCuts)-1, bestIdx+16)
+				for i := scanHi; i > bestIdx; i-- {
+					cand := validCuts[i]
+					piece := raw
+					piece.end = raw.start + cand
+					piece.text = string(local[:cand])
+					if ok, _, err := fitsUnit([]paragraph{piece}); err != nil {
+						return nil, nil, nil, err
+					} else if ok {
+						cut = cand
+						break
+					}
+				}
+			}
+			if cut == 0 {
+				return nil, nil, nil, quivrplugin.TerminalIngestError("segmentation_limit", "title/template leaves no safe body token boundary")
+			}
+			snapped := snap(local, 0, cut)
+			if snapped > 0 {
+				candidate := raw
+				candidate.end = raw.start + snapped
+				candidate.text = string(local[:snapped])
+				if ok, _, err := fitsUnit([]paragraph{candidate}); err != nil {
+					return nil, nil, nil, err
+				} else if ok {
+					cut = snapped
+				}
+			}
+			piece := raw
+			piece.end = raw.start + cut
+			piece.text = string(local[:cut])
+			units = append(units, piece)
+			raw.start = piece.end
+			raw.text = string(local[cut:])
+		}
+	}
+	if len(units) == 0 {
+		return nil, nil, nil, quivrplugin.TerminalIngestError("no_indexable_text", "no title or body text")
+	}
+
+	// Speculatively pre-encode candidate group merges and rejection boundaries
+	// in a single batch exchange so the greedy grouping loop hits encCache.
+	if len(units) > 1 {
+		unitBodyTokens := func(u paragraph) int {
+			return encCache[tokenInput{Text: modelBody(u.text), Special: false}].Tokens
+		}
+		unitOverhead := func(u paragraph, isLead bool) int {
+			bodyTok := unitBodyTokens(u)
+			if full, ok := encCache[tokenInput{Text: inputForBody(u.text, isLead), Special: true}]; ok {
+				return max(0, full.Tokens-bodyTok)
+			}
+			if full, ok := encCache[tokenInput{Text: inputForBody(u.text, false), Special: true}]; ok {
+				return max(0, full.Tokens-bodyTok)
+			}
+			return 0
+		}
+		groupPrefetch := make([]tokenInput, 0, (len(units)-1)*2)
+		predGroup := []paragraph{units[0]}
+		predTokens := unitBodyTokens(units[0])
+		predGroups := 0
+		for idx := 1; idx < len(units); idx++ {
+			u := units[idx]
+			if predGroup[len(predGroup)-1].run != u.run {
+				predGroups++
+				predGroup = []paragraph{u}
+				predTokens = unitBodyTokens(u)
+				continue
+			}
+			isLead := predGroups == 0
+			budget := c.BodyTokens
+			if isLead && c.LeadMaxTokens > 0 {
+				budget = c.LeadMaxTokens
+			}
+			cand := append(append([]paragraph(nil), predGroup...), u)
+			candText := paragraphText(cand)
+			if !groupBounded(cand, candText) {
+				predGroups++
+				predGroup = []paragraph{u}
+				predTokens = unitBodyTokens(u)
+				continue
+			}
+			groupPrefetch = append(groupPrefetch,
+				tokenInput{Text: modelBody(candText), Special: false},
+				tokenInput{Text: inputForBody(candText, isLead), Special: true},
+			)
+			uTokens := unitBodyTokens(u)
+			overhead := unitOverhead(u, isLead)
+			if predTokens+uTokens <= budget && predTokens+uTokens+overhead <= c.MaxTokens {
+				predGroup = cand
+				predTokens += uTokens
+			} else {
+				predGroups++
+				predGroup = []paragraph{u}
+				predTokens = uTokens
+			}
+		}
+		if err := prefetch(groupPrefetch); err != nil {
+			return nil, nil, nil, err
+		}
+	}
+
 	groups := [][]paragraph{}
 	for _, unit := range units {
 		if len(groups) > 0 {
 			last := len(groups) - 1
-			budget := c.BodyTokens
-			isLead := last == 0
-			if isLead && c.LeadMaxTokens > 0 {
-				budget = c.LeadMaxTokens
-			}
-			candidate := append(append([]paragraph(nil), groups[last]...), unit)
-			ok, _, err := fitsBudget(candidate, budget, isLead)
-			if err != nil {
-				return nil, nil, err
-			}
-			if ok && groups[last][len(groups[last])-1].run == unit.run {
-				groups[last] = candidate
-				continue
-			}
-			// Starting a new group: optionally prepend trailing overlap from the
-			// previous group while keeping canonical source offsets exact.
-			if c.OverlapTokens > 0 && groups[last][len(groups[last])-1].run == unit.run {
-				seed, err := trailingOverlapUnits(ctx, t, groups[last], c.OverlapTokens)
-				if err != nil {
-					return nil, nil, err
+			if groups[last][len(groups[last])-1].run == unit.run {
+				budget := c.BodyTokens
+				isLead := last == 0
+				if isLead && c.LeadMaxTokens > 0 {
+					budget = c.LeadMaxTokens
 				}
-				if len(seed) > 0 {
-					withSeed := append(seed, unit)
-					if okSeed, _, err := fitsBudget(withSeed, c.BodyTokens, false); err != nil {
-						return nil, nil, err
-					} else if okSeed {
-						groups = append(groups, withSeed)
-						continue
+				candidate := append(append([]paragraph(nil), groups[last]...), unit)
+				ok, _, err := fitsBudget(candidate, budget, isLead)
+				if err != nil {
+					return nil, nil, nil, err
+				}
+				if ok {
+					groups[last] = candidate
+					continue
+				}
+				// Starting a new group: optionally prepend trailing overlap from the
+				// previous group while keeping canonical source offsets exact.
+				if c.OverlapTokens > 0 {
+					seed, err := trailingOverlapUnits(ctx, t, groups[last], c.OverlapTokens)
+					if err != nil {
+						return nil, nil, nil, err
+					}
+					if len(seed) > 0 {
+						withSeed := append(seed, unit)
+						if okSeed, _, err := fitsBudget(withSeed, c.BodyTokens, false); err != nil {
+							return nil, nil, nil, err
+						} else if okSeed {
+							groups = append(groups, withSeed)
+							continue
+						}
 					}
 				}
 			}
@@ -400,12 +564,12 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 		left, right := groups[last-1], groups[last]
 		_, rightTokens, err := fits(right)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if float64(rightTokens) < float64(c.BodyTokens)*c.TailMinFraction && left[len(left)-1].run == right[0].run {
 			_, leftTokens, err := fits(left)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			best := math.Abs(float64(leftTokens - rightTokens))
 			bestCut := len(left)
@@ -413,11 +577,11 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 				a, b := left[:cut], append(append([]paragraph(nil), left[cut:]...), right...)
 				oka, na, err := fits(a)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				okb, nb, err := fits(b)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, nil, err
 				}
 				delta := math.Abs(float64(na - nb))
 				if oka && okb && delta < best {
@@ -436,6 +600,7 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 	sepRuneLen := utf8.RuneCountInString(sourceSeparator)
 	segments := make([]quivrplugin.Segment, 0, len(groups)+1)
 	inputs := make([]string, 0, len(groups)+1)
+	costs := make([]int, 0, len(groups)+1)
 	emittedDualLead := false
 
 	if c.DualLeadSegment && canPrependTitle && titleRuneLen <= 4096 && len(groups) >= 2 {
@@ -451,7 +616,7 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 			cand := append(append([]paragraph(nil), leadGroup...), units[i])
 			ok, _, err := fitsBudget(cand, leadBudget, true)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			if !ok {
 				break
@@ -462,10 +627,11 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 		if titleRuneLen+sepRuneLen+utf8.RuneCountInString(leadBody) <= 16384 {
 			leadRanges := append([]quivrplugin.SourceRange{{PartKey: titlePart.Key, Start: 0, End: titleRuneLen}}, paragraphRanges(leadGroup)...)
 			leadInput := inputForBody(leadBody, true)
-			e, err := encodeOne(ctx, t, leadInput, true)
-			if err != nil {
-				return nil, nil, err
+			leadKey := tokenInput{Text: leadInput, Special: true}
+			if err := prefetch([]tokenInput{leadKey}); err != nil {
+				return nil, nil, nil, err
 			}
+			e := encCache[leadKey]
 			segments = append(segments, quivrplugin.Segment{
 				PartKey:         leadRanges[0].PartKey,
 				Start:           leadRanges[0].Start,
@@ -476,10 +642,21 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 				Provenance:      map[string]any{"model": c.Model, "input_tokens": e.Tokens, "token_estimate": c.Tokenizer == nil, "packing": "lead_summary"},
 			})
 			inputs = append(inputs, leadInput)
+			costs = append(costs, e.Tokens)
 			emittedDualLead = true
 		}
 	}
 
+	groupInputs := make([]string, len(groups))
+	groupKeys := make([]tokenInput, len(groups))
+	for n, group := range groups {
+		body := paragraphText(group)
+		groupInputs[n] = inputForBody(body, n == 0)
+		groupKeys[n] = tokenInput{Text: groupInputs[n], Special: true}
+	}
+	if err := prefetch(groupKeys); err != nil {
+		return nil, nil, nil, err
+	}
 	for n, group := range groups {
 		ranges := paragraphRanges(group)
 		body := paragraphText(group)
@@ -487,15 +664,13 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 			titleRuneLen+sepRuneLen+utf8.RuneCountInString(body) <= 16384 {
 			ranges = append([]quivrplugin.SourceRange{{PartKey: titlePart.Key, Start: 0, End: titleRuneLen}}, ranges...)
 		}
-		input := inputForBody(body, n == 0)
-		e, err := encodeOne(ctx, t, input, true)
-		if err != nil {
-			return nil, nil, err
-		}
+		input := groupInputs[n]
+		e := encCache[groupKeys[n]]
 		segments = append(segments, quivrplugin.Segment{PartKey: ranges[0].PartKey, Start: ranges[0].Start, End: ranges[0].End, SourceRanges: ranges, SourceSeparator: sourceSeparator, Vectors: map[string][]float32{}, Provenance: map[string]any{"model": c.Model, "input_tokens": e.Tokens, "token_estimate": c.Tokenizer == nil, "packing": "paragraphs"}})
 		inputs = append(inputs, input)
+		costs = append(costs, e.Tokens)
 	}
-	return segments, inputs, nil
+	return segments, inputs, costs, nil
 }
 
 // Prefer the latest paragraph, then line, then sentence end in the latter

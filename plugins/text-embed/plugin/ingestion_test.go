@@ -150,7 +150,7 @@ func TestLocalQueryTokenizationSharesDeadlineAndAdmission(t *testing.T) {
 	i.provider.counter = counter
 	local := c
 	local.RequestTimeoutMS, local.MaxRetries, local.Auth = 1000, 0, "none"
-	i.queries = &provider{config: local, counter: counter, log: i.provider.log, local: true, gate: &providerGate{slots: make(chan struct{}, 4)}}
+	i.queries = &provider{config: local, counter: counter, log: i.provider.log, local: true, gate: newProviderGate(4)}
 	completed := make(chan error, 4)
 	cancels := []context.CancelFunc{}
 	defer func() {
@@ -986,7 +986,7 @@ func TestDocumentBatchQueueIsolatesCancellationAndRefusal(t *testing.T) {
 	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
 	defer stop()
 	for range c.MaxConcurrentRequests {
-		if err := i.provider.gate.acquire(ctx); err != nil {
+		if err := i.provider.gate.acquire(ctx, "document"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1083,7 +1083,7 @@ func TestDocumentBatchRetriesSharedProviderFailureWithoutSplitting(t *testing.T)
 			i := newIngester(c, "fake-key", slog.Default())
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			if err := i.provider.gate.acquire(ctx); err != nil {
+			if err := i.provider.gate.acquire(ctx, "document"); err != nil {
 				t.Fatal(err)
 			}
 			results := make([]<-chan documentResult, 0, c.BatchSize)
@@ -1142,7 +1142,7 @@ func TestDocumentBatchDropsCancellationBeforeRefusalProbe(t *testing.T) {
 	i := newIngester(c, "fake-key", slog.Default())
 	ctx, stop := context.WithTimeout(context.Background(), 2*time.Second)
 	defer stop()
-	if err := i.provider.gate.acquire(ctx); err != nil {
+	if err := i.provider.gate.acquire(ctx, "document"); err != nil {
 		t.Fatal(err)
 	}
 	canceled, cancel := context.WithCancel(ctx)

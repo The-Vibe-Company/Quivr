@@ -61,7 +61,7 @@ func TestLeadIsolationAndContextualAnchors(t *testing.T) {
 		{Key: "title", Role: "title", Text: "European Rail Accord Signed"},
 		{Key: "body", Role: "body", Text: "BRUSSELS (Wire) - ## Ministers finalized the cross-border rail treaty on Tuesday.\n\nThe agreement harmonizes freight corridors across twelve member states with new signaling standards.\n\nIndustry groups welcomed the timetable while regional operators requested transitional funding for depot upgrades.\n\nOfficials confirmed ratification votes will begin next quarter in national parliaments."},
 	}
-	segs, inputs, err := c.packedSegments(context.Background(), parts, byteCounter{})
+	segs, inputs, _, err := c.packedSegments(context.Background(), parts, byteCounter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -93,7 +93,7 @@ func TestOverlapAndDualLeadSegment(t *testing.T) {
 		{Key: "title", Role: "title", Text: "Harbor Expansion Plan"},
 		{Key: "body", Role: "body", Text: "First paragraph introduces the new northern terminal project and budget.\n\nSecond paragraph describes dredging schedules and environmental permits.\n\nThird paragraph outlines rail connections to inland logistics hubs.\n\nFourth paragraph details labor negotiations with dockworker unions."},
 	}
-	segs, _, err := c.packedSegments(context.Background(), parts, byteCounter{})
+	segs, _, _, err := c.packedSegments(context.Background(), parts, byteCounter{})
 	if err != nil {
 		t.Fatal(err)
 	}

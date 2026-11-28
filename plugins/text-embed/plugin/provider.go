@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -24,8 +25,27 @@ type provider struct {
 	key     string
 	log     *slog.Logger
 	gate    *providerGate
+	client  *http.Client
 	local   bool
 	counter tokenCounter
+}
+
+func newProviderHTTPClient(timeout time.Duration, maxConcurrent int) *http.Client {
+	transport := http.DefaultTransport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		cloned := base.Clone()
+		cloned.MaxIdleConns = 128
+		cloned.MaxIdleConnsPerHost = max(32, maxConcurrent*2)
+		cloned.IdleConnTimeout = 90 * time.Second
+		transport = cloned
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // localQueries is process execution tuning, outside immutable pin configuration.
@@ -70,7 +90,14 @@ func (i *ingester) localQueries(ctx context.Context, endpoint string) error {
 	c := i.config
 	c.BaseURL, c.Auth = strings.TrimRight(endpoint, "/"), "none"
 	c.RequestTimeoutMS, c.MaxRetries = 1000, 0
-	i.queries = &provider{config: c, log: i.provider.log, local: true, counter: i.provider.counter, gate: &providerGate{slots: make(chan struct{}, 4)}}
+	i.queries = &provider{
+		config:  c,
+		log:     i.provider.log,
+		local:   true,
+		counter: i.provider.counter,
+		gate:    newProviderGate(4),
+		client:  newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, 4),
+	}
 	return nil
 }
 
@@ -83,16 +110,8 @@ type inputRefusal struct {
 
 func (e *inputRefusal) Unwrap() error { return e.IngestError }
 
-func (p provider) embed(ctx context.Context, inputs []string, mode string, invocation ...string) ([][]float32, error) {
-	return p.request(ctx, inputs, mode, invocation, false)
-}
-
-func (p provider) request(ctx context.Context, inputs []string, mode string, invocations []string, admitted bool) ([][]float32, error) {
-	return p.requestWithCost(ctx, inputs, mode, invocations, admitted, nil)
-}
-
-// A local query already counted its input inside admission. Reuse that count
-// for usage estimation rather than starting another tokenizer exchange.
+// requestWithCost sends one embedding request using a precomputed token cost
+// when available, avoiding redundant tokenizer exchanges.
 func (p provider) requestWithCost(ctx context.Context, inputs []string, mode string, invocations []string, admitted bool, knownCost *int) ([][]float32, error) {
 	c := p.config
 	if c.Auth != "none" && p.key == "" {
@@ -129,21 +148,22 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 	if knownCost != nil {
 		estimate = *knownCost
 	} else {
-		for _, s := range inputs {
-			cost, err := p.inputCost(ctx, s)
-			if err != nil {
-				if admitted {
-					p.gate.release()
-				}
-				return nil, err
+		var err error
+		estimate, err = p.inputCosts(ctx, inputs)
+		if err != nil {
+			if admitted {
+				p.gate.release()
 			}
-			estimate += cost
+			return nil, err
 		}
 	}
-	client := &http.Client{Timeout: time.Duration(c.RequestTimeoutMS) * time.Millisecond, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	client := p.client
+	if client == nil {
+		client = newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, c.MaxConcurrentRequests)
+	}
 	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
 		if !admitted {
-			if err := p.gate.acquire(ctx); err != nil {
+			if err := p.gate.acquire(ctx, mode); err != nil {
 				return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider admission cancelled")
 			}
 		}
@@ -171,6 +191,9 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 		}
 		res, err := client.Do(req)
 		if err != nil {
+			if isTimeoutError(err) {
+				p.gate.onBackoff()
+			}
 			p.gate.release()
 			p.usage(invocations, len(inputs), mode, attempt, 0, estimate, true)
 			return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider request failed or timed out")
@@ -184,9 +207,15 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
 			p.gate.throttle(delay)
 		}
+		if res.StatusCode == http.StatusTooManyRequests || (res.StatusCode >= 500 && res.StatusCode <= 599) {
+			p.gate.onBackoff()
+		}
 		p.gate.release()
 		if res.StatusCode == 200 && readErr == nil && len(data) <= 16<<20 {
 			vectors, tokens, known, err := decodeVectors(data, c, len(inputs))
+			if err == nil {
+				p.gate.onSuccess()
+			}
 			if !known {
 				tokens = estimate
 			}
@@ -391,4 +420,38 @@ func (p provider) inputCost(ctx context.Context, input string) (int, error) {
 	}
 	e, err := encodeOne(ctx, p.counter, input, true)
 	return e.Tokens, err
+}
+
+func (p provider) inputCosts(ctx context.Context, inputs []string) (int, error) {
+	if len(inputs) == 0 {
+		return 0, nil
+	}
+	if p.counter == nil {
+		total := 0
+		for _, s := range inputs {
+			total += len(s) + specialTokens
+		}
+		return total, nil
+	}
+	rows := make([]tokenInput, len(inputs))
+	for i, s := range inputs {
+		rows[i] = tokenInput{Text: s, Special: true}
+	}
+	encs, err := encodeBatch(ctx, p.counter, rows)
+	if err != nil {
+		return 0, err
+	}
+	total := 0
+	for _, e := range encs {
+		total += e.Tokens
+	}
+	return total, nil
+}
+
+func isTimeoutError(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
