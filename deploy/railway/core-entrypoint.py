@@ -49,6 +49,13 @@ CONNECTORS = [
     # Microsoft 365 mail on the public cloud endpoints (the plugin's defaults).
     {'id': 'm365-mail', 'port': 9940},
     {'id': 'object-storage-archive', 'port': 9990, 'signing_id': 'connector.object_storage_archive'},
+    {'id': 'image-metadata', 'port': 9992, 'worker': True, 'api': False,
+     'routes': [{'media_type': 'image/jpeg', 'mode': 'required'},
+                {'media_type': 'image/png', 'mode': 'required'},
+                {'media_type': 'image/webp', 'mode': 'required'}],
+     'signing_id': 'image-metadata'},
+    {'id': 'object-storage-prefix', 'port': 9993, 'worker': True, 'api': False,
+     'signing_id': 'connector.object_storage_prefix'},
     # Token windows and E5 embeddings through the deployment's TEI (plugins/core-ingest).
     {'id': 'core-ingest', 'port': 9950, 'api': True,
      'configuration': lambda env: {'tei_url': config_url(env, 'TEI_URL'), 'tokenizer': TOKENIZER}},
@@ -258,8 +265,15 @@ def connector_pins(env):
     def configuration(c):
         value = c.get('configuration', {})
         return value(env) if callable(value) else value
-    return [{'manifest': c.get('manifest', str(PLUGIN_ROOT / c['id'] / 'quivr-plugin.yaml')), 'endpoint': f"http://127.0.0.1:{c['port']}",
-             'configuration': configuration(c)} for c in runtime_connectors(env)]
+    pins = []
+    for c in runtime_connectors(env):
+        pin = {'manifest': c.get('manifest', str(PLUGIN_ROOT / c['id'] / 'quivr-plugin.yaml')),
+               'endpoint': f"http://127.0.0.1:{c['port']}",
+               'configuration': configuration(c)}
+        if 'routes' in c:
+            pin['routes'] = c['routes']
+        pins.append(pin)
+    return pins
 
 
 def parse_admin_listen(raw):

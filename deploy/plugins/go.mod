@@ -5,9 +5,11 @@ go 1.27.4
 require (
 	github.com/The-Vibe-Company/quivr/plugins/core-ingest v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/core-retrieve v0.0.0
+	github.com/The-Vibe-Company/quivr/plugins/image-metadata v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/m365-mail v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/newsroom-retrieve v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-archive v0.0.0
+	github.com/The-Vibe-Company/quivr/plugins/object-storage-prefix v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/rss v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/text-embed v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/x-list v0.0.0
@@ -38,17 +40,20 @@ require (
 	go.opentelemetry.io/otel/log v1.47.0 // indirect
 	go.opentelemetry.io/otel/metric v1.47.0 // indirect
 	go.opentelemetry.io/otel/trace v1.47.0 // indirect
+	golang.org/x/image v0.48.0 // indirect
 	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/text v0.43.0 // indirect
+	golang.org/x/text v0.44.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 )
 
 replace (
 	github.com/The-Vibe-Company/quivr/plugins/core-ingest => ../../plugins/core-ingest
 	github.com/The-Vibe-Company/quivr/plugins/core-retrieve => ../../plugins/core-retrieve
+	github.com/The-Vibe-Company/quivr/plugins/image-metadata => ../../plugins/image-metadata
 	github.com/The-Vibe-Company/quivr/plugins/m365-mail => ../../plugins/m365-mail
 	github.com/The-Vibe-Company/quivr/plugins/newsroom-retrieve => ../../plugins/newsroom-retrieve
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-archive => ../../plugins/object-storage-archive
+	github.com/The-Vibe-Company/quivr/plugins/object-storage-prefix => ../../plugins/object-storage-prefix
 	github.com/The-Vibe-Company/quivr/plugins/rss => ../../plugins/rss
 	github.com/The-Vibe-Company/quivr/plugins/text-embed => ../../plugins/text-embed
 	github.com/The-Vibe-Company/quivr/plugins/x-list => ../../plugins/x-list

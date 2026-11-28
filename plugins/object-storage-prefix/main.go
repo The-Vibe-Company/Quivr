@@ -1,22 +1,6 @@
+// Command quivr-object-storage-prefix runs the first-party connector.object_storage_prefix plugin.
 package main
 
-import (
-	"fmt"
-	"os"
+import "github.com/The-Vibe-Company/quivr/plugins/object-storage-prefix/plugin"
 
-	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
-)
-
-func main() {
-	p, err := quivrplugin.New("")
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-	connector := NewPrefixConnector()
-	defer connector.Close()
-	if err = p.MustConnector(Kind, connector).Serve(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}
+func main() { plugin.Main() }

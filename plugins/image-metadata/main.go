@@ -1,27 +1,6 @@
+// Command quivr-image-metadata runs the first-party image-metadata normalizer plugin.
 package main
 
-import (
-	"fmt"
-	"os"
+import "github.com/The-Vibe-Company/quivr/plugins/image-metadata/plugin"
 
-	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
-)
-
-func main() {
-	plugin, err := quivrplugin.New("")
-	if err == nil {
-		err = plugin.Normalizer(imageMetadataPlugin{})
-	}
-	if err == nil {
-		m := plugin.Manifest()
-		// The SDK resolves QUIVR_PLUGIN_HOST and QUIVR_PLUGIN_PORT; log the
-		// address it actually bound.
-		err = plugin.ServeReady(func(addr string) {
-			fmt.Fprintf(os.Stderr, "quivr-image-metadata: serving %s@%s (normalizer) on %s\n", m.ID, m.Version, addr)
-		})
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "quivr-image-metadata:", err)
-		os.Exit(1)
-	}
-}
+func main() { plugin.Main() }

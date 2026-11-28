@@ -1,4 +1,4 @@
-package main
+package plugin
 
 import (
 	"bytes"
@@ -65,7 +65,7 @@ func normalizerHandler(t *testing.T) http.Handler {
 	t.Helper()
 	ring, _ := json.Marshal(map[string]any{"active": "test", "keys": []any{map[string]any{"id": "test", "secret": base64.RawURLEncoding.EncodeToString(signingSecret)}}})
 	t.Setenv(quivrplugin.EnvSigningKeys, string(ring))
-	p, err := quivrplugin.New("quivr-plugin.yaml")
+	p, err := quivrplugin.New("../quivr-plugin.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func normalizerRequest(t *testing.T, data []byte, mediaType, configuration strin
 // the reserved common metadata schema.
 func extensionSchemas(t *testing.T) map[string]*jsonschema.Schema {
 	t.Helper()
-	raw, err := os.ReadFile("quivr-plugin.yaml")
+	raw, err := os.ReadFile("../quivr-plugin.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func extensionSchemas(t *testing.T) map[string]*jsonschema.Schema {
 		t.Fatal(err)
 	}
 	declared, _ := json.Marshal(manifest.Extensions[imageNamespace][imageSchemaVersion])
-	common, err := os.ReadFile("../../contracts/shared/v0/common-metadata.schema.json")
+	common, err := os.ReadFile("../../../contracts/shared/v0/common-metadata.schema.json")
 	if err != nil {
 		t.Fatal(err)
 	}
