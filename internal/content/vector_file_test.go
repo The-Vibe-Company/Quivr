@@ -269,6 +269,7 @@ func BenchmarkSaveEmbeddingGroup(b *testing.B) {
 			b.Run(mode+"/rows="+strconv.Itoa(rows), func(b *testing.B) {
 				seg, space, data := embeddingGroupFixture(b, rows)
 				b.ReportAllocs()
+				b.ResetTimer()
 				var reads, groupReads int
 				for range b.N {
 					files, blobs := &memoryEmbeddingFiles{}, &countingBlobs{}

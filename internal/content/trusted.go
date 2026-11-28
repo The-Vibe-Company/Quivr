@@ -36,8 +36,9 @@ func (s Service) TrustedVersion(ctx context.Context, org, corpusID, recordID, id
 // resolve Relations or read availability, processing and diagnostics: those
 // fields stay zero. A requested Version absent from the result is missing,
 // outside the Corpus, or has a Manifest object that is missing, corrupt or
-// undecodable; callers read it with TrustedVersion, which classifies it. A
-// VersionReader without batched reads yields an empty result.
+// undecodable; callers read it with TrustedVersion to get the error it
+// returns for that Version. A VersionReader without batched reads yields an
+// empty result.
 func (s Service) TrustedVersionsContent(ctx context.Context, org, corpusID string, ids []string) (map[string]Version, error) {
 	out := map[string]Version{}
 	reader, ok := s.Versions.(canonicalVersionReader)
@@ -54,6 +55,9 @@ func (s Service) TrustedVersionsContent(ctx context.Context, org, corpusID strin
 	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(trustedVersionsReadConcurrency)
 	for i, v := range stored {
+		if gctx.Err() != nil {
+			break // a read failed or ctx ended: launch no further reads
+		}
 		if !scope.Contains(v.CorpusID) {
 			continue
 		}
