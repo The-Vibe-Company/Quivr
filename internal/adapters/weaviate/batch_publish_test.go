@@ -19,6 +19,8 @@ import (
 
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -33,12 +35,15 @@ import (
 // requests each needs. Schema calls are answered and not counted.
 type fakeWeaviate struct {
 	pb.WeaviateClient
-	mu       sync.Mutex
-	objects  map[string]*fakeObject
-	clock    int64
-	searches int
-	batches  int
-	rest     map[string]int
+	mu      sync.Mutex
+	objects map[string]*fakeObject
+	clock   int64
+	// beforeSearch, when set, runs before each read with its 1-based count
+	// since the last reset and fails the read with a non-nil error.
+	beforeSearch func(n int) error
+	searches     int
+	batches      int
+	rest         map[string]int
 }
 
 type fakeObject struct {
@@ -175,6 +180,11 @@ func (f *fakeWeaviate) Search(_ context.Context, req *pb.SearchRequest, _ ...grp
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.searches++
+	if f.beforeSearch != nil {
+		if err := f.beforeSearch(f.searches); err != nil {
+			return nil, err
+		}
+	}
 	prefix := fakeKey(req.GetTenant(), "")
 	var hits []*fakeObject
 	for key, object := range f.objects {
@@ -574,6 +584,49 @@ func TestPublishEmbeddingsBatchCoalescesDocuments(t *testing.T) {
 	}
 	if batched.batches != 0 || batched.restCalls() != 98 {
 		t.Fatalf("replay batches=%d rest=%v, want only verification reads", batched.batches, batched.rest)
+	}
+}
+
+// A cancellation during a later chunk fails only the documents it interrupted;
+// documents whose segments were all published in earlier chunks keep a nil
+// result, including none of the document split across the chunk boundary.
+func TestPublishEmbeddingsBatchCancellationKeepsCompletedDocuments(t *testing.T) {
+	g := batchGeneration(true)
+	// 40 documents of 3 segments: the first chunk holds documents 0-32 and
+	// the first segment of document 33; the second chunk the rest.
+	docs := batchDocuments(t, g, 40, 3, 4, 1)
+	data := make([][]content.EmbeddingData, len(docs))
+	f := newFakeWeaviate()
+	s := f.store()
+	for i, d := range docs {
+		data[i] = d.Embeddings
+		if err := s.Publish(context.Background(), g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.reset()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// The first chunk reads its inventory, its anchors and its inventory
+	// again; the second chunk is cancelled on its first read.
+	f.beforeSearch = func(n int) error {
+		if n == 4 {
+			cancel()
+			return status.Error(codes.Canceled, "context canceled")
+		}
+		return nil
+	}
+	errs := s.PublishEmbeddingsBatch(ctx, g, batchOrg, data)
+	for i, err := range errs {
+		if i < 33 && err != nil {
+			t.Fatalf("completed document %d error=%v, want nil", i, err)
+		}
+		if i >= 33 && !errors.Is(err, context.Canceled) {
+			t.Fatalf("interrupted document %d error=%v, want context.Canceled", i, err)
+		}
+	}
+	if kinds := f.kinds(); kinds["segment+vectors"] != 100 {
+		t.Fatalf("stored kinds=%v, want the first chunk's 100 segments enriched", kinds)
 	}
 }
 

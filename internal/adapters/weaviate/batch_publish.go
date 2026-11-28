@@ -135,10 +135,12 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 	metadata := projectionMetadata(g, v)
 	texts, _ := content.ProjectionText(v, seg, g.Fields)
 	placed := 0
+	seen := make(map[string]struct{}, len(seg.Segments))
 	for i, p := range seg.Segments {
-		if slices.Contains(plan.segments, p.ID) {
+		if _, ok := seen[p.ID]; ok {
 			plan.legacy = true
 		}
+		seen[p.ID] = struct{}{}
 		plan.segments = append(plan.segments, p.ID)
 		object := segmentAnchor(g, org, corpusID, d.Namespace, v, seg, i, texts[i], metadata)
 		if vectors, ok := bySegment[p.ID]; ok {
@@ -338,15 +340,37 @@ type embeddingGroup struct {
 	owner     map[string]int
 }
 
+// embeddingProgress records, per document, the segments whose chunk has not
+// settled yet, so a cancellation fails only the documents it interrupted.
+type embeddingProgress struct {
+	remaining []int
+	errs      []error
+}
+
+// settle records that segments reached a final result: published, or failed
+// with an error already attributed to their documents.
+func (p *embeddingProgress) settle(group *embeddingGroup, segments []string) {
+	for _, id := range segments {
+		p.remaining[group.owner[id]]--
+	}
+}
+
 // PublishEmbeddingsBatch attaches the embeddings of several documents in
 // chunks of projectionBatch segments, so one inventory, anchor read, insert and
 // seed retirement serve many documents. A document repeating a segment of an
 // earlier one publishes alone, after them.
 func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation, org string, docs [][]content.EmbeddingData) []error {
 	errs := make([]error, len(docs))
+	// Every document with embeddings is incomplete until its work settles.
+	progress := &embeddingProgress{remaining: make([]int, len(docs)), errs: errs}
+	for i, data := range docs {
+		if len(data) > 0 {
+			progress.remaining[i] = 1
+		}
+	}
 	fail := func(err error) []error {
-		for i, data := range docs {
-			if len(data) > 0 && errs[i] == nil {
+		for i := range docs {
+			if progress.remaining[i] > 0 && errs[i] == nil {
 				errs[i] = err
 			}
 		}
@@ -405,6 +429,7 @@ func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation
 			alone = append(alone, i)
 			continue
 		}
+		progress.remaining[i] = len(order)
 		for _, id := range order {
 			group.owner[id] = i
 			group.bySegment[id] = bySegment[id]
@@ -413,13 +438,14 @@ func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation
 	}
 	for _, group := range groups {
 		for segments := range slices.Chunk(group.order, projectionBatch) {
-			if err := s.publishEmbeddingChunk(ctx, g, org, group, segments, errs); err != nil {
+			if err := s.publishEmbeddingChunk(ctx, g, org, group, segments, progress); err != nil {
 				return fail(err)
 			}
 		}
 	}
 	for _, i := range alone {
 		errs[i] = s.PublishEmbeddings(ctx, g, org, docs[i])
+		progress.remaining[i] = 0
 	}
 	return errs
 }
@@ -428,9 +454,10 @@ func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation
 // fails the whole chunk before anything is written, so the chunk is split by
 // document until the error is attributed to the documents it concerns. Other
 // errors reach every document of the chunk; a cancelled ctx is returned.
-func (s *Store) publishEmbeddingChunk(ctx context.Context, g content.Generation, org string, group *embeddingGroup, segments []string, errs []error) error {
+func (s *Store) publishEmbeddingChunk(ctx context.Context, g content.Generation, org string, group *embeddingGroup, segments []string, progress *embeddingProgress) error {
 	err := s.publishEmbeddingBatch(group.ctx, g, org, segments, group.bySegment)
 	if err == nil {
+		progress.settle(group, segments)
 		return nil
 	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
@@ -444,10 +471,11 @@ func (s *Store) publishEmbeddingChunk(ctx context.Context, g content.Generation,
 	}
 	if !errors.Is(err, retrieval.ErrProjectionMissing) || len(docs) == 1 {
 		for _, i := range docs {
-			if errs[i] == nil {
-				errs[i] = err
+			if progress.errs[i] == nil {
+				progress.errs[i] = err
 			}
 		}
+		progress.settle(group, segments)
 		return nil
 	}
 	first := docs[:len(docs)/2]
@@ -459,10 +487,10 @@ func (s *Store) publishEmbeddingChunk(ctx context.Context, g content.Generation,
 			right = append(right, id)
 		}
 	}
-	if err := s.publishEmbeddingChunk(ctx, g, org, group, left, errs); err != nil {
+	if err := s.publishEmbeddingChunk(ctx, g, org, group, left, progress); err != nil {
 		return err
 	}
-	return s.publishEmbeddingChunk(ctx, g, org, group, right, errs)
+	return s.publishEmbeddingChunk(ctx, g, org, group, right, progress)
 }
 
 var (
