@@ -10,6 +10,12 @@ import (
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
+type pagePassage struct {
+	segment quivrplugin.Segment
+	input   string
+	cost    int // precomputed token cost; < 0 means unknown
+}
+
 func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.IngestRequest) (quivrplugin.IngestPage, error) {
 	if req.Page == nil || len(req.Parts) != 1 || req.Page.MaxSegments < 1 {
 		return quivrplugin.IngestPage{}, quivrplugin.TerminalIngestError("invalid_page", "one source window and a page bound are required")
@@ -34,7 +40,7 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 	window := part
 	window.Role = "body"
 	window.Text = string(runes[req.Page.Start:])
-	segments, inputs, err := c.packedSegments(ctx, []quivrplugin.IngestPart{window}, i.tokenizer)
+	segments, inputs, costs, err := c.packedSegments(ctx, []quivrplugin.IngestPart{window}, i.tokenizer)
 	if err != nil {
 		var refusal *quivrplugin.IngestError
 		if !errors.As(err, &refusal) || (refusal.Code != "segmentation_limit" && refusal.Code != "no_indexable_text") {
@@ -44,15 +50,12 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 		// refuse source text. Let the provider negotiate finer cuts instead.
 		segments = []quivrplugin.Segment{{PartKey: part.Key, Start: 0, End: len(runes) - req.Page.Start, Vectors: map[string][]float32{}, Provenance: map[string]any{"budget_negotiated": true}}}
 		inputs = []string{c.documentInput("", window.Text)}
+		costs = []int{-1}
 	}
 	if len(req.Spaces) > 0 && (len(req.Spaces) != 1 || req.Spaces[0] != i.spaceID) {
 		return quivrplugin.IngestPage{}, quivrplugin.TerminalIngestError("unknown_space", "request must name the configured space")
 	}
-	type passage struct {
-		segment quivrplugin.Segment
-		input   string
-	}
-	pending := make([]passage, len(segments))
+	pending := make([]pagePassage, len(segments))
 	for n, s := range segments {
 		s.Start += req.Page.Start
 		s.End += req.Page.Start
@@ -60,71 +63,240 @@ func (i *ingester) SegmentAndEmbedPage(ctx context.Context, req *quivrplugin.Ing
 			s.SourceRanges[k].Start += req.Page.Start
 			s.SourceRanges[k].End += req.Page.Start
 		}
-		pending[n] = passage{s, inputs[n]}
+		pending[n] = pagePassage{segment: s, input: inputs[n], cost: costs[n]}
 		pending[n].segment.Provenance["context_mode"] = "separate_passages"
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.CallBudgetMS)*time.Millisecond)
 	defer cancel()
 	page := quivrplugin.IngestPage{Segments: []quivrplugin.Segment{}}
 	limit := min(c.MaxChunks, req.Page.MaxSegments)
+
+	embedBatch := func(batchInputs []string, batchTokens int) ([][]float32, error) {
+		if c.BatchWaitMS == 0 {
+			return i.provider.requestWithCost(ctx, batchInputs, "document", []string{req.InvocationID}, false, &batchTokens)
+		}
+		return i.documents.embed(ctx, req.OrganizationID, batchInputs, batchTokens, req.InvocationID)
+	}
+
+	bisectPassage := func(p pagePassage) ([]pagePassage, error) {
+		// Keep both halves as independently embedded source passages.
+		// Monotone Unicode bisection also handles an unknown provider bound.
+		mid := p.segment.Start + (p.segment.End-p.segment.Start)/2
+		bounds := [2][2]int{{p.segment.Start, mid}, {mid, p.segment.End}}
+		childInputs := [2]string{
+			c.documentInput("", string(runes[bounds[0][0]:bounds[0][1]])),
+			c.documentInput("", string(runes[bounds[1][0]:bounds[1][1]])),
+		}
+		encs, encErr := encodeBatch(ctx, i.tokenizer, []tokenInput{
+			{Text: childInputs[0], Special: true},
+			{Text: childInputs[1], Special: true},
+		})
+		if encErr != nil {
+			return nil, encErr
+		}
+		children := make([]pagePassage, 2)
+		for n := range 2 {
+			s := p.segment
+			s.Start = bounds[n][0]
+			s.End = bounds[n][1]
+			s.SourceRanges = []quivrplugin.SourceRange{{PartKey: part.Key, Start: s.Start, End: s.End}}
+			s.SourceSeparator = sourceSeparator
+			s.Vectors = map[string][]float32{}
+			s.Provenance = maps.Clone(s.Provenance)
+			s.Provenance["provider_split"] = true
+			s.Provenance["input_tokens"] = encs[n].Tokens
+			children[n] = pagePassage{segment: s, input: childInputs[n], cost: encs[n].Tokens}
+		}
+		return children, nil
+	}
+
 	for len(pending) > 0 && len(page.Segments) < limit {
 		if err := ctx.Err(); err != nil {
 			return quivrplugin.IngestPage{}, quivrplugin.RetryableIngestError("embedding_incomplete", "page interrupted; committed pages are retained")
 		}
-		p := pending[0]
-		if len(req.Spaces) > 0 {
-			key := sha256.Sum256([]byte(req.OrganizationID + "\x00" + p.input))
+		if len(req.Spaces) == 0 {
+			page.Segments = append(page.Segments, pending[0].segment)
+			pending = pending[1:]
+			continue
+		}
+		// Commit any leading cached passages immediately without starting a batch.
+		for len(pending) > 0 && len(page.Segments) < limit {
+			key := sha256.Sum256([]byte(req.OrganizationID + "\x00" + pending[0].input))
 			vector := i.get(key)
 			if vector == nil {
+				break
+			}
+			pending[0].segment.Vectors[i.spaceID] = vector
+			page.Segments = append(page.Segments, pending[0].segment)
+			pending = pending[1:]
+		}
+		if len(pending) == 0 || len(page.Segments) >= limit {
+			break
+		}
+		// Ensure pending[0] has a known cost; bisect immediately if it exceeds BatchTokens.
+		if pending[0].cost < 0 {
+			cost, costErr := i.provider.inputCost(ctx, pending[0].input)
+			if costErr != nil {
+				return quivrplugin.IngestPage{}, pageEmbeddingError(costErr)
+			}
+			pending[0].cost = cost
+		}
+		if pending[0].cost > c.BatchTokens {
+			if pending[0].segment.End-pending[0].segment.Start > 1 {
+				codepoints := pending[0].segment.End - pending[0].segment.Start
+				children, splitErr := bisectPassage(pending[0])
+				if splitErr != nil {
+					return quivrplugin.IngestPage{}, splitErr
+				}
+				pending = append(children, pending[1:]...)
+				i.provider.log.Info("embedding_split", "event", "hosted_embedding_split", "invocation_id", req.InvocationID, "source_codepoints", codepoints)
+				continue
+			}
+			return quivrplugin.IngestPage{}, pageEmbeddingError(&inputRefusal{quivrplugin.TerminalIngestError("input_size", "provider work group needs smaller passages")})
+		}
+
+		// Pack up to min(c.BatchSize, limit-len(page.Segments)) uncached passages
+		// bounded by c.BatchTokens into a single provider/batcher call.
+		maxWindow := min(len(pending), limit-len(page.Segments))
+		maxUncached := min(c.BatchSize, limit-len(page.Segments))
+		resolved := make([][]float32, maxWindow)
+		dupOf := make(map[int]int) // window idx -> uncached idx
+		seenKey := make(map[[32]byte]int)
+		uncachedIdx := make([]int, 0, maxUncached)
+		uncachedKeys := make([][32]byte, 0, maxUncached)
+		batchInputs := make([]string, 0, maxUncached)
+		batchCosts := make([]int, 0, maxUncached)
+		batchTokens := 0
+		take := 0
+		for take < maxWindow {
+			p := &pending[take]
+			key := sha256.Sum256([]byte(req.OrganizationID + "\x00" + p.input))
+			if vector := i.get(key); vector != nil {
+				resolved[take] = vector
+				take++
+				continue
+			}
+			if uIdx, ok := seenKey[key]; ok {
+				dupOf[take] = uIdx
+				take++
+				continue
+			}
+			if len(batchInputs) >= maxUncached {
+				break
+			}
+			if p.cost < 0 {
 				cost, costErr := i.provider.inputCost(ctx, p.input)
 				if costErr != nil {
 					return quivrplugin.IngestPage{}, pageEmbeddingError(costErr)
 				}
-				var vectors [][]float32
-				if cost > c.BatchTokens && p.segment.End-p.segment.Start > 1 {
-					err = &inputRefusal{quivrplugin.TerminalIngestError("input_size", "provider work group needs smaller passages")}
-				} else if c.BatchWaitMS == 0 {
-					vectors, err = i.provider.embed(ctx, []string{p.input}, "document", req.InvocationID)
-				} else {
-					vectors, err = i.documents.embed(ctx, req.OrganizationID, []string{p.input}, req.InvocationID)
-				}
-				if err != nil {
-					var refusal *inputRefusal
-					if errors.As(err, &refusal) && p.segment.End-p.segment.Start > 1 {
-						// Keep both halves as independently embedded source passages.
-						// Monotone Unicode bisection also handles an unknown provider bound.
-						mid := p.segment.Start + (p.segment.End-p.segment.Start)/2
-						children := make([]passage, 2)
-						for n, bounds := range [][2]int{{p.segment.Start, mid}, {mid, p.segment.End}} {
-							s := p.segment
-							s.Start = bounds[0]
-							s.End = bounds[1]
-							s.SourceRanges = []quivrplugin.SourceRange{{PartKey: part.Key, Start: s.Start, End: s.End}}
-							s.SourceSeparator = sourceSeparator
-							s.Vectors = map[string][]float32{}
-							s.Provenance = maps.Clone(s.Provenance)
-							s.Provenance["provider_split"] = true
-							input := c.documentInput("", string(runes[s.Start:s.End]))
-							e, err := encodeOne(ctx, i.tokenizer, input, true)
-							if err != nil {
-								return quivrplugin.IngestPage{}, err
-							}
-							s.Provenance["input_tokens"] = e.Tokens
-							children[n] = passage{s, input}
-						}
-						pending = append(children, pending[1:]...)
-						i.provider.log.Info("embedding_split", "event", "hosted_embedding_split", "invocation_id", req.InvocationID, "source_codepoints", p.segment.End-p.segment.Start)
-						continue
-					}
-					return quivrplugin.IngestPage{}, pageEmbeddingError(err)
-				}
-				vector = vectors[0]
-				i.put(key, vector)
+				p.cost = cost
 			}
-			p.segment.Vectors[i.spaceID] = vector
+			if p.cost > c.BatchTokens || batchTokens+p.cost > c.BatchTokens {
+				break
+			}
+			uIdx := len(batchInputs)
+			seenKey[key] = uIdx
+			uncachedIdx = append(uncachedIdx, take)
+			uncachedKeys = append(uncachedKeys, key)
+			batchInputs = append(batchInputs, p.input)
+			batchCosts = append(batchCosts, p.cost)
+			batchTokens += p.cost
+			take++
 		}
-		page.Segments = append(page.Segments, p.segment)
-		pending = pending[1:]
+
+		commitPrefix := func(count int) {
+			for n := range count {
+				vec := resolved[n]
+				if vec == nil {
+					if uIdx, ok := dupOf[n]; ok {
+						vec = resolved[uncachedIdx[uIdx]]
+					}
+				}
+				pending[n].segment.Vectors[i.spaceID] = vec
+				page.Segments = append(page.Segments, pending[n].segment)
+			}
+			pending = pending[count:]
+		}
+
+		vectors, embedErr := embedBatch(batchInputs, batchTokens)
+		if embedErr == nil {
+			for uIdx, vec := range vectors {
+				wIdx := uncachedIdx[uIdx]
+				resolved[wIdx] = vec
+				i.put(uncachedKeys[uIdx], vec)
+			}
+			commitPrefix(take)
+			continue
+		}
+
+		var refusal *inputRefusal
+		if !errors.As(embedErr, &refusal) {
+			return quivrplugin.IngestPage{}, pageEmbeddingError(embedErr)
+		}
+
+		// Isolate the first offending passage in the batch via binary search,
+		// caching every healthy prefix vector embedded along the way.
+		lo, hi := 0, len(batchInputs)
+		var singletonErr error
+		if len(batchInputs) == 1 {
+			singletonErr = embedErr
+		}
+		for hi-lo > 1 {
+			mid := lo + (hi-lo)/2
+			subTokens := 0
+			for j := lo; j < mid; j++ {
+				subTokens += batchCosts[j]
+			}
+			subVecs, subErr := embedBatch(batchInputs[lo:mid], subTokens)
+			if subErr == nil {
+				for j, vec := range subVecs {
+					uIdx := lo + j
+					resolved[uncachedIdx[uIdx]] = vec
+					i.put(uncachedKeys[uIdx], vec)
+				}
+				lo = mid
+				continue
+			}
+			var subRefusal *inputRefusal
+			if !errors.As(subErr, &subRefusal) {
+				return quivrplugin.IngestPage{}, pageEmbeddingError(subErr)
+			}
+			if mid-lo == 1 {
+				singletonErr = subErr
+			}
+			hi = mid
+		}
+		if singletonErr == nil {
+			// Verify the single remaining candidate; a provider can refuse a
+			// combined batch size even when every individual passage is valid.
+			subVecs, subErr := embedBatch(batchInputs[lo:lo+1], batchCosts[lo])
+			if subErr == nil {
+				resolved[uncachedIdx[lo]] = subVecs[0]
+				i.put(uncachedKeys[lo], subVecs[0])
+				commitPrefix(take)
+				continue
+			}
+			var subRefusal *inputRefusal
+			if !errors.As(subErr, &subRefusal) {
+				return quivrplugin.IngestPage{}, pageEmbeddingError(subErr)
+			}
+			singletonErr = subErr
+		}
+
+		badIdx := uncachedIdx[lo]
+		if pending[badIdx].segment.End-pending[badIdx].segment.Start <= 1 {
+			return quivrplugin.IngestPage{}, pageEmbeddingError(singletonErr)
+		}
+		// Commit all healthy passages before the offending passage, then bisect
+		// the offending passage identically to sequential Unicode bisection.
+		commitPrefix(badIdx)
+		codepoints := pending[0].segment.End - pending[0].segment.Start
+		children, splitErr := bisectPassage(pending[0])
+		if splitErr != nil {
+			return quivrplugin.IngestPage{}, splitErr
+		}
+		pending = append(children, pending[1:]...)
+		i.provider.log.Info("embedding_split", "event", "hosted_embedding_split", "invocation_id", req.InvocationID, "source_codepoints", codepoints)
 	}
 	end := page.Segments[len(page.Segments)-1].End
 	if end < len(runes) {

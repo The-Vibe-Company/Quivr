@@ -6,19 +6,73 @@ import (
 	"time"
 )
 
-// providerGate shares admission and throttling across document/query calls
-// in one plugin process. Already outstanding calls may finish after a 429/503.
-type providerGate struct {
-	slots        chan struct{}
-	mu           sync.Mutex
-	blockedUntil time.Time
+const aimdRecoveryWindow = 16
+
+type gateWaiter struct {
+	ch chan struct{}
 }
 
-func (g *providerGate) acquire(ctx context.Context) error {
-	select {
-	case g.slots <- struct{}{}:
-	case <-ctx.Done():
-		return ctx.Err()
+// providerGate shares admission, query-first priority scheduling, AIMD
+// concurrency control, and throttling across document/query calls in one
+// plugin process. Already outstanding calls may finish after a 429/503.
+type providerGate struct {
+	mu            sync.Mutex
+	maxLimit      int
+	limit         int
+	inFlight      int
+	healthyStreak int
+	queryWaiters  []*gateWaiter
+	docWaiters    []*gateWaiter
+	blockedUntil  time.Time
+}
+
+func newProviderGate(maxConcurrent int) *providerGate {
+	if maxConcurrent < 1 {
+		maxConcurrent = 1
+	}
+	return &providerGate{
+		maxLimit: maxConcurrent,
+		limit:    maxConcurrent,
+	}
+}
+
+func (g *providerGate) acquire(ctx context.Context, mode string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	isQuery := mode == "query"
+	g.mu.Lock()
+	if g.maxLimit < 1 {
+		g.maxLimit = 1
+		g.limit = 1
+	}
+	canAdmit := g.inFlight < g.limit && len(g.queryWaiters) == 0 && (isQuery || len(g.docWaiters) == 0)
+	if canAdmit {
+		g.inFlight++
+		g.mu.Unlock()
+	} else {
+		w := &gateWaiter{ch: make(chan struct{}, 1)}
+		if isQuery {
+			g.queryWaiters = append(g.queryWaiters, w)
+		} else {
+			g.docWaiters = append(g.docWaiters, w)
+		}
+		g.mu.Unlock()
+		select {
+		case <-w.ch:
+			if err := ctx.Err(); err != nil {
+				g.release()
+				return err
+			}
+		case <-ctx.Done():
+			g.mu.Lock()
+			if !g.removeWaiterLocked(w, isQuery) {
+				// A releaser already popped w and transferred a slot to w.ch.
+				g.releaseLocked()
+			}
+			g.mu.Unlock()
+			return ctx.Err()
+		}
 	}
 	for {
 		g.mu.Lock()
@@ -37,7 +91,96 @@ func (g *providerGate) acquire(ctx context.Context) error {
 		}
 	}
 }
-func (g *providerGate) release() { <-g.slots }
+
+func (g *providerGate) removeWaiterLocked(target *gateWaiter, isQuery bool) bool {
+	queue := &g.docWaiters
+	if isQuery {
+		queue = &g.queryWaiters
+	}
+	s := *queue
+	for idx, w := range s {
+		if w == target {
+			copy(s[idx:], s[idx+1:])
+			s[len(s)-1] = nil
+			s = s[:len(s)-1]
+			if len(s) == 0 {
+				s = nil
+			}
+			*queue = s
+			return true
+		}
+	}
+	return false
+}
+
+func (g *providerGate) release() {
+	g.mu.Lock()
+	g.releaseLocked()
+	g.mu.Unlock()
+}
+
+func (g *providerGate) releaseLocked() {
+	if g.inFlight > 0 {
+		g.inFlight--
+	}
+	g.wakeLocked()
+}
+
+func (g *providerGate) wakeLocked() {
+	for g.inFlight < g.limit {
+		var w *gateWaiter
+		if len(g.queryWaiters) > 0 {
+			w = g.queryWaiters[0]
+			g.queryWaiters[0] = nil
+			g.queryWaiters = g.queryWaiters[1:]
+			if len(g.queryWaiters) == 0 {
+				g.queryWaiters = nil
+			}
+		} else if len(g.docWaiters) > 0 {
+			w = g.docWaiters[0]
+			g.docWaiters[0] = nil
+			g.docWaiters = g.docWaiters[1:]
+			if len(g.docWaiters) == 0 {
+				g.docWaiters = nil
+			}
+		} else {
+			break
+		}
+		g.inFlight++
+		w.ch <- struct{}{}
+	}
+}
+
+func (g *providerGate) onSuccess() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.maxLimit < 1 {
+		g.maxLimit = 1
+		g.limit = 1
+	}
+	if g.limit >= g.maxLimit {
+		g.healthyStreak = 0
+		return
+	}
+	g.healthyStreak++
+	if g.healthyStreak >= aimdRecoveryWindow {
+		g.healthyStreak = 0
+		g.limit = min(g.maxLimit, g.limit+1)
+		g.wakeLocked()
+	}
+}
+
+func (g *providerGate) onBackoff() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.maxLimit < 1 {
+		g.maxLimit = 1
+		g.limit = 1
+	}
+	g.healthyStreak = 0
+	g.limit = max(1, g.limit/2)
+}
+
 func (g *providerGate) throttle(delay time.Duration) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

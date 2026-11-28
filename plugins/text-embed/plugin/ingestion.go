@@ -32,7 +32,20 @@ type cachedVector struct {
 }
 
 func newIngester(c configuration, key string, log *slog.Logger) *ingester {
-	i := &ingester{config: c, spaceID: c.spaceID(), provider: provider{config: c, key: key, log: log, gate: &providerGate{slots: make(chan struct{}, c.MaxConcurrentRequests)}}, cache: map[[32]byte]*list.Element{}, order: list.New()}
+	client := newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, c.MaxConcurrentRequests)
+	i := &ingester{
+		config:  c,
+		spaceID: c.spaceID(),
+		provider: provider{
+			config: c,
+			key:    key,
+			log:    log,
+			gate:   newProviderGate(c.MaxConcurrentRequests),
+			client: client,
+		},
+		cache: map[[32]byte]*list.Element{},
+		order: list.New(),
+	}
 	i.tokenizer = byteCounter{}
 	if c.Tokenizer != nil {
 		i.tokenizer = newLocalTokenizer(*c.Tokenizer, c.TokenizerProcesses, log)
@@ -68,7 +81,7 @@ func (i *ingester) put(key [32]byte, v []float32) {
 }
 func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestRequest) ([]quivrplugin.Segment, error) {
 	c := i.config
-	segments, inputs, err := c.packedSegments(ctx, req.Parts, i.tokenizer)
+	segments, inputs, costs, err := c.packedSegments(ctx, req.Parts, i.tokenizer)
 	if err != nil {
 		return nil, err
 	}
@@ -94,16 +107,13 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		end, tokens := start, 0
 		batch := []string{}
 		for end < len(missing) && end-start < c.BatchSize {
-			input := inputs[missing[end]]
-			cost, costErr := i.provider.inputCost(ctx, input)
-			if costErr != nil {
-				return nil, costErr
-			}
+			idx := missing[end]
+			cost := costs[idx]
 			if tokens+cost > c.BatchTokens {
 				break
 			}
 			tokens += cost
-			batch = append(batch, input)
+			batch = append(batch, inputs[idx])
 			end++
 		}
 		if end == start {
@@ -112,9 +122,9 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		var v [][]float32
 		var err error
 		if c.BatchWaitMS == 0 {
-			v, err = i.provider.embed(ctx, batch, "document", req.InvocationID)
+			v, err = i.provider.requestWithCost(ctx, batch, "document", []string{req.InvocationID}, false, &tokens)
 		} else {
-			v, err = i.documents.embed(ctx, req.OrganizationID, batch, req.InvocationID)
+			v, err = i.documents.embed(ctx, req.OrganizationID, batch, tokens, req.InvocationID)
 		}
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -156,7 +166,7 @@ func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Duration(encoder.config.RequestTimeoutMS)*time.Millisecond)
 		defer cancel()
-		if err := encoder.gate.acquire(ctx); err != nil {
+		if err := encoder.gate.acquire(ctx, "query"); err != nil {
 			return nil, quivrplugin.RetryableIngestError("provider_unavailable", "query admission cancelled")
 		}
 		admitted = true
@@ -175,12 +185,7 @@ func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest
 		}
 		return nil, quivrplugin.TerminalIngestError("query_limit", "query exceeds max_tokens_per_segment including its template and special token reserve")
 	}
-	var vectors [][]float32
-	if admitted {
-		vectors, err = encoder.requestWithCost(ctx, []string{input}, "query", []string{req.InvocationID}, true, &cost)
-	} else {
-		vectors, err = encoder.embed(ctx, []string{input}, "query", req.InvocationID)
-	}
+	vectors, err := encoder.requestWithCost(ctx, []string{input}, "query", []string{req.InvocationID}, admitted, &cost)
 	if err != nil {
 		return nil, err
 	}
