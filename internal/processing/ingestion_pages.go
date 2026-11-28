@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
@@ -28,7 +29,7 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 	// Keep consecutive Parts together for the owner's normal packing recipe.
 	// A single text Part retains its existing paged segmentation. Size limits
 	// partition work only: oversized items and size refusals still page in full.
-	if wholeItemFits(v) {
+	if d.wholeImageItem(v) || wholeItemFits(v, false) {
 		_, committed, err := store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, inputKey, 0)
 		if err != nil {
 			return nil, err
@@ -38,9 +39,7 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 			if err == nil {
 				return segments, nil
 			}
-			var refusal *plugins.PluginError
-			if !errors.Is(err, content.ErrIngestionRefused) || !errors.As(err, &refusal) || refusal.Retryable ||
-				(refusal.Code != "segmentation_limit" && refusal.Code != "input_size") {
+			if !wholeItemRefused(err) {
 				return nil, err
 			}
 		}
@@ -90,7 +89,20 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 	return out, nil
 }
 
-func wholeItemFits(v content.Version) bool {
+// wholeItemRefused reports a terminal refusal of a whole-item call that
+// paging can still serve: the item exceeds a work bound or the provider's
+// input size.
+func wholeItemRefused(err error) bool {
+	var refusal *plugins.PluginError
+	return errors.Is(err, content.ErrIngestionRefused) && errors.As(err, &refusal) && !refusal.Retryable &&
+		(refusal.Code == "segmentation_limit" || refusal.Code == "input_size")
+}
+
+// wholeItemFits reports whether a Version is sent whole rather than paged.
+// With images, the Version has image Blob Parts its owner reads: pages carry
+// one text Part and never a Blob Part, so it is sent whole, its caption and
+// metadata Parts included, and needs no second text Part.
+func wholeItemFits(v content.Version, images bool) bool {
 	if len(v.Manifest.Parts) > 64 {
 		return false
 	}
@@ -99,6 +111,10 @@ func wholeItemFits(v content.Version) bool {
 		if part.Content.Kind == "text" {
 			switch part.Role {
 			case "body", "title", "context":
+			case "caption", "metadata":
+				if !images {
+					return false
+				}
 			default:
 				// Preserve full-text paging for roles outside the normal body
 				// packing recipe, rather than silently dropping their text.
@@ -111,7 +127,23 @@ func wholeItemFits(v content.Version) bool {
 			}
 		}
 	}
-	return textParts > 1
+	return textParts > 1 || images
+}
+
+// wholeImageItem reports whether a paged owner reads v's image Blob Parts and
+// v fits one whole-item call with them.
+func (d PluginDeriver) wholeImageItem(v content.Version) bool {
+	return d.descriptor.Images && hasImageBlob(v) && wholeItemFits(v, true)
+}
+
+// hasImageBlob reports whether a Version has an image Blob Part.
+func hasImageBlob(v content.Version) bool {
+	for _, part := range v.Manifest.Parts {
+		if part.Content.Kind == "blob" && strings.HasPrefix(part.Content.MediaType, "image/") {
+			return true
+		}
+	}
+	return false
 }
 
 // completePages runs only after canonical segmentation and every requested

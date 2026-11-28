@@ -81,10 +81,25 @@ func (i *ingester) put(key [32]byte, v []float32) {
 }
 func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestRequest) ([]quivrplugin.Segment, error) {
 	c := i.config
-	segments, inputs, costs, err := c.packedSegments(ctx, req.Parts, i.tokenizer)
+	images := c.imageParts(req.BlobParts)
+	segments, inputs, costs, err := c.packedSegments(ctx, c.indexableParts(req.Parts), i.tokenizer)
 	if err != nil {
-		return nil, err
+		// An image with no text is still indexed by its pixels.
+		var refusal *quivrplugin.IngestError
+		if len(images) == 0 || !errors.As(err, &refusal) || refusal.Code != "no_indexable_text" {
+			return nil, err
+		}
+		segments, inputs, costs = nil, nil, nil
 	}
+	if c.EnableImages {
+		for n := range segments {
+			segments[n].Modality = "text"
+		}
+	}
+	for _, bp := range images {
+		segments = append(segments, imageSegment(bp))
+	}
+	// Segments only (Stage 1): no Blob read and no provider call.
 	if len(req.Spaces) == 0 {
 		return segments, nil
 	}
@@ -145,6 +160,13 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		}
 		start = end
 	}
+	if len(images) > 0 {
+		visual, err := i.embedImages(ctx, req, images)
+		if err != nil {
+			return nil, err
+		}
+		vectors = append(vectors, visual...)
+	}
 	for n := range segments {
 		segments[n].Vectors[i.spaceID] = vectors[n]
 	}
@@ -154,6 +176,9 @@ func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest
 	c := i.config
 	if req.Space != i.spaceID {
 		return nil, quivrplugin.TerminalIngestError("unknown_space", "request must name the configured space")
+	}
+	if req.Query.Modality == "image" {
+		return i.embedImageQuery(ctx, req)
 	}
 	input := c.queryInput(req.Query.Text)
 	if req.Query.Modality != "text" || !utf8.ValidString(input) || strings.ContainsRune(input, 0) || strings.TrimSpace(req.Query.Text) == "" {

@@ -1,6 +1,6 @@
 # Image Metadata Normalizer Plugin
 
-First-party Quivr normalizer (`image-metadata`, Plugin API `0.22.0`). It turns a JPEG, PNG or WebP photo into a Record Version that is searchable from its embedded metadata as soon as it is published, before any visual model runs. It also returns an upright thumbnail, which the engine verifies and stores. This is Slice 1 of [ADR 0010](../../docs/adr/0010-native-multimodal-architecture-on-embeddinggemma-2.md).
+First-party Quivr normalizer (`image-metadata`, Plugin API `0.22.0`). It turns a JPEG, PNG or WebP photo into a Record Version that is searchable from its embedded metadata as soon as it is published, before any visual model runs. It also returns an upright thumbnail and, for larger images, an upright preview, which the engine verifies and stores. This is Slice 1 of [ADR 0010](../../docs/adr/0010-native-multimodal-architecture-on-embeddinggemma-2.md).
 
 ## What it produces
 
@@ -16,10 +16,12 @@ For one input image, the plugin returns:
   - `quivr.metadata` carries the common metadata: `author`, `tags`, `source`, `place`, `country`, `source_type: image`, and `published_at` when the capture date has a time zone.
   - `image-metadata.image` v1 carries structured facts: `width`, `height`, `format`, `exif_orientation`, `camera`, `captured_at`, `exposure`, `title`, `headline`, `caption`, `keywords`, `creator`, `credit`, `source`, `copyright` and `location`. Its schema is in `quivr-plugin.yaml`.
 - **`part_media`.** The intrinsic size and EXIF orientation of the `image` Part.
-- **`derivatives`.** One `image_rendition`/`thumbnail` JPEG.
-  - It is auto-oriented from EXIF (all eight orientations) and resampled with Catmull-Rom. It is never upscaled. Transparency is flattened onto white.
-  - JPEG quality, then the long edge, is lowered until the thumbnail fits its byte cap.
-  - The plugin never writes storage. The engine re-verifies the thumbnail and serves it at `GET /v0/records/{record_id}/versions/{version_id}/parts/image/content?variant=thumbnail`, under the Record's access checks.
+- **`derivatives`.** Up to two `image_rendition` JPEGs of the `image` Part:
+  - `thumbnail`, always: long edge at most `thumbnail_max_edge` (512 by default), at most `thumbnail_max_bytes`.
+  - `preview`, only when the image's long edge exceeds `thumbnail_max_edge`: long edge at most 1024 pixels, at most 1 MiB. A smaller image is fully shown by its thumbnail, so it gets no preview, and neither does any image when `thumbnail_max_edge` is 1024.
+  - Both are auto-oriented from EXIF (all eight orientations) and resampled with Catmull-Rom. They are never upscaled. Transparency is flattened onto white.
+  - JPEG quality, then the long edge, is lowered until each rendition fits its byte cap.
+  - The plugin never writes storage. The engine re-verifies each rendition and serves it at `GET /v0/records/{record_id}/versions/{version_id}/parts/image/content?variant=thumbnail` (or `variant=preview`), under the Record's access checks. Multimodal ingestion sends a visual model the thumbnail, then the preview, before the original.
 
 Metadata sources:
 

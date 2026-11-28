@@ -2,7 +2,7 @@
 # Reference: contracts/plugins/v0/README.md in the Quivr repository.
 id: image-metadata
 version: 0.1.0
-description: Normalizes JPEG, PNG and WebP images into a searchable Manifest from their embedded EXIF, IPTC, XMP and PNG text metadata, with an upright JPEG thumbnail.
+description: Normalizes JPEG, PNG and WebP images into a searchable Manifest from their embedded EXIF, IPTC, XMP and PNG text metadata, with an upright JPEG thumbnail and preview.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
   # part_media and derivatives need Plugin API 0.22.0 (normalizer_derivatives).
@@ -17,9 +17,10 @@ contributions:
     retry:
       max_attempts: 2
     limits:
-      # A 512 KiB thumbnail is about 700 KiB in base64; bounded text Parts and
-      # extensions add well under 400 KiB even when every character is escaped.
-      max_response_bytes: 2097152
+      # A 512 KiB thumbnail and a 1 MiB preview are about 2 MiB in base64;
+      # bounded text Parts and extensions add well under 400 KiB even when
+      # every character is escaped.
+      max_response_bytes: 4194304
       # image, title, caption and metadata.
       max_parts: 4
 configuration:

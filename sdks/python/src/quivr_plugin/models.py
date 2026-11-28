@@ -1008,7 +1008,7 @@ class SegmentAndEmbedRequestPartsItem(Model):
 
 @dataclass(kw_only=True)
 class IngestionBlobPart(Model):
-    "One verified Blob Part passed to a multimodal ingestion plugin by reference."
+    "One verified Blob Part passed to a multimodal ingestion plugin by reference. Since Plugin API 0.23, when the Version has an engine-owned upright rendition of the Part (its thumbnail, else its preview), media_type, size_bytes, sha256 and reference describe that rendition instead of the original; blob_id still names the original Blob."
 
     key: str
     role: str

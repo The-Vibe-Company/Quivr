@@ -61,7 +61,32 @@ type configuration struct {
 	MaxConcurrentRequests int      `json:"max_concurrent_requests"`
 	MaxRetries            int      `json:"max_retries"`
 	InputPrice            *float64 `json:"usd_per_million_tokens,omitempty"`
+	// EnableImages also indexes image Blob Parts and encodes image queries in
+	// the same space (Plugin API 0.23). Off, both fields stay unset, so the
+	// manifest, its schema and the space id are exactly the text-only ones.
+	EnableImages bool `json:"enable_images,omitempty"`
+	// ImageMaxEdge is the long edge, in pixels, the model resizes an image
+	// to: 512 when images are enabled and it is omitted.
+	ImageMaxEdge int `json:"image_max_edge,omitempty"`
 }
+
+// Image settings. The bounds match the hosted EmbeddingGemma 2 service: at
+// most 8 images and 4 MiB per image in one request, and a resize edge in
+// 64..1024. 512 pixels is the default edge, which the engine-owned thumbnail
+// already has.
+const (
+	defaultImageMaxEdge = 512
+	minImageMaxEdge     = 64
+	maxImageMaxEdge     = 1024
+	maxImageBytes       = 4 << 20
+	maxImagesPerRequest = 8
+	// maxImageRequestBytes keeps one image request well inside the service's
+	// 16 MiB multimodal body limit after base64 expansion.
+	maxImageRequestBytes = 8 << 20
+)
+
+// imageMediaTypes are the image Blob Parts the model reads.
+var imageMediaTypes = map[string]bool{"image/jpeg": true, "image/png": true, "image/webp": true}
 
 func parseConfiguration(raw []byte) (configuration, error) {
 	c := configuration{PluginID: pluginID, SendDimensions: true, Metric: "cosine", Revision: "1", PluginVersion: "1.2.0", MaxTokens: 512, BatchSize: 16, BatchWaitMS: 25, BatchTokens: 8192, RequestTimeoutMS: 4000, CallBudgetMS: 30000, MaxRetries: 2, MaxConcurrentRequests: 4, BodyTokens: 512, MaxChunks: 4, RebalanceTail: true, TailMinFraction: 0.25, TitleSource: "title", DocumentTemplate: "{prefix}{text}", QueryTemplate: "{prefix}{query}"}
@@ -161,6 +186,20 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if c.InputPrice != nil && (*c.InputPrice < 0 || *c.InputPrice > 1000000) {
 		return c, fmt.Errorf("invalid input price")
 	}
+	if !c.EnableImages && c.ImageMaxEdge != 0 {
+		return c, fmt.Errorf("image_max_edge requires enable_images")
+	}
+	if c.EnableImages {
+		if c.ImageMaxEdge == 0 {
+			c.ImageMaxEdge = defaultImageMaxEdge
+		}
+		if c.ImageMaxEdge < minImageMaxEdge || c.ImageMaxEdge > maxImageMaxEdge {
+			return c, fmt.Errorf("image_max_edge must be between %d and %d", minImageMaxEdge, maxImageMaxEdge)
+		}
+		if c.Format != "openai" {
+			return c, fmt.Errorf("enable_images requires format openai")
+		}
+	}
 	for _, s := range []string{c.Model, c.Revision, c.QueryPrefix, c.DocumentPrefix} {
 		if strings.ContainsRune(s, 0) {
 			return c, fmt.Errorf("configuration strings must not contain NUL")
@@ -185,6 +224,14 @@ func (c configuration) spaceID() string {
 			"normalize_wire_text":   c.NormalizeWireText,
 			"dual_lead_segment":     c.DualLeadSegment,
 		})
+	}
+	// Image vectors share the space, so indexing images is a new space; the
+	// default edge keeps the shorter identity.
+	if c.EnableImages {
+		semantics = append(semantics, "multimodal:image:v1")
+		if c.ImageMaxEdge != defaultImageMaxEdge {
+			semantics = append(semantics, map[string]any{"image_max_edge": c.ImageMaxEdge})
+		}
 	}
 	raw, _ := json.Marshal(semantics)
 	sum := sha256.Sum256(raw)
@@ -241,11 +288,17 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 		}
 	}
 	schema := map[string]any{"type": "object", "additionalProperties": false, "required": []string{"format", "base_url", "auth", "model", "dimensions"}, "properties": props}
-	space := map[string]any{"version": c.Revision, "model": c.Model, "dimensions": c.Dimensions, "metric": c.Metric, "indexes": []string{"text"}, "query_modalities": []string{"text"}}
+	modalities := []string{"text"}
+	pluginAPI := ">=0.18.0 <0.19.0"
+	if c.EnableImages {
+		modalities = []string{"text", "image"}
+		pluginAPI = ">=0.23.0 <0.24.0"
+	}
+	space := map[string]any{"version": c.Revision, "model": c.Model, "dimensions": c.Dimensions, "metric": c.Metric, "indexes": modalities, "query_modalities": modalities}
 	if c.InputPrice != nil {
 		space["input_price"] = map[string]any{"usd_per_million_tokens": *c.InputPrice}
 	}
-	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": "Text passages embedded with a configured hosted or OpenAI-compatible model.", "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": ">=0.18.0 <0.19.0"}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": 256}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
+	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": "Text passages embedded with a configured hosted or OpenAI-compatible model.", "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": 256}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
 	return json.MarshalIndent(m, "", "  ")
 }
 

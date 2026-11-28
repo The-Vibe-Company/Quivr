@@ -41,6 +41,9 @@ type IngestionDescriptor struct {
 	SegmentsOnly bool
 	// Paged derives and durably records vectors before publishing negotiated cuts.
 	Paged bool
+	// Images means the owner receives a Version's image Blob Parts (Plugin
+	// API 0.20 with a space indexing images); pages never carry them.
+	Images bool
 }
 
 type PluginPage struct {
@@ -200,7 +203,9 @@ func (d PluginDeriver) owns(space string) bool { return d.Plugin != nil && d.des
 // searchable by keyword without waiting for any embedding backend. A plugin
 // limited to Plugin API 0.6 answers segments and vectors in one call; both
 // are stored, the vectors in the generation's spaces it owns or, for a
-// generation it does not serve, in the spaces the deployment enables.
+// generation it does not serve, in the spaces the deployment enables. A
+// paged plugin does the same except for a Version with image Blob Parts that
+// fits one whole-item call (segmentsFirst).
 func (d PluginDeriver) Segment(ctx context.Context, org, corpusID string, v content.Version, g content.Generation) (seg content.Segmentation, err error) {
 	d = d.forVersion(ctx, v)
 	defer func() { err = d.failure(err) }()
@@ -210,23 +215,51 @@ func (d PluginDeriver) Segment(ctx context.Context, org, corpusID string, v cont
 	if d.Plugin == nil {
 		return seg, ErrSpaceUnowned
 	}
+	first := d.segmentsFirst(v)
 	seg, err = d.Content.PluginSegmentationOf(ctx, org, v, d.descriptor.Recipe)
-	if !errors.Is(err, corpus.ErrNotFound) && (err != nil || !d.descriptor.Paged) {
+	if !errors.Is(err, corpus.ErrNotFound) && (err != nil || !d.descriptor.Paged || first) {
 		return seg, err
 	}
-	if !d.descriptor.SegmentsOnly || d.descriptor.Paged {
+	withVectors := func() (content.Segmentation, error) {
 		spaces := d.owned(g)
 		if len(spaces) == 0 {
 			spaces = d.descriptor.Spaces
 		}
-		seg, _, err = d.derive(ctx, org, corpusID, v, spaces)
+		seg, _, err := d.derive(ctx, org, corpusID, v, spaces)
 		return seg, err
 	}
-	segments, err := d.segmentAndEmbed(ctx, org, corpusID, v, nil)
+	if !first {
+		return withVectors()
+	}
+	var segments []PluginSegment
+	if d.descriptor.Paged {
+		// One whole-item call with no space: no page is stored, and an item
+		// the owner can only page keeps the vectors-first path.
+		segments, err = d.Plugin.SegmentAndEmbed(ctx, org, corpusID, v, nil)
+		if wholeItemRefused(err) {
+			return withVectors()
+		}
+	} else {
+		segments, err = d.segmentAndEmbed(ctx, org, corpusID, v, nil)
+	}
 	if err != nil {
 		return seg, err
 	}
 	return d.save(ctx, org, v, segments)
+}
+
+// segmentsFirst reports whether the baseline stores segments alone (Stage 1,
+// no space) and leaves every vector to enrichment (Stage 2). A segments-only
+// owner always does, unless it pages: a paged owner may negotiate finer cuts
+// with its embedding provider, so a text Version waits for its vectors. A
+// Version with image Blob Parts that fits one whole-item call is cut the same
+// way with or without a space, so its caption and metadata are searchable by
+// keyword while the visual embedding runs.
+func (d PluginDeriver) segmentsFirst(v content.Version) bool {
+	if !d.descriptor.SegmentsOnly {
+		return false
+	}
+	return !d.descriptor.Paged || d.wholeImageItem(v)
 }
 
 // PrepareSegments invokes a segments-only owner without persisting facts for

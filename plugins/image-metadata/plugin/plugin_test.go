@@ -38,6 +38,15 @@ func samplePhoto(t testing.TB) []byte {
 	return makeJPEG(t, img, exifSegment(sampleEXIF(le, 6)), iptcSegment(sampleIPTC()), xmpSegment(xmpPacket(sampleXMPElements)))
 }
 
+// largePhoto is a synthetic 1600x1200 JPEG stored rotated (EXIF orientation
+// 6), so its upright size is 1200x1600.
+func largePhoto(t testing.TB) []byte {
+	img := fillImage(1600, 1200, func(x, y int) color.NRGBA {
+		return color.NRGBA{R: uint8(x * 255 / 1600), G: uint8(y * 255 / 1200), B: 128, A: 255}
+	})
+	return makeJPEG(t, img, exifSegment(sampleEXIF(le, 6)))
+}
+
 // engineToken signs a call the way the engine does (HS256 quivr-engine+jwt),
 // independently of the SDK verifier.
 func engineToken(t *testing.T, body []byte) string {
@@ -192,6 +201,19 @@ func TestNormalizeOverHTTP(t *testing.T) {
 				t.Fatalf("common metadata %s", b)
 			}
 		}},
+		{name: "large rotated photo has a preview", mediaType: "image/jpeg", configuration: `{}`, data: largePhoto(t), status: 200, check: func(t *testing.T, r quivrplugin.NormalizerResponse) {
+			if pm := r.PartMedia; len(pm) != 1 || pm[0].Width != 1600 || pm[0].Height != 1200 || pm[0].ExifOrientation != 6 {
+				t.Fatalf("part_media %+v", pm)
+			}
+			if d := r.Derivatives; d[0].Width != 384 || d[0].Height != 512 || d[1].Width != 768 || d[1].Height != 1024 {
+				t.Fatalf("renditions %dx%d and %dx%d, want 384x512 and 768x1024", d[0].Width, d[0].Height, d[1].Width, d[1].Height)
+			}
+		}},
+		{name: "thumbnail at the preview edge leaves no preview", mediaType: "image/jpeg", configuration: `{"thumbnail_max_edge":1024,"thumbnail_max_bytes":524288}`, data: largePhoto(t), status: 200, check: func(t *testing.T, r quivrplugin.NormalizerResponse) {
+			if len(r.Derivatives) != 1 || r.Derivatives[0].Variant != "thumbnail" || r.Derivatives[0].Height != 1024 {
+				t.Fatalf("derivatives %+v", r.Derivatives)
+			}
+		}},
 		{name: "corrupt image data", mediaType: "image/jpeg", configuration: `{}`, data: photo[:len(photo)-200], status: 422, code: "invalid_image"},
 		{name: "not an image", mediaType: "image/png", configuration: `{}`, data: []byte("plain text, not pixels"), status: 422, code: "invalid_image"},
 		{name: "bytes differ from the media type", mediaType: "image/jpeg", configuration: `{}`, data: plain, status: 422, code: "media_type_mismatch"},
@@ -235,33 +257,52 @@ func TestNormalizeOverHTTP(t *testing.T) {
 					t.Fatalf("%s: %v", namespace, err)
 				}
 			}
-			checkDerivative(t, r)
+			if !strings.Contains(tc.configuration, "thumbnail_max_edge") {
+				checkDerivative(t, r)
+			}
 			tc.check(t, r)
 		})
 	}
 }
 
-// checkDerivative applies the engine's checks to the thumbnail: checksum,
-// header type and dimensions, bounds, and upright orientation.
+// checkDerivative applies the engine's checks to the renditions: checksum,
+// header type and dimensions, bounds, and upright orientation. Every image
+// has a thumbnail; one whose long edge exceeds the thumbnail edge also has a
+// preview of at most 1024 pixels, and a smaller one never does.
 func checkDerivative(t *testing.T, r quivrplugin.NormalizerResponse) {
 	t.Helper()
-	if len(r.Derivatives) != 1 {
-		t.Fatalf("derivatives %+v", r.Derivatives)
-	}
-	d := r.Derivatives[0]
-	sum := sha256.Sum256(d.Data)
-	cfg, err := jpeg.DecodeConfig(bytes.NewReader(d.Data))
-	if err != nil || d.PartKey != "image" || d.Kind != "image_rendition" || d.Variant != "thumbnail" || d.MediaType != "image/jpeg" ||
-		d.SHA256 != hex.EncodeToString(sum[:]) || cfg.Width != d.Width || cfg.Height != d.Height || len(d.Data) > defaultThumbnailMaxBytes {
-		t.Fatalf("derivative %s/%s %s %dx%d (%v)", d.Kind, d.Variant, d.MediaType, d.Width, d.Height, err)
-	}
 	pm := r.PartMedia[0]
 	w, h := pm.Width, pm.Height
 	if pm.ExifOrientation >= 5 {
 		w, h = h, w
 	}
-	if d.Width != w || d.Height != h {
-		t.Fatalf("thumbnail %dx%d is not the upright %dx%d", d.Width, d.Height, w, h)
+	want := []struct {
+		variant  string
+		edge     int
+		maxBytes int
+	}{{"thumbnail", defaultThumbnailMaxEdge, defaultThumbnailMaxBytes}}
+	if max(w, h) > defaultThumbnailMaxEdge {
+		want = append(want, struct {
+			variant  string
+			edge     int
+			maxBytes int
+		}{"preview", previewMaxEdge, previewMaxBytes})
+	}
+	if len(r.Derivatives) != len(want) {
+		t.Fatalf("%d derivatives for an upright %dx%d image, want %d", len(r.Derivatives), w, h, len(want))
+	}
+	for i, d := range r.Derivatives {
+		sum := sha256.Sum256(d.Data)
+		cfg, err := jpeg.DecodeConfig(bytes.NewReader(d.Data))
+		if err != nil || d.PartKey != "image" || d.Kind != "image_rendition" || d.Variant != want[i].variant || d.MediaType != "image/jpeg" ||
+			d.SHA256 != hex.EncodeToString(sum[:]) || cfg.Width != d.Width || cfg.Height != d.Height || len(d.Data) > want[i].maxBytes {
+			t.Fatalf("derivative %s/%s %s %dx%d in %d bytes (%v)", d.Kind, d.Variant, d.MediaType, d.Width, d.Height, len(d.Data), err)
+		}
+		// Upright: the long edge follows the oriented image, scaled to the cap.
+		uw, uh := fit(w, h, want[i].edge)
+		if d.Width != uw || d.Height != uh {
+			t.Fatalf("%s %dx%d is not the upright %dx%d", d.Variant, d.Width, d.Height, uw, uh)
+		}
 	}
 }
 

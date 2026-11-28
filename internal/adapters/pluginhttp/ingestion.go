@@ -32,6 +32,9 @@ type Ingestor struct {
 	// multimodal ingestion plugins (Plugin API 0.20).
 	BlobSource content.BlobSource
 	Signer     normalization.Signer
+	// Media supplies published Blob Part sizes and renditions to plugins
+	// that speak Plugin API 0.23 (multimodal_query); nil sends originals.
+	Media content.IngestionMediaReader
 }
 
 func (i Ingestor) indexesImage() bool {
@@ -86,6 +89,7 @@ func (i Ingestor) Descriptor() processing.IngestionDescriptor {
 	}
 	if in := i.contribution(); in != nil {
 		d.Paged = in.Paging && i.Pin.Speaks(plugins.FeatureIngestionPages)
+		d.Images = i.Pin.Speaks(plugins.FeatureMultimodalIngestion) && i.indexesImage()
 		for id, space := range in.Spaces {
 			key := plugins.SpaceKey(id, space.Version)
 			var price *float64
@@ -160,6 +164,10 @@ func (i Ingestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v c
 	parts := []plugins.IngestionPart{}
 	var blobParts []plugins.IngestionBlobPart
 	multimodal := i.Pin.Speaks(plugins.FeatureMultimodalIngestion) && i.indexesImage()
+	// A 0.23 plugin reads the upright thumbnail (or preview) when the
+	// Version has one, and learns each Part's intrinsic size.
+	renditions := multimodal && i.Media != nil && i.Pin.Speaks(plugins.FeatureMultimodalQuery)
+	var media map[string]content.IngestionMedia
 	signTTL := time.Duration(i.contribution().TimeoutMS)*time.Millisecond + time.Minute
 	if signTTL < 2*time.Minute {
 		signTTL = 2 * time.Minute
@@ -182,27 +190,43 @@ func (i Ingestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v c
 				}
 				return nil, fmt.Errorf("%w: verify blob part %q: %v", ErrUnavailable, p.Key, err)
 			}
-			signedURL, expiresAt, err := i.Signer.PresignGet(ctx, blob.Blob.Key, signTTL)
-			if err != nil {
-				return nil, fmt.Errorf("%w: presign blob part %q: %v", ErrUnavailable, p.Key, err)
+			if renditions && media == nil {
+				if media, err = i.Media.IngestionMedia(ctx, org, v.ID); err != nil {
+					return nil, fmt.Errorf("%w: read blob part media: %v", ErrUnavailable, err)
+				}
+				if media == nil {
+					media = map[string]content.IngestionMedia{}
+				}
 			}
-			mediaType := p.Content.MediaType
+			object, mediaType := blob.Blob, p.Content.MediaType
 			if mediaType == "" {
 				mediaType = blob.MediaType
 			}
-			blobParts = append(blobParts, plugins.IngestionBlobPart{
+			facts := media[p.Key]
+			if d := facts.Rendition; d != nil {
+				object, mediaType = d.Blob, d.MediaType
+			}
+			signedURL, expiresAt, err := i.Signer.PresignGet(ctx, object.Key, signTTL)
+			if err != nil {
+				return nil, fmt.Errorf("%w: presign blob part %q: %v", ErrUnavailable, p.Key, err)
+			}
+			part := plugins.IngestionBlobPart{
 				Key:       p.Key,
 				Role:      p.Role,
 				BlobID:    p.Content.BlobID,
 				MediaType: mediaType,
-				SizeBytes: blob.Blob.Size,
-				SHA256:    blob.Blob.SHA256,
+				SizeBytes: object.Size,
+				SHA256:    object.SHA256,
 				Reference: plugins.NormalizerReference{
 					Kind:      "signed_url",
 					URL:       signedURL,
 					ExpiresAt: expiresAt.UTC().Format(time.RFC3339),
 				},
-			})
+			}
+			if facts.Width > 0 && facts.Height > 0 && facts.Width <= 65535 && facts.Height <= 65535 {
+				part.Width, part.Height = facts.Width, facts.Height
+			}
+			blobParts = append(blobParts, part)
 		}
 	}
 	switch {
