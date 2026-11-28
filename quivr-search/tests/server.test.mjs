@@ -2158,4 +2158,17 @@ test("describe handles normalized image versions with child text parts while exc
   assert.equal(textOnly.title, "Plain title");
   assert.equal(textOnly.excerpt, "Plain body");
   assert.equal(textOnly.media, undefined);
+
+  // Image Blob Part without a blob_id omits blob_id from the media descriptor.
+  const noBlobId = describeRecord(
+    { record_id: "rec_5", source: { corpus_id: "demo", namespace: "photos", record_key: "plain.jpg" } },
+    {
+      version_id: "v_5",
+      manifest: {
+        parts: [{ key: "image", role: "image", content: { kind: "blob", media_type: "image/jpeg" } }],
+      },
+    },
+  );
+  assert.deepEqual(noBlobId.media, { part_key: "image", media_type: "image/jpeg" });
+  assert.equal("blob_id" in noBlobId.media, false);
 });
