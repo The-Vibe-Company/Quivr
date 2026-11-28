@@ -6,6 +6,7 @@ import {
   UploadSimple,
 } from "@phosphor-icons/react";
 import { APIError, fetchReceipt } from "../lib/search";
+import { randomKey } from "../lib/key";
 import {
   MAX_IMAGE_BYTES,
   formatBytes,
@@ -40,6 +41,7 @@ export function UploadImage({
   const [pollAttempt, setPollAttempt] = useState(0);
 
   const inputRef = useRef<HTMLInputElement>(null);
+  const uploadKeyRef = useRef<string>(randomKey());
   const sendingRef = useRef(false);
   const uploadControllerRef = useRef<AbortController | null>(null);
   const readerRef = useRef<FileReader | null>(null);
@@ -109,6 +111,7 @@ export function UploadImage({
   function clearSelection() {
     readerRef.current?.abort();
     readerRef.current = null;
+    uploadKeyRef.current = randomKey();
     setFile(null);
     setPreviewUrl("");
     setError("");
@@ -140,6 +143,7 @@ export function UploadImage({
     readerRef.current?.abort();
     const reader = new FileReader();
     readerRef.current = reader;
+    uploadKeyRef.current = randomKey();
     setFile(candidate);
     setPreviewUrl("");
     reader.onload = () => {
@@ -185,6 +189,7 @@ export function UploadImage({
       const result = await uploadImage(file, {
         mode: "ingest",
         corpusId: corpus,
+        idempotencyKey: uploadKeyRef.current,
         signal: controller.signal,
       });
       if (controller.signal.aborted) return;

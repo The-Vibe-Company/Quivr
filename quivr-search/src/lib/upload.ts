@@ -42,6 +42,7 @@ export async function uploadImage(
   options: {
     mode: "query";
     corpusId?: string;
+    idempotencyKey?: string;
     signal?: AbortSignal;
     timeout?: number;
   },
@@ -51,6 +52,7 @@ export async function uploadImage(
   options?: {
     mode?: "ingest";
     corpusId?: string;
+    idempotencyKey?: string;
     signal?: AbortSignal;
     timeout?: number;
   },
@@ -60,6 +62,7 @@ export async function uploadImage(
   options: {
     mode?: "ingest" | "query";
     corpusId?: string;
+    idempotencyKey?: string;
     signal?: AbortSignal;
     timeout?: number;
   } = {},
@@ -83,9 +86,12 @@ export async function uploadImage(
     );
   }
 
+  const mode = options.mode || "ingest";
   const params = new URLSearchParams();
-  params.set("mode", options.mode || "ingest");
+  params.set("mode", mode);
   if (options.corpusId) params.set("corpus_id", options.corpusId);
+  if (options.idempotencyKey)
+    params.set("idempotency_key", options.idempotencyKey);
   if (file.name) params.set("filename", file.name);
 
   const timeout = options.timeout ?? 20000;
@@ -107,14 +113,14 @@ export async function uploadImage(
     );
   });
 
-  let data: Record<string, unknown> = {};
-  try {
-    data = (await response.json()) as Record<string, unknown>;
-  } catch {
-    data = {};
-  }
-  if (data.code === "demo_corpus_changed") location.reload();
   if (!response.ok) {
+    let data: Record<string, unknown> = {};
+    try {
+      data = (await response.json()) as Record<string, unknown>;
+    } catch {
+      data = {};
+    }
+    if (data.code === "demo_corpus_changed") location.reload();
     throw new APIError(
       response.status,
       typeof data.message === "string" && data.message
@@ -124,6 +130,30 @@ export async function uploadImage(
       typeof data.code === "string" ? data.code : "",
       typeof data.field === "string" ? data.field : "",
     );
+  }
+
+  let data: Record<string, unknown>;
+  try {
+    data = (await response.json()) as Record<string, unknown>;
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
+    throw new APIError(
+      503,
+      "Connexion interrompue pendant la lecture de la réponse. Réessayez.",
+      true,
+    );
+  }
+  if (
+    mode === "ingest" &&
+    (!data || typeof data.receipt !== "object" || data.receipt === null)
+  ) {
+    throw new APIError(502, "Réponse du serveur incomplète.", false);
+  }
+  if (
+    mode === "query" &&
+    (!data || typeof data.blob_id !== "string" || !data.blob_id)
+  ) {
+    throw new APIError(502, "Réponse du serveur incomplète.", false);
   }
   return data as unknown as ImageUploadIngestResult | ImageUploadQueryResult;
 }

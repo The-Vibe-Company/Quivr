@@ -2214,6 +2214,8 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
   const records = [];
   let seq = 0;
   let forceRedirectOnce = false;
+  let transientResetOnce = false;
+  let confirmCalls = 0;
   const core = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
@@ -2245,7 +2247,10 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
         upload_headers: { "x-upload-signature": `sig-${seq}` },
         req: body,
         polls: 0,
+        confirms: 0,
+        transientReset: transientResetOnce,
       };
+      transientResetOnce = false;
       sessions.set(uploadId, session);
       return json(201, {
         upload_id: session.upload_id,
@@ -2259,6 +2264,13 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
     if (req.method === "POST" && confirmMatch) {
       const session = sessions.get(confirmMatch[1]);
       if (!session) return json(404, { code: "not_found", message: "missing", retryable: false });
+      confirmCalls++;
+      session.confirms++;
+      if (session.transientReset && session.confirms === 1) {
+        // Simulate transient verification failure that reverts session to awaiting_upload.
+        session.state = "awaiting_upload";
+        return json(202, { upload_id: session.upload_id, state: "awaiting_upload" });
+      }
       session.state = "verifying";
       return json(202, { upload_id: session.upload_id, state: "verifying" });
     }
@@ -2266,6 +2278,10 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
     if (req.method === "GET" && pollMatch) {
       const session = sessions.get(pollMatch[1]);
       if (!session) return json(404, { code: "not_found", message: "missing", retryable: false });
+      if (session.state === "awaiting_upload") {
+        // Never transitions on GET alone; requires /confirm retry.
+        return json(200, { upload_id: session.upload_id, state: "awaiting_upload" });
+      }
       session.polls++;
       if (session.polls < 2) {
         return json(200, { upload_id: session.upload_id, state: "verifying" });
@@ -2306,9 +2322,24 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
 
   // 1. Ingest mode for JPEG, PNG, and WebP with filename sanitization & <= 120 char cap.
   const samples = [
-    { type: "image/jpeg", bytes: SAMPLE_JPEG, filename: "../../Pont d'été (1).jpg", expectSuffix: "Pont-d-ete-1-.jpg".replace("1-.", "1.") },
-    { type: "image/png", bytes: SAMPLE_PNG, filename: `${"a".repeat(150)}.png` },
-    { type: "image/webp", bytes: SAMPLE_WEBP, filename: "" },
+    {
+      type: "image/jpeg",
+      bytes: SAMPLE_JPEG,
+      filename: "../../Pont d'été (1).jpg",
+      expectSuffix: "Pont-d-ete-1-.jpg",
+    },
+    {
+      type: "image/png",
+      bytes: SAMPLE_PNG,
+      filename: `${"a".repeat(150)}.png`,
+      expectSuffix: `${"a".repeat(116)}.png`,
+    },
+    {
+      type: "image/webp",
+      bytes: SAMPLE_WEBP,
+      filename: "",
+      expectKeyPattern: /^img\/[0-9a-f-]+\.webp$/,
+    },
   ];
   for (const sample of samples) {
     const params = new URLSearchParams();
@@ -2329,7 +2360,7 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
     const put = storagePuts.at(-1);
     assert.equal(put.method, "PUT");
     assert.deepEqual(put.bytes, sample.bytes);
-    assert.equal(put.headers["content-type"], sample.type);
+    assert.equal(put.headers["content-type"], undefined, "PUT must only send granted upload_headers, never synthesize Content-Type");
     assert.match(put.headers["x-upload-signature"], /^sig-/);
     assert.equal(put.headers.authorization, undefined, "core API key must never be sent to storage PUT");
 
@@ -2344,8 +2375,35 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
     const lastSeg = rec.source.record_key.split("/").at(-1);
     assert.ok(lastSeg.length <= 120, `filename suffix <= 120 chars: ${lastSeg.length}`);
     assert.ok(!rec.source.record_key.includes(".."), "no path traversal in record_key");
+    if (sample.expectSuffix) {
+      assert.equal(lastSeg, sample.expectSuffix, sample.filename);
+    } else {
+      assert.match(rec.source.record_key, sample.expectKeyPattern);
+    }
   }
   assert.equal(records.length, 3);
+
+  // 1b. Client idempotency_key produces deterministic record_key and idempotency_key across retries,
+  //     and transient awaiting_upload reverts retry POST /confirm instead of polling GET forever.
+  transientResetOnce = true;
+  const confirmsBefore = confirmCalls;
+  for (let i = 0; i < 2; i++) {
+    const res = await fetch(
+      `${base}/demo/uploads/image?filename=harbor.png&idempotency_key=stable-retry-key-01`,
+      {
+        method: "POST",
+        headers: { Origin: base, "Content-Type": "image/png" },
+        body: SAMPLE_PNG,
+      },
+    );
+    assert.equal(res.status, 202);
+  }
+  assert.equal(records.length, 5);
+  assert.equal(records[3].idempotency_key, "upload-image:stable-retry-key-01");
+  assert.equal(records[4].idempotency_key, "upload-image:stable-retry-key-01");
+  assert.equal(records[3].source.record_key, "img/stable-retry-key-01/harbor.png");
+  assert.equal(records[4].source.record_key, "img/stable-retry-key-01/harbor.png");
+  assert.ok(confirmCalls >= confirmsBefore + 3, "transient awaiting_upload must trigger a /confirm retry");
 
   // 2. Query mode returns blob metadata without creating a Record (default and readable corpus).
   for (const corpusParam of ["", "&corpus_id=extra"]) {
@@ -2366,7 +2424,7 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
       sha256: sha256Hex(SAMPLE_PNG),
     });
   }
-  assert.equal(records.length, 3, "mode=query must never submit a Record");
+  assert.equal(records.length, 5, "mode=query must never submit a Record");
 
   // 3. Cross-corpus fence: ingest only allows the writable demo corpus; query only allows readable().
   for (const query of [
@@ -2381,7 +2439,7 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
     });
     assert.equal(res.status, 403, query);
   }
-  assert.equal(records.length, 3);
+  assert.equal(records.length, 5);
 
   // 4. Redirects on PUT <upload_url> are rejected and never followed.
   forceRedirectOnce = true;
@@ -2395,9 +2453,9 @@ test("POST /demo/uploads/image drives upload handshake for ingest and query mode
 });
 
 test("POST /demo/uploads/image enforces auth, CSRF, magic bytes, and 10 MiB size cap", async (t) => {
-  let coreCalls = 0;
+  const corePaths = [];
   const upstream = http.createServer((req, res) => {
-    coreCalls++;
+    corePaths.push(`${req.method} ${req.url}`);
     res.writeHead(404, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ code: "not_found", message: "missing", retryable: false }));
   });
@@ -2484,13 +2542,20 @@ test("POST /demo/uploads/image enforces auth, CSRF, magic bytes, and 10 MiB size
   });
   assert.equal(empty.status, 400);
 
-  // Invalid mode -> 400.
+  // Invalid mode and invalid idempotency_key -> 400.
   const badMode = await fetch(`${base}/demo/uploads/image?mode=delete`, {
     method: "POST",
     headers: { Origin: base, Cookie: cookie, "Content-Type": "image/png" },
     body: SAMPLE_PNG,
   });
   assert.equal(badMode.status, 400);
+
+  const badKey = await fetch(`${base}/demo/uploads/image?idempotency_key=bad/key`, {
+    method: "POST",
+    headers: { Origin: base, Cookie: cookie, "Content-Type": "image/png" },
+    body: SAMPLE_PNG,
+  });
+  assert.equal(badKey.status, 400);
 
   // Oversized (> 10 MiB) rejected with 413 (via Content-Length and via streamed chunks).
   const oversized = Buffer.alloc(10 * 1024 * 1024 + 1);
@@ -2520,6 +2585,10 @@ test("POST /demo/uploads/image enforces auth, CSRF, magic bytes, and 10 MiB size
   assert.equal(await statusFromOversized(false), 413, "Content-Length > 10 MiB");
   assert.equal(await statusFromOversized(true), 413, "Streamed > 10 MiB");
 
-  // Only corpora readiness checks may have hit core; zero /v0/uploads or /v0/records calls.
-  assert.ok(coreCalls <= 2, `rejected uploads must not reach /v0/uploads (got ${coreCalls} core calls)`);
+  // Zero /v0/uploads or /v0/records calls may have reached core.
+  assert.deepEqual(
+    corePaths.filter((p) => p.includes("/v0/uploads") || p.includes("/v0/records")),
+    [],
+    `rejected uploads must never reach /v0/uploads or /v0/records (saw: ${corePaths.join(", ")})`,
+  );
 });

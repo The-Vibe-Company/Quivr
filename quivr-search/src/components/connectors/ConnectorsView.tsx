@@ -396,7 +396,16 @@ export function ConnectorsView({
               title="Les connecteurs ne sont pas activés sur ce déploiement."
             >
               L’administrateur peut les activer côté serveur. Le fil, la
-              recherche et l’ajout de textes restent disponibles.
+              recherche et l’ajout de textes restent disponibles. Vous pouvez
+              aussi{" "}
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => setUploadingImage(true)}
+              >
+                importer une image
+              </button>
+              .
             </Notice>
           )}
           {status === "error" && (
@@ -429,10 +438,15 @@ export function ConnectorsView({
             )}
           </InBar>
           <InBar to={bar.actions}>
-            {catalog.items.length > 0 && (
+            {catalog.items.length > 0 ? (
               <button type="button" className="button alerts-new" ref={addButton} onClick={openAdd}>
                 <PlusIcon size={16} />
                 <span className="bar-action-label">Ajouter une source</span>
+              </button>
+            ) : (
+              <button type="button" className="button alerts-new" onClick={() => setUploadingImage(true)}>
+                <PlusIcon size={16} />
+                <span className="bar-action-label">Importer une image</span>
               </button>
             )}
           </InBar>
@@ -442,7 +456,17 @@ export function ConnectorsView({
             </Notice>
           )}
           {sources.length === 0 && !catalog.items.length ? (
-            <p className="list-empty">Aucun type de source n’est disponible sur ce déploiement.</p>
+            <p className="list-empty">
+              Aucun type de source n’est disponible sur ce déploiement. Vous pouvez tout de même{" "}
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => setUploadingImage(true)}
+              >
+                importer une image
+              </button>
+              .
+            </p>
           ) : (
             <SourceList
               sources={sources}

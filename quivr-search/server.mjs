@@ -359,6 +359,14 @@ async function uploadImage(req, url, demoCorpus, signal) {
   if (mode !== "ingest" && mode !== "query")
     throw fail(400, "Mode d’envoi invalide.");
 
+  const rawKey = url.searchParams.get("idempotency_key");
+  let uploadKey = "";
+  if (rawKey !== null && rawKey !== "") {
+    if (!/^[A-Za-z0-9:._-]{8,128}$/.test(rawKey))
+      throw fail(400, "Clé d’idempotence invalide.");
+    uploadKey = rawKey;
+  }
+
   const rawCorpus = url.searchParams.get("corpus_id");
   const targetCorpus =
     rawCorpus === null || rawCorpus === "" ? demoCorpus : rawCorpus;
@@ -449,17 +457,13 @@ async function uploadImage(req, url, demoCorpus, signal) {
       throw fail(502, "Réponse du moteur invalide.");
 
     const putHeaders = {};
-    let hasContentType = false;
     if (session.upload_headers && typeof session.upload_headers === "object") {
       for (const [k, v] of Object.entries(session.upload_headers)) {
         if (!k || typeof v !== "string") continue;
-        const lower = k.toLowerCase();
-        if (lower === "host") continue;
-        if (lower === "content-type") hasContentType = true;
+        if (k.toLowerCase() === "host") continue;
         putHeaders[k] = v;
       }
     }
-    if (!hasContentType) putHeaders["Content-Type"] = detected;
 
     let putRes;
     try {
@@ -499,6 +503,8 @@ async function uploadImage(req, url, demoCorpus, signal) {
   }
 
   // 4. Poll until the upload reaches verified state with a blob_id.
+  // A transient verification failure returns `awaiting_upload`: retry /confirm
+  // so verification restarts instead of polling GET forever.
   const pollStart = Date.now();
   let attempt = 0;
   while (session.state !== "verified") {
@@ -522,15 +528,24 @@ async function uploadImage(req, url, demoCorpus, signal) {
     const waitMs = Math.min(50 * Math.pow(1.5, attempt), 500, remaining);
     await delay(Math.max(10, Math.round(waitMs)), undefined, { signal });
     attempt++;
-    const polled = await upstream(
-      `/v0/uploads/${encodeURIComponent(uploadId)}`,
-      "GET",
-      undefined,
-      remainingMs(4000),
-      signal,
-    );
-    if (polled.status < 200 || polled.status >= 300) return polled;
-    session = polled.data;
+    const next =
+      session.state === "awaiting_upload"
+        ? await upstream(
+            `/v0/uploads/${encodeURIComponent(uploadId)}/confirm`,
+            "POST",
+            undefined,
+            remainingMs(4000),
+            signal,
+          )
+        : await upstream(
+            `/v0/uploads/${encodeURIComponent(uploadId)}`,
+            "GET",
+            undefined,
+            remainingMs(4000),
+            signal,
+          );
+    if (next.status < 200 || next.status >= 300) return next;
+    session = next.data;
     if (!session || typeof session !== "object")
       throw fail(502, "Réponse du moteur invalide.");
   }
@@ -551,7 +566,7 @@ async function uploadImage(req, url, demoCorpus, signal) {
     };
   }
 
-  const nonce = randomUUID();
+  const nonce = uploadKey || randomUUID();
   const suffix = sanitizeFilename(url.searchParams.get("filename") || "");
   const recordKey = suffix
     ? `img/${nonce}/${suffix}`
