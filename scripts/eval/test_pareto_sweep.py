@@ -47,7 +47,7 @@ def make_run_report(set_name, *, ndcg, p50_ms, p95_ms, hydrate_p50_ms,
 
 
 class CandidateAndEmbedderTest(unittest.TestCase):
-    def test_mandatory_embeddinggemma_invariant_and_cascade_validation(self):
+    def test_mandatory_embeddinggemma_invariant_cascade_name_and_endpoint_validation(self):
         with self.assertRaisesRegex(ValueError, 'google/embeddinggemma-2'):
             ps.SweepCandidate(name='bad-embed', rerank_model='Qwen/Qwen3-Reranker-0.6B',
                               embedder='intfloat/multilingual-e5-large')
@@ -60,6 +60,21 @@ class CandidateAndEmbedderTest(unittest.TestCase):
                 cascade_jaccard_threshold=0.40,
                 cascade_medium_jaccard_threshold=0.60,
             )
+
+        for bad_name in ('', '../escape', 'a/b', 'a\\b', '..', '.', 'has space'):
+            with self.subTest(bad_name=bad_name), self.assertRaisesRegex(ValueError, 'candidate name'):
+                ps.SweepCandidate(name=bad_name, rerank_model='Qwen/Qwen3-Reranker-0.6B')
+
+        for bad_url in (
+            'ftp://reranker.example.org/rerank',
+            'file:///etc/passwd',
+            'https://user:secret@reranker.example.org/rerank',
+            'https://reranker.example.org/rerank#frag',
+            'https://reranker.example.org/rerank with space',
+        ):
+            with self.subTest(bad_url=bad_url), self.assertRaisesRegex(ValueError, 'rerank_endpoint'):
+                ps.SweepCandidate(name='valid-name', rerank_model='Qwen/Qwen3-Reranker-0.6B',
+                                  rerank_endpoint=bad_url)
 
         candidate = ps.SweepCandidate(
             name='qwen-fast-cascade',
@@ -109,7 +124,6 @@ class CorpusReuseAndRunInterfaceTest(unittest.TestCase):
                 out_dir=pathlib.Path(tmp) / 'out',
                 cache_dir=pathlib.Path(tmp) / 'cache',
             )
-            self.assertIn('--sets', cmd)
             self.assertEqual(cmd[cmd.index('--sets') + 1], 'miracl-fr')
             self.assertEqual(cmd[cmd.index('--corpus-id') + 1], 'c-miracl')
             self.assertEqual(cmd[cmd.index('--corpus-state') + 1], str(state_dir / 'miracl-fr.json'))
@@ -117,6 +131,95 @@ class CorpusReuseAndRunInterfaceTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, 'unknown set'):
             ps.resolve_corpus_reuse(('miracl-fr',), corpus_ids=['other=c-1'])
+
+    def test_live_execution_applies_candidate_settings_and_rejects_unapplied_shared_profiles(self):
+        candidates = [
+            ps.SweepCandidate(name='cand-a', rerank_model='Qwen/Qwen3-Reranker-0.6B',
+                              rerank_top_k=30, rerank_max_doc_chars=1200, adaptive_cascade=True,
+                              rerank_endpoint='https://reranker.example.org/rerank'),
+            ps.SweepCandidate(name='cand-b', rerank_model='BAAI/bge-reranker-v2-m3',
+                              rerank_top_k=20, rerank_max_doc_chars=800, adaptive_cascade=False),
+        ]
+        # Shared profile on --api-url with no apply hook must fail closed up front.
+        with self.assertRaisesRegex(ValueError, 'apply-config-cmd'):
+            ps.validate_live_execution(candidates, api_url='http://127.0.0.1:8080')
+
+        # Distinct pre-registered profiles on --api-url are accepted without an apply hook.
+        distinct = [
+            ps.SweepCandidate(name='cand-a', rerank_model='Qwen/Qwen3-Reranker-0.6B', profile='newsroom.retrieve/a'),
+            ps.SweepCandidate(name='cand-b', rerank_model='BAAI/bge-reranker-v2-m3', profile='newsroom.retrieve/b'),
+        ]
+        ps.validate_live_execution(distinct, api_url='http://127.0.0.1:8080')
+
+        # With --apply-config-cmd / configure_candidate, live --api-url invokes the apply hook
+        # with candidate_config.json before running scripts/eval/run.py once per candidate.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            applied = []
+            invoked_cmds = []
+
+            def fake_subproc(cmd, **kwargs):
+                invoked_cmds.append(cmd)
+                out_dir = pathlib.Path(cmd[cmd.index('--out') + 1])
+                set_name = cmd[cmd.index('--sets') + 1]
+                (out_dir / 'report.json').write_text(json.dumps(make_run_report(
+                    set_name, ndcg=0.70, p50_ms=120.0, p95_ms=220.0, hydrate_p50_ms=4.0,
+                )))
+
+            def apply_hook(candidate, set_name, config_path):
+                payload = json.loads(pathlib.Path(config_path).read_text())
+                applied.append((candidate.name, set_name, payload['retrieval_config']))
+
+            ps.validate_live_execution(candidates, api_url='http://127.0.0.1:8080',
+                                       configure_candidate=apply_hook)
+            runner = ps.make_run_py_runner(
+                api_url='http://127.0.0.1:8080',
+                cache_dir=root / 'cache',
+                configure_candidate=apply_hook,
+            )
+            reuse = ps.resolve_corpus_reuse(('miracl-fr', 'scifact'), default_state_dir=root / 'states')
+            with mock.patch.object(ps.subprocess, 'run', side_effect=fake_subproc):
+                summary = ps.run_sweep(candidates, ('miracl-fr', 'scifact'), runner,
+                                       corpus_reuse=reuse, out_dir=root / 'out')
+
+            self.assertEqual(len(applied), 2)
+            self.assertEqual(applied[0][0], 'cand-a')
+            self.assertEqual(applied[0][2]['rerank_top_k'], 30)
+            self.assertTrue(applied[0][2]['adaptive_cascade'])
+            self.assertEqual(applied[0][2]['rerank_endpoint'], 'https://reranker.example.org/rerank')
+            self.assertEqual(applied[1][0], 'cand-b')
+            self.assertEqual(applied[1][2]['rerank_model'], 'BAAI/bge-reranker-v2-m3')
+            self.assertEqual(len(invoked_cmds), 4)
+            self.assertEqual(summary['recommended'], 'cand-a')
+
+        # Local --retrieval-config mode writes a run.py retrieval pin carrying candidate settings.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            manifest = root / 'quivr-plugin.yaml'
+            manifest.write_text('id: newsroom.retrieve\n')
+            pin_spec = {'manifest': str(manifest), 'endpoint': 'http://127.0.0.1:9001',
+                        'secret_names': ['RERANKER_API_KEY']}
+            ps.validate_live_execution(candidates, retrieval_pin=pin_spec)
+            captured_pins = []
+
+            def fake_local_subproc(cmd, **kwargs):
+                pin_path = pathlib.Path(cmd[cmd.index('--retrieval-config') + 1])
+                captured_pins.append(json.loads(pin_path.read_text()))
+                out_dir = pathlib.Path(cmd[cmd.index('--out') + 1])
+                set_name = cmd[cmd.index('--sets') + 1]
+                (out_dir / 'report.json').write_text(json.dumps(make_run_report(
+                    set_name, ndcg=0.70, p50_ms=120.0, p95_ms=220.0, hydrate_p50_ms=4.0,
+                )))
+
+            runner = ps.make_run_py_runner(retrieval_pin=pin_spec, cache_dir=root / 'cache')
+            reuse = ps.resolve_corpus_reuse(('scifact',), default_state_dir=root / 'states')
+            with mock.patch.object(ps.subprocess, 'run', side_effect=fake_local_subproc):
+                ps.run_sweep(candidates, ('scifact',), runner, corpus_reuse=reuse, out_dir=root / 'out')
+
+            self.assertEqual(len(captured_pins), 2)
+            self.assertEqual(captured_pins[0]['configuration']['rerank_top_k'], 30)
+            self.assertEqual(captured_pins[0]['secret_names'], ['RERANKER_API_KEY'])
+            self.assertEqual(captured_pins[1]['configuration']['rerank_model'], 'BAAI/bge-reranker-v2-m3')
 
 
 class ParetoFrontierAndGateTest(unittest.TestCase):
@@ -135,13 +238,6 @@ class ParetoFrontierAndGateTest(unittest.TestCase):
             ps.SweepCandidate(name='quality-drop', rerank_model='BAAI/bge-reranker-base',
                               rerank_top_k=20, rerank_max_doc_chars=800, adaptive_cascade=True),
         ]
-        # Metrics chosen to exercise every Pareto + keep/discard gate branch across all 4 sets.
-        # Champion mean nDCG@10 = 0.7000 (0.99 * champion = 0.6930), p95 = 620 ms (>= 400 -> discard).
-        # qwen-0.6b-pareto-keep: nDCG = 0.6960 (>= 0.6930), p95 = 310 ms (< 400), hydrate = 5.5 ms (< 10) -> keep, Pareto.
-        # bge-m3-fast-keep: nDCG = 0.6930 (exact 0.99x boundary!), p95 = 240 ms, hydrate = 4.8 ms -> keep, Pareto, recommended!
-        # dominated-slow: nDCG = 0.6940, p95 = 350 ms (strictly dominated by qwen-0.6b-pareto-keep: 0.6960 @ 310ms) -> keep, NOT Pareto.
-        # hydrate-regression: nDCG = 0.6950, p95 = 260 ms, hydrate = 10.0 ms (not < 10 -> discard), Pareto!
-        # quality-drop: nDCG = 0.6600 (< 0.6930 -> discard), p95 = 180 ms, hydrate = 4.0 ms -> Pareto (fastest), discard.
         metrics = {
             'champion-4b': (0.7000, 410.0, 620.0, 6.0),
             'qwen-0.6b-pareto-keep': (0.6960, 190.0, 310.0, 5.5),
@@ -170,8 +266,6 @@ class ParetoFrontierAndGateTest(unittest.TestCase):
                 corpus_reuse=reuse, champion_name='champion-4b', out_dir=out_dir,
             )
 
-            # Single corpus state path reused across all 6 candidates for each eval set,
-            # and discovered corpus_id propagated from candidate 1 to candidates 2..6.
             for set_name in ps.DEFAULT_SETS:
                 self.assertEqual(len(seen_state_paths[set_name]), 1)
                 self.assertIsNone(seen_corpus_ids[set_name][0])
@@ -214,7 +308,43 @@ class ParetoFrontierAndGateTest(unittest.TestCase):
             ):
                 self.assertIn(token, md_out)
 
-    def test_incomplete_or_nan_metrics_fail_closed(self):
+    def test_gate_enforces_worst_set_latency_and_zero_query_failures(self):
+        cand = ps.SweepCandidate(name='one-slow-set', rerank_model='Qwen/Qwen3-Reranker-0.6B')
+        # Mean p95 = 280 < 400 and mean hydrate = 6.25 < 10, but mldr-fr exceeds both limits!
+        slow_set_record = ps.aggregate_candidate(
+            cand,
+            [
+                ps.SetMeasurement('miracl-fr', 0.70, 120.0, 210.0, 4.0, failures=0),
+                ps.SetMeasurement('mldr-fr', 0.70, 250.0, 430.0, 11.0, failures=0),
+                ps.SetMeasurement('xpqa-fr', 0.70, 130.0, 240.0, 5.0, failures=0),
+                ps.SetMeasurement('scifact', 0.70, 110.0, 240.0, 5.0, failures=0),
+            ],
+            ps.DEFAULT_SETS,
+        )
+        self.assertTrue(slow_set_record['complete'])
+        self.assertLess(slow_set_record['p95_ms'], 400.0)
+        self.assertLess(slow_set_record['hydrate_p50_ms'], 10.0)
+        gate = ps.evaluate_gate(slow_set_record, champion_ndcg=0.70)
+        self.assertEqual(gate['decision'], 'discard')
+        self.assertFalse(gate['latency_ok'])
+        self.assertFalse(gate['hydrate_ok'])
+
+        # Any nonzero query failure marks candidate incomplete and discards it.
+        failed_record = ps.aggregate_candidate(
+            cand,
+            [
+                ps.SetMeasurement('miracl-fr', 0.72, 100.0, 180.0, 4.0, failures=1),
+                ps.SetMeasurement('scifact', 0.72, 100.0, 180.0, 4.0, failures=0),
+            ],
+            ('miracl-fr', 'scifact'),
+        )
+        self.assertFalse(failed_record['complete'])
+        self.assertEqual(ps.compute_pareto_frontier([failed_record]), [])
+        failed_gate = ps.evaluate_gate(failed_record, champion_ndcg=0.70)
+        self.assertEqual(failed_gate['decision'], 'discard')
+        self.assertIn('query_failures (1)', failed_gate['reasons'])
+
+    def test_incomplete_or_nan_metrics_and_invalid_champion_fail_fast(self):
         cand = ps.SweepCandidate(name='broken', rerank_model='Qwen/Qwen3-Reranker-0.6B')
         incomplete = ps.aggregate_candidate(
             cand,
@@ -227,7 +357,17 @@ class ParetoFrontierAndGateTest(unittest.TestCase):
         self.assertEqual(gate['reasons'], ['incomplete_metrics'])
         self.assertEqual(ps.compute_pareto_frontier([incomplete]), [])
 
-    def test_cli_dry_run_works_in_ci_and_rejects_non_gemma_embedder(self):
+        # Unknown champion name or invalid champion_ndcg must raise BEFORE any runner call.
+        runner = mock.Mock()
+        reuse = ps.resolve_corpus_reuse(('miracl-fr',))
+        with self.assertRaisesRegex(ValueError, 'unknown champion'):
+            ps.run_sweep([cand], ('miracl-fr',), runner, corpus_reuse=reuse, champion_name='does-not-exist')
+        for bad_ndcg in (0.0, -0.5, 1.01, float('nan'), float('inf')):
+            with self.subTest(bad_ndcg=bad_ndcg), self.assertRaisesRegex(ValueError, 'champion_ndcg'):
+                ps.run_sweep([cand], ('miracl-fr',), runner, corpus_reuse=reuse, champion_ndcg=bad_ndcg)
+        runner.assert_not_called()
+
+    def test_cli_dry_run_works_in_ci_and_validates_embedder_and_champion_up_front(self):
         output = io.StringIO()
         with mock.patch.dict('os.environ', {'CI': 'true'}), contextlib.redirect_stdout(output):
             plan = ps.main(['--dry-run', '--sets', 'miracl-fr,scifact'])
@@ -238,6 +378,10 @@ class ParetoFrontierAndGateTest(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, 'google/embeddinggemma-2'):
             ps.main(['--dry-run', '--embedder', 'cohere/embed-v4'])
+        with self.assertRaisesRegex(ValueError, 'champion_ndcg'):
+            ps.main(['--dry-run', '--champion-ndcg', 'nan'])
+        with self.assertRaisesRegex(ValueError, 'unknown champion'):
+            ps.main(['--dry-run', '--champion', 'nonexistent'])
 
 
 if __name__ == '__main__':

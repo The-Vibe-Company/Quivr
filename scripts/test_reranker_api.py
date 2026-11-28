@@ -159,9 +159,11 @@ class DynamicBatchingTest(unittest.TestCase):
         self.assertEqual(api.DEFAULT_MAX_BATCH_SIZE, 32)
         self.assertEqual(api.plan_dynamic_batches([]), [])
         self.assertEqual(api.score_dynamic_batches([], lambda batch: []), [])
-        # Raw strings use byte-based token estimation.
-        texts = ['x' * 400, 'a', 'y' * 40]
-        batches = api.plan_dynamic_batches(texts, max_batch_tokens=30, max_batch_size=2)
+        # Raw strings use a conservative UTF-8 byte upper bound (>= true BPE token count).
+        self.assertEqual(api.estimate_token_length(''), 1)
+        self.assertEqual(api.estimate_token_length('é' * 5), 10)
+        texts = ['x' * 40, 'a', 'y' * 12]
+        batches = api.plan_dynamic_batches(texts, max_batch_tokens=24, max_batch_size=2)
         self.assertEqual(batches, [[1, 2], [0]])
         for bad_kwargs in (
             {'max_batch_tokens': 0}, {'max_batch_tokens': True},
@@ -358,22 +360,27 @@ class ModalRerankerContractTest(unittest.TestCase):
                     mask.append([0] * pad_len + [1] * len(item['input_ids']))
                 return FakeBatch(input_ids=FakeTensor(ids), attention_mask=FakeTensor(mask))
 
-        for fail_cached in (False, True):
-            with self.subTest(fail_cached=fail_cached):
+        for mode in ('reuse', 'runtime_error', 'seq_len_mismatch'):
+            with self.subTest(mode=mode):
                 module, _ = _load_modal_reranker({
                     'RERANKER_MODEL': 'Qwen/Qwen3-Reranker-0.6B',
                     'RERANKER_MAX_BATCH_TOKENS': '18',
                     'RERANKER_MAX_BATCH_SIZE': '2',
                 })
                 calls = {'prefix': 0, 'cached': 0, 'standard': 0}
+                prefix_logits_to_keep = []
 
                 def fake_model(**kwargs):
                     if kwargs.get('use_cache') is True and 'past_key_values' not in kwargs:
                         calls['prefix'] += 1
-                        return types.SimpleNamespace(past_key_values=FakeCache(kwargs['input_ids'].shape[1]))
+                        prefix_logits_to_keep.append(kwargs.get('logits_to_keep'))
+                        reported_len = kwargs['input_ids'].shape[1]
+                        if mode == 'seq_len_mismatch':
+                            reported_len -= 1
+                        return types.SimpleNamespace(past_key_values=FakeCache(reported_len))
                     if 'past_key_values' in kwargs:
                         calls['cached'] += 1
-                        if fail_cached:
+                        if mode == 'runtime_error':
                             raise RuntimeError('cache shape mismatch')
                         rows = kwargs['input_ids'].data
                     else:
@@ -401,12 +408,16 @@ class ModalRerankerContractTest(unittest.TestCase):
                 # logit_margin([-1.0, tag]) == tag - (-1.0) == tag + 1.0, restored to original order!
                 self.assertEqual(margins, [6.0, 2.0, 10.0])
                 self.assertEqual(calls['prefix'], 1)
-                if fail_cached:
+                self.assertEqual(prefix_logits_to_keep, [1])
+                if mode == 'reuse':
+                    self.assertEqual(calls['cached'], 2)
+                    self.assertEqual(calls['standard'], 0)
+                elif mode == 'runtime_error':
                     self.assertEqual(calls['cached'], 1)
                     self.assertEqual(calls['standard'], 2)
                 else:
-                    self.assertEqual(calls['cached'], 2)
-                    self.assertEqual(calls['standard'], 0)
+                    self.assertEqual(calls['cached'], 0)
+                    self.assertEqual(calls['standard'], 2)
 
 
 if __name__ == '__main__':

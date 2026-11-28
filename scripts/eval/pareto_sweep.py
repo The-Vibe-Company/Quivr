@@ -7,8 +7,9 @@ rerank_max_doc_chars, and 3-tier adaptive_cascade thresholds) across evaluation 
 google/embeddinggemma-2 corpus per set via --corpus-id / --corpus-state.
 
 Computes the 2D Pareto-optimal frontier (maximize nDCG@10, minimize p95_ms) and applies
-the keep/discard gate (ndcg@10 >= 0.99 * champion, p95_ms < 400, hydrate_p50_ms < 10),
-writing pareto_summary.json and pareto_summary.md.
+the keep/discard gate (ndcg@10 >= 0.99 * champion, worst-set p95_ms < 400, worst-set
+hydrate_p50_ms < 10, zero query failures), writing pareto_summary.json and
+pareto_summary.md.
 """
 import argparse
 from dataclasses import asdict, dataclass
@@ -17,8 +18,11 @@ import json
 import math
 import os
 import pathlib
+import re
+import shlex
 import subprocess
 import sys
+import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -38,6 +42,8 @@ PINNED_RERANKER_MODELS = (
     'BAAI/bge-reranker-v2-m3',
     'BAAI/bge-reranker-base',
 )
+SAFE_PATH_COMPONENT_RE = re.compile(r'^[A-Za-z0-9._-]+$')
+SECRET_ENV_NAME_RE = re.compile(r'^[A-Z][A-Z0-9_]*$')
 
 
 def _finite_number(value):
@@ -47,6 +53,38 @@ def _finite_number(value):
 def _require_embedder(embedder):
     if embedder != MANDATORY_EMBEDDER:
         raise ValueError(f'mandatory embedder is {MANDATORY_EMBEDDER!r}; got {embedder!r}')
+
+
+def _validate_safe_component(value, label='name'):
+    if (not isinstance(value, str) or not value or value in ('.', '..')
+            or '..' in value or not SAFE_PATH_COMPONENT_RE.fullmatch(value)):
+        raise ValueError(f'{label} must match [A-Za-z0-9._-]+ without path separators or ".."')
+
+
+def _validate_http_url(url, label='rerank_endpoint'):
+    if not isinstance(url, str) or not url or any(ch.isspace() for ch in url):
+        raise ValueError(f'{label} must be a non-empty HTTP(S) URL without whitespace')
+    parsed = urllib.parse.urlsplit(url)
+    if (parsed.scheme not in ('http', 'https') or not parsed.netloc or not parsed.hostname
+            or parsed.username is not None or parsed.password is not None or parsed.fragment):
+        raise ValueError(f'{label} must be an HTTP(S) URL without credentials or fragment')
+    return url
+
+
+def _validate_champion_ndcg(value):
+    if value is None:
+        return None
+    if not _finite_number(value) or not 0.0 < value <= 1.0:
+        raise ValueError('champion_ndcg must be finite and in (0, 1]')
+    return float(value)
+
+
+def _validate_champion_selection(candidates, champion_name, champion_ndcg):
+    _validate_champion_ndcg(champion_ndcg)
+    if champion_ndcg is None and champion_name is not None:
+        names = [candidate.name for candidate in candidates]
+        if champion_name not in names:
+            raise ValueError(f'unknown champion candidate {champion_name!r}; choose from: {", ".join(names)}')
 
 
 @dataclass(frozen=True)
@@ -85,10 +123,13 @@ class SweepCandidate:
 
     def __post_init__(self):
         _require_embedder(self.embedder)
-        if not isinstance(self.name, str) or not self.name.strip():
-            raise ValueError('candidate name must be non-empty')
+        _validate_safe_component(self.name, 'candidate name')
         if not isinstance(self.rerank_model, str) or not self.rerank_model.strip():
             raise ValueError('rerank_model must be non-empty')
+        if not isinstance(self.profile, str) or not self.profile.strip():
+            raise ValueError('profile must be non-empty')
+        if self.rerank_endpoint is not None:
+            _validate_http_url(self.rerank_endpoint, 'rerank_endpoint')
         if type(self.rerank_top_k) is not int or not 1 <= self.rerank_top_k <= 400:
             raise ValueError('rerank_top_k must be an integer in [1, 400]')
         if type(self.rerank_max_doc_chars) is not int or not 200 <= self.rerank_max_doc_chars <= 32000:
@@ -131,7 +172,7 @@ class SweepCandidate:
             'cascade_medium_margin_threshold': self.cascade_medium_margin_threshold,
             'cascade_medium_dgap_threshold': self.cascade_medium_dgap_threshold,
         }
-        if self.rerank_endpoint:
+        if self.rerank_endpoint is not None:
             config['rerank_endpoint'] = self.rerank_endpoint
         return config
 
@@ -236,6 +277,8 @@ def resolve_corpus_reuse(sets, *, corpus_ids=None, corpus_states=None, default_s
     """Resolve one reused EmbeddingGemma 2 corpus (--corpus-id / --corpus-state) per eval set."""
     if not sets:
         raise ValueError('at least one evaluation set is required')
+    for set_name in sets:
+        _validate_safe_component(set_name, 'evaluation set')
     single = sets[0] if len(sets) == 1 else None
     id_map = parse_key_value_map(corpus_ids, single_key=single, label='--corpus-id')
     state_map = {}
@@ -314,46 +357,138 @@ def extract_set_measurement(report, set_name, *, preferred_profile=DEFAULT_PROFI
     )
 
 
-def build_eval_run_command(candidate, set_name, reuse, *, api_url, out_dir, cache_dir,
-                           ingest_timeout=5400, stall=600, python_exe=sys.executable):
-    """Build the scripts/eval/run.py command reusing a single EmbeddingGemma 2 corpus."""
-    if not api_url:
-        raise ValueError('api_url is required to invoke scripts/eval/run.py with corpus reuse')
+def write_retrieval_pin(path, candidate, *, manifest, endpoint, secret_names=()):
+    """Write a scripts/eval/run.py --retrieval-config pin applying candidate settings."""
+    manifest_path = pathlib.Path(manifest).resolve()
+    if not manifest_path.is_file():
+        raise ValueError(f'retrieval plugin manifest does not exist: {manifest}')
+    _validate_http_url(endpoint, 'retrieval_endpoint')
+    names = list(secret_names or ())
+    if any(not isinstance(name, str) or not SECRET_ENV_NAME_RE.fullmatch(name) for name in names):
+        raise ValueError('retrieval secret names must be uppercase environment variable names')
+    pin = {
+        'manifest': str(manifest_path),
+        'endpoint': endpoint,
+        'configuration': candidate.to_retrieval_config(),
+        'secret_names': names,
+    }
+    target = pathlib.Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(pin, indent=2) + '\n')
+    return target
+
+
+def validate_live_execution(candidates, *, api_url=None, configure_candidate=None,
+                            retrieval_pin=None):
+    """Ensure every candidate's settings are actually applied in live runs (never silently dropped)."""
+    if api_url and retrieval_pin:
+        raise ValueError('--api-url and --retrieval-manifest/--retrieval-endpoint are mutually exclusive '
+                         '(scripts/eval/run.py rejects --retrieval-config with --api-url)')
+    if api_url:
+        _validate_http_url(api_url, 'api_url')
+        if configure_candidate is None:
+            profiles = [candidate.profile for candidate in candidates]
+            if len(set(profiles)) != len(profiles):
+                raise ValueError(
+                    'live --api-url sweeps with shared profiles require --apply-config-cmd '
+                    '(or configure_candidate) to apply each candidate reranker/cascade config; '
+                    'scripts/eval/run.py only forwards --profiles against --api-url'
+                )
+    elif retrieval_pin:
+        manifest = retrieval_pin.get('manifest')
+        endpoint = retrieval_pin.get('endpoint')
+        if not manifest or not endpoint:
+            raise ValueError('local retrieval pin requires both manifest and endpoint')
+        if not pathlib.Path(manifest).resolve().is_file():
+            raise ValueError(f'retrieval plugin manifest does not exist: {manifest}')
+        _validate_http_url(endpoint, 'retrieval_endpoint')
+    else:
+        raise ValueError('provide either --api-url (for corpus-reusing sweeps) or '
+                         '--retrieval-manifest and --retrieval-endpoint (for local --retrieval-config runs)')
+
+
+def build_eval_run_command(candidate, set_name, reuse, *, api_url=None, retrieval_config_path=None,
+                           out_dir, cache_dir, ingest_timeout=5400, stall=600,
+                           python_exe=sys.executable):
+    """Build the scripts/eval/run.py command for either reused-corpus --api-url or local --retrieval-config."""
+    if bool(api_url) == bool(retrieval_config_path):
+        raise ValueError('specify exactly one of api_url or retrieval_config_path')
     cmd = [
         python_exe,
         str(HERE / 'run.py'),
         '--sets', set_name,
-        '--api-url', api_url,
         '--profiles', candidate.profile,
         '--out', str(out_dir),
         '--cache', str(cache_dir),
         '--ingest-timeout', str(ingest_timeout),
         '--stall', str(stall),
     ]
-    if reuse.get('corpus_id'):
-        cmd.extend(['--corpus-id', reuse['corpus_id']])
-    if reuse.get('corpus_state'):
-        cmd.extend(['--corpus-state', str(reuse['corpus_state'])])
+    if api_url:
+        _validate_http_url(api_url, 'api_url')
+        cmd.extend(['--api-url', api_url])
+        if reuse.get('corpus_id'):
+            cmd.extend(['--corpus-id', reuse['corpus_id']])
+        if reuse.get('corpus_state'):
+            cmd.extend(['--corpus-state', str(reuse['corpus_state'])])
+    else:
+        cmd.extend(['--retrieval-config', str(retrieval_config_path)])
     return cmd
 
 
-def make_run_py_runner(*, api_url, cache_dir, timing_limit='10', ingest_timeout=5400, stall=600,
-                       configure_candidate=None):
-    """Create a runner that invokes scripts/eval/run.py and extracts SetMeasurement."""
+def make_apply_config_hook(apply_cmd):
+    """Build a configure_candidate hook that applies candidate_config.json via an operator command."""
+    argv = shlex.split(apply_cmd) if isinstance(apply_cmd, str) else list(apply_cmd)
+    if not argv:
+        raise ValueError('--apply-config-cmd must not be empty')
+
+    def _apply(candidate, set_name, config_path):
+        env = dict(os.environ)
+        env.update({
+            'QUIVR_CANDIDATE_CONFIG': str(config_path),
+            'QUIVR_CANDIDATE_NAME': candidate.name,
+            'QUIVR_CANDIDATE_PROFILE': candidate.profile,
+            'QUIVR_CANDIDATE_SET': set_name,
+        })
+        subprocess.run([*argv, str(config_path)], cwd=ROOT, env=env, check=True)
+
+    return _apply
+
+
+def make_run_py_runner(*, api_url=None, retrieval_pin=None, cache_dir, timing_limit='10',
+                       ingest_timeout=5400, stall=600, configure_candidate=None):
+    """Create a runner that applies candidate settings, invokes scripts/eval/run.py, and extracts metrics."""
+    applied_candidate = {'name': None}
+
     def _runner(candidate, set_name, reuse, run_dir):
-        if configure_candidate is not None:
-            configure_candidate(candidate, set_name)
         run_dir = pathlib.Path(run_dir)
         run_dir.mkdir(parents=True, exist_ok=True)
-        (run_dir / 'candidate_config.json').write_text(
+        config_path = run_dir / 'candidate_config.json'
+        config_path.write_text(
             json.dumps({'embedder': candidate.embedder, 'candidate': asdict(candidate),
                         'retrieval_config': candidate.to_retrieval_config()}, indent=2) + '\n'
         )
-        if reuse.get('corpus_state') is not None:
+        retrieval_config_path = None
+        if retrieval_pin is not None:
+            retrieval_config_path = write_retrieval_pin(
+                run_dir / 'retrieval_pin.json',
+                candidate,
+                manifest=retrieval_pin['manifest'],
+                endpoint=retrieval_pin['endpoint'],
+                secret_names=retrieval_pin.get('secret_names', ()),
+            )
+        if configure_candidate is not None and applied_candidate['name'] != candidate.name:
+            configure_candidate(candidate, set_name, config_path)
+            applied_candidate['name'] = candidate.name
+        if api_url and reuse.get('corpus_state') is not None:
             pathlib.Path(reuse['corpus_state']).parent.mkdir(parents=True, exist_ok=True)
         cmd = build_eval_run_command(
-            candidate, set_name, reuse, api_url=api_url, out_dir=run_dir,
-            cache_dir=cache_dir, ingest_timeout=ingest_timeout, stall=stall,
+            candidate, set_name, reuse,
+            api_url=api_url,
+            retrieval_config_path=retrieval_config_path,
+            out_dir=run_dir,
+            cache_dir=cache_dir,
+            ingest_timeout=ingest_timeout,
+            stall=stall,
         )
         subprocess.run(cmd, cwd=ROOT, check=True)
         report = json.loads((run_dir / 'report.json').read_text())
@@ -373,6 +508,8 @@ def aggregate_candidate(candidate, measurements, sets):
         m = by_set.get(name)
         if m is None:
             continue
+        if type(m.failures) is not int or m.failures < 0:
+            raise ValueError(f'invalid failure count for set {name!r}: {m.failures!r}')
         per_set[name] = asdict(m)
         total_failures += m.failures
         if _finite_number(m.ndcg_at_10):
@@ -385,7 +522,13 @@ def aggregate_candidate(candidate, measurements, sets):
             hydrations.append(float(m.hydrate_p50_ms))
 
     n = len(sets)
-    complete = (not missing and len(ndcgs) == n and len(p95s) == n and len(hydrations) == n)
+    complete = (
+        not missing
+        and total_failures == 0
+        and len(ndcgs) == n
+        and len(p95s) == n
+        and len(hydrations) == n
+    )
     return {
         'name': candidate.name,
         'config': asdict(candidate),
@@ -404,15 +547,20 @@ def aggregate_candidate(candidate, measurements, sets):
 
 
 def evaluate_gate(record, champion_ndcg, thresholds=GateThresholds()):
-    """Evaluate keep/discard gate: ndcg@10 >= 0.99 * champion, p95_ms < 400, hydrate_p50_ms < 10."""
+    """Evaluate keep/discard gate: ndcg@10 >= 0.99 * champion, worst-set p95_ms < 400 & hydrate_p50_ms < 10."""
     reasons = []
+    failures = record.get('failures', 0)
+    if failures:
+        reasons.append(f'query_failures ({failures})')
     if not record.get('complete') or not _finite_number(champion_ndcg) or champion_ndcg <= 0:
-        reasons.append('incomplete_metrics')
+        if not reasons:
+            reasons.append('incomplete_metrics')
         return {'decision': 'discard', 'kept': False, 'ndcg_ratio': None,
                 'quality_ok': False, 'latency_ok': False, 'hydrate_ok': False, 'reasons': reasons}
     ndcg = record['ndcg_at_10']
-    p95 = record['p95_ms']
-    hydrate = record['hydrate_p50_ms']
+    p95 = record['max_p95_ms'] if record.get('max_p95_ms') is not None else record['p95_ms']
+    hydrate = (record['max_hydrate_p50_ms']
+               if record.get('max_hydrate_p50_ms') is not None else record['hydrate_p50_ms'])
     ratio = ndcg / champion_ndcg
     quality_ok = ndcg >= thresholds.min_ndcg_ratio * champion_ndcg
     latency_ok = p95 < thresholds.max_p95_ms
@@ -420,9 +568,9 @@ def evaluate_gate(record, champion_ndcg, thresholds=GateThresholds()):
     if not quality_ok:
         reasons.append(f'ndcg@10 {ndcg:.4f} < {thresholds.min_ndcg_ratio:.2f}x champion ({thresholds.min_ndcg_ratio * champion_ndcg:.4f})')
     if not latency_ok:
-        reasons.append(f'p95_ms {p95:.1f} >= {thresholds.max_p95_ms:.1f}')
+        reasons.append(f'max_p95_ms {p95:.1f} >= {thresholds.max_p95_ms:.1f}')
     if not hydrate_ok:
-        reasons.append(f'hydrate_p50_ms {hydrate:.1f} >= {thresholds.max_hydrate_p50_ms:.1f}')
+        reasons.append(f'max_hydrate_p50_ms {hydrate:.1f} >= {thresholds.max_hydrate_p50_ms:.1f}')
     kept = quality_ok and latency_ok and hydrate_ok
     return {
         'decision': 'keep' if kept else 'discard',
@@ -467,14 +615,23 @@ def run_sweep(candidates, sets, runner, *, corpus_reuse, champion_name=None,
         raise ValueError('at least one evaluation set is required')
     for candidate in candidates:
         _require_embedder(candidate.embedder)
+        _validate_safe_component(candidate.name, 'candidate name')
+    for set_name in sets:
+        _validate_safe_component(set_name, 'evaluation set')
+    _validate_champion_selection(candidates, champion_name, champion_ndcg)
 
     out_path = pathlib.Path(out_dir) if out_dir is not None else None
+    runs_root = (out_path / 'runs').resolve() if out_path is not None else None
     records = []
     for candidate in candidates:
         measurements = []
         for set_name in sets:
             reuse = corpus_reuse[set_name]
-            run_dir = (out_path / 'runs' / candidate.name / set_name) if out_path is not None else None
+            run_dir = None
+            if runs_root is not None:
+                run_dir = (runs_root / candidate.name / set_name).resolve()
+                if not run_dir.is_relative_to(runs_root):
+                    raise ValueError(f'unsafe run directory for candidate {candidate.name!r}')
             raw = runner(candidate, set_name, reuse, run_dir)
             if isinstance(raw, SetMeasurement):
                 measurement = raw
@@ -488,7 +645,7 @@ def run_sweep(candidates, sets, runner, *, corpus_reuse, champion_name=None,
         records.append(aggregate_candidate(candidate, measurements, sets))
 
     if champion_ndcg is None:
-        champ_record = next((r for r in records if r['name'] == champion_name), records[0]) if champion_name else records[0]
+        champ_record = next(r for r in records if r['name'] == champion_name) if champion_name else records[0]
         champion_name = champ_record['name']
         champion_ndcg = champ_record['ndcg_at_10']
     else:
@@ -501,7 +658,7 @@ def run_sweep(candidates, sets, runner, *, corpus_reuse, champion_name=None,
         record['gate'] = evaluate_gate(record, champion_ndcg, thresholds)
 
     kept_records = [record for record in records if record['gate']['kept']]
-    kept_records.sort(key=lambda item: (item['p95_ms'], -item['ndcg_at_10'], item['name']))
+    kept_records.sort(key=lambda item: (item['max_p95_ms'], item['p95_ms'], -item['ndcg_at_10'], item['name']))
     recommended = kept_records[0]['name'] if kept_records else None
 
     summary = {
@@ -542,13 +699,13 @@ def render_markdown(summary):
         f"- **Eval sets:** {', '.join(f'`{name}`' for name in summary['sets'])}",
         f"- **Champion:** `{champion['name']}` (nDCG@10 = `{_fmt(champion['ndcg_at_10'], 4)}`)",
         f"- **Keep gate:** `ndcg@10 >= {thresholds['min_ndcg_ratio']:.2f} * champion`, "
-        f"`p95_ms < {thresholds['max_p95_ms']:.0f}`, `hydrate_p50_ms < {thresholds['max_hydrate_p50_ms']:.0f}`",
+        f"`max_p95_ms < {thresholds['max_p95_ms']:.0f}`, `max_hydrate_p50_ms < {thresholds['max_hydrate_p50_ms']:.0f}`, `failures == 0`",
         f"- **Pareto frontier:** {', '.join(f'`{name}`' for name in summary['pareto_frontier']) or 'none'}",
-        f"- **Recommended (`keep`, lowest p95):** `{summary['recommended']}`" if summary['recommended'] else '- **Recommended (`keep`, lowest p95):** none',
+        f"- **Recommended (`keep`, lowest worst-set p95):** `{summary['recommended']}`" if summary['recommended'] else '- **Recommended (`keep`, lowest worst-set p95):** none',
         '',
         '## All candidates',
         '',
-        '| Candidate | Reranker | top_k | max_chars | Cascade | nDCG@10 | vs Champ | p50 ms | p95 ms | Hydrate p50 ms | Pareto | Decision | Reasons |',
+        '| Candidate | Reranker | top_k | max_chars | Cascade | nDCG@10 | vs Champ | p50 ms | p95 ms (max) | Hydrate p50 ms (max) | Pareto | Decision | Reasons |',
         '| --- | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- |',
     ]
     for record in summary['candidates']:
@@ -559,10 +716,12 @@ def render_markdown(summary):
         ratio = '—' if gate['ndcg_ratio'] is None else f"{gate['ndcg_ratio'] * 100:.2f}%"
         pareto = 'yes' if record['pareto_optimal'] else 'no'
         reasons = '; '.join(gate['reasons']) if gate['reasons'] else '—'
+        p95_cell = f"{_fmt(record['p95_ms'], 1)} ({_fmt(record['max_p95_ms'], 1)})"
+        hyd_cell = f"{_fmt(record['hydrate_p50_ms'], 1)} ({_fmt(record['max_hydrate_p50_ms'], 1)})"
         lines.append(
             f"| `{record['name']}` | `{cfg['rerank_model']}` | {cfg['rerank_top_k']} | "
             f"{cfg['rerank_max_doc_chars']} | {cascade} | {_fmt(record['ndcg_at_10'], 4)} | {ratio} | "
-            f"{_fmt(record['p50_ms'], 1)} | {_fmt(record['p95_ms'], 1)} | {_fmt(record['hydrate_p50_ms'], 1)} | "
+            f"{_fmt(record['p50_ms'], 1)} | {p95_cell} | {hyd_cell} | "
             f"{pareto} | **{gate['decision']}** | {reasons} |"
         )
 
@@ -571,14 +730,15 @@ def render_markdown(summary):
         '',
         '## Pareto-optimal frontier (fastest to highest nDCG@10)',
         '',
-        '| Candidate | Reranker | nDCG@10 | p95 ms | Hydrate p50 ms | Decision |',
+        '| Candidate | Reranker | nDCG@10 | p95 ms (max) | Hydrate p50 ms (max) | Decision |',
         '| --- | --- | ---: | ---: | ---: | --- |',
     ]
     for name in summary['pareto_frontier']:
         record = frontier_by_name[name]
         lines.append(
             f"| `{name}` | `{record['config']['rerank_model']}` | {_fmt(record['ndcg_at_10'], 4)} | "
-            f"{_fmt(record['p95_ms'], 1)} | {_fmt(record['hydrate_p50_ms'], 1)} | **{record['gate']['decision']}** |"
+            f"{_fmt(record['p95_ms'], 1)} ({_fmt(record['max_p95_ms'], 1)}) | "
+            f"{_fmt(record['hydrate_p50_ms'], 1)} ({_fmt(record['max_hydrate_p50_ms'], 1)}) | **{record['gate']['decision']}** |"
         )
 
     lines += [
@@ -618,6 +778,14 @@ def parse_args(argv=None):
     parser.add_argument('--sets', default=','.join(DEFAULT_SETS),
                         help='comma-separated public eval sets (default: miracl-fr,mldr-fr,xpqa-fr,scifact)')
     parser.add_argument('--api-url', help='Quivr API base URL (requires QUIVR_EVAL_API_KEY)')
+    parser.add_argument('--apply-config-cmd',
+                        help='operator command executed with candidate_config.json before each live --api-url candidate')
+    parser.add_argument('--retrieval-manifest',
+                        help='local retrieval plugin manifest for scripts/eval/run.py --retrieval-config runs')
+    parser.add_argument('--retrieval-endpoint',
+                        help='local retrieval plugin HTTP(S) endpoint paired with --retrieval-manifest')
+    parser.add_argument('--retrieval-secret-name', action='append', default=[],
+                        help='environment variable name forwarded in generated --retrieval-config secret_names')
     parser.add_argument('--embedder', default=MANDATORY_EMBEDDER,
                         help='mandatory embedder identifier (only google/embeddinggemma-2 is accepted)')
     parser.add_argument('--corpus-id', action='append',
@@ -628,10 +796,10 @@ def parse_args(argv=None):
     parser.add_argument('--reranker-endpoint', action='append',
                         help='optional model=https://.../rerank overrides')
     parser.add_argument('--champion', help='candidate name serving as champion baseline (default: first candidate)')
-    parser.add_argument('--champion-ndcg', type=float, help='explicit champion nDCG@10 override')
+    parser.add_argument('--champion-ndcg', type=float, help='explicit champion nDCG@10 override in (0, 1]')
     parser.add_argument('--min-ndcg-ratio', type=float, default=0.99, help='minimum ndcg@10 ratio vs champion')
-    parser.add_argument('--max-p95-ms', type=float, default=400.0, help='maximum allowed p95 search latency (ms)')
-    parser.add_argument('--max-hydrate-p50-ms', type=float, default=10.0, help='maximum allowed hydration p50 (ms)')
+    parser.add_argument('--max-p95-ms', type=float, default=400.0, help='maximum allowed worst-set p95 latency (ms)')
+    parser.add_argument('--max-hydrate-p50-ms', type=float, default=10.0, help='maximum allowed worst-set hydration p50 (ms)')
     parser.add_argument('--timing-limit', default='10', help='limit bucket from run.py time_by_limit (default: 10)')
     parser.add_argument('--ingest-timeout', type=int, default=5400, help='seconds for initial corpus ingestion')
     parser.add_argument('--stall', type=int, default=600, help='seconds without vector progress before failing')
@@ -651,8 +819,11 @@ def main(argv=None):
     if not sets or unknown:
         raise SystemExit(f'pareto_sweep: unknown or empty sets: {", ".join(unknown) or "(empty)"}')
     endpoints = parse_key_value_map(options.reranker_endpoint, label='--reranker-endpoint')
+    for model, url in endpoints.items():
+        _validate_http_url(url, f'--reranker-endpoint ({model})')
     candidates = (load_candidates(options.candidates_file, endpoints=endpoints)
                   if options.candidates_file else default_candidates(endpoints=endpoints))
+    _validate_champion_selection(candidates, options.champion, options.champion_ndcg)
     out_dir = pathlib.Path(options.out)
     corpus_reuse = resolve_corpus_reuse(
         sets,
@@ -674,6 +845,7 @@ def main(argv=None):
                        'corpus_state': str(info['corpus_state']) if info['corpus_state'] else None}
                 for name, info in corpus_reuse.items()
             },
+            'champion': {'name': options.champion or candidates[0].name, 'ndcg_at_10': options.champion_ndcg},
             'thresholds': asdict(thresholds),
             'candidates': [asdict(candidate) for candidate in candidates],
         }
@@ -681,16 +853,30 @@ def main(argv=None):
         return plan
     if ci_guard.in_ci():
         raise SystemExit('pareto_sweep: live measurements run locally only; use --dry-run in CI')
-    if not options.api_url:
-        raise SystemExit('pareto_sweep: --api-url is required for live corpus-reusing sweeps')
-    if not os.environ.get('QUIVR_EVAL_API_KEY'):
+    retrieval_pin = None
+    if options.retrieval_manifest or options.retrieval_endpoint:
+        retrieval_pin = {
+            'manifest': options.retrieval_manifest,
+            'endpoint': options.retrieval_endpoint,
+            'secret_names': list(options.retrieval_secret_name or ()),
+        }
+    configure_candidate = make_apply_config_hook(options.apply_config_cmd) if options.apply_config_cmd else None
+    validate_live_execution(
+        candidates,
+        api_url=options.api_url,
+        configure_candidate=configure_candidate,
+        retrieval_pin=retrieval_pin,
+    )
+    if options.api_url and not os.environ.get('QUIVR_EVAL_API_KEY'):
         raise SystemExit('pareto_sweep: QUIVR_EVAL_API_KEY is required with --api-url')
     runner = make_run_py_runner(
         api_url=options.api_url,
+        retrieval_pin=retrieval_pin,
         cache_dir=options.cache,
         timing_limit=options.timing_limit,
         ingest_timeout=options.ingest_timeout,
         stall=options.stall,
+        configure_candidate=configure_candidate,
     )
     summary = run_sweep(
         candidates, sets, runner,

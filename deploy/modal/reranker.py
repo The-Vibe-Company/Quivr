@@ -128,7 +128,7 @@ class Reranker:
             return 0, None
         try:
             prefix_ids = torch.tensor([inputs[0]['input_ids'][:prefix_len]], dtype=torch.long, device='cuda')
-            prefix_out = self.model(input_ids=prefix_ids, use_cache=True)
+            prefix_out = self.model(input_ids=prefix_ids, use_cache=True, logits_to_keep=1)
             base_cache = getattr(prefix_out, 'past_key_values', None)
             if base_cache is None or _cache_seq_length(base_cache) != prefix_len:
                 return 0, None

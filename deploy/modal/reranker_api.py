@@ -92,11 +92,11 @@ def classifier_query(query, instruction):
 
 
 def estimate_token_length(item):
-    """Exact token count for tokenized features/sequences, or conservative byte estimate for raw text."""
+    """Exact token count for tokenized features/sequences, or conservative UTF-8 byte bound for raw text."""
     if isinstance(item, dict) and 'input_ids' in item:
         return len(item['input_ids'])
     if isinstance(item, str):
-        return max(1, (len(item.encode('utf-8')) + 3) // 4)
+        return max(1, len(item.encode('utf-8')))
     return len(item)
 
 
