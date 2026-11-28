@@ -1,12 +1,14 @@
 package postgres
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
 // Owns the single-round-trip SQL merge and corpus scope fencing in Hydrate:
@@ -52,13 +54,19 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 	}
 	if !strings.Contains(hydrateSQL, "(gap.epoch,gap.organization,gap.record_id)=(gaps.epoch,c.organization,v.record_id)") ||
 		!strings.Contains(hydrateSQL, "ORDER BY sg.organization,sg.segmentation_id,coalesce((sg.derivation->>'ordinal')::integer,0),sg.id LIMIT 1) lead") ||
-		!strings.Contains(hydrateSQL, "WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0 AND lead.id<>h.segment_id") ||
+		!strings.Contains(hydrateSQL, "FROM hits h WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0\n  ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) h\n CROSS JOIN LATERAL") ||
 		!strings.Contains(hydrateSQL, "WHERE NOT c.lead AND ec.generation_id=c.generation_id AND ec.space_id=c.embedding_space") {
 		t.Fatal("hydrateSQL must probe gaps by primary key, seek leads in segments_lead order from authorized hits and skip embedding coverage for leads")
 	}
-	// The access predicate fences hits, before leads are derived from them.
-	withACL := hydrateHeadSQL + " AND ACL" + hydrateTailSQL
-	if acl, leads := strings.Index(withACL, " AND ACL"), strings.Index(withACL, "), leads AS MATERIALIZED ("); acl < 0 || leads < 0 || acl > leads {
+	// The caller's access predicate fences hits, before leads are derived from
+	// them, and binds after the per-candidate lead requests.
+	acl, args := hydrationVisibility(visibility.WithPrincipals(context.Background(), []string{"reader"}), corpus.Scope{Organization: "org"}, []content.Candidate{{SegmentID: "s1", GenerationID: "g1", IncludeLead: true}}, true)
+	if !strings.Contains(acl, "EXISTS (SELECT 1 FROM records visible_record") || !strings.Contains(acl, "$9::text[]") || len(args) != 9 {
+		t.Fatalf("access predicate %q with %d args; want the Record ACL bound as $9 after $8", acl, len(args))
+	}
+	withACL := hydrateHeadSQL + acl + hydrateTailSQL
+	hits, at, leads := strings.Index(withACL, "hits AS MATERIALIZED ("), strings.Index(withACL, acl), strings.Index(withACL, "), leads AS MATERIALIZED (")
+	if hits < 0 || at < hits || leads < at+len(acl) {
 		t.Fatal("hydrateSQL must apply the access predicate inside hits, before leads")
 	}
 	if strings.Contains(recheckSQL, "$8") || !strings.Contains(hydrateSQL, "$8::boolean[]") {

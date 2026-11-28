@@ -655,11 +655,12 @@ const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_
 
 // hydrateSQL returns the single-statement hydration of a batch for the
 // caller's access predicate acl (hydrationVisibility). hits are the candidates
-// that pass every serving, currentness and access fence. A hit that asked for
-// its lead ($8) with a positive ordinal adds its segmentation's opening text
-// segment as a lead row: it shares the hit's Version, Record and coverage, so
-// it reuses the hit's fences instead of hydrating as a candidate of its own,
-// and one lead row serves every hit of a segmentation. Blob, Manifest and
+// that pass every serving, currentness and access fence. Hits that asked for
+// their lead ($8) with a positive ordinal add their segmentation's opening
+// text segment as a lead row: one seek and one row per segmentation, serving
+// every hit of it (a hit that is its own lead has no other one). A lead shares
+// its hits' Version, Record and coverage, so it reuses their fences instead
+// of hydrating as a candidate of its own. Blob, Manifest and
 // packed-source metadata resolve the same way for hits and leads; segment
 // counts and embedding coverage only for hits.
 func hydrateSQL(acl string) string { return hydrateHeadSQL + acl + hydrateTailSQL }
@@ -669,12 +670,13 @@ var hydrateHeadSQL = hydrationLookupsSQL(true) + `, hits AS MATERIALIZED (
 
 var hydrateTailSQL = `
 ), leads AS MATERIALIZED (
- SELECT DISTINCT ON (h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin) h.n,lead.id AS segment_id,lead.part_key,lead.start_offset,lead.end_offset,lead.text_sha256,lead.derivation,` + prefixed("h.", hydrateRowFieldsSQL) + `
- FROM hits h CROSS JOIN LATERAL (SELECT sg.id,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation FROM segments sg
+ SELECT h.n,lead.id AS segment_id,lead.part_key,lead.start_offset,lead.end_offset,lead.text_sha256,lead.derivation,` + prefixed("h.", hydrateRowFieldsSQL) + `
+ FROM (SELECT DISTINCT ON (h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin) h.n,` + prefixed("h.", hydrateRowFieldsSQL) + `
+  FROM hits h WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0
+  ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) h
+ CROSS JOIN LATERAL (SELECT sg.id,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation FROM segments sg
   WHERE sg.organization=h.organization AND sg.segmentation_id=h.segmentation_id AND sg.derivation->'region' IS NULL AND sg.version_id=h.version_id
   ORDER BY sg.organization,sg.segmentation_id,coalesce((sg.derivation->>'ordinal')::integer,0),sg.id LIMIT 1) lead
- WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0 AND lead.id<>h.segment_id
- ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n
 ), rows AS (
  SELECT h.n,false AS lead,h.segment_id,h.part_key,h.start_offset,h.end_offset,h.text_sha256,h.derivation,h.embedding_space,` + prefixed("h.", hydrateRowFieldsSQL) + ` FROM hits h
  UNION ALL
@@ -959,7 +961,8 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, scope corpus.Scope, c
 		return nil, err
 	}
 	// hydrateSQL emits one lead per segmentation; every hit of it that asked
-	// for its lead shares it.
+	// for its lead shares it. content.Service reports no lead for the lead
+	// itself.
 	for i, l := range out {
 		if c := cs[i]; c.IncludeLead && l.Segment.Derivation.Ordinal > 0 {
 			if lead := leads[leadKey{l.SegmentationID, c.GenerationID, c.EvaluationPlugin}]; lead != nil {

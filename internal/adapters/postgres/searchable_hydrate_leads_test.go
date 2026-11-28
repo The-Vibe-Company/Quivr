@@ -302,6 +302,48 @@ func TestWarmLeadHydrationIsOneAtomicStatement(t *testing.T) {
 		}
 	}
 
+	// Repeated candidates, with and without IncludeLead, keep at each index
+	// their own passage, excerpts and lead, the packed lead included.
+	packed, plainRecord := f.records[len(f.records)-1], f.records[0]
+	repeated := []content.Candidate{
+		{SegmentID: packed.segments[1].ID, GenerationID: f.generation, IncludeLead: true},
+		{SegmentID: packed.segments[1].ID, GenerationID: f.generation},
+		{SegmentID: packed.segments[0].ID, GenerationID: f.generation, IncludeLead: true},
+		{SegmentID: packed.segments[0].ID, GenerationID: f.generation},
+		{SegmentID: packed.segments[1].ID, GenerationID: f.generation, IncludeLead: true},
+		{SegmentID: plainRecord.segments[2].ID, GenerationID: f.generation, IncludeLead: true},
+		{SegmentID: plainRecord.segments[2].ID, GenerationID: f.generation, IncludeLead: true},
+		{SegmentID: plainRecord.segments[0].ID, GenerationID: f.generation, IncludeLead: true},
+	}
+	statements.n.Store(0)
+	again, err := reader.Hydrate(ctx, f.scope, repeated)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := statements.n.Load(); n != 1 || len(again) != len(repeated) {
+		t.Fatalf("repeated candidates: %d statements, %d of %d hydrated; want 1 statement and every index", n, len(again), len(repeated))
+	}
+	for i, c := range repeated {
+		h, lead := again[i], leadOf[c.SegmentID]
+		var want *content.Segment
+		for k := range packed.segments {
+			if packed.segments[k].ID == c.SegmentID {
+				want = &packed.segments[k]
+			}
+		}
+		for k := range plainRecord.segments {
+			if plainRecord.segments[k].ID == c.SegmentID {
+				want = &plainRecord.segments[k]
+			}
+		}
+		if h.Segment.ID != c.SegmentID || h.Segment.Text != want.Text || len(h.Segment.SourceExcerpts) != len(want.Derivation.SourceRanges) {
+			t.Fatalf("repeated candidate %d = %+v; want %q with %d source excerpts", i, h.Segment, want.Text, len(want.Derivation.SourceRanges))
+		}
+		if wantLead := c.IncludeLead && want.Derivation.Ordinal > 0; (h.Lead != nil) != wantLead || wantLead && (h.Lead.SegmentID != lead.ID || h.Lead.Text != lead.Text) {
+			t.Fatalf("repeated candidate %d lead = %+v; want lead %t %s %q", i, h.Lead, wantLead, lead.ID, lead.Text)
+		}
+	}
+
 	// Warm fences: no blob read, so no recheck; the one statement fences.
 	withdrawn, tombstoned, hidden := f.records[1], f.records[2], f.records[3]
 	if _, err = pool.Exec(ctx, `UPDATE records SET withdrawn=true WHERE organization=$1 AND id=$2`, f.org, withdrawn.id); err != nil {
