@@ -59,12 +59,19 @@ def _load_modal_embeddinggemma(env=None):
             return fn
         return decorator
 
+    def fake_method(**kwargs):
+        def decorator(fn):
+            recorded.setdefault('method', []).append((fn.__name__, kwargs))
+            return fn
+        return decorator
+
     fake_modal = types.ModuleType('modal')
     fake_modal.App = FakeApp
     fake_modal.Image = types.SimpleNamespace(debian_slim=lambda **kwargs: FakeImage())
     fake_modal.Secret = types.SimpleNamespace(from_name=lambda name, **kwargs: (name, kwargs))
     fake_modal.enter = lambda **kwargs: (recorded['enter'].append(kwargs) or (lambda fn: fn))
     fake_modal.batched = fake_batched
+    fake_modal.method = fake_method
     fake_modal.concurrent = lambda **kwargs: (lambda fn: fn)
     fake_modal.asgi_app = lambda **kwargs: (lambda fn: fn)
 
@@ -432,8 +439,8 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
         module, recorded = _load_modal_embeddinggemma()
         self.assertEqual(recorded['batched'], [
             ('encode', {'max_batch_size': 32, 'wait_ms': 20}),
-            ('encode_image', {'max_batch_size': 8, 'wait_ms': 20}),
         ])
+        self.assertEqual(recorded.get('method', []), [])
 
         loaded_calls = []
 
@@ -531,7 +538,7 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
             {'bytes': WEBP_BYTES, 'max_edge': 512},
         ]
         with patch.dict(sys.modules, {**fake_mods, 'embedding_api': api}):
-            vectors = encoder.encode_image(items)
+            vectors = encoder.encode(items)
 
         self.assertEqual(len(encode_calls), 2)
         pure_batch, pure_kwargs = encode_calls[0]
@@ -563,13 +570,12 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
         image_done = asyncio.Event()
         bad_jpeg = b'\xff\xd8\xff\x00truncated'
 
-        async def encode_text_aio(text):
-            text_calls.append(text)
-            # Wait for image calls to finish first so completions arrive strictly out of order.
-            await image_done.wait()
-            return _vec(10.0 if text == 'first text' else 40.0)
-
-        async def encode_image_aio(item):
+        async def encode_aio(item):
+            if isinstance(item, str):
+                text_calls.append(item)
+                # Wait for image calls to finish first so completions arrive strictly out of order.
+                await image_done.wait()
+                return _vec(10.0 if item == 'first text' else 40.0)
             if item['bytes'] == bad_jpeg:
                 return None
             image_calls.append(item)
@@ -578,8 +584,7 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
             return _vec(30.0 if 'text' in item else 20.0)
 
         class FakeEncoderInstance:
-            encode = types.SimpleNamespace(remote=types.SimpleNamespace(aio=encode_text_aio))
-            encode_image = types.SimpleNamespace(remote=types.SimpleNamespace(aio=encode_image_aio))
+            encode = types.SimpleNamespace(remote=types.SimpleNamespace(aio=encode_aio))
 
         with patch.dict(os.environ, {'EMBED_API_KEY': 'secret-token'}, clear=False), \
              patch.dict(sys.modules, {'embedding_api': api}), \
