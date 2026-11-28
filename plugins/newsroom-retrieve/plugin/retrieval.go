@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -85,6 +86,10 @@ type configuration struct {
 	CascadeMediumJaccardThreshold float64 `json:"cascade_medium_jaccard_threshold"`
 	CascadeMediumMarginThreshold  float64 `json:"cascade_medium_margin_threshold"`
 	CascadeMediumDGapThreshold    float64 `json:"cascade_medium_dgap_threshold"`
+	VisualDenseK                  int     `json:"visual_dense_k"`
+	VisualQueryPrefix             string  `json:"visual_query_prefix"`
+	ModalityCalibration           string  `json:"modality_calibration"`
+	RerankVisualMode              string  `json:"rerank_visual_mode"`
 }
 
 func (c configuration) includeLead() bool {
@@ -173,6 +178,10 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		CascadeMediumJaccardThreshold: 0.30,
 		CascadeMediumMarginThreshold:  0.08,
 		CascadeMediumDGapThreshold:    1.50,
+		VisualDenseK:                  50,
+		VisualQueryPrefix:             "",
+		ModalityCalibration:           "minmax",
+		RerankVisualMode:              "preserve_rank",
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -184,6 +193,24 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_endpoint must be an absolute HTTP(S) URL without embedded credentials or fragment")
 		}
+	}
+	if cfg.VisualDenseK < 0 || cfg.VisualDenseK > maxCandidates {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_dense_k must be between 0 and 400")
+	}
+	if utf8.RuneCountInString(cfg.VisualQueryPrefix) > maxVisualPrefixRunes {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_query_prefix must be at most 64 characters")
+	}
+	if cfg.ModalityCalibration == "" {
+		cfg.ModalityCalibration = "minmax"
+	}
+	if cfg.ModalityCalibration != "none" && cfg.ModalityCalibration != "minmax" {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "modality_calibration must be \"none\" or \"minmax\"")
+	}
+	if cfg.RerankVisualMode == "" {
+		cfg.RerankVisualMode = "preserve_rank"
+	}
+	if cfg.RerankVisualMode != "preserve_rank" && cfg.RerankVisualMode != "rerank_all" && cfg.RerankVisualMode != "skip_rerank" {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_mode must be \"preserve_rank\", \"rerank_all\", or \"skip_rerank\"")
 	}
 	return cfg, nil
 }
@@ -217,7 +244,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	specs, _ := round1Specs(req, cfg)
-	var denseUngrouped, lexicalFull []quivrplugin.Candidate
+	var denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate
 	extraByName := map[string]*extraLeg{}
 	addExtra := func(name string, weight float64, cands []quivrplugin.Candidate) {
 		if weight <= 0 || len(cands) == 0 {
@@ -236,13 +263,14 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 			continue
 		}
 		name := ""
-		if s.RequestIndex >= 0 && s.RequestIndex < len(specs) && specs[s.RequestIndex].Req.Primitive == s.Request.Primitive &&
-			strings.TrimSpace(specs[s.RequestIndex].Req.QueryText) == strings.TrimSpace(s.Request.QueryText) {
+		if s.RequestIndex >= 0 && s.RequestIndex < len(specs) && requestMatchesSpec(s.Request, specs[s.RequestIndex].Req) {
 			name = specs[s.RequestIndex].Name
 		}
 		switch name {
 		case legDense:
 			denseUngrouped = append(denseUngrouped, s.Candidates...)
+		case legVisualDense:
+			visualDense = append(visualDense, s.Candidates...)
 		case legLexical:
 			lexicalFull = s.Candidates
 		case legDenseView:
@@ -252,13 +280,31 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		default:
 			switch s.Request.Primitive {
 			case quivrplugin.PrimitiveNearVector:
-				denseUngrouped = append(denseUngrouped, s.Candidates...)
+				if s.Request.QueryBlobID != "" || requestFiltersOnlyImage(s.Request) {
+					visualDense = append(visualDense, s.Candidates...)
+				} else {
+					denseUngrouped = append(denseUngrouped, s.Candidates...)
+				}
 			case quivrplugin.PrimitiveBM25:
 				if len(lexicalFull) == 0 {
 					lexicalFull = s.Candidates
 				}
 			}
 		}
+	}
+
+	// Path A — Image->Image: deduplicate by record keeping best visual score,
+	// skipping text scoring and text cross-encoder reranking.
+	if isImageQuery(req) {
+		allVisual := visualDense
+		if len(allVisual) == 0 {
+			allVisual = denseUngrouped
+		}
+		bundles := fuseImageToImage(allVisual)
+		if len(bundles) == 0 {
+			return quivrplugin.Rank(), nil
+		}
+		return rankTopBundles(bundles, req.Limit), nil
 	}
 
 	extras := make([]extraLeg, 0, len(extraByName))
@@ -268,12 +314,55 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		}
 	}
 
-	bundles, denseForQPP := fuseAndScore(req, cfg, denseUngrouped, lexicalFull, extras)
+	bundles, denseForQPP := fuseAndScoreWithVisual(req, cfg, denseUngrouped, visualDense, lexicalFull, extras)
 	if len(bundles) == 0 {
 		return quivrplugin.Rank(), nil
 	}
 
-	if req.Profile == "deep" && cfg.RerankEndpoint != "" && req.Query.Mode != "lexical" {
+	skipImageOnlyRerank := cfg.RerankVisualMode == "skip_rerank" && isImageOnlyScope(req.Scope.Modalities)
+	if req.Profile == "deep" && cfg.RerankEndpoint != "" && req.Query.Mode != "lexical" && !skipImageOnlyRerank {
+		if cfg.RerankVisualMode == "preserve_rank" {
+			isPinned, textBundles, pinnedCount := partitionPureVisual(bundles)
+			if pinnedCount > 0 {
+				if len(textBundles) == 0 {
+					for _, b := range bundles {
+						appendExplanationTag(b, "visual=preserved")
+					}
+					logDeepDecision(ctx, req, cfg, started, cascadeDecision{Tier: cascadeTierSkip}, rerankExecMeta{}, nil)
+				} else {
+					decision := cascadeDecision{Tier: cascadeTierFull}
+					if cfg.AdaptiveCascade {
+						decision.Confidence = computeStage1Confidence(denseForQPP, lexicalFull, textBundles)
+						decision.Tier = decideCascadeTier(decision.Confidence, cfg.cascadeThresholds())
+					}
+					var meta rerankExecMeta
+					if decision.Tier == cascadeTierSkip {
+						annotateBundleExplanations(bundles, decision.Tier, "")
+					} else {
+						rerankedText, rmeta, rerr := r.applyDeepRerank(ctx, req, cfg, started, textBundles, decision.Tier)
+						if rerr != nil {
+							logDeepDecision(ctx, req, cfg, started, decision, rmeta, rerr)
+							return nil, rerr
+						}
+						meta = rmeta
+						bundles = reassemblePreservedVisual(bundles, isPinned, rerankedText, rmeta.Fallback)
+						for i, b := range bundles {
+							if !isPinned[i] {
+								continue
+							}
+							if rmeta.Fallback {
+								annotateBundleExplanation(b, decision.Tier, rmeta.FallbackReason)
+							} else {
+								appendExplanationTag(b, "visual=preserved")
+							}
+						}
+					}
+					logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
+				}
+				return rankTopBundles(bundles, req.Limit), nil
+			}
+		}
+
 		decision := cascadeDecision{Tier: cascadeTierFull}
 		if cfg.AdaptiveCascade {
 			decision.Confidence = computeStage1Confidence(denseForQPP, lexicalFull, bundles)
@@ -294,7 +383,11 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	limit := req.Limit
+	return rankTopBundles(bundles, req.Limit), nil
+}
+
+func rankTopBundles(bundles []*recordBundle, reqLimit int) *quivrplugin.SearchAnswer {
+	limit := reqLimit
 	if limit <= 0 || limit > len(bundles) {
 		limit = len(bundles)
 	}
@@ -307,31 +400,135 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 			Explanation: b.Explanation,
 		}
 	}
-	return quivrplugin.Rank(ranked...), nil
+	return quivrplugin.Rank(ranked...)
+}
+
+func appendExplanationTag(b *recordBundle, tag string) {
+	if tag == "" {
+		return
+	}
+	if strings.HasSuffix(b.Explanation, ")") {
+		b.Explanation = b.Explanation[:len(b.Explanation)-1] + "," + tag + ")"
+	} else if b.Explanation != "" {
+		b.Explanation = b.Explanation + " (" + tag + ")"
+	} else {
+		b.Explanation = "newsroom(" + tag + ")"
+	}
 }
 
 func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequest, error) {
+	// Path A — Image->Image: query by verified BlobID on image-query spaces,
+	// skipping BM25 and text query expansion.
+	if isImageQuery(req) {
+		imgSpaces := imageQuerySpaces(req)
+		if len(imgSpaces) == 0 {
+			return nil, quivrplugin.TerminalSearchError("missing_image_space", "image search requires a vector space supporting image queries")
+		}
+		k := clampK(cfg.DenseK, req.Limit)
+		var filter *quivrplugin.CandidateFilter
+		if scopeAllowsImage(req.Scope.Modalities) {
+			filter = &quivrplugin.CandidateFilter{Modalities: []string{"image"}}
+		}
+		specs := make([]namedRequest, 0, min(len(imgSpaces), maxRequests))
+		for _, sp := range imgSpaces {
+			if len(specs) >= maxRequests {
+				break
+			}
+			specs = append(specs, namedRequest{
+				Name: legVisualDense,
+				Req: quivrplugin.CandidateRequest{
+					Primitive:   quivrplugin.PrimitiveNearVector,
+					QueryBlobID: req.Query.BlobID,
+					Space:       sp.ID,
+					K:           k,
+					Filter:      filter,
+				},
+			})
+		}
+		return specs, nil
+	}
+
 	mode := req.Query.Mode
 	if mode == "" {
 		mode = "hybrid"
 	}
-	space := req.ServedSpace()
-	if mode == "semantic" && space == nil {
-		return nil, quivrplugin.TerminalSearchError("missing_served_space", "semantic search requires a served vector space")
-	}
-
 	lexK := clampK(cfg.LexicalK, req.Limit)
 	denseK := clampK(cfg.DenseK, req.Limit)
 	includeLead := cfg.includeLead()
 
+	// Path B — Text->Image: scope.modalities is ["image"]. Issue near_vector
+	// against image-indexing spaces (with optional visual_query_prefix) and,
+	// when query text is present in lexical/hybrid mode, also issue bm25 for
+	// captions/EXIF/XMP text.
+	if isImageOnlyScope(req.Scope.Modalities) {
+		imgSpaces := textToImageSpaces(req)
+		if mode == "semantic" && len(imgSpaces) == 0 {
+			return nil, quivrplugin.TerminalSearchError("missing_served_space", "semantic search requires a served vector space")
+		}
+		wantBM25 := (mode == "lexical" || mode == "hybrid") && strings.TrimSpace(req.Query.Text) != ""
+		var specs []namedRequest
+		if (mode == "semantic" || mode == "hybrid") && len(imgSpaces) > 0 {
+			visQuery := applyVisualQueryPrefix(req.Query.Text, cfg.VisualQueryPrefix)
+			maxVisual := maxRequests
+			if wantBM25 {
+				maxVisual = maxRequests - 1
+			}
+			for _, sp := range imgSpaces {
+				if len(specs) >= maxVisual {
+					break
+				}
+				specs = append(specs, namedRequest{
+					Name: legVisualDense,
+					Req: quivrplugin.CandidateRequest{
+						Primitive: quivrplugin.PrimitiveNearVector,
+						QueryText: visQuery,
+						Space:     sp.ID,
+						K:         denseK,
+						Filter:    &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+					},
+				})
+			}
+		}
+		if wantBM25 {
+			lexQuery := req.Query.Text
+			if cfg.CleanLexicalQuery {
+				lexQuery = cleanLexicalQuery(req.Query.Text)
+			}
+			specs = append(specs, namedRequest{
+				Name: legLexical,
+				Req: quivrplugin.CandidateRequest{
+					Primitive: quivrplugin.PrimitiveBM25,
+					QueryText: lexQuery,
+					Field:     quivrplugin.FieldSource,
+					K:         lexK,
+					GroupBy:   "record",
+				},
+			})
+		}
+		return specs, nil
+	}
+
+	// Path C (Text->Mixed) & Pure-Text Grand Champion path.
+	textSpace := servedTextSpace(req)
+	var mixedImgSpaces []quivrplugin.SearchSpace
+	if scopeAllowsImage(req.Scope.Modalities) {
+		mixedImgSpaces = servedImageIndexSpaces(req)
+	}
+	visK := clampVisualK(cfg.VisualDenseK)
+	emitVisual := (mode == "semantic" || mode == "hybrid") && len(mixedImgSpaces) > 0 && visK > 0
+
+	if mode == "semantic" && textSpace == nil && !emitVisual {
+		return nil, quivrplugin.TerminalSearchError("missing_served_space", "semantic search requires a served vector space")
+	}
+
 	var specs []namedRequest
-	if (mode == "semantic" || mode == "hybrid") && space != nil {
+	if (mode == "semantic" || mode == "hybrid") && textSpace != nil {
 		specs = append(specs, namedRequest{
 			Name: legDense,
 			Req: quivrplugin.CandidateRequest{
 				Primitive:   quivrplugin.PrimitiveNearVector,
 				QueryText:   req.Query.Text,
-				Space:       space.ID,
+				Space:       textSpace.ID,
 				K:           denseK,
 				IncludeLead: includeLead,
 			},
@@ -346,7 +543,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 				Req: quivrplugin.CandidateRequest{
 					Primitive:   quivrplugin.PrimitiveNearVector,
 					QueryText:   viewQ,
-					Space:       space.ID,
+					Space:       textSpace.ID,
 					K:           denseK,
 					GroupBy:     gb,
 					IncludeLead: includeLead,
@@ -384,6 +581,24 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			})
 		}
 	}
+	if emitVisual {
+		visQuery := applyVisualQueryPrefix(req.Query.Text, cfg.VisualQueryPrefix)
+		for _, sp := range mixedImgSpaces {
+			if len(specs) >= maxRequests {
+				break
+			}
+			specs = append(specs, namedRequest{
+				Name: legVisualDense,
+				Req: quivrplugin.CandidateRequest{
+					Primitive: quivrplugin.PrimitiveNearVector,
+					QueryText: visQuery,
+					Space:     sp.ID,
+					K:         visK,
+					Filter:    &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+				},
+			})
+		}
+	}
 	return specs, nil
 }
 
@@ -417,6 +632,15 @@ func fuseAndScore(
 	req *quivrplugin.SearchRequest,
 	cfg configuration,
 	denseUngrouped, lexicalFull []quivrplugin.Candidate,
+	extras []extraLeg,
+) ([]*recordBundle, []quivrplugin.Candidate) {
+	return fuseAndScoreWithVisual(req, cfg, denseUngrouped, nil, lexicalFull, extras)
+}
+
+func fuseAndScoreWithVisual(
+	req *quivrplugin.SearchRequest,
+	cfg configuration,
+	denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate,
 	extras []extraLeg,
 ) ([]*recordBundle, []quivrplugin.Candidate) {
 	byRecord := map[string]*recordBundle{}
@@ -469,48 +693,82 @@ func fuseAndScore(
 		return b
 	}
 
-	// Primary ungrouped dense leg: tracks FirstP/MaxP, PassageCount, BestSeg, SecondSeg, and floor.
+	// Primary ungrouped dense leg + optional dedicated visual dense leg:
+	// tracks FirstP/MaxP, PassageCount, BestSeg, SecondSeg, per-modality hits,
+	// and text-isolated floor so cross-modal image scores never distort text
+	// FirstP/MaxP ratios.
 	ungrpFloor := 0.0
-	if len(denseUngrouped) > 0 {
-		ungrpFloor = denseUngrouped[0].Score
-		seenSeg := make(map[string]bool, len(denseUngrouped))
-		for _, c := range denseUngrouped {
-			if c.Score < ungrpFloor {
-				ungrpFloor = c.Score
-			}
-			if seenSeg[c.SegmentID] {
-				continue
-			}
-			seenSeg[c.SegmentID] = true
-			b := getBundle(c, true)
-			b.PassageCount++
-			if !b.HasUngrouped || c.Score > b.MaxP || (c.Score == b.MaxP && c.SegmentID < b.BestSeg.SegmentID) {
-				if b.HasUngrouped && b.HasBestSeg && b.BestSeg.SegmentID != c.SegmentID {
-					if b.SecondSeg == nil || b.BestSeg.Score > b.SecondSeg.Score || (b.BestSeg.Score == b.SecondSeg.Score && b.BestSeg.SegmentID < b.SecondSeg.SegmentID) {
-						prev := b.BestSeg
-						b.SecondSeg = &prev
-					}
-				}
-				b.MaxP = c.Score
-				b.HasUngrouped = true
-				b.DenseScore = c.Score
-				b.HasDense = true
-				b.BestSeg = c
-				b.HasBestSeg = true
-			} else if b.SecondSeg == nil || c.Score > b.SecondSeg.Score || (c.Score == b.SecondSeg.Score && c.SegmentID < b.SecondSeg.SegmentID) {
-				cp := c
-				b.SecondSeg = &cp
-			}
-			if isLeadSegment(c) && (!b.HasFirstP || c.Score > b.FirstP) {
-				b.FirstP = c.Score
-				b.HasFirstP = true
-			}
+	textUngrpFloor := 0.0
+	hasTextFloor := false
+	anyUngrpFloor := 0.0
+	hasAnyFloor := false
+	denseMods := map[string]bool{}
+	seenSeg := make(map[string]bool, len(denseUngrouped)+len(visualDense))
+
+	ingestDense := func(c quivrplugin.Candidate, fromVisual bool) {
+		if fromVisual && strings.TrimSpace(c.Modality) == "" {
+			c.Modality = "image"
 		}
+		mod := candidateModality(c, fromVisual)
+		denseMods[mod] = true
+		if !hasAnyFloor || c.Score < anyUngrpFloor {
+			anyUngrpFloor = c.Score
+			hasAnyFloor = true
+		}
+		if mod == "text" && (!hasTextFloor || c.Score < textUngrpFloor) {
+			textUngrpFloor = c.Score
+			hasTextFloor = true
+		}
+		b := getBundle(c, true)
+		if b.DenseByModality == nil {
+			b.DenseByModality = map[string]modDenseHit{}
+		}
+		if prev, ok := b.DenseByModality[mod]; !ok || c.Score > prev.Score || (c.Score == prev.Score && c.SegmentID < prev.BestSeg.SegmentID) {
+			b.DenseByModality[mod] = modDenseHit{BestSeg: c, Score: c.Score}
+		}
+		firstTimeSeg := !seenSeg[c.SegmentID]
+		if firstTimeSeg {
+			seenSeg[c.SegmentID] = true
+			b.PassageCount++
+		}
+		if !b.HasUngrouped || c.Score > b.MaxP || (c.Score == b.MaxP && c.SegmentID < b.BestSeg.SegmentID) {
+			if b.HasUngrouped && b.HasBestSeg && b.BestSeg.SegmentID != c.SegmentID {
+				if b.SecondSeg == nil || b.BestSeg.Score > b.SecondSeg.Score || (b.BestSeg.Score == b.SecondSeg.Score && b.BestSeg.SegmentID < b.SecondSeg.SegmentID) {
+					prev := b.BestSeg
+					b.SecondSeg = &prev
+				}
+			}
+			b.MaxP = c.Score
+			b.HasUngrouped = true
+			b.DenseScore = c.Score
+			b.HasDense = true
+			b.BestSeg = c
+			b.HasBestSeg = true
+			b.Modality = mod
+		} else if firstTimeSeg && b.BestSeg.SegmentID != c.SegmentID && (b.SecondSeg == nil || c.Score > b.SecondSeg.Score || (c.Score == b.SecondSeg.Score && c.SegmentID < b.SecondSeg.SegmentID)) {
+			cp := c
+			b.SecondSeg = &cp
+		}
+		if isLeadSegment(c) && (!b.HasFirstP || c.Score > b.FirstP) {
+			b.FirstP = c.Score
+			b.HasFirstP = true
+		}
+	}
+	for _, c := range denseUngrouped {
+		ingestDense(c, false)
+	}
+	for _, c := range visualDense {
+		ingestDense(c, true)
+	}
+	if hasTextFloor {
+		ungrpFloor = textUngrpFloor
+	} else if hasAnyFloor {
+		ungrpFloor = anyUngrpFloor
 	}
 
 	// Build deduplicated primary dense ranking for leg stats & QPP.
 	var densePrimary []quivrplugin.Candidate
-	if len(denseUngrouped) > 0 {
+	if len(denseUngrouped) > 0 || len(visualDense) > 0 {
 		dedup := make([]*recordBundle, 0, len(byRecord))
 		for _, b := range byRecord {
 			if b.HasDense {
@@ -533,6 +791,41 @@ func fuseAndScore(
 	}
 	denseStats := computeLegStats(densePrimary)
 
+	// Per-modality dense calibration stats when dense candidates span >1 modality.
+	modKeys := sortedModalityKeys(denseMods)
+	multiModalDense := len(modKeys) > 1
+	useModalityCal := multiModalDense && cfg.ModalityCalibration == "minmax"
+	var modStats map[string]legStats
+	if useModalityCal {
+		modStats = make(map[string]legStats, len(modKeys))
+		for _, mod := range modKeys {
+			var modBundles []*recordBundle
+			for _, b := range byRecord {
+				if _, ok := b.DenseByModality[mod]; ok {
+					modBundles = append(modBundles, b)
+				}
+			}
+			sort.Slice(modBundles, func(i, j int) bool {
+				si := modBundles[i].DenseByModality[mod].Score
+				sj := modBundles[j].DenseByModality[mod].Score
+				if si != sj {
+					return si > sj
+				}
+				return modBundles[i].RecordID < modBundles[j].RecordID
+			})
+			modCands := make([]quivrplugin.Candidate, len(modBundles))
+			for i, b := range modBundles {
+				h := b.DenseByModality[mod]
+				h.Rank = i + 1
+				b.DenseByModality[mod] = h
+				c := h.BestSeg
+				c.Score = h.Score
+				modCands[i] = c
+			}
+			modStats[mod] = computeLegStats(modCands)
+		}
+	}
+
 	// Primary BM25 leg.
 	lexStats := computeLegStats(lexicalFull)
 	for i, c := range lexicalFull {
@@ -545,15 +838,24 @@ func fuseAndScore(
 		if !b.HasBestSeg {
 			b.BestSeg = c
 			b.HasBestSeg = true
+			b.Modality = candidateModality(c, false)
 		}
 	}
 
 	// Secondary query-view legs (question-stripped dense & BM25).
 	extraStats := make([]legStats, len(extras))
+	extraModStats := make([]map[string]legStats, len(extras))
+	extraModRanks := make([]map[string]map[string]int, len(extras))
+	extraModOf := make([]map[string]string, len(extras))
 	for li, el := range extras {
 		fromDense := el.Name == legDenseView
 		records := dedupByRecord(el.Cands)
 		extraStats[li] = computeLegStats(records)
+		var byMod map[string][]quivrplugin.Candidate
+		if fromDense && cfg.ModalityCalibration == "minmax" {
+			byMod = map[string][]quivrplugin.Candidate{}
+			extraModOf[li] = make(map[string]string, len(records))
+		}
 		for i, c := range records {
 			b := getBundle(c, fromDense)
 			if b.Extra == nil {
@@ -562,9 +864,27 @@ func fuseAndScore(
 			if h, ok := b.Extra[el.Name]; !ok || c.Score > h.Score {
 				b.Extra[el.Name] = legHit{Score: c.Score, Rank: i + 1}
 			}
+			if byMod != nil {
+				mod := candidateModality(c, false)
+				byMod[mod] = append(byMod[mod], c)
+				extraModOf[li][b.RecordID] = mod
+			}
 			if !b.HasBestSeg {
 				b.BestSeg = c
 				b.HasBestSeg = true
+				b.Modality = candidateModality(c, false)
+			}
+		}
+		if len(byMod) > 1 {
+			extraModStats[li] = make(map[string]legStats, len(byMod))
+			extraModRanks[li] = make(map[string]map[string]int, len(byMod))
+			for mod, mc := range byMod {
+				extraModStats[li][mod] = computeLegStats(mc)
+				ranks := make(map[string]int, len(mc))
+				for idx, c := range mc {
+					ranks[recordKey(c)] = idx + 1
+				}
+				extraModRanks[li][mod] = ranks
 			}
 		}
 	}
@@ -600,7 +920,39 @@ func fuseAndScore(
 		fused := 0.0
 		legs := 0
 		if b.HasDense {
-			fused += cfg.DenseWeight * normalizeLegScore(b.DenseScore, b.DenseRank, denseStats, cfg.Fusion, cfg.RRFK)
+			if useModalityCal {
+				bestCal := -1.0
+				bestRaw := 0.0
+				bestMod := ""
+				var bestSeg quivrplugin.Candidate
+				hasBest := false
+				for _, mod := range modKeys {
+					hit, ok := b.DenseByModality[mod]
+					if !ok {
+						continue
+					}
+					var cal float64
+					if cfg.Fusion == "rrf" {
+						cal = normalizeLegScore(hit.Score, hit.Rank, modStats[mod], "rrf", cfg.RRFK)
+					} else {
+						cal = calibrateMinMax(hit.Score, modStats[mod])
+					}
+					if !hasBest || cal > bestCal || (cal == bestCal && (hit.Score > bestRaw || (hit.Score == bestRaw && hit.BestSeg.SegmentID < bestSeg.SegmentID))) {
+						bestCal = cal
+						bestRaw = hit.Score
+						bestMod = mod
+						bestSeg = hit.BestSeg
+						hasBest = true
+					}
+				}
+				if hasBest {
+					b.BestSeg = bestSeg
+					b.Modality = bestMod
+					fused += cfg.DenseWeight * bestCal
+				}
+			} else {
+				fused += cfg.DenseWeight * normalizeLegScore(b.DenseScore, b.DenseRank, denseStats, cfg.Fusion, cfg.RRFK)
+			}
 			legs++
 		}
 		if b.HasLexical {
@@ -609,7 +961,17 @@ func fuseAndScore(
 		}
 		for li, el := range extras {
 			if h, ok := b.Extra[el.Name]; ok && el.Weight > 0 {
-				fused += el.Weight * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.Fusion, cfg.RRFK)
+				if extraModStats[li] != nil {
+					mod := extraModOf[li][b.RecordID]
+					if cfg.Fusion == "rrf" {
+						rank := extraModRanks[li][mod][b.RecordID]
+						fused += el.Weight * normalizeLegScore(h.Score, rank, extraModStats[li][mod], "rrf", cfg.RRFK)
+					} else {
+						fused += el.Weight * calibrateMinMax(h.Score, extraModStats[li][mod])
+					}
+				} else {
+					fused += el.Weight * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.Fusion, cfg.RRFK)
+				}
 				legs++
 			}
 		}
@@ -735,7 +1097,11 @@ func fuseAndScore(
 	}
 
 	for _, b := range bundles {
-		b.Explanation = fmt.Sprintf("newsroom(%s,legs=%d)", cfg.Fusion, b.LegsMatched)
+		if useModalityCal {
+			b.Explanation = fmt.Sprintf("newsroom(%s,legs=%d,cal=minmax)", cfg.Fusion, b.LegsMatched)
+		} else {
+			b.Explanation = fmt.Sprintf("newsroom(%s,legs=%d)", cfg.Fusion, b.LegsMatched)
+		}
 	}
 	sortBundlesDeterministic(bundles)
 	return bundles, densePrimary
