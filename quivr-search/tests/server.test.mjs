@@ -1842,16 +1842,25 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
       return json(404, { code: "not_found", message: "Not found" });
     }
     const content = url.pathname.match(
-      /^\/v0\/records\/([\w-]+)\/versions\/([\w-]+)\/parts\/([\w.-]+)\/content$/,
+      /^\/v0\/records\/([^/]+)\/versions\/([^/]+)\/parts\/([^/]+)\/content$/,
     );
     if (content) {
-      const [, recordId, versionId, partKey] = content;
+      const recordId = decodeURIComponent(content[1]);
+      const versionId = decodeURIComponent(content[2]);
+      const partKey = decodeURIComponent(content[3]);
       const variant = url.searchParams.get("variant");
+      const matchesEtag = (header, target) =>
+        (header || "")
+          .split(",")
+          .some((candidate) => {
+            const cleaned = candidate.trim().replace(/^W\//, "");
+            return cleaned === "*" || cleaned === target;
+          });
       if (recordId !== "rec_img" || versionId !== "v_1" || partKey === "missing")
         return json(404, { code: "not_found", message: "Not found" });
-      if (partKey === "image" && variant === "thumbnail") {
+      if ((partKey === "image" || partKey === "image:0") && variant === "thumbnail") {
         const etag = '"thumb-sha256"';
-        if (req.headers["if-none-match"] === etag) {
+        if (matchesEtag(req.headers["if-none-match"], etag)) {
           res.writeHead(304, { ETag: etag });
           return res.end();
         }
@@ -1910,17 +1919,31 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   assert.equal(thumbCall.url, "/v0/records/rec_img/versions/v_1/parts/image/content?variant=thumbnail");
   assert.equal(thumbCall.auth, "Bearer fixture-server-key");
 
-  // If-None-Match is forwarded and yields 304 Not Modified with protective headers.
-  const notModified = await fetch(
-    `${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content?variant=thumbnail`,
-    { headers: { "If-None-Match": '"thumb-sha256"' } },
+  // If-None-Match is forwarded (exact and multi-value weak validators) and yields 304 Not Modified.
+  for (const validator of ['"thumb-sha256"', '"other-sha256", W/"thumb-sha256"']) {
+    const notModified = await fetch(
+      `${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content?variant=thumbnail`,
+      { headers: { "If-None-Match": validator } },
+    );
+    assert.equal(notModified.status, 304, validator);
+    assert.equal(notModified.headers.get("etag"), '"thumb-sha256"', validator);
+    assert.equal(notModified.headers.get("cache-control"), "private, no-cache", validator);
+    assert.equal(notModified.headers.get("x-content-type-options"), "nosniff", validator);
+    assert.equal(notModified.headers.get("content-security-policy"), expectedCsp, validator);
+    assert.equal((await notModified.arrayBuffer()).byteLength, 0, validator);
+    assert.equal(seen.at(-1).ifNoneMatch, validator);
+  }
+
+  // Encoded Part keys containing characters outside \w.- (e.g. colons) decode and proxy cleanly.
+  const encodedKey = await fetch(
+    `${base}/demo/explore/records/rec_img/versions/v_1/parts/${encodeURIComponent("image:0")}/content`,
   );
-  assert.equal(notModified.status, 304);
-  assert.equal(notModified.headers.get("etag"), '"thumb-sha256"');
-  assert.equal(notModified.headers.get("cache-control"), "private, no-cache");
-  assert.equal(notModified.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(notModified.headers.get("content-security-policy"), expectedCsp);
-  assert.equal((await notModified.arrayBuffer()).byteLength, 0);
+  assert.equal(encodedKey.status, 200);
+  assert.equal(
+    seen.at(-1).url,
+    "/v0/records/rec_img/versions/v_1/parts/image%3A0/content?variant=thumbnail",
+  );
+  assert.deepEqual(Buffer.from(await encodedKey.arrayBuffer()), thumbBytes);
 
   // Original variant streams > 2 MiB binary payload without hitting JSON buffer caps.
   const orig = await fetch(
@@ -1960,16 +1983,21 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
     seen.slice(beforeCross).every((r) => !r.url.includes("/parts/")),
     "cross-corpus record must be fenced before fetching part content",
   );
+  const beforeUnknown = seen.length;
   assert.equal(
     (await fetch(`${base}/demo/explore/records/rec_unknown/versions/v_1/parts/image/content`)).status,
     404,
+  );
+  assert.ok(
+    seen.slice(beforeUnknown).every((r) => !r.url.includes("/parts/")),
+    "unknown record must be fenced before fetching part content",
   );
   assert.equal(
     (await fetch(`${base}/demo/explore/records/rec_img/versions/v_1/parts/missing/content`)).status,
     404,
   );
 
-  // Invalid variant values are rejected with 422 before hitting upstream.
+  // Invalid variant values and unsafe/malformed path segments are rejected before hitting upstream.
   const beforeBad = seen.length;
   for (const query of ["?variant=full", "?variant="]) {
     const res = await fetch(
@@ -1977,7 +2005,17 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
     );
     assert.equal(res.status, 422, query);
   }
-  assert.equal(seen.length, beforeBad, "invalid variant must not hit upstream");
+  for (const badPart of ["bad%2Fkey", "bad%5Ckey", "bad%00key", "%ZZ"]) {
+    const res = await fetch(
+      `${base}/demo/explore/records/rec_img/versions/v_1/parts/${badPart}/content`,
+    );
+    assert.equal(res.status, 400, badPart);
+  }
+  assert.equal(
+    (await raw(`${base}/demo/explore/records/rec_img/versions/v_1/parts/%2e%2e/content`)).status,
+    404,
+  );
+  assert.equal(seen.length, beforeBad, "invalid variant or segment must not hit upstream");
 });
 
 test("describe handles normalized image versions with child text parts while excluding source_html", () => {

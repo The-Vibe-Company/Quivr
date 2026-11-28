@@ -24,6 +24,8 @@ export interface ExplorePage {
   retrieval_profile?: SearchResponse["retrieval_profile"];
   /** A search that reached its bound: more documents may match. */
   bounded?: boolean;
+  /** Parsed engine Server-Timing phase durations (ms) for searches, when reported. */
+  timing?: Record<string, number>;
 }
 
 export type Interval = "day" | "month" | "year";

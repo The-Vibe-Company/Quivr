@@ -318,6 +318,24 @@ const SAFE_INLINE_IMAGES = new Set([
 ]);
 const CONTENT_CSP =
   "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+function decodeSegment(raw) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    throw fail(400, "Identifiant invalide.");
+  }
+  if (
+    !decoded ||
+    decoded === "." ||
+    decoded === ".." ||
+    decoded.includes("/") ||
+    decoded.includes("\\") ||
+    /[\x00-\x1f\x7f]/.test(decoded)
+  )
+    throw fail(400, "Identifiant invalide.");
+  return decoded;
+}
 async function upstreamStream(path, { ifNoneMatch, signal } = {}) {
   const timeout = AbortSignal.timeout(30000);
   return fetch(core + path, {
@@ -724,12 +742,12 @@ async function handle(req, res) {
         return;
       }
       const partContent = path.match(
-        /^\/demo\/explore\/records\/([\w-]+)\/versions\/([\w-]+)\/parts\/([\w.-]+)\/content$/,
+        /^\/demo\/explore\/records\/([^/]+)\/versions\/([^/]+)\/parts\/([^/]+)\/content$/,
       );
       if (partContent && req.method === "GET") {
-        const [, recordId, versionId, partKey] = partContent;
-        if (partKey === "." || partKey === "..")
-          throw fail(400, "Identifiant de partie invalide.");
+        const recordId = decodeSegment(partContent[1]);
+        const versionId = decodeSegment(partContent[2]);
+        const partKey = decodeSegment(partContent[3]);
         const rawVariant = url.searchParams.get("variant");
         const variant = rawVariant === null ? "thumbnail" : rawVariant;
         if (!CONTENT_VARIANTS.has(variant))
