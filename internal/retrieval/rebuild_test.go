@@ -1172,3 +1172,36 @@ func TestRebuildLeasesOnlyVersionsBeingDerived(t *testing.T) {
 		}
 	})
 }
+
+// slowLease is a work tracker whose lease claim takes delay.
+type slowLease struct{ delay time.Duration }
+
+func (l slowLease) Track(ctx context.Context, _, _, _, _ string, run func(context.Context) error) error {
+	claim := time.NewTimer(l.delay)
+	defer claim.Stop()
+	select {
+	case <-claim.C:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	return run(ctx)
+}
+
+// A lease claimed after the turn ended does not start its Version: the turn
+// yields and the Version stays unfinished, unread and underived.
+func TestRebuildDoesNotStartAVersionLeasedAfterTheTurn(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := &fakeRebuildStore{covered: map[string][]content.Embedding{}, candidates: []retrieval.RebuildCandidate{{RecordID: "r0", VersionID: "v000", VectorsRequired: true}}}
+		canonical, d := &fakeRebuildContent{}, &fakeDeriver{}
+		r := rebuilder(store, canonical, &fakeRebuildProjection{})
+		r.Plugin = d
+		started := time.Now()
+		done, err := r.Step(workqueue.WithTracker(t.Context(), slowLease{delay: 2 * time.Minute}), "org", "op")
+		if done || err != nil || time.Since(started) != 2*time.Minute {
+			t.Fatalf("turn done=%v err=%v elapsed=%v; want a yield once the late lease returns", done, err, time.Since(started))
+		}
+		if canonical.reads != 0 || d.derived != 0 || len(store.covered) != 0 || len(store.quarantined) != 0 || store.cursor != "" {
+			t.Fatalf("late lease started its Version: reads=%d derived=%d covered=%v held=%v cursor=%q", canonical.reads, d.derived, store.covered, store.quarantined, store.cursor)
+		}
+	})
+}

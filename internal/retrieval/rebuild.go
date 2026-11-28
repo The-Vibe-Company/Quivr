@@ -655,8 +655,13 @@ func (p *rebuildPipeline) startable() error {
 }
 
 // cover derives one Version, frees its worker and waits for its publication
-// and coverage outcome.
+// and coverage outcome. Claiming the lease can outlast the turn, so the
+// Version starts only if its turn is still admitting work.
 func (p *rebuildPipeline) cover(ctx context.Context, job *rebuildJob, free func()) error {
+	if err := p.startable(); err != nil {
+		free()
+		return err
+	}
 	ready, err := p.r.deriveDocument(ctx, p.org, p.target, job)
 	if !ready {
 		p.halt(err)
