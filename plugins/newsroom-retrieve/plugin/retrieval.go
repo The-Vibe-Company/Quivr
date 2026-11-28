@@ -750,35 +750,43 @@ type rerankExecMeta struct {
 	FallbackReason   string
 }
 
-func recallBandWindow(tier cascadeTier, cfg configuration, reqLimit, topK, tailLen int) (bandStartIdx, bandN int, gatedByLimit bool) {
+func recallBandWindow(tier cascadeTier, cfg configuration, reqLimit, topK, tailLen int) (bandStartIdx, tailOffset, bandN int, gatedByLimit bool) {
 	bs := cfg.RerankBandStart
-	if bs <= 0 || bs > topK {
+	if bs <= 0 {
 		bs = topK
 	}
-	if tier != cascadeTierFull || cfg.RerankBandEnd <= topK || tailLen <= 0 {
-		return bs, 0, false
+	be := min(cfg.RerankBandEnd, topK+tailLen)
+	if tier != cascadeTierFull || be <= topK || be <= bs {
+		return bs, 0, 0, false
 	}
-	// Recall Band only reorders out[bs:topK+bandN) and never alters ranks 0..bs-1.
-	// Skip scoring band documents whenever the requested limit cannot observe them.
+	// Recall Band only reorders out[bs:be) and never alters ranks 0..bs-1.
+	// Use the same effective band start for both limit-gating and reordering so
+	// rerank_top_k < rerank_band_start never lets the band alter earlier ranks.
 	if reqLimit > 0 && reqLimit <= bs {
-		return bs, 0, true
+		return bs, 0, 0, true
 	}
-	return bs, min(cfg.RerankBandEnd-topK, tailLen), false
+	tailOffset = max(0, bs-topK)
+	bandN = be - max(topK, bs)
+	return bs, tailOffset, bandN, false
 }
 
-func annotateBundleExplanations(bundles []*recordBundle, tier cascadeTier, fallbackReason string) {
+func annotateBundleExplanation(b *recordBundle, tier cascadeTier, fallbackReason string) {
 	suffix := "tier=" + string(tier)
 	if fallbackReason != "" {
 		suffix += ",fallback=" + fallbackReason
 	}
+	if strings.HasSuffix(b.Explanation, ")") {
+		b.Explanation = b.Explanation[:len(b.Explanation)-1] + "," + suffix + ")"
+	} else if b.Explanation != "" {
+		b.Explanation = b.Explanation + " (" + suffix + ")"
+	} else {
+		b.Explanation = "newsroom(" + suffix + ")"
+	}
+}
+
+func annotateBundleExplanations(bundles []*recordBundle, tier cascadeTier, fallbackReason string) {
 	for _, b := range bundles {
-		if strings.HasSuffix(b.Explanation, ")") {
-			b.Explanation = b.Explanation[:len(b.Explanation)-1] + "," + suffix + ")"
-		} else if b.Explanation != "" {
-			b.Explanation = b.Explanation + " (" + suffix + ")"
-		} else {
-			b.Explanation = "newsroom(" + suffix + ")"
-		}
+		annotateBundleExplanation(b, tier, fallbackReason)
 	}
 }
 
@@ -839,7 +847,7 @@ func (r retriever) applyDeepRerank(
 	head := bundles[:topK]
 	tail := bundles[topK:]
 
-	bs, bandN, bandGated := recallBandWindow(tier, cfg, req.Limit, topK, len(tail))
+	bs, tailOffset, bandN, bandGated := recallBandWindow(tier, cfg, req.Limit, topK, len(tail))
 	meta := rerankExecMeta{
 		HeadDocs:         len(head),
 		BandDocs:         bandN,
@@ -870,7 +878,7 @@ func (r retriever) applyDeepRerank(
 	}
 	bandStart := len(docs)
 	for i := 0; i < bandN; i++ {
-		docs = append(docs, buildLeadView(tail[i], cfg.RerankBandMaxChars))
+		docs = append(docs, buildLeadView(tail[tailOffset+i], cfg.RerankBandMaxChars))
 	}
 	meta.DocsSent = len(docs)
 
@@ -959,16 +967,16 @@ func (r retriever) applyDeepRerank(
 	}
 	out := append(reranked, tail...)
 
-	// Recall Band: re-sort [band_start, topK+bandN) straddling the Recall@50 cut
-	// in the configured score space while keeping the top head untouched.
+	// Recall Band: re-sort [bs, be) straddling the Recall@50 cut in the
+	// configured score space while keeping ranks 0..bs-1 untouched.
 	if bandN > 0 {
-		be := topK + bandN
+		be := topK + tailOffset + bandN
 		scoreOf := make(map[*recordBundle]float64, len(head)+bandN)
 		for i, b := range head {
 			scoreOf[b] = all[i]
 		}
 		for i := 0; i < bandN; i++ {
-			scoreOf[tail[i]] = all[bandStart+i]
+			scoreOf[tail[tailOffset+i]] = all[bandStart+i]
 		}
 		region := out[bs:be]
 		origScores := make([]float64, len(region))
@@ -990,11 +998,17 @@ func (r retriever) applyDeepRerank(
 			}
 			return region[i].RecordID < region[j].RecordID
 		})
+		bandExp := fmt.Sprintf("newsroom+deep(band,tier=%s)", tier)
 		for i, b := range region {
 			b.FinalScore = origScores[i]
 			if !strings.HasPrefix(b.Explanation, "newsroom+deep") {
-				b.Explanation = "newsroom+deep(band)"
+				b.Explanation = bandExp
 			}
+		}
+	}
+	for _, b := range out {
+		if !strings.Contains(b.Explanation, "tier=") {
+			annotateBundleExplanation(b, tier, "")
 		}
 	}
 	return out, meta, nil

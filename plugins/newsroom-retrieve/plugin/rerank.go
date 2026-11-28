@@ -17,19 +17,29 @@ import (
 
 const (
 	maxRerankResponseBytes = 1 << 20
-	// rerankSafetyMargin reserves headroom before the engine's hard profile
-	// deadline or request budget expires so fallback_on_error: true can always
-	// serialize and return Stage-1 ranked results cleanly instead of HTTP 503.
-	rerankSafetyMargin     = 300 * time.Millisecond
+	// rerankSafetyMargin reserves headroom before an absolute context deadline
+	// expires so fallback_on_error: true can serialize and return Stage-1 ranked
+	// results cleanly instead of hitting the engine's hard HTTP 503 bound.
+	rerankSafetyMargin = 300 * time.Millisecond
+	// budgetTransportMargin adds extra conservative slack to relative
+	// req.Budget.RemainingTimeMS snapshots, which the engine captures before
+	// inbound HTTP transport and JSON request decoding (prior to started).
+	budgetTransportMargin  = 200 * time.Millisecond
+	rerankBudgetMargin     = rerankSafetyMargin + budgetTransportMargin
 	defaultRerankTimeoutMS = 12000
 )
 
 var errRerankTimeout = errors.New("reranker request timed out")
 
-// computeRerankDeadline bounds the reranker HTTP call to the earliest of
-// now+timeoutMS, started+budget.RemainingTimeMS-rerankSafetyMargin, and
-// ctx.Deadline()-rerankSafetyMargin. Returns (_, false) when no positive
-// rerank window remains.
+// computeRerankDeadline bounds the reranker HTTP call to the earliest of:
+//   - now + timeoutMS
+//   - started + budget.RemainingTimeMS - (rerankSafetyMargin + budgetTransportMargin)
+//   - ctx.Deadline() - rerankSafetyMargin
+//
+// Subtracting both inbound transport/decode slack and outbound serialization
+// headroom from relative budget snapshots ensures fallback serialization fits
+// before engine cancellation even when inbound HTTP latency is non-trivial.
+// Returns (_, false) when no positive rerank window remains.
 func computeRerankDeadline(
 	ctx context.Context,
 	budget *quivrplugin.SearchBudget,
@@ -41,7 +51,7 @@ func computeRerankDeadline(
 	}
 	deadline := now.Add(time.Duration(timeoutMS) * time.Millisecond)
 	if budget != nil {
-		budgetDeadline := started.Add(time.Duration(budget.RemainingTimeMS)*time.Millisecond - rerankSafetyMargin)
+		budgetDeadline := started.Add(time.Duration(budget.RemainingTimeMS)*time.Millisecond - rerankBudgetMargin)
 		if budgetDeadline.Before(deadline) {
 			deadline = budgetDeadline
 		}

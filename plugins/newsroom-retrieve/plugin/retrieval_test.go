@@ -336,8 +336,13 @@ func TestRecallBandStraddlesCutAndPreservesHeadAndMonotonicity(t *testing.T) {
 		t.Fatalf("unexpected Recall Band order: %s %s %s %s %s %s",
 			out[0].RecordID, out[1].RecordID, out[2].RecordID, out[3].RecordID, out[4].RecordID, out[5].RecordID)
 	}
-	if out[1].Explanation != "newsroom+deep(band)" {
-		t.Fatalf("expected promoted band explanation updated, got %q", out[1].Explanation)
+	if out[1].Explanation != "newsroom+deep(band,tier=full)" {
+		t.Fatalf("expected promoted band explanation updated with tier, got %q", out[1].Explanation)
+	}
+	for i, b := range out {
+		if !strings.Contains(b.Explanation, "tier=full") {
+			t.Fatalf("expected tier=full diagnostic on hit %d (%s), got %q", i, b.RecordID, b.Explanation)
+		}
 	}
 	for i := 1; i < len(out); i++ {
 		if out[i].FinalScore > out[i-1].FinalScore {
@@ -696,8 +701,13 @@ func TestLimitGatedRecallBandSkipsWhenLimitAtOrBelowBandStartAndPreservesTop30(t
 	if got := lastDocs.Load(); got != 60 {
 		t.Fatalf("expected limit=60 to send 60 docs (head+band), got %d", got)
 	}
-	if ans60.Ranking[30].SegmentID != "seg_45" || ans60.Ranking[30].Explanation != "newsroom+deep(band)" {
+	if ans60.Ranking[30].SegmentID != "seg_45" || ans60.Ranking[30].Explanation != "newsroom+deep(band,tier=full)" {
 		t.Fatalf("expected BAND_GEM_DOC promoted to rank 30 when limit>bandStart, got %+v", ans60.Ranking[30])
+	}
+	for i, hit := range ans60.Ranking {
+		if !strings.Contains(hit.Explanation, "tier=full") {
+			t.Fatalf("expected tier=full on all returned hits (index %d): %+v", i, hit)
+		}
 	}
 
 	// limit=10 (<= bandStart=30) MUST skip Recall Band (only 40 head docs) with identical top-10 scores.
@@ -738,6 +748,50 @@ func TestLimitGatedRecallBandSkipsWhenLimitAtOrBelowBandStartAndPreservesTop30(t
 	}
 	if ans31.Ranking[30].SegmentID != "seg_45" {
 		t.Fatalf("expected limit=31 rank 30 to be promoted band hit seg_45, got %+v", ans31.Ranking[30])
+	}
+
+	// When rerank_top_k < rerank_band_start (e.g. top_k=20, band_start=30, band_end=50),
+	// the configured rerank_band_start=30 governs both gating and reordering without clamping down to 20.
+	mkSmallTopKReq := func(limit int) *quivrplugin.SearchRequest {
+		req := mkReq(limit)
+		req.Configuration = json.RawMessage(fmt.Sprintf(`{
+			"rerank_endpoint": %q,
+			"rerank_top_k": 20,
+			"rerank_band_start": 30,
+			"rerank_band_end": 50,
+			"rerank_band_weight": 0.95,
+			"rerank_parallel_requests": 1,
+			"dense_view_mode": "none",
+			"lexical_view_mode": "none"
+		}`, srv.URL))
+		return req
+	}
+	ans25, err := ret.Search(context.Background(), mkSmallTopKReq(25))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lastDocs.Load(); got != 20 {
+		t.Fatalf("expected limit=25 <= rerank_band_start=30 to gate Recall Band even when rerank_top_k=20, got %d docs", got)
+	}
+	for i, hit := range ans25.Ranking {
+		if !strings.Contains(hit.Explanation, "tier=full") {
+			t.Fatalf("expected tier=full on returned hit %d (including tail beyond topK=20), got %q", i, hit.Explanation)
+		}
+	}
+	ans40, err := ret.Search(context.Background(), mkSmallTopKReq(40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lastDocs.Load(); got != 40 {
+		t.Fatalf("expected limit=40 > band_start=30 with top_k=20, band=30..50 to send 20 head + 20 band = 40 docs, got %d", got)
+	}
+	if ans40.Ranking[30].SegmentID != "seg_45" || ans40.Ranking[30].Explanation != "newsroom+deep(band,tier=full)" {
+		t.Fatalf("expected BAND_GEM_DOC promoted to rank 30 (not rank 20), got rank20=%+v rank30=%+v", ans40.Ranking[20], ans40.Ranking[30])
+	}
+	for i := 0; i < 25; i++ {
+		if ans25.Ranking[i].SegmentID != ans40.Ranking[i].SegmentID {
+			t.Fatalf("ranks below rerank_band_start=30 must be identical: idx %d limit25=%s vs limit40=%s", i, ans25.Ranking[i].SegmentID, ans40.Ranking[i].SegmentID)
+		}
 	}
 }
 
@@ -928,12 +982,12 @@ func TestAdaptiveCascadeThreeTiersAndSchemaDiagnostics(t *testing.T) {
 			t.Fatalf("fast tier doc %d exceeded cascade_medium_max_doc_chars=800: got %d runes", i, n)
 		}
 	}
-	if !strings.Contains(ansFast.Ranking[0].Explanation, "tier=fast") {
-		t.Fatalf("expected tier=fast diagnostic in explanation, got %q", ansFast.Ranking[0].Explanation)
-	}
-	for i := 1; i < len(ansFast.Ranking); i++ {
-		if ansFast.Ranking[i].Score > ansFast.Ranking[i-1].Score {
-			t.Fatalf("fast tier ranking not monotonic at %d: %f > %f", i, ansFast.Ranking[i].Score, ansFast.Ranking[i-1].Score)
+	for i, hit := range ansFast.Ranking {
+		if !strings.Contains(hit.Explanation, "tier=fast") {
+			t.Fatalf("expected tier=fast diagnostic on every returned hit (including tail hit %d), got %q", i, hit.Explanation)
+		}
+		if i > 0 && hit.Score > ansFast.Ranking[i-1].Score {
+			t.Fatalf("fast tier ranking not monotonic at %d: %f > %f", i, hit.Score, ansFast.Ranking[i-1].Score)
 		}
 	}
 
@@ -1089,9 +1143,13 @@ func TestRerankDeadlineSafetyMarginAndSingleShard(t *testing.T) {
 		t.Fatalf("expected deadline=%v ok=true, got %v ok=%v", now.Add(700*time.Millisecond), gotDeadline, ok)
 	}
 
-	// Request budget tighter than context deadline also respects 300ms safety margin.
-	gotBudget, ok := computeRerankDeadline(boundedCtx, &quivrplugin.SearchBudget{RemainingTimeMS: 600}, 12000, started, now)
-	wantBudget := started.Add(600*time.Millisecond - rerankSafetyMargin)
+	// Request budget tighter than context deadline reserves both safety margin (300ms) and
+	// inbound transport/decode slack (200ms) on relative RemainingTimeMS snapshots.
+	if _, ok := computeRerankDeadline(boundedCtx, &quivrplugin.SearchBudget{RemainingTimeMS: 450}, 12000, started, now); ok {
+		t.Fatal("expected relative RemainingTimeMS <= 500ms (safety + transport margin) to report exhausted budget")
+	}
+	gotBudget, ok := computeRerankDeadline(boundedCtx, &quivrplugin.SearchBudget{RemainingTimeMS: 800}, 12000, started, now)
+	wantBudget := started.Add(800*time.Millisecond - rerankBudgetMargin)
 	if !ok || !gotBudget.Equal(wantBudget) {
 		t.Fatalf("expected budget deadline=%v ok=true, got %v ok=%v", wantBudget, gotBudget, ok)
 	}

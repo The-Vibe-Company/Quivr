@@ -204,7 +204,7 @@ configuration:
         minimum: 0
         maximum: 400
         default: 80
-        description: End offset of the Recall Band region scored with compact lead views when the request limit exceeds rerank_band_start (set 0 to disable Recall Band, up to 400).
+        description: End offset of the Recall Band region scored with compact lead views during full-tier reranking when the request limit exceeds the effective rerank band start (set 0 to disable Recall Band, up to 400).
       rerank_band_max_chars:
         type: integer
         minimum: 200
