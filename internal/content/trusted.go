@@ -80,6 +80,11 @@ func (s Service) TrustedVersionsContent(ctx context.Context, org, corpusID strin
 	if err = g.Wait(); err != nil {
 		return nil, err
 	}
+	// A cancelled ctx stops the loop without failing a read: never return
+	// that partial batch as complete.
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
 	for i, v := range versions {
 		if read[i] {
 			out[v.ID] = v

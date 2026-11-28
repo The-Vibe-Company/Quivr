@@ -165,6 +165,14 @@ func TestTrustedVersionsContentMatchesTrustedVersion(t *testing.T) {
 		t.Fatal("transient read failure omitted a Version")
 	}
 
+	// Cancellation fails the batch rather than returning the Versions read so far.
+	delete(blobs.fail, versions.byID[good[2]].ManifestBlob.Key)
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, err := svc.TrustedVersionsContent(cancelled, "org", "corpus", good); !errors.Is(err, context.Canceled) || got != nil {
+		t.Fatalf("cancelled batch returned %d Versions, %v", len(got), err)
+	}
+
 	// Without batched reads, or without IDs, nothing is read.
 	before := versions.batchReads.Load()
 	for _, tc := range []struct {
