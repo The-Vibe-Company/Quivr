@@ -1,0 +1,119 @@
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/jackc/pgx/v5"
+)
+
+// insertVersionMediaSQL records the Blob Parts and derivatives of one Version.
+// A Blob Part takes its media type, length and checksum from the verified Blob
+// it references, never from the Manifest. Rows are immutable facts, so a
+// replay inserts nothing.
+const insertVersionMediaSQL = `WITH blob_parts AS (
+ INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256,width,height,exif_orientation,orientation_normalized,parent_key)
+ SELECT $1,$2,p.part_key,p.blob_id,p.role,b.media_type,b.byte_length,b.sha256,nullif(p.width,0),nullif(p.height,0),nullif(p.orientation,0)::smallint,p.normalized,nullif(p.parent_key,'')
+ FROM unnest($3::text[],$4::text[],$5::text[],$6::text[],$7::int[],$8::int[],$9::int[],$10::bool[]) p(part_key,blob_id,role,parent_key,width,height,orientation,normalized)
+ JOIN verified_blobs b ON b.organization=$1 AND b.blob_id=p.blob_id
+ ON CONFLICT DO NOTHING
+), derivatives AS (
+ INSERT INTO version_derivatives(organization,version_id,part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer)
+ SELECT $1,$2,d.part_key,d.kind,d.variant,d.object_key,d.media_type,d.byte_length,d.sha256,d.width,d.height,d.producer
+ FROM unnest($11::text[],$12::text[],$13::text[],$14::text[],$15::text[],$16::bigint[],$17::text[],$18::int[],$19::int[],$20::text[]) d(part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer)
+ ON CONFLICT DO NOTHING
+) SELECT 1`
+
+// insertVersionMedia records a publication's Blob Parts and derivatives in the
+// caller's transaction, so they commit atomically with the Version.
+func insertVersionMedia(ctx context.Context, tx pgx.Tx, org, versionID string, p content.Publication) error {
+	if len(p.BlobParts) == 0 {
+		return nil
+	}
+	n := len(p.BlobParts)
+	keys, blobs, roles, parents := make([]string, n), make([]string, n), make([]string, n), make([]string, n)
+	widths, heights, orientations, normalized := make([]int32, n), make([]int32, n), make([]int32, n), make([]bool, n)
+	for i, b := range p.BlobParts {
+		keys[i], blobs[i], roles[i], parents[i] = b.Key, b.BlobID, b.Role, b.ParentKey
+		widths[i], heights[i], orientations[i] = int32(b.Facts.Width), int32(b.Facts.Height), int32(b.Facts.ExifOrientation)
+		normalized[i] = b.Facts.OrientationNormalized
+	}
+	m := len(p.Derivatives)
+	dKeys, kinds, variants, objects, types, sums, producers := make([]string, m), make([]string, m), make([]string, m), make([]string, m), make([]string, m), make([]string, m), make([]string, m)
+	sizes, dWidths, dHeights := make([]int64, m), make([]int32, m), make([]int32, m)
+	for i, d := range p.Derivatives {
+		dKeys[i], kinds[i], variants[i], objects[i], types[i], sums[i], producers[i] = d.PartKey, d.Kind, d.Variant, d.Blob.Key, d.MediaType, d.Blob.SHA256, d.Producer
+		sizes[i], dWidths[i], dHeights[i] = d.Blob.Size, int32(d.Width), int32(d.Height)
+	}
+	_, err := tx.Exec(ctx, insertVersionMediaSQL, org, versionID, keys, blobs, roles, parents, widths, heights, orientations, normalized,
+		dKeys, kinds, variants, objects, types, sizes, sums, dWidths, dHeights, producers)
+	return err
+}
+
+// replaceVersionMedia is insertVersionMedia for a quarantined Version that is
+// published again from a new normalization: its previous facts go first.
+func replaceVersionMedia(ctx context.Context, tx pgx.Tx, org, versionID string, p content.Publication) error {
+	if _, err := tx.Exec(ctx, `DELETE FROM version_derivatives WHERE organization=$1 AND version_id=$2`, org, versionID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM version_blob_parts WHERE organization=$1 AND version_id=$2`, org, versionID); err != nil {
+		return err
+	}
+	return insertVersionMedia(ctx, tx, org, versionID, p)
+}
+
+// partObjectSQL locates the object behind one Record-scoped content read.
+// Every fence of a content read applies before any object is touched: the
+// Version belongs to the Record, the Record is neither withdrawn nor
+// tombstoned, the Version is not quarantined, and the caller's principals
+// pass the Record ACL (appended by visibilityPredicate).
+const partObjectSQL = `SELECT r.corpus_id,
+ CASE WHEN $5='original' THEN bp.media_type ELSE d.media_type END,
+ CASE WHEN $5='original' THEN b.object_key ELSE d.object_key END,
+ CASE WHEN $5='original' THEN bp.sha256 ELSE d.sha256 END,
+ CASE WHEN $5='original' THEN bp.byte_length ELSE d.byte_length END,
+ CASE WHEN $5='original' THEN coalesce(bp.width,0) ELSE d.width END,
+ CASE WHEN $5='original' THEN coalesce(bp.height,0) ELSE d.height END
+FROM record_versions v
+JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
+JOIN version_blob_parts bp ON bp.organization=v.organization AND bp.version_id=v.id AND bp.part_key=$4
+JOIN verified_blobs b ON (b.organization,b.blob_id)=(bp.organization,bp.blob_id)
+LEFT JOIN version_derivatives d ON d.organization=v.organization AND d.version_id=v.id AND d.part_key=bp.part_key AND d.kind='` + content.DerivativeImageRendition + `' AND d.variant=$5
+WHERE v.organization=$1 AND v.record_id=$2 AND v.id=$3 AND NOT v.quarantined AND NOT ` + recordGoneSQL + `
+ AND ($5='original' OR d.object_key IS NOT NULL)`
+
+// PartObject implements content.PartContentReader.
+func (s VersionStore) PartObject(ctx context.Context, org, recordID, versionID, partKey, variant string) (string, content.PartObject, error) {
+	var corpusID string
+	var o content.PartObject
+	var width, height int32
+	args := []any{org, recordID, versionID, partKey, variant}
+	acl := visibilityPredicate(ctx, &args, "r")
+	err := s.Pool.QueryRow(ctx, partObjectSQL+acl, args...).Scan(&corpusID, &o.MediaType, &o.Blob.Key, &o.Blob.SHA256, &o.Blob.Size, &width, &height)
+	o.Width, o.Height = int(width), int(height)
+	return corpusID, o, notFound(err)
+}
+
+// mediaJSON encodes a normalization's media for its column; nil stays NULL.
+func mediaJSON(m *content.NormalizedMedia) ([]byte, error) {
+	if m.Empty() {
+		return nil, nil
+	}
+	return json.Marshal(m)
+}
+
+// scanMedia decodes the media column; NULL is no media.
+func scanMedia(raw []byte) (*content.NormalizedMedia, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var m content.NormalizedMedia
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, content.ErrArtifactCorrupt
+	}
+	if m.Empty() {
+		return nil, nil
+	}
+	return &m, nil
+}

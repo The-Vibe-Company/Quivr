@@ -1,0 +1,109 @@
+# Quivr plugin manifest. Check it with: quivr plugin inspect .
+# Reference: contracts/plugins/v0/README.md in the Quivr repository.
+id: image-metadata
+version: 0.1.0
+description: Normalizes JPEG, PNG and WebP images into a searchable Manifest from their embedded EXIF, IPTC, XMP and PNG text metadata, with an upright JPEG thumbnail.
+compatibility:
+  engine: ">=0.1.0 <0.3.0"
+  # part_media and derivatives need Plugin API 0.22.0 (normalizer_derivatives).
+  plugin_api: ">=0.22.0 <0.23.0"
+contributions:
+  normalizer:
+    media_types:
+      - image/jpeg
+      - image/png
+      - image/webp
+    timeout_ms: 30000
+    retry:
+      max_attempts: 2
+    limits:
+      # A 512 KiB thumbnail is about 700 KiB in base64; bounded text Parts and
+      # extensions add well under 400 KiB even when every character is escaped.
+      max_response_bytes: 2097152
+      # image, title, caption and metadata.
+      max_parts: 4
+configuration:
+  schema:
+    type: object
+    additionalProperties: false
+    properties:
+      max_input_bytes:
+        type: integer
+        minimum: 1024
+        maximum: 104857600
+        default: 33554432
+        description: Largest image file read, in bytes (default 32 MiB, at most 100 MiB). Larger inputs fail with image_too_large before they are read.
+      max_pixels:
+        type: integer
+        minimum: 1024
+        maximum: 64000000
+        default: 40000000
+        description: Pixel budget (width x height) checked from the image header before any pixel is decoded (default 40 megapixels, at most 64). Larger images fail with image_too_large.
+      thumbnail_max_edge:
+        type: integer
+        minimum: 64
+        maximum: 1024
+        default: 512
+        description: Longest edge of the upright JPEG thumbnail in pixels (default 512, at most 1024). Smaller images are never upscaled.
+      thumbnail_max_bytes:
+        type: integer
+        minimum: 16384
+        maximum: 524288
+        default: 262144
+        description: Byte cap of the thumbnail (default 256 KiB, at most 512 KiB). JPEG quality, then the edge, is lowered until it fits.
+# Published on the Version as extensions."image-metadata.image"; retrieval
+# mappings may point at /extensions/image-metadata.image/data/captured_at.
+extensions:
+  image-metadata.image:
+    "1":
+      type: object
+      additionalProperties: false
+      required: [width, height, format, exif_orientation]
+      properties:
+        width: {type: integer, minimum: 1, maximum: 65535, description: Intrinsic pixel width as stored.}
+        height: {type: integer, minimum: 1, maximum: 65535, description: Intrinsic pixel height as stored.}
+        format: {type: string, enum: [jpeg, png, webp]}
+        exif_orientation: {type: integer, minimum: 1, maximum: 8, description: EXIF Orientation of the stored bytes; 1 when absent.}
+        camera:
+          type: object
+          additionalProperties: false
+          properties:
+            make: {type: string, minLength: 1, maxLength: 200}
+            model: {type: string, minLength: 1, maxLength: 200}
+            lens: {type: string, minLength: 1, maxLength: 200}
+        captured_at:
+          type: string
+          description: Capture or creation date, ISO 8601 with the precision and zone the image records.
+          pattern: '^\d{4}(-\d{2}(-\d{2}(T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})?)?)?)?$'
+        exposure:
+          type: object
+          additionalProperties: false
+          properties:
+            f_number: {type: number, exclusiveMinimum: 0}
+            exposure_time_s: {type: number, exclusiveMinimum: 0}
+            iso: {type: integer, minimum: 1}
+            focal_length_mm: {type: number, exclusiveMinimum: 0}
+        title: {type: string, minLength: 1, maxLength: 200}
+        headline: {type: string, minLength: 1, maxLength: 200}
+        caption: {type: string, minLength: 1, maxLength: 2000}
+        keywords:
+          type: array
+          maxItems: 32
+          items: {type: string, minLength: 1, maxLength: 64}
+        creator:
+          type: array
+          maxItems: 10
+          items: {type: string, minLength: 1, maxLength: 200}
+        credit: {type: string, minLength: 1, maxLength: 200}
+        source: {type: string, minLength: 1, maxLength: 200}
+        copyright: {type: string, minLength: 1, maxLength: 200}
+        location:
+          type: object
+          additionalProperties: false
+          properties:
+            sublocation: {type: string, minLength: 1, maxLength: 200}
+            city: {type: string, minLength: 1, maxLength: 200}
+            state: {type: string, minLength: 1, maxLength: 200}
+            country: {type: string, minLength: 1, maxLength: 200}
+run:
+  command: [go, run, .]

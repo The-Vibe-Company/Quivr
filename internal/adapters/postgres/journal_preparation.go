@@ -100,6 +100,9 @@ func insertPublicationVersion(ctx context.Context, tx pgx.Tx, w content.Work, p 
  SELECT $1,v.id,p.part_key,p.role,p.blob_id,p.pack_offset,p.pack_length FROM version v
  CROSS JOIN unnest($17::text[],$18::text[],$19::text[],$20::bigint[],$21::bigint[]) p(part_key,role,blob_id,pack_offset,pack_length)
 ) SELECT EXISTS(SELECT 1 FROM version)`, w.Organization, w.VersionID, w.RecordID, w.Slot, w.Digest, w.Order, w.Position, w.PredecessorID, content.StableID("blob", w.Organization, p.Normalized.SHA256), content.StableID("blob", w.Organization, p.Manifest.SHA256), provenance, extensionsJSON, p.Quarantine != nil, processing, code, quarantine, keys, roles, blobs, offsets, lengths).Scan(&created)
+	if err == nil && created {
+		err = insertVersionMedia(ctx, tx, w.Organization, w.VersionID, p)
+	}
 	return created, err
 }
 

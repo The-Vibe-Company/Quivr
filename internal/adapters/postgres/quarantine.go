@@ -566,6 +566,9 @@ VALUES($1,$2,$3,$4,$5,$6,$7)`, org, item.VersionID, part.Key, part.Role, content
 			return err
 		}
 	}
+	if err = replaceVersionMedia(ctx, tx, org, item.VersionID, p); err != nil {
+		return err
+	}
 	if _, err = tx.Exec(ctx, `UPDATE record_versions SET text_blob_id=$3,manifest_blob_id=$4,provenance=$5,extensions=$6,materialized_at=clock_timestamp() WHERE organization=$1 AND id=$2`,
 		org, item.VersionID, content.StableID("blob", org, p.Normalized.SHA256), content.StableID("blob", org, p.Manifest.SHA256), provenance, extensionsJSON); err != nil {
 		return err

@@ -120,6 +120,11 @@ for mod in "$root"/plugins/*/go.mod; do
     echo "quivr plugin test certified the $id retrieval plugin: $work/$id-contract-report.json"
     continue
   fi
+  # A normalizer without a connector or declared secrets (image-metadata) has no credentials to check.
+  if ! grep -qE "^  connector:|^secrets:" quivr-plugin.yaml; then
+    echo "quivr plugin test certified the $id plugin: $work/$id-contract-report.json"
+    continue
+  fi
   grep -q "PASS  credentials" "$work/$id-contract.log" || { cat "$work/$id-contract.log"; exit 1; }
   # A plugin that declares attachments must have them exchanged, not skipped.
   if grep -q "^    attachments:" quivr-plugin.yaml; then grep -q "PASS  attachments" "$work/$id-contract.log" || { cat "$work/$id-contract.log"; exit 1; }; fi

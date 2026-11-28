@@ -1,0 +1,225 @@
+package postgres_test
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"image"
+	"image/color"
+	"image/png"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/The-Vibe-Company/quivr/internal/adapters/pluginhttp"
+	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/normalization"
+	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
+)
+
+// OpenVerified streams a stored object like the S3 adapter does.
+func (m *objectMemory) OpenVerified(ctx context.Context, b content.Blob) (io.ReadCloser, error) {
+	data, err := m.Read(ctx, b)
+	if err != nil {
+		return nil, err
+	}
+	return content.VerifiedReader(io.NopCloser(bytes.NewReader(data)), b), nil
+}
+
+func syntheticPNG(t *testing.T, width, height int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	for x := 0; x < width; x++ {
+		img.Set(x, height/2, color.RGBA{R: 200, G: 120, B: 40, A: 255})
+	}
+	var b bytes.Buffer
+	if err := png.Encode(&b, img); err != nil {
+		t.Fatal(err)
+	}
+	return b.Bytes()
+}
+
+// TestImageNormalizationPublishesMediaAndFencesContent owns the Slice 1
+// storage contract against real PostgreSQL: a normalizer's Blob Part facts and
+// engine-verified thumbnail are published with the Version, and the
+// Record-scoped content lookup refuses, as absent, every caller or state a
+// Version read would hide plus withdrawn Records and quarantined Versions.
+func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	ring, err := plugins.NewSigningKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signing, _ := json.Marshal(map[string]plugins.SigningKeys{"example.photo": ring})
+	t.Setenv(plugins.EnvSigningKeys, string(signing))
+	run := time.Now().UTC().Format("20060102T150405.000000000")
+	org := "adapter-derivatives-" + run
+	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
+	corpora := corpus.Service{Store: postgres.Store{Pool: pool}}
+	c, _, err := corpora.Create(ctx, scope, corpus.CreateInput{Key: "photos", Name: "Photos"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, _, err := corpora.Create(ctx, scope, corpus.CreateInput{Key: "other", Name: "Other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	input := syntheticPNG(t, 64, 48)
+	thumbnail := syntheticPNG(t, 16, 12)
+	blob := content.VerifiedBlob{ID: "blob_" + run, MediaType: "image/png", Blob: content.Blob{Key: "uploads/" + run, SHA256: content.Hash(input), Size: int64(len(input))}}
+	if _, err := pool.Exec(ctx, `INSERT INTO verified_blobs(organization,blob_id,object_key,sha256,byte_length,media_type) VALUES($1,$2,$3,$4,$5,$6)`, org, blob.ID, blob.Blob.Key, blob.Blob.SHA256, blob.Blob.Size, blob.MediaType); err != nil {
+		t.Fatal(err)
+	}
+
+	manifestPath := filepath.Join(t.TempDir(), plugins.ManifestFile)
+	if err := os.WriteFile(manifestPath, []byte("id: example.photo\nversion: 1.0.0\ncompatibility:\n  engine: \">=0.1.0 <0.3.0\"\n  plugin_api: \">=0.22.0 <0.23.0\"\ncontributions:\n  normalizer:\n    media_types: [image/png]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var digest atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v0/discovery" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"plugin_api": "0.22.0", "plugin": map[string]any{"id": "example.photo", "version": "1.0.0"}, "manifest_digest": digest.Load(), "contributions": []string{"normalizer"}})
+			return
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		_ = json.NewEncoder(w).Encode(plugins.NormalizerResponse{
+			Manifest: content.Manifest{Kind: "manifest", Parts: []content.Part{
+				{Key: "image", Role: "image", Content: content.Text{Kind: "blob", BlobID: blob.ID, MediaType: "image/png"}},
+				{Key: "caption", ParentKey: "image", Role: "caption", Content: content.Text{Kind: "text", Text: "Harbour lights at dusk"}},
+			}},
+			PartMedia: []content.BlobPartFacts{{PartKey: "image", Width: 64, Height: 48, ExifOrientation: 1, OrientationNormalized: true}},
+			Derivatives: []plugins.NormalizerDerivative{{PartKey: "image", Kind: "image_rendition", Variant: "thumbnail", MediaType: "image/png",
+				Width: 16, Height: 12, SHA256: content.Hash(thumbnail), Data: thumbnail}},
+		})
+	}))
+	defer server.Close()
+	pin, err := plugins.LoadPin(plugins.PinConfig{Manifest: manifestPath, Endpoint: server.URL, Routes: []plugins.RouteConfig{{MediaType: "image/png"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest.Store(pin.ManifestDigest)
+
+	store := contentStores(pool)
+	objects := &objectMemory{objects: map[string][]byte{blob.Blob.Key: input}}
+	contents := content.Service{Corpora: postgres.Store{Pool: pool}, Submissions: store, Receipts: store, RecordStore: store, Versions: store, Materialization: store, Catalog: store, Blobs: objects,
+		BlobSource: verifiedSource{blob}, Relations: store, Routes: liveOf(t, pin), Normalizations: store, Parts: store, Streams: objects}
+	source := content.Source{CorpusID: c.ID, Namespace: "photos", RecordKey: "harbour"}
+	receipt, err := contents.Accept(ctx, scope, content.Command{Key: "photo-" + run, Source: source, ACL: []string{"group:editors"}, Content: content.Text{Kind: "blob", BlobID: blob.ID, MediaType: "image/png"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	normalizer := normalization.Service{Content: contents, Store: store, Signer: staticSigner{}, Plugin: pluginhttp.Normalizer{}, Pin: liveOf(t, pin)}
+	if err := normalizer.Normalize(ctx, org, receipt.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := contents.Materialize(ctx, org, receipt.ID); err != nil {
+		t.Fatal(err)
+	}
+	resolved, err := contents.Receipt(ctx, scope, receipt.ID)
+	if err != nil || resolved.Outcome != "created" {
+		t.Fatalf("receipt %+v %v", resolved, err)
+	}
+	recordID, versionID := resolved.RecordID, resolved.VersionID
+
+	// The Blob Part takes its type, length and checksum from the verified
+	// Blob, its image facts from the normalizer; the derivative is the
+	// engine's content-addressed object.
+	var mediaType, sha string
+	var size int64
+	var width, height, orientation int
+	var normalized bool
+	if err := pool.QueryRow(ctx, `SELECT media_type,byte_length,sha256,width,height,exif_orientation,orientation_normalized FROM version_blob_parts WHERE organization=$1 AND version_id=$2 AND part_key='image'`, org, versionID).
+		Scan(&mediaType, &size, &sha, &width, &height, &orientation, &normalized); err != nil {
+		t.Fatal(err)
+	}
+	if mediaType != "image/png" || size != blob.Blob.Size || sha != blob.Blob.SHA256 || width != 64 || height != 48 || orientation != 1 || !normalized {
+		t.Fatalf("blob part %s %d %s %dx%d %d %v", mediaType, size, sha, width, height, orientation, normalized)
+	}
+	var objectKey, producer string
+	if err := pool.QueryRow(ctx, `SELECT object_key,producer FROM version_derivatives WHERE organization=$1 AND version_id=$2 AND part_key='image' AND kind='image_rendition' AND variant='thumbnail'`, org, versionID).
+		Scan(&objectKey, &producer); err != nil {
+		t.Fatal(err)
+	}
+	if objectKey != content.Hash([]byte(org))+"/sha256/"+content.Hash(thumbnail) || producer != "example.photo@1.0.0" {
+		t.Fatalf("derivative %s by %s", objectKey, producer)
+	}
+
+	editor := visibility.WithPrincipals(ctx, []string{"group:editors"})
+	read := func(ctx context.Context, scope corpus.Scope, recordID, partKey, variant string) ([]byte, content.PartObject, error) {
+		object, err := contents.PartContent(ctx, scope, recordID, versionID, partKey, variant)
+		if err != nil {
+			return nil, object, err
+		}
+		body, err := contents.OpenPartContent(ctx, object)
+		if err != nil {
+			return nil, object, err
+		}
+		defer body.Close()
+		data, err := io.ReadAll(body)
+		return data, object, err
+	}
+	for _, tc := range []struct {
+		variant string
+		want    []byte
+		w, h    int
+	}{{"", input, 64, 48}, {"original", input, 64, 48}, {"thumbnail", thumbnail, 16, 12}} {
+		data, object, err := read(editor, scope, recordID, "image", tc.variant)
+		if err != nil || !bytes.Equal(data, tc.want) || object.MediaType != "image/png" || object.Width != tc.w || object.Height != tc.h {
+			t.Fatalf("variant %q: %d bytes %+v %v", tc.variant, len(data), object, err)
+		}
+	}
+
+	otherScope := scope
+	otherScope.Corpora = []string{other.ID}
+	hidden := map[string]func() error{
+		"principal outside the ACL": func() error {
+			_, _, err := read(visibility.WithPrincipals(ctx, []string{"group:visitors"}), scope, recordID, "image", "")
+			return err
+		},
+		"scope without the Corpus": func() error { _, _, err := read(editor, otherScope, recordID, "image", ""); return err },
+		"another Record":           func() error { _, _, err := read(editor, scope, "record_missing", "image", ""); return err },
+		"text Part":                func() error { _, _, err := read(editor, scope, recordID, "caption", ""); return err },
+		"missing derivative":       func() error { _, _, err := read(editor, scope, recordID, "image", "preview"); return err },
+		"unknown variant":          func() error { _, _, err := read(editor, scope, recordID, "image", "poster"); return err },
+	}
+	for name, attempt := range hidden {
+		if err := attempt(); !errors.Is(err, corpus.ErrNotFound) {
+			t.Fatalf("%s: %v, want not found", name, err)
+		}
+	}
+	noRead := scope
+	noRead.Actions = []string{"content:write"}
+	if _, _, err := read(editor, noRead, recordID, "image", ""); err == nil || errors.Is(err, corpus.ErrNotFound) {
+		t.Fatalf("missing content:read: %v", err)
+	}
+
+	// A quarantined Version and a withdrawn Record serve nothing.
+	if _, err := pool.Exec(ctx, `UPDATE record_versions SET quarantined=true WHERE organization=$1 AND id=$2`, org, versionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := read(editor, scope, recordID, "image", ""); !errors.Is(err, corpus.ErrNotFound) {
+		t.Fatalf("quarantined: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE record_versions SET quarantined=false WHERE organization=$1 AND id=$2`, org, versionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := contents.Withdraw(ctx, scope, content.Withdrawal{Key: "withdraw-" + run, Source: source}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := read(editor, scope, recordID, "image", "thumbnail"); !errors.Is(err, corpus.ErrNotFound) {
+		t.Fatalf("withdrawn: %v", err)
+	}
+}

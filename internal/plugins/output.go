@@ -89,7 +89,8 @@ func (v *Violation) Unwrap() error { return v.Kind }
 // structural Manifest rules (content.CheckManifest), Blob Parts that may
 // reference only the verified input Blob, and extensions (top-level and on
 // Parts) only in namespaces and schema versions the manifest declares, with
-// data valid against the declared schema.
+// data valid against the declared schema, and part_media and derivatives
+// (checkNormalizerMedia) only from a plugin that negotiated them.
 func CheckNormalizerOutput(ctx context.Context, raw []byte, oc OutputContext) []Issue {
 	if limit := MaxResponseBytes(oc.Manifest); len(raw) > limit {
 		return []Issue{{Code: CodeResponseTooLarge, Message: fmt.Sprintf("the response is %d bytes; the limit is %d (declared max_response_bytes, capped by the engine at %d)", len(raw), limit, EngineMaxResponseBytes)}}
@@ -98,8 +99,10 @@ func CheckNormalizerOutput(ctx context.Context, raw []byte, oc OutputContext) []
 		return issues
 	}
 	var response struct {
-		Manifest   content.Manifest   `json:"manifest"`
-		Extensions content.Extensions `json:"extensions"`
+		Manifest    content.Manifest        `json:"manifest"`
+		Extensions  content.Extensions      `json:"extensions"`
+		PartMedia   []content.BlobPartFacts `json:"part_media"`
+		Derivatives []NormalizerDerivative  `json:"derivatives"`
 	}
 	if err := json.Unmarshal(raw, &response); err != nil {
 		return []Issue{{Code: CodeSchema, Path: "/manifest", Message: err.Error()}}
@@ -124,6 +127,9 @@ func CheckNormalizerOutput(ctx context.Context, raw []byte, oc OutputContext) []
 	})
 	if err == nil {
 		err = withPrefix(content.CheckExtensions(ctx, validator, response.Extensions), "/extensions")
+	}
+	if err == nil {
+		err = checkNormalizerMedia(m, oc, response.PartMedia, response.Derivatives)
 	}
 	if err == nil {
 		return nil

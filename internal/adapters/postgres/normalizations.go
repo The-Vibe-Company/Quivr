@@ -11,7 +11,7 @@ import (
 )
 
 const normalizationMetadataColumns = `outcome,idempotency_key,invocation_id,plugin_id,plugin_version,plugin_api,contribution,input_sha256,input_blob_id,coalesce(manifest_key,''),coalesce(manifest_sha256,''),coalesce(manifest_size,0),failure_code,failure_message,failure_retryable,coalesce(failure_plan,''),coalesce(conflict_invocation_id,''),coalesce(conflict_manifest_sha256,'')`
-const normalizationColumns = normalizationMetadataColumns + `,extensions,coalesce(outcome_key,''),coalesce(outcome_sha256,''),coalesce(outcome_size,0)`
+const normalizationColumns = normalizationMetadataColumns + `,extensions,coalesce(outcome_key,''),coalesce(outcome_sha256,''),coalesce(outcome_size,0),media`
 
 // scanNormalization reads one row of normalizationColumns.
 func (s NormalizationStore) scanNormalization(ctx context.Context, row pgx.Row) (content.Normalized, error) {
@@ -20,10 +20,13 @@ func (s NormalizationStore) scanNormalization(ctx context.Context, row pgx.Row) 
 	p := &n.Provenance
 	var failure content.NormalizationFailure
 	var conflict content.NormalizationConflict
-	var extensions []byte
+	var extensions, media []byte
 	err := row.Scan(&n.Outcome, &p.IdempotencyKey, &p.InvocationID, &p.PluginID, &p.PluginVersion, &p.PluginAPI, &p.Contribution, &p.InputSHA256, &n.InputBlobID,
-		&n.Manifest.Key, &n.Manifest.SHA256, &n.Manifest.Size, &failure.Code, &failure.Message, &failure.Retryable, &failure.Plan, &conflict.InvocationID, &conflict.ManifestSHA256, &extensions, &blob.Key, &blob.SHA256, &blob.Size)
+		&n.Manifest.Key, &n.Manifest.SHA256, &n.Manifest.Size, &failure.Code, &failure.Message, &failure.Retryable, &failure.Plan, &conflict.InvocationID, &conflict.ManifestSHA256, &extensions, &blob.Key, &blob.SHA256, &blob.Size, &media)
 	if err != nil {
+		return n, err
+	}
+	if n.Media, err = scanMedia(media); err != nil {
 		return n, err
 	}
 	if blob.Key != "" {
@@ -68,7 +71,7 @@ func (s NormalizationStore) Normalized(ctx context.Context, org, versionID strin
 // Public diagnostics need only operational SQL fields, not the bulky produced
 // extensions. Keep this read independent of object-storage availability.
 func (s NormalizationStore) diagnosticNormalization(ctx context.Context, org, versionID string) (content.Normalized, bool, error) {
-	n, err := s.scanNormalization(ctx, s.Pool.QueryRow(ctx, `SELECT `+normalizationMetadataColumns+`, '{}'::jsonb, '', '', 0 FROM normalizations WHERE organization=$1 AND version_id=$2`, org, versionID))
+	n, err := s.scanNormalization(ctx, s.Pool.QueryRow(ctx, `SELECT `+normalizationMetadataColumns+`, '{}'::jsonb, '', '', 0, NULL::jsonb FROM normalizations WHERE organization=$1 AND version_id=$2`, org, versionID))
 	if errors.Is(err, pgx.ErrNoRows) {
 		return content.Normalized{}, false, nil
 	}
@@ -138,8 +141,12 @@ func (s NormalizationStore) saveNormalized(ctx context.Context, org, versionID s
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `INSERT INTO normalizations(organization,version_id,outcome,idempotency_key,invocation_id,plugin_id,plugin_version,plugin_api,contribution,input_sha256,input_blob_id,manifest_key,manifest_sha256,manifest_size,failure_code,failure_message,failure_retryable,extensions,failure_plan,outcome_key,outcome_sha256,outcome_size) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NULLIF($19,''),NULLIF($20,''),NULLIF($21,''),NULLIF($22,0)) ON CONFLICT DO NOTHING`,
-		org, versionID, outcome, p.IdempotencyKey, p.InvocationID, p.PluginID, p.PluginVersion, p.PluginAPI, p.Contribution, p.InputSHA256, n.InputBlobID, key, sha, size, failure.Code, failure.Message, failure.Retryable, extensionsJSON, failure.Plan, blob.Key, blob.SHA256, blob.Size)
+	media, err := mediaJSON(n.Media)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(ctx, `INSERT INTO normalizations(organization,version_id,outcome,idempotency_key,invocation_id,plugin_id,plugin_version,plugin_api,contribution,input_sha256,input_blob_id,manifest_key,manifest_sha256,manifest_size,failure_code,failure_message,failure_retryable,extensions,failure_plan,outcome_key,outcome_sha256,outcome_size,media) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,NULLIF($19,''),NULLIF($20,''),NULLIF($21,''),NULLIF($22,0),$23) ON CONFLICT DO NOTHING`,
+		org, versionID, outcome, p.IdempotencyKey, p.InvocationID, p.PluginID, p.PluginVersion, p.PluginAPI, p.Contribution, p.InputSHA256, n.InputBlobID, key, sha, size, failure.Code, failure.Message, failure.Retryable, extensionsJSON, failure.Plan, blob.Key, blob.SHA256, blob.Size, media)
 	if err != nil {
 		return err
 	}

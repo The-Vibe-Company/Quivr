@@ -21,6 +21,10 @@ type SegmentInput struct {
 	SourceRanges    []SourceRange
 	SourceSeparator string
 	Region          *ImageRegion
+	// Temporal and Modality are the composable anchors of ADR 0010; both are
+	// optional and absent from every legacy segment.
+	Temporal *TemporalAnchor
+	Modality string
 }
 
 // StoredSegmentation is a segmentation as PostgreSQL keeps it: its identity,
@@ -75,19 +79,29 @@ func PluginSegmentation(org string, v Version, recipe string, provenance json.Ra
 	sources := newSourceParts(v)
 	empty := Hash(nil)
 	for i, s := range in {
+		if !ValidModality(s.Modality) {
+			return out, ErrInvalid
+		}
 		if blobSHA, isBlob := blobParts[s.PartKey]; isBlob {
-			if s.Start != 0 || s.End != 0 || len(s.SourceRanges) > 0 || !s.Region.Valid() {
+			if s.Start != 0 || s.End != 0 || len(s.SourceRanges) > 0 || !validBlobAnchors(s) {
 				return out, ErrInvalid
 			}
-			region := *s.Region
 			d := SegmentDerivation{Ordinal: i, NormalizedSHA256: blobSHA, ModelInputSHA256: empty,
-				LexicalText: s.LexicalText, Provenance: canonical(s.Provenance), Region: &region}
+				LexicalText: s.LexicalText, Provenance: canonical(s.Provenance), Modality: s.Modality}
+			if s.Region != nil {
+				region := *s.Region
+				d.Region = &region
+			}
+			if s.Temporal != nil {
+				temporal := *s.Temporal
+				d.Temporal = &temporal
+			}
 			segment := Segment{PartKey: s.PartKey, Text: "", Start: 0, End: 0, Title: title, TitleKey: titleKey, Derivation: d}
 			segment.ID = SegmentID(org, out.ID, segment)
 			out.Segments = append(out.Segments, segment)
 			continue
 		}
-		if s.Region != nil {
+		if s.Region != nil || s.Temporal != nil || s.Modality != "" && s.Modality != ModalityText {
 			return out, ErrInvalid
 		}
 		text, ok := parts[s.PartKey]
@@ -96,7 +110,7 @@ func PluginSegmentation(org string, v Version, recipe string, provenance json.Ra
 			return out, ErrInvalid
 		}
 		d := SegmentDerivation{Ordinal: i, UTF8Start: len(string(runes[:s.Start])), UTF8End: len(string(runes[:s.End])),
-			NormalizedSHA256: Hash([]byte(text)), ModelInputSHA256: empty, LexicalText: s.LexicalText, Provenance: canonical(s.Provenance)}
+			NormalizedSHA256: Hash([]byte(text)), ModelInputSHA256: empty, LexicalText: s.LexicalText, Provenance: canonical(s.Provenance), Modality: s.Modality}
 		segment := Segment{PartKey: s.PartKey, Text: string(runes[s.Start:s.End]), Start: s.Start, End: s.End, Title: title, TitleKey: titleKey, Derivation: d}
 		if len(s.SourceRanges) > 0 {
 			ranges, slices, err := sources.resolve(s.SourceRanges)
@@ -139,7 +153,7 @@ func (s Service) PluginSegmentationOf(ctx context.Context, org string, v Version
 	}
 	in := make([]SegmentInput, len(stored.Segments))
 	for i, p := range stored.Segments {
-		in[i] = SegmentInput{PartKey: p.PartKey, Start: p.Start, End: p.End, LexicalText: p.Derivation.LexicalText, Provenance: p.Derivation.Provenance, SourceRanges: p.Derivation.SourceRanges, SourceSeparator: p.Derivation.SourceSeparator, Region: p.Derivation.Region}
+		in[i] = SegmentInput{PartKey: p.PartKey, Start: p.Start, End: p.End, LexicalText: p.Derivation.LexicalText, Provenance: p.Derivation.Provenance, SourceRanges: p.Derivation.SourceRanges, SourceSeparator: p.Derivation.SourceSeparator, Region: p.Derivation.Region, Temporal: p.Derivation.Temporal, Modality: p.Derivation.Modality}
 	}
 	seg, err := PluginSegmentation(org, v, recipe, stored.Provenance, in)
 	if err != nil {
@@ -154,6 +168,22 @@ func (s Service) PluginSegmentationOf(ctx context.Context, org string, v Version
 		return seg, ErrConflict
 	}
 	return seg, nil
+}
+
+// validBlobAnchors checks the anchors of a segment on a Blob Part: a valid
+// region (an image or crop), or a valid temporal anchor of a video or audio
+// segment, optionally with a region for a localized keyframe.
+func validBlobAnchors(s SegmentInput) bool {
+	if s.Modality == ModalityText {
+		return false
+	}
+	if s.Temporal == nil {
+		return s.Region.Valid() && (s.Modality == "" || s.Modality == ModalityImage)
+	}
+	if !s.Temporal.Valid() || s.Region != nil && !s.Region.Valid() {
+		return false
+	}
+	return s.Modality == ModalityVideo || s.Modality == ModalityAudio && s.Region == nil
 }
 
 // canonical re-encodes a JSON value with sorted keys and no spaces, so a

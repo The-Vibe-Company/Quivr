@@ -1791,6 +1791,85 @@ paths:
       tags:
       - Records
       summary: Get version
+  /v0/records/{record_id}/versions/{version_id}/parts/{part_key}/content:
+    get:
+      operationId: getVersionPartContent
+      description: Verified bytes of one Blob Part of a Record Version, or of an engine-owned derivative of it such as its
+        thumbnail. Every read applies the Version read's Organization, Corpus and Record ACL checks, and also refuses a withdrawn
+        or tombstoned Record and a quarantined Version, before any stored object is touched. Absent, inaccessible, cross-corpus
+        and withdrawn content, a missing derivative and a Version published before Blob Part facts were recorded are all 404,
+        so access never reveals existence. Responses are never cached by shared caches, never sniffed, and only raster images
+        are offered inline; GET /v0/blobs/{blob_id} stays metadata-only.
+      responses:
+        '200':
+          description: The verified bytes, in the media type recorded for the Blob or derivative.
+          headers:
+            ETag:
+              description: The quoted lower-case hex SHA-256 of the bytes.
+              schema:
+                type: string
+            Cache-Control:
+              description: Always private, no-store.
+              schema:
+                type: string
+            Content-Disposition:
+              description: inline for JPEG, PNG, WebP and GIF images; attachment otherwise.
+              schema:
+                type: string
+            X-Content-Type-Options:
+              description: Always nosniff.
+              schema:
+                type: string
+          content:
+            '*/*':
+              schema:
+                type: string
+                format: binary
+        '304':
+          description: If-None-Match named the ETag of these bytes; no body.
+        default:
+          description: Structured error. 400 malformed; 401 unauthenticated; 403 forbidden action; 404 absent or inaccessible;
+            409 conflict; 413 oversized; 422 invalid input; 429 throttled; 503 temporary failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      parameters:
+      - name: record_id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: version_id
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: part_key
+        in: path
+        required: true
+        schema:
+          type: string
+          minLength: 1
+      - name: variant
+        in: query
+        required: false
+        description: original (default) serves the Blob Part's verified Blob; thumbnail and preview serve the engine-verified
+          derivative a normalizer produced for it.
+        schema:
+          type: string
+          enum:
+          - original
+          - thumbnail
+          - preview
+          default: original
+      x-required-permissions:
+      - content:read
+      tags:
+      - Records
+      summary: Get version part content
   /v0/ingestion-receipts/{receipt_id}:
     get:
       operationId: getReceipt

@@ -32,6 +32,7 @@ const (
 	FeatureMultimodalIngestion            Feature = "multimodal_ingestion"
 	FeatureDeepCandidatePools             Feature = "deep_candidate_pools"
 	FeatureRichRetrievalCandidates        Feature = "rich_retrieval_candidates"
+	FeatureNormalizerDerivatives          Feature = "normalizer_derivatives"
 )
 
 // FeatureDefinition records the public history and manifest admission rules.
@@ -70,6 +71,7 @@ var featureTable = []FeatureDefinition{
 	{FeatureMultimodalIngestion, "0.20.0", "Multimodal image ingestion with Blob Part references and segment region provenance", "", ""},
 	{FeatureDeepCandidatePools, "0.21.0", "Retrieval candidate pools above 100 (up to 400)", "", ""},
 	{FeatureRichRetrievalCandidates, "0.21.0", "Retrieval candidate title, common metadata, passage ordinals and opt-in lead passages", "", ""},
+	{FeatureNormalizerDerivatives, "0.22.0", "Normalizer Blob Part image facts and bounded inline derivatives the engine verifies and stores", "", ""},
 }
 
 // FeatureTable returns the introduction history, oldest first.
