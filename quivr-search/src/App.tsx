@@ -752,6 +752,7 @@ function Dashboard({
               initialSelected={openSource}
               onChanged={() => void sources.reload()}
               onAdd={() => setAdding(true)}
+              onOpen={open}
               notify={notify}
               onUnauthorized={onUnauthorized}
             />

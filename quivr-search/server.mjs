@@ -1,15 +1,16 @@
 // Same-origin demo entrypoint. Core credentials and corpus scope stay server-side.
 import http from "node:http";
 import { AsyncLocalStorage } from "node:async_hooks";
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { promisify } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import zlib from "node:zlib";
 import { readFile, readdir, rename, writeFile } from "node:fs/promises";
 import { dirname, extname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { feedGuard, parseSuggestions } from "./feeds.mjs";
+import { feedGuard, imageType, parseSuggestions } from "./feeds.mjs";
 import { createFeed } from "./feed.mjs";
 import { boundsOf, createCatalog, statsQuery, topicsQuery } from "./catalog.mjs";
 import { alertRoutes } from "./alerts.mjs";
@@ -318,6 +319,274 @@ const SAFE_INLINE_IMAGES = new Set([
 ]);
 const CONTENT_CSP =
   "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
+const UPLOAD_IMAGE_TYPES = new Set([
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+]);
+const UPLOAD_IMAGE_EXT = {
+  "image/jpeg": "jpg",
+  "image/png": "png",
+  "image/webp": "webp",
+};
+const UPLOAD_POLL_MAX = 25;
+const UPLOAD_POLL_DEADLINE_MS = 8500;
+function sanitizeFilename(raw) {
+  if (typeof raw !== "string") return "";
+  const base = raw.trim().split(/[/\\]+/).pop() || "";
+  const cleaned = base
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[\x00-\x1f\x7f?#%]/g, "")
+    .replace(/\s+/g, "-")
+    .replace(/[^A-Za-z0-9._-]/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^\.+/, "")
+    .replace(/^-+|-+$/g, "");
+  if (!cleaned || cleaned === "." || cleaned === "..") return "";
+  if (cleaned.length <= 120) return cleaned;
+  const dot = cleaned.lastIndexOf(".");
+  if (dot > 0 && cleaned.length - dot <= 8) {
+    const ext = cleaned.slice(dot);
+    return cleaned.slice(0, 120 - ext.length).replace(/-+$/, "") + ext;
+  }
+  return cleaned.slice(0, 120);
+}
+async function uploadImage(req, url, demoCorpus, signal) {
+  const rawMode = url.searchParams.get("mode");
+  const mode = rawMode === null || rawMode === "" ? "ingest" : rawMode;
+  if (mode !== "ingest" && mode !== "query")
+    throw fail(400, "Mode d’envoi invalide.");
+
+  const rawCorpus = url.searchParams.get("corpus_id");
+  const targetCorpus =
+    rawCorpus === null || rawCorpus === "" ? demoCorpus : rawCorpus;
+  if (mode === "ingest") {
+    if (targetCorpus !== demoCorpus) throw fail(403, "Corpus non autorisé.");
+  } else {
+    const allowed = await readable();
+    if (!allowed.includes(targetCorpus))
+      throw fail(403, "Corpus non autorisé.");
+  }
+
+  const declaredType = (req.headers["content-type"] || "")
+    .split(";", 1)[0]
+    .trim()
+    .toLowerCase();
+  if (!UPLOAD_IMAGE_TYPES.has(declaredType))
+    throw fail(
+      415,
+      "Format d’image non pris en charge (JPEG, PNG ou WebP attendu).",
+    );
+
+  const declaredLength = req.headers["content-length"];
+  if (declaredLength !== undefined) {
+    const parsedLength = Number(declaredLength);
+    if (Number.isFinite(parsedLength) && parsedLength > MAX_IMAGE_UPLOAD_BYTES)
+      throw fail(413, "L’image dépasse la taille maximale de 10 Mo.");
+  }
+
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > MAX_IMAGE_UPLOAD_BYTES)
+      throw fail(413, "L’image dépasse la taille maximale de 10 Mo.");
+    chunks.push(chunk);
+  }
+  const bytes = Buffer.concat(chunks, size);
+  if (!bytes.length) throw fail(400, "Fichier image vide.");
+
+  const detected = imageType(bytes);
+  if (!detected || !UPLOAD_IMAGE_TYPES.has(detected) || detected !== declaredType)
+    throw fail(
+      415,
+      "Le contenu du fichier ne correspond pas au format d’image déclaré.",
+    );
+
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const deadline = Date.now() + 12000;
+  const remainingMs = (cap = 8000) => {
+    const left = deadline - Date.now();
+    if (left <= 0)
+      throw fail(
+        503,
+        "La vérification de l’image a pris trop de temps. Réessayez.",
+      );
+    return Math.min(cap, left);
+  };
+
+  // 1. Create an upload session in Quivr core.
+  const created = await upstream(
+    "/v0/uploads",
+    "POST",
+    {
+      size_bytes: bytes.length,
+      sha256,
+      media_type: detected,
+    },
+    remainingMs(8000),
+    signal,
+  );
+  if (created.status < 200 || created.status >= 300) return created;
+  let session = created.data;
+  if (!session || typeof session !== "object" || typeof session.upload_id !== "string" || !session.upload_id)
+    throw fail(502, "Réponse du moteur invalide.");
+  const uploadId = session.upload_id;
+
+  // 2. Upload binary bytes and confirm when the core awaits transfer.
+  if (session.state === "awaiting_upload") {
+    if (session.upload_method && session.upload_method !== "PUT")
+      throw fail(502, "Réponse du moteur invalide.");
+    let uploadUrl;
+    try {
+      uploadUrl = new URL(session.upload_url);
+    } catch {
+      throw fail(502, "Réponse du moteur invalide.");
+    }
+    if (uploadUrl.protocol !== "http:" && uploadUrl.protocol !== "https:")
+      throw fail(502, "Réponse du moteur invalide.");
+
+    const putHeaders = {};
+    let hasContentType = false;
+    if (session.upload_headers && typeof session.upload_headers === "object") {
+      for (const [k, v] of Object.entries(session.upload_headers)) {
+        if (!k || typeof v !== "string") continue;
+        const lower = k.toLowerCase();
+        if (lower === "host") continue;
+        if (lower === "content-type") hasContentType = true;
+        putHeaders[k] = v;
+      }
+    }
+    if (!hasContentType) putHeaders["Content-Type"] = detected;
+
+    let putRes;
+    try {
+      putRes = await fetch(uploadUrl.href, {
+        method: "PUT",
+        headers: putHeaders,
+        body: bytes,
+        redirect: "error",
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(remainingMs(8000))])
+          : AbortSignal.timeout(remainingMs(8000)),
+      });
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error?.status) throw error;
+      throw fail(502, "Le transfert de l’image a échoué.");
+    }
+    await putRes.body?.cancel();
+    if (!putRes.ok) {
+      if (putRes.status === 429 || putRes.status === 503)
+        throw fail(503, "Le stockage est momentanément indisponible. Réessayez.");
+      throw fail(502, "Le transfert de l’image a échoué.");
+    }
+
+    // 3. Trigger checksum/size verification.
+    const confirmed = await upstream(
+      `/v0/uploads/${encodeURIComponent(uploadId)}/confirm`,
+      "POST",
+      undefined,
+      remainingMs(8000),
+      signal,
+    );
+    if (confirmed.status < 200 || confirmed.status >= 300) return confirmed;
+    session = confirmed.data;
+    if (!session || typeof session !== "object")
+      throw fail(502, "Réponse du moteur invalide.");
+  }
+
+  // 4. Poll until the upload reaches verified state with a blob_id.
+  const pollStart = Date.now();
+  let attempt = 0;
+  while (session.state !== "verified") {
+    if (session.state === "rejected")
+      throw fail(
+        422,
+        session.error?.message ||
+          "L’image a été refusée lors de la vérification.",
+      );
+    if (session.state === "expired")
+      throw fail(503, "La session d’envoi a expiré. Réessayez.");
+    const remaining = Math.min(
+      UPLOAD_POLL_DEADLINE_MS - (Date.now() - pollStart),
+      deadline - Date.now(),
+    );
+    if (attempt >= UPLOAD_POLL_MAX || remaining <= 0)
+      throw fail(
+        503,
+        "La vérification de l’image a pris trop de temps. Réessayez.",
+      );
+    const waitMs = Math.min(50 * Math.pow(1.5, attempt), 500, remaining);
+    await delay(Math.max(10, Math.round(waitMs)), undefined, { signal });
+    attempt++;
+    const polled = await upstream(
+      `/v0/uploads/${encodeURIComponent(uploadId)}`,
+      "GET",
+      undefined,
+      remainingMs(4000),
+      signal,
+    );
+    if (polled.status < 200 || polled.status >= 300) return polled;
+    session = polled.data;
+    if (!session || typeof session !== "object")
+      throw fail(502, "Réponse du moteur invalide.");
+  }
+
+  const blobId = session.blob_id;
+  if (typeof blobId !== "string" || !blobId)
+    throw fail(502, "Réponse du moteur invalide.");
+
+  if (mode === "query") {
+    return {
+      status: 200,
+      data: {
+        blob_id: blobId,
+        media_type: detected,
+        size_bytes: bytes.length,
+        sha256,
+      },
+    };
+  }
+
+  const nonce = randomUUID();
+  const suffix = sanitizeFilename(url.searchParams.get("filename") || "");
+  const recordKey = suffix
+    ? `img/${nonce}/${suffix}`
+    : `img/${nonce}.${UPLOAD_IMAGE_EXT[detected]}`;
+  const ingest = await written(
+    await upstream(
+      "/v0/records",
+      "POST",
+      {
+        idempotency_key: `upload-image:${nonce}`,
+        source: {
+          corpus_id: targetCorpus,
+          namespace: "web-demo",
+          record_key: recordKey,
+        },
+        content: {
+          kind: "blob",
+          blob_id: blobId,
+          media_type: detected,
+        },
+      },
+      remainingMs(8000),
+      signal,
+    ),
+  );
+  if (ingest.status < 200 || ingest.status >= 300) return ingest;
+  return {
+    status: 202,
+    data: {
+      blob_id: blobId,
+      receipt: ingest.data,
+      record_id: ingest.data?.record_id ?? null,
+    },
+  };
+}
 function decodeSegment(raw) {
   let decoded;
   try {
@@ -655,6 +924,7 @@ async function handle(req, res) {
       path === "/demo/sources/remove" ||
       path === "/demo/sources/rename" ||
       path.startsWith("/demo/sources/logo/") ||
+      path === "/demo/uploads/image" ||
       path === "/demo/feed" ||
       path === "/demo/feed/stream" ||
       path === "/demo/feed/page" ||
@@ -905,7 +1175,14 @@ async function handle(req, res) {
         response = await removeSource(req, id);
       else if (path === "/demo/sources/rename" && req.method === "POST")
         response = await renameSource(req, id);
-      else if (path === "/v0/search" && req.method === "POST") {
+      else if (path === "/demo/uploads/image" && req.method === "POST") {
+        const left = new AbortController();
+        res.on("close", () => {
+          if (!res.writableEnded) left.abort();
+        });
+        if (res.destroyed) left.abort();
+        response = await uploadImage(req, url, id, left.signal);
+      } else if (path === "/v0/search" && req.method === "POST") {
         const body = await jsonBody(req);
         const allowed = await readable();
         if (

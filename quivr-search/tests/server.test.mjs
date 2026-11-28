@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
@@ -2158,4 +2159,367 @@ test("describe handles normalized image versions with child text parts while exc
   assert.equal(textOnly.title, "Plain title");
   assert.equal(textOnly.excerpt, "Plain body");
   assert.equal(textOnly.media, undefined);
+});
+
+// Minimal valid raster fixtures (>= 12 bytes with real JPEG, PNG, and WebP magic headers).
+const SAMPLE_PNG = Buffer.from(
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+  "base64",
+);
+const SAMPLE_JPEG = Buffer.from([
+  0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01,
+  0x01, 0x01, 0x00, 0x48, 0x00, 0x48, 0x00, 0x00, 0xff, 0xd9,
+]);
+const SAMPLE_WEBP = Buffer.from(
+  "UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=",
+  "base64",
+);
+
+const sha256Hex = (buf) => createHash("sha256").update(buf).digest("hex");
+
+test("POST /demo/uploads/image drives upload handshake for ingest and query modes, enforces corpus fence and rejects PUT redirects", async (t) => {
+  const storagePuts = [];
+  let redirectHit = false;
+  const storage = http.createServer(async (req, res) => {
+    if (req.url === "/redirect-target") {
+      redirectHit = true;
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+    if (req.url === "/redirect") {
+      res.writeHead(302, { Location: `http://127.0.0.1:${storage.address().port}/redirect-target` });
+      res.end();
+      return;
+    }
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    storagePuts.push({
+      method: req.method,
+      url: req.url,
+      headers: req.headers,
+      bytes: Buffer.concat(chunks),
+    });
+    res.writeHead(200);
+    res.end();
+  });
+  storage.listen(0, "127.0.0.1");
+  await once(storage, "listening");
+  t.after(() => {
+    storage.closeAllConnections();
+    storage.close();
+  });
+
+  const sessions = new Map();
+  const records = [];
+  let seq = 0;
+  let forceRedirectOnce = false;
+  const core = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
+    const json = (status, data) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    if (req.method === "GET" && req.url.startsWith("/v0/corpora?")) {
+      return json(200, {
+        items: [
+          { corpus_id: "demo", name: "Espace démo" },
+          { corpus_id: "extra", name: "Extra" },
+        ],
+      });
+    }
+    if (req.method === "POST" && req.url === "/v0/uploads") {
+      seq++;
+      const uploadId = `upl_${seq}`;
+      const uploadUrl = forceRedirectOnce
+        ? `http://127.0.0.1:${storage.address().port}/redirect`
+        : `http://127.0.0.1:${storage.address().port}/put/${uploadId}`;
+      forceRedirectOnce = false;
+      const session = {
+        upload_id: uploadId,
+        state: "awaiting_upload",
+        upload_method: "PUT",
+        upload_url: uploadUrl,
+        upload_headers: { "x-upload-signature": `sig-${seq}` },
+        req: body,
+        polls: 0,
+      };
+      sessions.set(uploadId, session);
+      return json(201, {
+        upload_id: session.upload_id,
+        state: session.state,
+        upload_method: session.upload_method,
+        upload_url: session.upload_url,
+        upload_headers: session.upload_headers,
+      });
+    }
+    const confirmMatch = req.url.match(/^\/v0\/uploads\/([^/]+)\/confirm$/);
+    if (req.method === "POST" && confirmMatch) {
+      const session = sessions.get(confirmMatch[1]);
+      if (!session) return json(404, { code: "not_found", message: "missing", retryable: false });
+      session.state = "verifying";
+      return json(202, { upload_id: session.upload_id, state: "verifying" });
+    }
+    const pollMatch = req.url.match(/^\/v0\/uploads\/([^/]+)$/);
+    if (req.method === "GET" && pollMatch) {
+      const session = sessions.get(pollMatch[1]);
+      if (!session) return json(404, { code: "not_found", message: "missing", retryable: false });
+      session.polls++;
+      if (session.polls < 2) {
+        return json(200, { upload_id: session.upload_id, state: "verifying" });
+      }
+      session.state = "verified";
+      session.blob_id = `blob_${session.upload_id}`;
+      return json(200, {
+        upload_id: session.upload_id,
+        state: "verified",
+        blob_id: session.blob_id,
+      });
+    }
+    if (req.method === "POST" && req.url === "/v0/records") {
+      records.push(body);
+      const recordId = `rec_${records.length}`;
+      return json(202, {
+        receipt_id: `rcpt_${records.length}`,
+        state: "resolved",
+        record_id: recordId,
+        version_id: `ver_${records.length}`,
+        availability: { state: "searchable", searchable: true, is_current: true },
+        processing: { state: "idle" },
+        diagnostics: [],
+      });
+    }
+    return json(404, { code: "not_found", message: "missing", retryable: false });
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => {
+    core.closeAllConnections();
+    core.close();
+  });
+
+  const base = await startDemo(t, core.address().port, {
+    QUIVR_DEMO_CORPORA: "extra",
+  });
+
+  // 1. Ingest mode for JPEG, PNG, and WebP with filename sanitization & <= 120 char cap.
+  const samples = [
+    { type: "image/jpeg", bytes: SAMPLE_JPEG, filename: "../../Pont d'été (1).jpg", expectSuffix: "Pont-d-ete-1-.jpg".replace("1-.", "1.") },
+    { type: "image/png", bytes: SAMPLE_PNG, filename: `${"a".repeat(150)}.png` },
+    { type: "image/webp", bytes: SAMPLE_WEBP, filename: "" },
+  ];
+  for (const sample of samples) {
+    const params = new URLSearchParams();
+    if (sample.filename) params.set("filename", sample.filename);
+    const res = await fetch(`${base}/demo/uploads/image${params.size ? `?${params}` : ""}`, {
+      method: "POST",
+      headers: {
+        Origin: base,
+        "Content-Type": sample.type,
+      },
+      body: sample.bytes,
+    });
+    assert.equal(res.status, 202, sample.type);
+    const data = await res.json();
+    assert.match(data.blob_id, /^blob_upl_/);
+    assert.equal(data.record_id, data.receipt.record_id);
+
+    const put = storagePuts.at(-1);
+    assert.equal(put.method, "PUT");
+    assert.deepEqual(put.bytes, sample.bytes);
+    assert.equal(put.headers["content-type"], sample.type);
+    assert.match(put.headers["x-upload-signature"], /^sig-/);
+    assert.equal(put.headers.authorization, undefined, "core API key must never be sent to storage PUT");
+
+    const rec = records.at(-1);
+    assert.equal(rec.source.corpus_id, "demo");
+    assert.equal(rec.source.namespace, "web-demo");
+    assert.deepEqual(rec.content, {
+      kind: "blob",
+      blob_id: data.blob_id,
+      media_type: sample.type,
+    });
+    const lastSeg = rec.source.record_key.split("/").at(-1);
+    assert.ok(lastSeg.length <= 120, `filename suffix <= 120 chars: ${lastSeg.length}`);
+    assert.ok(!rec.source.record_key.includes(".."), "no path traversal in record_key");
+  }
+  assert.equal(records.length, 3);
+
+  // 2. Query mode returns blob metadata without creating a Record (default and readable corpus).
+  for (const corpusParam of ["", "&corpus_id=extra"]) {
+    const res = await fetch(`${base}/demo/uploads/image?mode=query${corpusParam}`, {
+      method: "POST",
+      headers: {
+        Origin: base,
+        "Content-Type": "image/png",
+      },
+      body: SAMPLE_PNG,
+    });
+    assert.equal(res.status, 200);
+    const data = await res.json();
+    assert.deepEqual(data, {
+      blob_id: data.blob_id,
+      media_type: "image/png",
+      size_bytes: SAMPLE_PNG.length,
+      sha256: sha256Hex(SAMPLE_PNG),
+    });
+  }
+  assert.equal(records.length, 3, "mode=query must never submit a Record");
+
+  // 3. Cross-corpus fence: ingest only allows the writable demo corpus; query only allows readable().
+  for (const query of [
+    "?mode=ingest&corpus_id=extra",
+    "?mode=ingest&corpus_id=private-corpus",
+    "?mode=query&corpus_id=private-corpus",
+  ]) {
+    const res = await fetch(`${base}/demo/uploads/image${query}`, {
+      method: "POST",
+      headers: { Origin: base, "Content-Type": "image/png" },
+      body: SAMPLE_PNG,
+    });
+    assert.equal(res.status, 403, query);
+  }
+  assert.equal(records.length, 3);
+
+  // 4. Redirects on PUT <upload_url> are rejected and never followed.
+  forceRedirectOnce = true;
+  const redirRes = await fetch(`${base}/demo/uploads/image?mode=query`, {
+    method: "POST",
+    headers: { Origin: base, "Content-Type": "image/jpeg" },
+    body: SAMPLE_JPEG,
+  });
+  assert.equal(redirRes.status, 502);
+  assert.equal(redirectHit, false, "PUT redirect target must never be requested");
+});
+
+test("POST /demo/uploads/image enforces auth, CSRF, magic bytes, and 10 MiB size cap", async (t) => {
+  let coreCalls = 0;
+  const upstream = http.createServer((req, res) => {
+    coreCalls++;
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ code: "not_found", message: "missing", retryable: false }));
+  });
+  upstream.listen(0, "127.0.0.1");
+  await once(upstream, "listening");
+  t.after(() => {
+    upstream.closeAllConnections();
+    upstream.close();
+  });
+
+  const base = await startDemo(t, upstream.address().port, {
+    DEMO_PASSWORD: "fixture-demo-password",
+  });
+
+  // Unauthenticated (same-origin, no cookie) -> 401.
+  const unauth = await fetch(`${base}/demo/uploads/image`, {
+    method: "POST",
+    headers: { Origin: base, "Content-Type": "image/png" },
+    body: SAMPLE_PNG,
+  });
+  assert.equal(unauth.status, 401);
+
+  // Log in to obtain quivr_demo session cookie.
+  const loginRes = await fetch(`${base}/demo/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: "fixture-demo-password" }),
+  });
+  assert.equal(loginRes.status, 200);
+  const cookie = loginRes.headers.get("set-cookie").split(";")[0];
+
+  // Cross-origin CSRF -> 403 (with valid session cookie).
+  const crossOrigin = await fetch(`${base}/demo/uploads/image`, {
+    method: "POST",
+    headers: {
+      Origin: "https://evil.example",
+      Cookie: cookie,
+      "Content-Type": "image/png",
+    },
+    body: SAMPLE_PNG,
+  });
+  assert.equal(crossOrigin.status, 403);
+
+  const crossSite = await fetch(`${base}/demo/uploads/image`, {
+    method: "POST",
+    headers: {
+      "Sec-Fetch-Site": "cross-site",
+      Cookie: cookie,
+      "Content-Type": "image/png",
+    },
+    body: SAMPLE_PNG,
+  });
+  assert.equal(crossSite.status, 403);
+
+  // Magic-byte mismatch: PNG bytes declared as JPEG -> 415.
+  const mismatch = await fetch(`${base}/demo/uploads/image`, {
+    method: "POST",
+    headers: { Origin: base, Cookie: cookie, "Content-Type": "image/jpeg" },
+    body: SAMPLE_PNG,
+  });
+  assert.equal(mismatch.status, 415);
+
+  // Non-image payload declared as PNG -> 415.
+  const notImage = await fetch(`${base}/demo/uploads/image`, {
+    method: "POST",
+    headers: { Origin: base, Cookie: cookie, "Content-Type": "image/png" },
+    body: Buffer.from("<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"),
+  });
+  assert.equal(notImage.status, 415);
+
+  // Unsupported Content-Type -> 415.
+  const unsupported = await fetch(`${base}/demo/uploads/image`, {
+    method: "POST",
+    headers: { Origin: base, Cookie: cookie, "Content-Type": "image/gif" },
+    body: Buffer.from("GIF89a0123456789"),
+  });
+  assert.equal(unsupported.status, 415);
+
+  // Empty body -> 400.
+  const empty = await fetch(`${base}/demo/uploads/image`, {
+    method: "POST",
+    headers: { Origin: base, Cookie: cookie, "Content-Type": "image/png" },
+    body: Buffer.alloc(0),
+  });
+  assert.equal(empty.status, 400);
+
+  // Invalid mode -> 400.
+  const badMode = await fetch(`${base}/demo/uploads/image?mode=delete`, {
+    method: "POST",
+    headers: { Origin: base, Cookie: cookie, "Content-Type": "image/png" },
+    body: SAMPLE_PNG,
+  });
+  assert.equal(badMode.status, 400);
+
+  // Oversized (> 10 MiB) rejected with 413 (via Content-Length and via streamed chunks).
+  const oversized = Buffer.alloc(10 * 1024 * 1024 + 1);
+  SAMPLE_PNG.copy(oversized, 0);
+  const { port } = new URL(base);
+  const statusFromOversized = (chunked) =>
+    new Promise((resolve, reject) => {
+      const headers = {
+        Origin: base,
+        Cookie: cookie,
+        "Content-Type": "image/png",
+        ...(chunked ? { "Transfer-Encoding": "chunked" } : { "Content-Length": String(oversized.length) }),
+      };
+      const req = http.request(
+        { host: "127.0.0.1", port, method: "POST", path: "/demo/uploads/image", headers },
+        (res) => {
+          res.resume();
+          resolve(res.statusCode);
+        },
+      );
+      req.on("error", (err) => {
+        // Server may close socket right after writing 413 while client still pushes 10 MiB.
+        if (err.code !== "EPIPE" && err.code !== "ECONNRESET") reject(err);
+      });
+      req.end(oversized);
+    });
+  assert.equal(await statusFromOversized(false), 413, "Content-Length > 10 MiB");
+  assert.equal(await statusFromOversized(true), 413, "Streamed > 10 MiB");
+
+  // Only corpora readiness checks may have hit core; zero /v0/uploads or /v0/records calls.
+  assert.ok(coreCalls <= 2, `rejected uploads must not reach /v0/uploads (got ${coreCalls} core calls)`);
 });
