@@ -379,7 +379,7 @@ def write_retrieval_pin(path, candidate, *, manifest, endpoint, secret_names=())
 
 
 def validate_live_execution(candidates, *, api_url=None, configure_candidate=None,
-                            retrieval_pin=None):
+                            retrieval_pin=None, corpus_reuse=None):
     """Ensure every candidate's settings are actually applied in live runs (never silently dropped)."""
     if api_url and retrieval_pin:
         raise ValueError('--api-url and --retrieval-manifest/--retrieval-endpoint are mutually exclusive '
@@ -395,6 +395,16 @@ def validate_live_execution(candidates, *, api_url=None, configure_candidate=Non
                     'scripts/eval/run.py only forwards --profiles against --api-url'
                 )
     elif retrieval_pin:
+        # scripts/eval/run.py rejects --corpus-id and --corpus-state without --api-url because
+        # local --retrieval-config runs start an isolated ephemeral stack per invocation.
+        if corpus_reuse and any(
+            info.get('corpus_id') or info.get('corpus_state')
+            for info in corpus_reuse.values()
+        ):
+            raise ValueError(
+                '--corpus-id and --corpus-state require --api-url; local --retrieval-config runs '
+                'start an isolated ephemeral stack per scripts/eval/run.py invocation and cannot reuse a corpus'
+            )
         manifest = retrieval_pin.get('manifest')
         endpoint = retrieval_pin.get('endpoint')
         if not manifest or not endpoint:
@@ -426,11 +436,17 @@ def build_eval_run_command(candidate, set_name, reuse, *, api_url=None, retrieva
     if api_url:
         _validate_http_url(api_url, 'api_url')
         cmd.extend(['--api-url', api_url])
-        if reuse.get('corpus_id'):
+        if reuse and reuse.get('corpus_id'):
             cmd.extend(['--corpus-id', reuse['corpus_id']])
-        if reuse.get('corpus_state'):
+        if reuse and reuse.get('corpus_state'):
             cmd.extend(['--corpus-state', str(reuse['corpus_state'])])
     else:
+        # scripts/eval/run.py only supports --corpus-id/--corpus-state with --api-url.
+        if reuse and (reuse.get('corpus_id') or reuse.get('corpus_state')):
+            raise ValueError(
+                '--corpus-id and --corpus-state require --api-url; '
+                'local --retrieval-config runs cannot reuse a corpus'
+            )
         cmd.extend(['--retrieval-config', str(retrieval_config_path)])
     return cmd
 
@@ -639,7 +655,7 @@ def run_sweep(candidates, sets, runner, *, corpus_reuse, champion_name=None,
                 measurement = extract_set_measurement(raw, set_name, preferred_profile=candidate.profile)
             else:
                 raise TypeError('runner must return a SetMeasurement or a run.py report dict')
-            if measurement.corpus_id and not reuse.get('corpus_id'):
+            if measurement.corpus_id and reuse.get('corpus_state') is not None and not reuse.get('corpus_id'):
                 reuse['corpus_id'] = measurement.corpus_id
             measurements.append(measurement)
         records.append(aggregate_candidate(candidate, measurements, sets))
@@ -825,11 +841,12 @@ def main(argv=None):
                   if options.candidates_file else default_candidates(endpoints=endpoints))
     _validate_champion_selection(candidates, options.champion, options.champion_ndcg)
     out_dir = pathlib.Path(options.out)
+    local_mode = bool(options.retrieval_manifest or options.retrieval_endpoint) and not options.api_url
     corpus_reuse = resolve_corpus_reuse(
         sets,
         corpus_ids=options.corpus_id,
         corpus_states=options.corpus_state,
-        default_state_dir=out_dir / 'corpus-state',
+        default_state_dir=None if local_mode else out_dir / 'corpus-state',
     )
     thresholds = GateThresholds(
         min_ndcg_ratio=options.min_ndcg_ratio,
@@ -866,6 +883,7 @@ def main(argv=None):
         api_url=options.api_url,
         configure_candidate=configure_candidate,
         retrieval_pin=retrieval_pin,
+        corpus_reuse=corpus_reuse,
     )
     if options.api_url and not os.environ.get('QUIVR_EVAL_API_KEY'):
         raise SystemExit('pareto_sweep: QUIVR_EVAL_API_KEY is required with --api-url')

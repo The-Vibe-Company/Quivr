@@ -192,17 +192,35 @@ class CorpusReuseAndRunInterfaceTest(unittest.TestCase):
             self.assertEqual(len(invoked_cmds), 4)
             self.assertEqual(summary['recommended'], 'cand-a')
 
-        # Local --retrieval-config mode writes a run.py retrieval pin carrying candidate settings.
+        # Local --retrieval-config mode writes a run.py retrieval pin carrying candidate settings,
+        # and rejects --corpus-id / --corpus-state up front because run.py only supports corpus reuse with --api-url.
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             manifest = root / 'quivr-plugin.yaml'
             manifest.write_text('id: newsroom.retrieve\n')
             pin_spec = {'manifest': str(manifest), 'endpoint': 'http://127.0.0.1:9001',
                         'secret_names': ['RERANKER_API_KEY']}
-            ps.validate_live_execution(candidates, retrieval_pin=pin_spec)
+
+            for bad_reuse in (
+                ps.resolve_corpus_reuse(('scifact',), corpus_ids=['c-1']),
+                ps.resolve_corpus_reuse(('scifact',), default_state_dir=root / 'states'),
+            ):
+                with self.assertRaisesRegex(ValueError, 'require --api-url'):
+                    ps.validate_live_execution(candidates, retrieval_pin=pin_spec, corpus_reuse=bad_reuse)
+                with self.assertRaisesRegex(ValueError, 'require --api-url'):
+                    ps.build_eval_run_command(
+                        candidates[0], 'scifact', bad_reuse['scifact'],
+                        retrieval_config_path=root / 'pin.json',
+                        out_dir=root / 'out', cache_dir=root / 'cache',
+                    )
+
+            local_reuse = ps.resolve_corpus_reuse(('scifact',))
+            ps.validate_live_execution(candidates, retrieval_pin=pin_spec, corpus_reuse=local_reuse)
             captured_pins = []
 
             def fake_local_subproc(cmd, **kwargs):
+                self.assertNotIn('--corpus-id', cmd)
+                self.assertNotIn('--corpus-state', cmd)
                 pin_path = pathlib.Path(cmd[cmd.index('--retrieval-config') + 1])
                 captured_pins.append(json.loads(pin_path.read_text()))
                 out_dir = pathlib.Path(cmd[cmd.index('--out') + 1])
@@ -212,9 +230,8 @@ class CorpusReuseAndRunInterfaceTest(unittest.TestCase):
                 )))
 
             runner = ps.make_run_py_runner(retrieval_pin=pin_spec, cache_dir=root / 'cache')
-            reuse = ps.resolve_corpus_reuse(('scifact',), default_state_dir=root / 'states')
             with mock.patch.object(ps.subprocess, 'run', side_effect=fake_local_subproc):
-                ps.run_sweep(candidates, ('scifact',), runner, corpus_reuse=reuse, out_dir=root / 'out')
+                ps.run_sweep(candidates, ('scifact',), runner, corpus_reuse=local_reuse, out_dir=root / 'out')
 
             self.assertEqual(len(captured_pins), 2)
             self.assertEqual(captured_pins[0]['configuration']['rerank_top_k'], 30)
