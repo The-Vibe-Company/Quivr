@@ -90,6 +90,7 @@ func (i Ingestor) Descriptor() processing.IngestionDescriptor {
 	if in := i.contribution(); in != nil {
 		d.Paged = in.Paging && i.Pin.Speaks(plugins.FeatureIngestionPages)
 		d.Images = i.Pin.Speaks(plugins.FeatureMultimodalIngestion) && i.indexesImage()
+		d.MaxResponseBytes = plugins.IngestionMaxResponseBytes(&i.Pin.Manifest)
 		for id, space := range in.Spaces {
 			key := plugins.SpaceKey(id, space.Version)
 			var price *float64

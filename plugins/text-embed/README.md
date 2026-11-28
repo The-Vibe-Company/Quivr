@@ -108,8 +108,11 @@ off and the manifest, schema and space id stay exactly the text-only ones.
 - A segments-only call (`spaces: []`) returns those segments without reading
   any Blob or calling the provider. The engine stores them at once, so the
   caption and metadata are searchable by keyword while vectors are pending.
-- An embedding call reads each image from its reference: the engine-owned
-  thumbnail, else the preview, else the original. It sends
+- The manifest declares `max_segments: 512`: up to 256 text passages and one
+  segment per Blob Part (at most 256). A Version past that limit is refused
+  with `segmentation_limit` in both calls.
+- An embedding call reads each image from its reference: the engine sends the
+  thumbnail, or the preview when there is no thumbnail, or else the original. It sends
   `{"type": "image_base64", "media_type", "data", "max_edge"}` inputs, at most
   8 images and 8 MiB of images per request, to `base_url`.
 - Image queries go to `base_url` too, never to a local CPU query encoder,

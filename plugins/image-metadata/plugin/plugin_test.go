@@ -257,19 +257,22 @@ func TestNormalizeOverHTTP(t *testing.T) {
 					t.Fatalf("%s: %v", namespace, err)
 				}
 			}
-			if !strings.Contains(tc.configuration, "thumbnail_max_edge") {
-				checkDerivative(t, r)
+			cfg, err := decodeConfig(json.RawMessage(tc.configuration))
+			if err != nil {
+				t.Fatal(err)
 			}
+			checkDerivative(t, r, cfg)
 			tc.check(t, r)
 		})
 	}
 }
 
 // checkDerivative applies the engine's checks to the renditions: checksum,
-// header type and dimensions, bounds, and upright orientation. Every image
-// has a thumbnail; one whose long edge exceeds the thumbnail edge also has a
-// preview of at most 1024 pixels, and a smaller one never does.
-func checkDerivative(t *testing.T, r quivrplugin.NormalizerResponse) {
+// header type and dimensions, the configured bounds, and upright orientation.
+// Every image has a thumbnail; one whose long edge exceeds the thumbnail edge
+// also has a preview of at most 1024 pixels, unless the thumbnail edge is
+// already 1024, and a smaller one never does.
+func checkDerivative(t *testing.T, r quivrplugin.NormalizerResponse, cfg pluginConfig) {
 	t.Helper()
 	pm := r.PartMedia[0]
 	w, h := pm.Width, pm.Height
@@ -280,8 +283,8 @@ func checkDerivative(t *testing.T, r quivrplugin.NormalizerResponse) {
 		variant  string
 		edge     int
 		maxBytes int
-	}{{"thumbnail", defaultThumbnailMaxEdge, defaultThumbnailMaxBytes}}
-	if max(w, h) > defaultThumbnailMaxEdge {
+	}{{"thumbnail", cfg.ThumbnailMaxEdge, cfg.ThumbnailMaxBytes}}
+	if max(w, h) > cfg.ThumbnailMaxEdge && cfg.ThumbnailMaxEdge < previewMaxEdge {
 		want = append(want, struct {
 			variant  string
 			edge     int

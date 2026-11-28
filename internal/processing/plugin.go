@@ -44,6 +44,8 @@ type IngestionDescriptor struct {
 	// Images means the owner receives a Version's image Blob Parts (Plugin
 	// API 0.20 with a space indexing images); pages never carry them.
 	Images bool
+	// MaxResponseBytes bounds one segment_and_embed answer (zero: unbounded).
+	MaxResponseBytes int
 }
 
 type PluginPage struct {
@@ -236,7 +238,11 @@ func (d PluginDeriver) Segment(ctx context.Context, org, corpusID string, v cont
 		// One whole-item call with no space: no page is stored, and an item
 		// the owner can only page keeps the vectors-first path.
 		segments, err = d.Plugin.SegmentAndEmbed(ctx, org, corpusID, v, nil)
-		if wholeItemRefused(err) {
+		// Stage 2 must embed these exact segments in one whole-item call:
+		// pages never carry Blob Parts, so a paged retry would cut the
+		// Version differently and its stored segmentation would refuse it.
+		// When the answer with vectors may not fit, start with vectors.
+		if wholeItemRefused(err) || err == nil && !d.vectorAnswerFits(segments) {
 			return withVectors()
 		}
 	} else {
@@ -246,6 +252,29 @@ func (d PluginDeriver) Segment(ctx context.Context, org, corpusID string, v cont
 		return seg, err
 	}
 	return d.save(ctx, org, v, segments)
+}
+
+// vectorAnswerFits estimates whether a whole-item answer with segments and a
+// vector in every declared space of the owner stays within its response bound. The
+// estimate is generous: 16 bytes per float and 1 KiB per segment beside its
+// lexical text (escaped at most six bytes per byte) and provenance.
+func (d PluginDeriver) vectorAnswerFits(segments []PluginSegment) bool {
+	limit := d.descriptor.MaxResponseBytes
+	if limit <= 0 {
+		return true
+	}
+	floats := 0
+	for _, space := range d.descriptor.VectorSpaces {
+		floats += space.Dimensions
+	}
+	total := 0
+	for _, s := range segments {
+		total += floats*16 + 1024 + 6*len(s.LexicalText) + len(s.Provenance)
+		if total > limit {
+			return false
+		}
+	}
+	return true
 }
 
 // segmentsFirst reports whether the baseline stores segments alone (Stage 1,

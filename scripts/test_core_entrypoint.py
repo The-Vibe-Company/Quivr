@@ -438,15 +438,22 @@ class CoreEntrypointTest(unittest.TestCase):
     def test_gemma_indexes_images_only_when_opted_in(self):
         env = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'gemma',
                'EMBED_URL': 'https://example--embeddings.modal.run', 'EMBED_API_KEY': 'fixture-modal-token'}
-        text_only = core_entrypoint.gemma_configuration(env)
+
+        def text_embed(env):
+            config = core_entrypoint.build_config(env)
+            return next(p for p in config['plugins']
+                        if p['manifest'] == '/tmp/text-embed/quivr-plugin.yaml')['configuration']
+
+        text_only = text_embed(env)
         self.assertNotIn('enable_images', text_only)
         self.assertNotIn('image_max_edge', text_only)
-        self.assertEqual(core_entrypoint.gemma_configuration({**env, 'QUIVR_DEMO_ENABLE_IMAGES': '0'}), text_only)
-        images = core_entrypoint.gemma_configuration({**env, 'QUIVR_DEMO_ENABLE_IMAGES': '1'})
-        self.assertEqual(images, {**text_only, 'enable_images': True, 'image_max_edge': 512})
+        self.assertEqual(text_embed({**env, 'QUIVR_DEMO_ENABLE_IMAGES': '0'}), text_only)
+        self.assertEqual(text_embed({**env, 'QUIVR_DEMO_ENABLE_IMAGES': '1'}),
+                         {**text_only, 'enable_images': True, 'image_max_edge': 512})
+        private = {**env, 'QUIVR_SINGLE_MACHINE': '1', 'EMBED_URL': 'http://embeddings:8080'}
+        self.assertNotIn('enable_images', text_embed(private))
         with self.assertRaisesRegex(ValueError, 'QUIVR_DEMO_ENABLE_IMAGES'):
-            core_entrypoint.gemma_configuration({**env, 'QUIVR_DEMO_ENABLE_IMAGES': '1', 'QUIVR_SINGLE_MACHINE': '1',
-                                                 'EMBED_URL': 'http://embeddings:8080'})
+            core_entrypoint.build_config({**private, 'QUIVR_DEMO_ENABLE_IMAGES': '1'})
 
     def test_demo_records_query_text(self):
         # The engine default is off; the demo's usage view lists its most frequent queries.

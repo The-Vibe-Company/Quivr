@@ -6,12 +6,14 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +45,9 @@ func TestImageConfigurationKeys(t *testing.T) {
 			Contributions struct {
 				Ingestion struct {
 					Spaces map[string]map[string]any `json:"spaces"`
+					Limits struct {
+						MaxSegments int `json:"max_segments"`
+					} `json:"limits"`
 				} `json:"ingestion"`
 			} `json:"contributions"`
 			Configuration struct {
@@ -61,7 +66,9 @@ func TestImageConfigurationKeys(t *testing.T) {
 		if _, err := quivrplugin.New(path); err != nil {
 			t.Fatalf("manifest admission: %v", err)
 		}
-		return m.Compatibility.PluginAPI, m.Contributions.Ingestion.Spaces[c.spaceID()], m.Configuration.Schema.Properties
+		space = m.Contributions.Ingestion.Spaces[c.spaceID()]
+		space["max_segments"] = m.Contributions.Ingestion.Limits.MaxSegments
+		return m.Compatibility.PluginAPI, space, m.Configuration.Schema.Properties
 	}
 	modalities := func(space map[string]any, key string) string {
 		b, _ := json.Marshal(space[key])
@@ -78,7 +85,7 @@ func TestImageConfigurationKeys(t *testing.T) {
 		t.Fatalf("text-only space %s, want %s", text.spaceID(), textSpace)
 	}
 	api, space, props := declared(t, text)
-	if api != ">=0.18.0 <0.19.0" || modalities(space, "indexes") != `["text"]` || modalities(space, "query_modalities") != `["text"]` {
+	if api != ">=0.18.0 <0.19.0" || space["max_segments"] != 256 || modalities(space, "indexes") != `["text"]` || modalities(space, "query_modalities") != `["text"]` {
 		t.Fatalf("text-only manifest %s %v", api, space)
 	}
 	if _, ok := props["enable_images"]; ok {
@@ -99,7 +106,8 @@ func TestImageConfigurationKeys(t *testing.T) {
 		t.Fatalf("image settings %d in space %s", images.ImageMaxEdge, images.spaceID())
 	}
 	api, space, props = declared(t, images)
-	if api != ">=0.23.0 <0.24.0" || modalities(space, "indexes") != `["text","image"]` || modalities(space, "query_modalities") != `["text","image"]` {
+	// One segment per Blob Part (at most 256) beside 256 text passages.
+	if api != ">=0.23.0 <0.24.0" || space["max_segments"] != 512 || modalities(space, "indexes") != `["text","image"]` || modalities(space, "query_modalities") != `["text","image"]` {
 		t.Fatalf("image manifest %s %v", api, space)
 	}
 	if b, _ := json.Marshal([]any{props["enable_images"], props["image_max_edge"]}); string(b) != `[{"const":true},{"const":512}]` {
@@ -310,7 +318,7 @@ func TestImageSegmentsAndEmbeddings(t *testing.T) {
 		t.Fatalf("%d visual segments, want one per eligible image", len(visual))
 	}
 	for n, s := range visual {
-		want := quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", Width: 1, Height: 1}
+		want := quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", Width: 1, Height: 1, ImageWidth: 640, ImageHeight: 480}
 		if s.PartKey != req.BlobParts[n].Key || s.Start != 0 || s.End != 0 || s.Region == nil || *s.Region != want {
 			t.Fatalf("visual segment %d: %+v %+v", n, s, s.Region)
 		}
@@ -401,5 +409,40 @@ func TestImageQueryUsesConfiguredProvider(t *testing.T) {
 	}
 	if localCalls.Load() != 1 || remote.calls != 1 {
 		t.Fatalf("text query: %d local and %d provider calls", localCalls.Load(), remote.calls)
+	}
+}
+
+// A Version whose text passages and images exceed max_segments is refused
+// with segmentation_limit in both stages, before any Blob read or provider
+// call, so the engine never stores segments it cannot embed. The SDK admits
+// at most 256 Blob Parts, so the ingester is called directly past the limit.
+func TestImageSegmentsRespectMaxSegments(t *testing.T) {
+	remote := &imageProvider{}
+	server := httptest.NewServer(remote)
+	defer server.Close()
+	c := imageConfig(t, server.URL)
+	i := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+	req := ingestRequest(c, "", false)
+	req.Parts = []quivrplugin.IngestPart{{Key: "caption", Role: "caption", Text: "Boats at the quay."}}
+	for n := range c.maxSegments() {
+		req.BlobParts = append(req.BlobParts, quivrplugin.IngestBlobPart{Key: "photo-" + strconv.Itoa(n), Role: "image", BlobID: "blob-" + strconv.Itoa(n), MediaType: "image/jpeg", SizeBytes: 3,
+			SHA256: strings.Repeat("0", 64), Reference: quivrplugin.BlobReference{Kind: "file", URL: "file:///nonexistent"}})
+	}
+	for _, spaces := range [][]string{nil, {c.spaceID()}} {
+		req.Spaces = spaces
+		_, err := i.SegmentAndEmbed(t.Context(), req)
+		var e *quivrplugin.IngestError
+		if !errors.As(err, &e) || e.Code != "segmentation_limit" || e.Retryable {
+			t.Fatalf("spaces %v: %v", spaces, err)
+		}
+	}
+	if remote.calls != 0 {
+		t.Fatalf("%d provider calls", remote.calls)
+	}
+	// One image fewer fits: one text segment and 511 image segments.
+	req.BlobParts = req.BlobParts[:len(req.BlobParts)-1]
+	req.Spaces = nil
+	if segments, err := i.SegmentAndEmbed(t.Context(), req); err != nil || len(segments) != c.maxSegments() {
+		t.Fatalf("at the limit: %d segments, %v", len(segments), err)
 	}
 }

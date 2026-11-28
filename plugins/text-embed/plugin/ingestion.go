@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
@@ -92,6 +93,16 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		segments, inputs, costs = nil, nil, nil
 	}
 	if c.EnableImages {
+		// Refuse in both stages what the embedding call would refuse, so the
+		// segments a segments-only call answers can always be embedded.
+		if len(segments)+len(images) > c.maxSegments() {
+			return nil, quivrplugin.TerminalIngestError("segmentation_limit", fmt.Sprintf("%d text and %d image segments exceed max_segments %d", len(segments), len(images), c.maxSegments()))
+		}
+		for _, cost := range costs {
+			if cost > c.BatchTokens {
+				return nil, quivrplugin.TerminalIngestError("segmentation_limit", "model input exceeds max_batch_tokens")
+			}
+		}
 		for n := range segments {
 			segments[n].Modality = "text"
 		}

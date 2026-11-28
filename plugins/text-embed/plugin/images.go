@@ -48,11 +48,15 @@ func (c configuration) imageParts(blobs []quivrplugin.IngestBlobPart) []quivrplu
 	return out
 }
 
-// imageSegment is the full-frame visual segment of one image Blob Part. It
-// omits the intrinsic size: the engine may know it only once the Version is
-// published, and both stages must answer the same segment.
+// imageSegment is the full-frame visual segment of one image Blob Part, with
+// the Part's intrinsic size when the engine sends it. The engine reads that
+// size from the published Version, and both stages of this paged plugin run
+// after publication, so they answer the same segment.
 func imageSegment(bp quivrplugin.IngestBlobPart) quivrplugin.Segment {
 	region := &quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", X: 0, Y: 0, Width: 1, Height: 1}
+	if bp.Width > 0 && bp.Height > 0 {
+		region.ImageWidth, region.ImageHeight = bp.Width, bp.Height
+	}
 	return quivrplugin.Segment{PartKey: bp.Key, Modality: "image", Region: region, Vectors: map[string][]float32{}}
 }
 

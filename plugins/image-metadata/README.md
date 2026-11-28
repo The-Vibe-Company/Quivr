@@ -21,7 +21,7 @@ For one input image, the plugin returns:
   - `preview`, only when the image's long edge exceeds `thumbnail_max_edge`: long edge at most 1024 pixels, at most 1 MiB. A smaller image is fully shown by its thumbnail, so it gets no preview, and neither does any image when `thumbnail_max_edge` is 1024.
   - Both are auto-oriented from EXIF (all eight orientations) and resampled with Catmull-Rom. They are never upscaled. Transparency is flattened onto white.
   - JPEG quality, then the long edge, is lowered until each rendition fits its byte cap.
-  - The plugin never writes storage. The engine re-verifies each rendition and serves it at `GET /v0/records/{record_id}/versions/{version_id}/parts/image/content?variant=thumbnail` (or `variant=preview`), under the Record's access checks. Multimodal ingestion sends a visual model the thumbnail, then the preview, before the original.
+  - The plugin never writes storage. The engine re-verifies each rendition and serves it at `GET /v0/records/{record_id}/versions/{version_id}/parts/image/content?variant=thumbnail` (or `variant=preview`), under the Record's access checks. Multimodal ingestion (Plugin API 0.23) sends a visual model one rendition of the image: its thumbnail, or its preview when it has no thumbnail, or else the original.
 
 Metadata sources:
 

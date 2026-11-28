@@ -24,10 +24,12 @@ type imageItemOwner struct {
 	stage1    error
 	calls     [][]string
 	pageCalls int
+	// maxResponse is the owner's answer bound; zero is unbounded.
+	maxResponse int
 }
 
 func (o *imageItemOwner) Descriptor() processing.IngestionDescriptor {
-	return processing.IngestionDescriptor{Recipe: "plugin:example.photo@1", Producer: "plugin:example.photo@1", Paged: true, SegmentsOnly: true, Images: o.images,
+	return processing.IngestionDescriptor{Recipe: "plugin:example.photo@1", Producer: "plugin:example.photo@1", Paged: true, SegmentsOnly: true, Images: o.images, MaxResponseBytes: o.maxResponse,
 		Spaces: []string{photoSpace}, VectorSpaces: map[string]content.VectorSpace{
 			photoSpace: {ID: photoSpace, Dimensions: 2, Manifest: json.RawMessage(`{"space":"example.photo.multimodal"}`)},
 		}}
@@ -127,6 +129,9 @@ func TestBaselineSegmentsImageVersionsBeforeTheirVectors(t *testing.T) {
 		{name: "image Version is searchable before its vectors", v: photo, owner: &imageItemOwner{images: true}, calls: [][]string{{}}, segments: 3},
 		{name: "text Version waits for vectors", v: article, owner: &imageItemOwner{images: true}, calls: [][]string{{photoSpace}}, segments: 2, vectorFst: true},
 		{name: "owner without images keeps paging", v: photo, owner: &imageItemOwner{}, pages: 2, segments: 2, vectorFst: true},
+		// Three segments with 2-dimension vectors are estimated at about 3 KiB.
+		{name: "answer with vectors may not fit", v: photo, owner: &imageItemOwner{images: true, maxResponse: 3000}, calls: [][]string{{}, {photoSpace}}, segments: 3, vectorFst: true},
+		{name: "answer with vectors fits", v: photo, owner: &imageItemOwner{images: true, maxResponse: 4000}, calls: [][]string{{}}, segments: 3},
 		{name: "whole-item refusal keeps vectors first", v: photo, owner: &imageItemOwner{images: true, stage1: stage1Limit}, calls: [][]string{{}, {photoSpace}}, segments: 3, vectorFst: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
