@@ -288,7 +288,7 @@ configuration:
         type: string
         enum: [preserve_rank, rerank_all, skip_rerank]
         default: preserve_rank
-        description: Deep cross-encoder policy for visual candidates. "preserve_rank" holds pure-visual image candidates at their pre-rerank rank slots while reranking text candidates around them; "rerank_all" sends all candidates to the reranker; "skip_rerank" skips reranking on image-only queries.
+        description: Deep cross-encoder policy for visual candidates. "preserve_rank" holds pure-visual image candidates at their pre-rerank rank slots while reranking text candidates around them; "rerank_all" reranks visual candidates alongside text within the configured rerank window (rerank_top_k plus any Recall Band); "skip_rerank" skips reranking when scope.modalities is ["image"] (Image-to-Image queries always skip text reranking).
     if:
       properties:
         rerank_protocol:

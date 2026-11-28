@@ -332,7 +332,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 				} else {
 					decision := cascadeDecision{Tier: cascadeTierFull}
 					if cfg.AdaptiveCascade {
-						decision.Confidence = computeStage1Confidence(denseForQPP, lexicalFull, textBundles)
+						textDenseQPP := filterQPPForBundles(denseForQPP, textBundles)
+						decision.Confidence = computeStage1Confidence(textDenseQPP, lexicalFull, textBundles)
 						decision.Tier = decideCascadeTier(decision.Confidence, cfg.cascadeThresholds())
 					}
 					var meta rerankExecMeta
@@ -826,6 +827,56 @@ func fuseAndScoreWithVisual(
 		}
 	}
 
+	// Build QPP dense distribution from calibrated modality scores when
+	// per-modality calibration is active so mixed raw cosine scales do not
+	// distort distShapeQPP / adaptive cascade tier selection.
+	denseForQPP := densePrimary
+	if useModalityCal && len(densePrimary) > 0 {
+		type qppItem struct {
+			recID string
+			cand  quivrplugin.Candidate
+			cal   float64
+		}
+		items := make([]qppItem, 0, len(densePrimary))
+		for _, b := range byRecord {
+			if !b.HasDense {
+				continue
+			}
+			bestCal := -1.0
+			bestRaw := 0.0
+			var bestSeg quivrplugin.Candidate
+			hasBest := false
+			for _, mod := range modKeys {
+				hit, ok := b.DenseByModality[mod]
+				if !ok {
+					continue
+				}
+				cal := calibrateMinMax(hit.Score, modStats[mod])
+				if !hasBest || cal > bestCal || (cal == bestCal && (hit.Score > bestRaw || (hit.Score == bestRaw && hit.BestSeg.SegmentID < bestSeg.SegmentID))) {
+					bestCal = cal
+					bestRaw = hit.Score
+					bestSeg = hit.BestSeg
+					hasBest = true
+				}
+			}
+			if hasBest {
+				c := bestSeg
+				c.Score = bestCal
+				items = append(items, qppItem{recID: b.RecordID, cand: c, cal: bestCal})
+			}
+		}
+		sort.Slice(items, func(i, j int) bool {
+			if items[i].cal != items[j].cal {
+				return items[i].cal > items[j].cal
+			}
+			return items[i].recID < items[j].recID
+		})
+		denseForQPP = make([]quivrplugin.Candidate, len(items))
+		for i, it := range items {
+			denseForQPP[i] = it.cand
+		}
+	}
+
 	// Primary BM25 leg.
 	lexStats := computeLegStats(lexicalFull)
 	for i, c := range lexicalFull {
@@ -845,17 +896,12 @@ func fuseAndScoreWithVisual(
 	// Secondary query-view legs (question-stripped dense & BM25).
 	extraStats := make([]legStats, len(extras))
 	extraModStats := make([]map[string]legStats, len(extras))
-	extraModRanks := make([]map[string]map[string]int, len(extras))
-	extraModOf := make([]map[string]string, len(extras))
+	extraModKeys := make([][]string, len(extras))
+	extraModHits := make([]map[string]map[string]legHit, len(extras))
 	for li, el := range extras {
 		fromDense := el.Name == legDenseView
 		records := dedupByRecord(el.Cands)
 		extraStats[li] = computeLegStats(records)
-		var byMod map[string][]quivrplugin.Candidate
-		if fromDense && cfg.ModalityCalibration == "minmax" {
-			byMod = map[string][]quivrplugin.Candidate{}
-			extraModOf[li] = make(map[string]string, len(records))
-		}
 		for i, c := range records {
 			b := getBundle(c, fromDense)
 			if b.Extra == nil {
@@ -864,27 +910,53 @@ func fuseAndScoreWithVisual(
 			if h, ok := b.Extra[el.Name]; !ok || c.Score > h.Score {
 				b.Extra[el.Name] = legHit{Score: c.Score, Rank: i + 1}
 			}
-			if byMod != nil {
-				mod := candidateModality(c, false)
-				byMod[mod] = append(byMod[mod], c)
-				extraModOf[li][b.RecordID] = mod
-			}
 			if !b.HasBestSeg {
 				b.BestSeg = c
 				b.HasBestSeg = true
 				b.Modality = candidateModality(c, false)
 			}
 		}
-		if len(byMod) > 1 {
-			extraModStats[li] = make(map[string]legStats, len(byMod))
-			extraModRanks[li] = make(map[string]map[string]int, len(byMod))
-			for mod, mc := range byMod {
-				extraModStats[li][mod] = computeLegStats(mc)
-				ranks := make(map[string]int, len(mc))
-				for idx, c := range mc {
-					ranks[recordKey(c)] = idx + 1
+		if fromDense && cfg.ModalityCalibration == "minmax" {
+			// Preserve best hit per (record, modality) before bucketing so a
+			// record's lower-raw-score modality is not discarded prior to calibration.
+			byRecMod := map[string]map[string]quivrplugin.Candidate{}
+			modsSeen := map[string]bool{}
+			for _, c := range el.Cands {
+				mod := candidateModality(c, false)
+				modsSeen[mod] = true
+				rk := recordKey(c)
+				if byRecMod[mod] == nil {
+					byRecMod[mod] = map[string]quivrplugin.Candidate{}
 				}
-				extraModRanks[li][mod] = ranks
+				if prev, ok := byRecMod[mod][rk]; !ok || c.Score > prev.Score || (c.Score == prev.Score && c.SegmentID < prev.SegmentID) {
+					byRecMod[mod][rk] = c
+				}
+			}
+			if len(modsSeen) > 1 {
+				keys := sortedModalityKeys(modsSeen)
+				extraModKeys[li] = keys
+				extraModStats[li] = make(map[string]legStats, len(keys))
+				extraModHits[li] = make(map[string]map[string]legHit)
+				for _, mod := range keys {
+					mc := make([]quivrplugin.Candidate, 0, len(byRecMod[mod]))
+					for _, c := range byRecMod[mod] {
+						mc = append(mc, c)
+					}
+					sort.Slice(mc, func(i, j int) bool {
+						if mc[i].Score != mc[j].Score {
+							return mc[i].Score > mc[j].Score
+						}
+						return recordKey(mc[i]) < recordKey(mc[j])
+					})
+					extraModStats[li][mod] = computeLegStats(mc)
+					for idx, c := range mc {
+						rk := recordKey(c)
+						if extraModHits[li][rk] == nil {
+							extraModHits[li][rk] = map[string]legHit{}
+						}
+						extraModHits[li][rk][mod] = legHit{Score: c.Score, Rank: idx + 1}
+					}
+				}
 			}
 		}
 	}
@@ -962,12 +1034,26 @@ func fuseAndScoreWithVisual(
 		for li, el := range extras {
 			if h, ok := b.Extra[el.Name]; ok && el.Weight > 0 {
 				if extraModStats[li] != nil {
-					mod := extraModOf[li][b.RecordID]
-					if cfg.Fusion == "rrf" {
-						rank := extraModRanks[li][mod][b.RecordID]
-						fused += el.Weight * normalizeLegScore(h.Score, rank, extraModStats[li][mod], "rrf", cfg.RRFK)
-					} else {
-						fused += el.Weight * calibrateMinMax(h.Score, extraModStats[li][mod])
+					bestCal := -1.0
+					hasBest := false
+					for _, mod := range extraModKeys[li] {
+						mh, ok := extraModHits[li][b.RecordID][mod]
+						if !ok {
+							continue
+						}
+						var cal float64
+						if cfg.Fusion == "rrf" {
+							cal = normalizeLegScore(mh.Score, mh.Rank, extraModStats[li][mod], "rrf", cfg.RRFK)
+						} else {
+							cal = calibrateMinMax(mh.Score, extraModStats[li][mod])
+						}
+						if !hasBest || cal > bestCal {
+							bestCal = cal
+							hasBest = true
+						}
+					}
+					if hasBest {
+						fused += el.Weight * bestCal
 					}
 				} else {
 					fused += el.Weight * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.Fusion, cfg.RRFK)
@@ -1104,7 +1190,7 @@ func fuseAndScoreWithVisual(
 		}
 	}
 	sortBundlesDeterministic(bundles)
-	return bundles, densePrimary
+	return bundles, denseForQPP
 }
 
 type rerankExecMeta struct {

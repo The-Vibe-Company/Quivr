@@ -813,3 +813,101 @@ func TestMultimodalManifestSchemaAndProtocolRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestMultimodalReviewRegressions(t *testing.T) {
+	// 1. Semantic Text->Image refuses an explicitly text-only served space
+	//    instead of issuing a doomed image-filtered vector request, while
+	//    still accepting a served space with unspecified (unknown) indexes.
+	r := New()
+	textOnlySpace := []quivrplugin.SearchSpace{{
+		ID:              "sp_text_only",
+		Role:            "served",
+		Indexes:         []string{"text"},
+		QueryModalities: []string{"text"},
+	}}
+	reqTextOnly := &quivrplugin.SearchRequest{Profile: "default", Round: 1, Limit: 5, Spaces: textOnlySpace}
+	reqTextOnly.Query.Text = "coastal lighthouse"
+	reqTextOnly.Query.Mode = "semantic"
+	reqTextOnly.Scope.Modalities = []string{"image"}
+	if _, err := r.Search(context.Background(), reqTextOnly); err == nil {
+		t.Fatal("expected missing_served_space error for semantic image search on explicitly text-only space")
+	} else {
+		var se *quivrplugin.SearchError
+		if !errors.As(err, &se) || se.Code != "missing_served_space" {
+			t.Fatalf("expected missing_served_space SearchError, got %v", err)
+		}
+	}
+
+	unknownIdxSpace := []quivrplugin.SearchSpace{{ID: "sp_unknown", Role: "served"}}
+	reqUnknown := *reqTextOnly
+	reqUnknown.Spaces = unknownIdxSpace
+	ansUnknown, err := r.Search(context.Background(), &reqUnknown)
+	if err != nil {
+		t.Fatalf("expected served space with unknown indexes to be accepted, got %v", err)
+	}
+	if len(ansUnknown.Requests) != 1 || ansUnknown.Requests[0].Space != "sp_unknown" {
+		t.Fatalf("unexpected requests for unknown-index space: %+v", ansUnknown.Requests)
+	}
+
+	// 2. Dense-view extra leg preserves per-(record, modality) hits before
+	//    bucketing so a record's top-of-image hit (0.70) is not discarded by
+	//    a higher raw-score weak text hit (0.78) on the same record.
+	cfg, err := readConfig(json.RawMessage(`{"dense_weight":0,"lexical_weight":0,"dense_view_weight":1.0,"title_lead_weight":0,"passage_ratio_weight":0,"passage_support_weight":0,"metadata_overlap_weight":0,"date_alignment_weight":0}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	reqView := &quivrplugin.SearchRequest{Profile: "default", Round: 2, Limit: 5}
+	reqView.Query.Text = "coastal lighthouse"
+	reqView.Query.Mode = "semantic"
+	denseViewExtra := []extraLeg{{
+		Name:   legDenseView,
+		Weight: 1.0,
+		Cands: []quivrplugin.Candidate{
+			{SegmentID: "dv_txt_top", RecordID: "rec_txt_top", PartKey: "body", Modality: "text", Score: 0.90},
+			// rec_dual has BOTH a weak text hit (0.78 -> cal 0.33) and a top image hit (0.70 -> cal 1.00).
+			{SegmentID: "dv_dual_txt", RecordID: "rec_dual", PartKey: "body", Modality: "text", Score: 0.78},
+			{SegmentID: "dv_txt_low", RecordID: "rec_txt_low", PartKey: "body", Modality: "text", Score: 0.72},
+			{SegmentID: "dv_dual_img", RecordID: "rec_dual", PartKey: "image", Modality: "image", Score: 0.70},
+			{SegmentID: "dv_img_low", RecordID: "rec_img_low", PartKey: "image", Modality: "image", Score: 0.50},
+		},
+	}}
+	viewBundles, _ := fuseAndScoreWithVisual(reqView, cfg, nil, nil, nil, denseViewExtra)
+	var dualScore float64
+	for _, b := range viewBundles {
+		if b.RecordID == "rec_dual" {
+			dualScore = b.Stage1Score
+		}
+	}
+	if dualScore < 0.99 {
+		t.Fatalf("expected rec_dual to retain calibrated 1.0 image hit in dense_view, got Stage1Score=%f", dualScore)
+	}
+
+	// 3. Adaptive cascade QPP receives calibrated [0,1] scores on mixed pools
+	//    rather than raw text+image scores concatenated on disparate scales.
+	cfgQPP, err := readConfig(json.RawMessage(`{"modality_calibration":"minmax"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	textDense := []quivrplugin.Candidate{
+		{SegmentID: "t1", RecordID: "rt1", PartKey: "body", Modality: "text", Score: 0.90},
+		{SegmentID: "t2", RecordID: "rt2", PartKey: "body", Modality: "text", Score: 0.80},
+		{SegmentID: "t3", RecordID: "rt3", PartKey: "body", Modality: "text", Score: 0.72},
+	}
+	imgDense := []quivrplugin.Candidate{
+		{SegmentID: "i1", RecordID: "ri1", PartKey: "image", Modality: "image", Score: 0.70},
+		{SegmentID: "i2", RecordID: "ri2", PartKey: "image", Modality: "image", Score: 0.60},
+		{SegmentID: "i3", RecordID: "ri3", PartKey: "image", Modality: "image", Score: 0.50},
+	}
+	_, qppDense := fuseAndScoreWithVisual(reqView, cfgQPP, textDense, imgDense, nil, nil)
+	if len(qppDense) != 6 {
+		t.Fatalf("expected 6 calibrated QPP candidates, got %d", len(qppDense))
+	}
+	// Top two QPP scores must be both top-of-text (1.0) and top-of-image (1.0),
+	// not raw 0.90/0.80/0.72 followed by 0.70!
+	if qppDense[0].Score != 1.0 || qppDense[1].Score != 1.0 {
+		t.Fatalf("expected calibrated [0,1] scores in QPP input (top two == 1.0), got %+v", qppDense)
+	}
+	if qppDense[5].Score != 0.0 {
+		t.Fatalf("expected calibrated floor 0.0 in QPP input, got %f", qppDense[5].Score)
+	}
+}

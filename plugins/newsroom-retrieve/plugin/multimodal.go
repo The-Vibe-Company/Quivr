@@ -94,7 +94,8 @@ func servedImageIndexSpaces(req *quivrplugin.SearchRequest) []quivrplugin.Search
 
 // textToImageSpaces resolves target vector spaces for Text->Image searches
 // (scope.modalities == ["image"]), preferring served image-indexing spaces,
-// falling back to non-served image-indexing spaces, and finally req.ServedSpace.
+// falling back to non-served image-indexing spaces, and finally req.ServedSpace
+// only when its Indexes are unspecified (unknown) rather than explicitly non-image.
 func textToImageSpaces(req *quivrplugin.SearchRequest) []quivrplugin.SearchSpace {
 	if served := servedImageIndexSpaces(req); len(served) > 0 {
 		return served
@@ -108,7 +109,7 @@ func textToImageSpaces(req *quivrplugin.SearchRequest) []quivrplugin.SearchSpace
 	if len(fallback) > 0 {
 		return fallback
 	}
-	if sp := req.ServedSpace(); sp != nil && spaceQueriesText(*sp) {
+	if sp := req.ServedSpace(); sp != nil && len(sp.Indexes) == 0 && spaceQueriesText(*sp) {
 		return []quivrplugin.SearchSpace{*sp}
 	}
 	return nil
@@ -360,4 +361,23 @@ func sortedModalityKeys(m map[string]bool) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// filterQPPForBundles restricts a dense QPP candidate list to records present
+// in allowed, preserving descending order.
+func filterQPPForBundles(dense []quivrplugin.Candidate, allowed []*recordBundle) []quivrplugin.Candidate {
+	if len(dense) == 0 || len(allowed) == 0 {
+		return nil
+	}
+	keep := make(map[string]bool, len(allowed))
+	for _, b := range allowed {
+		keep[b.RecordID] = true
+	}
+	out := make([]quivrplugin.Candidate, 0, min(len(dense), len(allowed)))
+	for _, c := range dense {
+		if keep[recordKey(c)] {
+			out = append(out, c)
+		}
+	}
+	return out
 }
