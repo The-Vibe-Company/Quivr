@@ -94,8 +94,10 @@ func (l *BulkLimiter) LeaveLive() {
 // For workqueue.Bulk contexts, Acquire waits until no live work is active and
 // an AIMD bulk slot is available, or until ctx is done. The returned release
 // function is idempotent and feeds its err argument into the AIMD controller
-// (nil ramps up additively; IsSaturationError(err) halves the limit down to the
-// floor; other errors leave the limit unchanged).
+// gated by the congestion epoch captured at admission: outcomes from
+// admissions made before the most recent backoff are ignored, so nil ramps up
+// additively and IsSaturationError(err) halves the limit down to the floor at
+// most once per congestion epoch (other errors leave the limit unchanged).
 func (l *BulkLimiter) Acquire(ctx context.Context) (func(error), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
