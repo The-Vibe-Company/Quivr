@@ -167,13 +167,21 @@ func prepareCompactEmbeddingBatch(artifacts []content.Embedding) (compactEmbeddi
 }
 
 func (s EmbeddingStore) SaveEmbeddingGroup(ctx context.Context, f content.EmbeddingFile, space content.VectorSpace, artifacts []content.Embedding, expected string) (bool, error) {
+	_, saved, err := s.SaveEmbeddingGroupID(ctx, f, space, artifacts, expected)
+	return saved, err
+}
+
+// SaveEmbeddingGroupID is SaveEmbeddingGroup that also returns the committed
+// embedding_files ID its upsert already RETURNs, so the writer need not read
+// the group back to learn it. The ID is zero unless saved is true.
+func (s EmbeddingStore) SaveEmbeddingGroupID(ctx context.Context, f content.EmbeddingFile, space content.VectorSpace, artifacts []content.Embedding, expected string) (int64, bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	defer tx.Rollback(ctx)
 	if err = lockProcessingVersion(ctx, tx, f.Organization, f.VersionID); err != nil {
-		return false, err
+		return 0, false, err
 	}
 	// Intern shared keys once, then read them in a second statement of the same
 	// batch so READ COMMITTED takes a fresh snapshot after any concurrent insert.
@@ -183,7 +191,7 @@ func (s EmbeddingStore) SaveEmbeddingGroup(ctx context.Context, f content.Embedd
 	setupRes := tx.SendBatch(ctx, setup)
 	if _, err = setupRes.Exec(); err != nil {
 		setupRes.Close()
-		return false, err
+		return 0, false, err
 	}
 	var same bool
 	var organizationID int64
@@ -191,42 +199,45 @@ func (s EmbeddingStore) SaveEmbeddingGroup(ctx context.Context, f content.Embedd
 	var previous string
 	if err = setupRes.QueryRow().Scan(&same, &organizationID, &spaceID, &previous); err != nil {
 		setupRes.Close()
-		return false, err
+		return 0, false, err
 	}
 	if err = setupRes.Close(); err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if !same {
-		return false, content.ErrConflict
+		return 0, false, content.ErrConflict
 	}
 	if previous != expected {
-		return false, nil
+		return 0, false, nil
 	}
 	sha, err := hex.DecodeString(f.Blob.SHA256)
 	if err != nil || len(sha) != 32 {
-		return false, content.ErrInvalid
+		return 0, false, content.ErrInvalid
 	}
 	batch, err := prepareCompactEmbeddingBatch(artifacts)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	var fileID int64
 	err = tx.QueryRow(ctx, upsertEmbeddingFileAndSegmentsSQL,
 		organizationID, f.VersionID, f.SegmentationID, spaceID, f.CorpusID, f.Recipe, f.Producer, f.Blob.Key, sha, f.Blob.Size, f.Dimensions, f.RowCount, f.Presence,
 		batch.UniqueSegmentIDs).Scan(&fileID)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, content.ErrConflict
+		return 0, false, content.ErrConflict
 	}
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if len(batch.SegmentIDs) > 0 {
 		if _, err = tx.Exec(ctx, insertCompactEmbeddingsSQL,
 			organizationID, batch.SegmentIDs, spaceID, fileID, batch.Ordinals, batch.VectorSHAs, batch.ArtifactSHAs); err != nil {
-			return false, err
+			return 0, false, err
 		}
 	}
-	return true, tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return 0, false, err
+	}
+	return fileID, true, nil
 }
 
 var _ content.EmbeddingFileRepository = EmbeddingStore{}

@@ -48,6 +48,15 @@ type EmbeddingFileRepository interface {
 	SaveEmbeddingGroup(context.Context, EmbeddingFile, VectorSpace, []Embedding, string) (bool, error)
 }
 
+// embeddingFileIDSaver is an EmbeddingFileRepository whose save also reports
+// the durable logical file ID its committed descriptor received. A writer then
+// returns the rows it committed without reading the group back.
+type embeddingFileIDSaver interface {
+	// SaveEmbeddingGroupID is SaveEmbeddingGroup that also returns the
+	// committed file's ID, meaningful only when saved is true.
+	SaveEmbeddingGroupID(context.Context, EmbeddingFile, VectorSpace, []Embedding, string) (fileID int64, saved bool, err error)
+}
+
 type vectorFileWriter interface {
 	PutVectorFile(context.Context, string, []byte) (Blob, error)
 }
@@ -439,14 +448,25 @@ func (s Service) SaveEmbeddingGroup(ctx context.Context, seg Segmentation, space
 		if err != nil {
 			return nil, err
 		}
-		saved, err := repo.SaveEmbeddingGroup(ctx, f, space, artifacts, prior)
+		var fileID int64
+		var saved bool
+		if saver, ok := repo.(embeddingFileIDSaver); ok {
+			fileID, saved, err = saver.SaveEmbeddingGroupID(ctx, f, space, artifacts, prior)
+		} else {
+			saved, err = repo.SaveEmbeddingGroup(ctx, f, space, artifacts, prior)
+		}
 		if err != nil {
 			return nil, err
 		}
 		if !saved {
 			continue
 		}
-		// Read back to include the durable logical file ID used for coverage.
+		if fileID > 0 {
+			f.ID = fileID
+			return committedEmbeddingData(f, artifacts, vectors), nil
+		}
+		// A repository that cannot report the ID: read back to include the
+		// durable logical file ID used for coverage.
 		_, artifacts, err = repo.EmbeddingGroup(ctx, f.Organization, seg.ID, space.ID)
 		if err != nil {
 			return nil, err
@@ -454,4 +474,24 @@ func (s Service) SaveEmbeddingGroup(ctx context.Context, seg Segmentation, space
 		return s.LoadEmbeddingData(ctx, artifacts)
 	}
 	return nil, ErrConflict
+}
+
+// committedEmbeddingData returns the rows a successful save committed exactly
+// as EmbeddingGroup followed by LoadEmbeddingData reads them back: ordered by
+// ordinal, sharing one descriptor carrying the durable file ID, without the
+// per-artifact Manifest the repository does not store, and with vectors copied
+// out of caller memory into one backing array, each capped at its own row.
+// Every other field is part of the artifact ID the readback would verify.
+func committedEmbeddingData(f EmbeddingFile, artifacts []Embedding, vectors [][]float32) []EmbeddingData {
+	file := &f
+	backing := make([]float32, len(artifacts)*f.Dimensions)
+	out := make([]EmbeddingData, len(artifacts))
+	for i, e := range artifacts {
+		v := backing[i*f.Dimensions : (i+1)*f.Dimensions : (i+1)*f.Dimensions]
+		copy(v, vectors[e.Ordinal])
+		e.Manifest = Blob{}
+		e.File = file
+		out[i] = EmbeddingData{e, v}
+	}
+	return out
 }
