@@ -415,6 +415,11 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 	}) {
 		return out, ErrUnsupported
 	}
+	// Nor may it rank in an evaluation space: only an explicit evaluation
+	// selection, relabeled served above, measures one.
+	if q.QueryBlobID != "" && q.EvaluationPlugin == "" {
+		spaces = slices.DeleteFunc(slices.Clone(spaces), func(sp plugins.SearchSpace) bool { return sp.Role != content.SpaceServed })
+	}
 	if q.Mode == "semantic" && s.Registry != nil && q.EvaluationPlugin == "" && (len(plan.fallback) > 0 || !slices.ContainsFunc(spaces, func(sp plugins.SearchSpace) bool { return sp.Role == content.SpaceServed })) {
 		return out, ErrUnsupported
 	}

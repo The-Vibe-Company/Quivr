@@ -304,7 +304,8 @@ func TestImageQueryAsksNearVectorInImageSpaces(t *testing.T) {
 	}
 	req := &quivrplugin.SearchRequest{Round: 1, Limit: 7, Spaces: spaces[:1]}
 	req.Query.Mode, req.Query.Modality, req.Query.BlobID = "hybrid", "image", "blob-query"
-	if _, err := (retriever{}).Search(t.Context(), req); err == nil {
-		t.Fatal("an image query without an image space was asked for")
+	var refusal *quivrplugin.SearchError
+	if _, err := (retriever{}).Search(t.Context(), req); !errors.As(err, &refusal) || refusal.Code != "no_image_space" || refusal.Retryable {
+		t.Fatalf("an image query without an image space = %v, want the terminal no_image_space refusal", err)
 	}
 }

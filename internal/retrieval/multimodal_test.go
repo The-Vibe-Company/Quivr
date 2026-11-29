@@ -129,7 +129,8 @@ func (e *recordingEncoder) EncodeQuery(_ context.Context, _, space, _ string) ([
 
 func (e *recordingEncoder) EncodeImageQuery(_ context.Context, _, space, _ string) ([]float32, error) {
 	e.mu.Lock()
-	e.called = append(e.called, "image:"+space)
+	// Recorded like a text encode, so the text-only isolation check sees it.
+	e.called = append(e.called, space)
 	e.mu.Unlock()
 	return []float32{0.8, 0.6}, nil
 }

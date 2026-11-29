@@ -3441,7 +3441,7 @@ type SearchRequest struct {
 	// Filter Candidate filter applied before ranking. Every present condition must hold. A requested Corpus served by a Projection Generation built before source filtering existed returns 422 source_filter_unavailable; rebuild that Corpus once (rebuildCorpusProjection) to enable it. Unfiltered search is unaffected.
 	Filter *SearchFilter `json:"filter,omitempty"`
 
-	// IncludeMedia Opts into a short-lived signed media.thumbnail_url on hits whose Record Version has a thumbnail. The URL is minted only after the final access and currentness recheck of the hit and is never cached; it stays valid for media.thumbnail_expires_at even if the Record is withdrawn meanwhile. Callers needing immediate revocation omit it and read the Record-scoped part content route instead.
+	// IncludeMedia Omitted is false. Opts into a short-lived signed media.thumbnail_url on hits whose Record Version has a thumbnail. The URL is minted only after the final access and currentness recheck of the hit and is never cached; it stays valid for media.thumbnail_expires_at even if the Record is withdrawn meanwhile. Callers needing immediate revocation omit it and read the Record-scoped part content route instead.
 	IncludeMedia *bool              `json:"include_media,omitempty"`
 	Limit        *int               `json:"limit,omitempty"`
 	Mode         *SearchRequestMode `json:"mode,omitempty"`

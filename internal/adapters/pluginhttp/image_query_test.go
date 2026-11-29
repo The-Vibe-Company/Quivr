@@ -41,6 +41,10 @@ func imageQueryPin(t *testing.T, manifest string, calls *atomic.Int32, received 
 		if serveDiscovery(w, r, pin) {
 			return
 		}
+		if r.Method != http.MethodPost || r.URL.Path != plugins.EmbedQueryRoute {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		calls.Add(1)
 		if err := json.NewDecoder(r.Body).Decode(received); err != nil {
 			w.WriteHeader(http.StatusBadRequest)

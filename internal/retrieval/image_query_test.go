@@ -16,7 +16,10 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
-const imageSpace = "crossmodal.image.vision@1"
+const (
+	imageSpace           = "crossmodal.image.vision@1"
+	imageEvaluationSpace = "crossmodal.image.eval@1"
+)
 
 // imageEvents records, in order, what hydration, rechecks, encoders and the
 // thumbnail signer did during one search.
@@ -52,7 +55,10 @@ func (s imageQuerySpaces) VectorSpaces(context.Context, string, string) (content
 	if s.imageQueries {
 		image.QueryModalities = []string{"text", "image"}
 	}
-	return content.Generation{}, []content.SpaceCoverage{text, image}, 2, nil
+	// An evaluation image space of the same serving owner.
+	evaluation := image
+	evaluation.GenerationRole, evaluation.ID = content.SpaceEvaluation, imageEvaluationSpace
+	return content.Generation{}, []content.SpaceCoverage{text, image, evaluation}, 2, nil
 }
 
 // imageRanker ranks an image query by near_vector with the query Blob in
@@ -61,6 +67,9 @@ type imageRanker struct {
 	apiRange string
 	query    plugins.SearchQuery
 	asked    []plugins.CandidateRequest
+	offered  []string
+	// space, when set, is the one space the ranker asks, offered or not.
+	space string
 }
 
 func (r *imageRanker) Manifest() *plugins.Manifest {
@@ -78,6 +87,13 @@ func (r *imageRanker) Round(_ context.Context, q plugins.SearchRequest) ([]byte,
 	if q.Round == 1 {
 		r.query = q.Query
 		var reqs []plugins.CandidateRequest
+		for _, sp := range q.Spaces {
+			r.offered = append(r.offered, sp.ID)
+		}
+		if r.space != "" {
+			reqs = append(reqs, plugins.CandidateRequest{Primitive: plugins.PrimitiveNearVector, QueryBlobID: q.Query.BlobID, Space: r.space, K: q.Limit})
+			return answer(map[string]any{"requests": reqs})
+		}
 		for _, sp := range q.Spaces {
 			if sp.Role == content.SpaceServed && slices.Contains(sp.QueryModalities, plugins.QueryModalityImage) {
 				reqs = append(reqs, plugins.CandidateRequest{Primitive: plugins.PrimitiveNearVector, QueryBlobID: q.Query.BlobID, Space: sp.ID, K: q.Limit})
@@ -183,6 +199,7 @@ func newImageSearch(apiRange string, imageQueries bool) imageSearch {
 		Spaces: []content.GenerationSpace{
 			{ID: "core.ingest.e5-small@1", Role: content.SpaceServed, OwnerPluginID: "core.ingest"},
 			{ID: imageSpace, Role: content.SpaceServed, OwnerPluginID: "crossmodal.image"},
+			{ID: imageEvaluationSpace, Role: content.SpaceEvaluation, OwnerPluginID: "crossmodal.image"},
 		}}
 	ranker := &imageRanker{apiRange: apiRange}
 	baseline := &mediaBaseline{events: events}
@@ -293,5 +310,25 @@ func TestImageQueryRefusals(t *testing.T) {
 	s.encoder.err = content.ErrUnverifiedBlob
 	if _, err := s.svc.Search(context.Background(), searchScope, retrieval.Request{QueryBlobID: "query-img", CorpusIDs: []string{"corpus"}, Limit: 5}); !errors.Is(err, publicerr.UnverifiedBlob) {
 		t.Fatalf("Search with a refusing encoder = %v, want unverified_blob", err)
+	}
+}
+
+// An image query ranks only in served spaces: an evaluation image space is
+// neither offered to the ranker nor rankable when it names it anyway.
+func TestImageQueryNeverRanksInEvaluationSpaces(t *testing.T) {
+	s := newImageSearch(">=0.23.0 <0.24.0", true)
+	if _, err := s.svc.Search(context.Background(), searchScope, retrieval.Request{QueryBlobID: "query-img", CorpusIDs: []string{"corpus"}, Limit: 5}); err != nil {
+		t.Fatalf("Search: %v", err)
+	}
+	if slices.Contains(s.ranker.offered, imageEvaluationSpace) || !slices.Contains(s.ranker.offered, imageSpace) {
+		t.Fatalf("offered spaces %v, want the served image space only", s.ranker.offered)
+	}
+	s = newImageSearch(">=0.23.0 <0.24.0", true)
+	s.ranker.space = imageEvaluationSpace
+	if _, err := s.svc.Search(context.Background(), searchScope, retrieval.Request{QueryBlobID: "query-img", CorpusIDs: []string{"corpus"}, Limit: 5}); !errors.Is(err, retrieval.ErrPluginInvalid) {
+		t.Fatalf("ranking in an evaluation space = %v, want a refused plugin answer", err)
+	}
+	if got := s.events.list(); slices.Contains(got, "image:org/"+imageEvaluationSpace+"/query-img") {
+		t.Fatalf("events = %v: the evaluation space encoded the query", got)
 	}
 }

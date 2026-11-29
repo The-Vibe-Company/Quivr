@@ -703,7 +703,7 @@ LEFT JOIN LATERAL (SELECT b.organization,b.blob_id,b.object_key,b.sha256,b.byte_
 LEFT JOIN LATERAL (SELECT ec.artifact_id AS id,ec.space_id FROM ` + embeddingCoverageForSegmentSQL("c.organization", "c.segment_id") + ` ec WHERE NOT c.lead AND ec.generation_id=c.generation_id AND ec.space_id=c.embedding_space
   AND ec.organization=c.organization AND ec.segment_id=c.segment_id ORDER BY ec.artifact_id LIMIT 1) e ON true
 LEFT JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height FROM version_blob_parts bp
- WHERE NOT c.lead AND bp.organization=c.organization AND bp.version_id=c.version_id AND bp.media_type LIKE 'image/%'
+ WHERE NOT c.lead AND bp.organization=c.organization AND bp.version_id=c.version_id AND lower(bp.media_type) LIKE 'image/%'
  ORDER BY bp.part_key<>c.part_key,bp.part_key LIMIT 1) bp ON true
 LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
  WHERE bp.part_key IS NOT NULL AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
