@@ -111,6 +111,7 @@ export function ImagesView({
   const [searchMode, setSearchMode] = useState<ImageSearchMode | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [uploadError, setUploadError] = useState("");
   const [dragging, setDragging] = useState(false);
   const [lightboxIndex, setLightboxIndex] = useState<number | null>(null);
   const [showUpload, setShowUpload] = useState(false);
@@ -225,17 +226,17 @@ export function ImagesView({
       if (!file) return;
       const mediaType = inferImageType(file);
       if (!mediaType) {
-        setError(
+        setUploadError(
           "Format non pris en charge. Choisissez une image JPEG, PNG ou WebP.",
         );
         return;
       }
       if (file.size === 0) {
-        setError("Ce fichier est vide.");
+        setUploadError("Ce fichier est vide.");
         return;
       }
       if (file.size > MAX_IMAGE_BYTES) {
-        setError("Cette image dépasse la taille maximale de 10 Mo.");
+        setUploadError("Cette image dépasse la taille maximale de 10 Mo.");
         return;
       }
 
@@ -243,13 +244,15 @@ export function ImagesView({
       const controller = new AbortController();
       uploadControllerRef.current = controller;
 
+      setUploadError("");
       setError("");
       setInput("");
       onQuery("");
       setUploadingQuery(true);
 
       const dataUrl = await readAsDataUrl(file, readerRef);
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || uploadControllerRef.current !== controller)
+        return;
 
       setVisualQuery({
         blobId: "",
@@ -264,7 +267,8 @@ export function ImagesView({
           corpusId: picked[0] || corpus,
           signal: controller.signal,
         });
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || uploadControllerRef.current !== controller)
+          return;
         setVisualQuery({
           blobId: uploaded.blob_id,
           label: file.name || "Image importée",
@@ -272,23 +276,25 @@ export function ImagesView({
           kind: "upload",
         });
       } catch (err) {
-        if (controller.signal.aborted) return;
+        if (controller.signal.aborted || uploadControllerRef.current !== controller)
+          return;
         if (err instanceof APIError && err.status === 401) {
           onUnauthorized();
           return;
         }
         setVisualQuery(null);
-        setError(
+        setUploadError(
           err instanceof Error
             ? err.message
             : "L’analyse de l’image a échoué. Réessayez.",
         );
       } finally {
+        // Only the active upload owns clearing shared upload state and file input.
         if (uploadControllerRef.current === controller) {
           uploadControllerRef.current = null;
+          setUploadingQuery(false);
+          if (fileInputRef.current) fileInputRef.current.value = "";
         }
-        setUploadingQuery(false);
-        if (fileInputRef.current) fileInputRef.current.value = "";
       }
     },
     [corpus, onQuery, onUnauthorized, picked],
@@ -297,7 +303,9 @@ export function ImagesView({
   const handleSimilarCard = useCallback(
     (item: ImageItem, blobId: string) => {
       uploadControllerRef.current?.abort();
+      uploadControllerRef.current = null;
       setUploadingQuery(false);
+      setUploadError("");
       setError("");
       setInput("");
       onQuery("");
@@ -319,10 +327,12 @@ export function ImagesView({
 
   const clearAllSearch = useCallback(() => {
     uploadControllerRef.current?.abort();
+    uploadControllerRef.current = null;
     setUploadingQuery(false);
     setVisualQuery(null);
     setInput("");
     onQuery("");
+    setUploadError("");
     setError("");
   }, [onQuery]);
 
@@ -477,8 +487,10 @@ export function ImagesView({
             onSubmit={(event) => {
               event.preventDefault();
               const trimmed = input.trim();
+              setUploadError("");
               if (trimmed) {
                 uploadControllerRef.current?.abort();
+                uploadControllerRef.current = null;
                 setUploadingQuery(false);
                 setVisualQuery(null);
                 onQuery(trimmed);
@@ -591,6 +603,23 @@ export function ImagesView({
                 <X size={16} aria-hidden="true" />
               </button>
             </div>
+          )}
+          {uploadError && (
+            <Notice
+              tone="error"
+              title="Impossible d’analyser cette image."
+              actions={
+                <button
+                  type="button"
+                  className="button"
+                  onClick={() => setUploadError("")}
+                >
+                  Fermer
+                </button>
+              }
+            >
+              {uploadError}
+            </Notice>
           )}
         </div>
       </header>

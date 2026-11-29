@@ -592,9 +592,11 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
     if (path === "/demo/images/feed" && method === "GET") {
       const rawCorpora = url.searchParams.get("corpora");
       const scopes = rawCorpora ? rawCorpora.split(",").filter(Boolean) : ws.corpora.map((c) => c.corpus_id);
+      const rawLimit = Number(url.searchParams.get("limit"));
+      const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 60;
       const matched = ws.photos.filter((a) => a.media && scopes.includes(a.corpus_id || "demo"));
       return json(route, {
-        items: matched.map((a) => imageItem(a)),
+        items: matched.slice(0, limit).map((a) => imageItem(a)),
         total: matched.length,
         corpora: scopes,
         timing: { total_ms: 14, core_ms: 9 },
@@ -611,6 +613,8 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
         Array.isArray(body.corpora) && body.corpora.length
           ? body.corpora
           : ws.corpora.map((c) => c.corpus_id);
+      const rawLimit = Number(body.limit);
+      const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 48;
       const pool = ws.photos.filter((a) => a.media && scopes.includes(a.corpus_id || "demo"));
       if (body.query_blob_id) {
         const seed = pool.find((a) => a.media?.blob_id === body.query_blob_id);
@@ -619,7 +623,7 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
           : pool;
         return json(route, {
           mode: "image_to_image",
-          items: ordered.map((a, idx) =>
+          items: ordered.slice(0, limit).map((a, idx) =>
             imageItem(a, {
               rank: idx + 1,
               score: Number((0.96 - idx * 0.11).toFixed(2)),
@@ -638,7 +642,7 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
       });
       return json(route, {
         mode: "text_to_image",
-        items: matched.map((a, idx) =>
+        items: matched.slice(0, limit).map((a, idx) =>
           imageItem(a, {
             rank: idx + 1,
             score: Number((0.93 - idx * 0.09).toFixed(2)),

@@ -166,7 +166,11 @@ test("recherche par image (sélecteur de fichier), aperçu data URL sans violati
   await page.keyboard.press("Escape");
   await expect(lightbox).toHaveCount(0);
 
-  // Drag-and-drop onto the Images page triggers Image->Image upload and data: URL preview.
+  // Drag-and-drop onto the Images page uploads with mode=query and completes Image->Image search.
+  const uploadsBeforeDrop = engine.sent.filter(
+    (entry) => entry.path === "/demo/uploads/image" && entry.body?.mode === "query",
+  ).length;
+  const searchesBeforeDrop = engine.imageSearches.length;
   await page.evaluate((b64) => {
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
@@ -185,6 +189,19 @@ test("recherche par image (sélecteur de fichier), aperçu data URL sans violati
     "src",
     /^data:image\/png;base64,/,
   );
+  await expect(page.getByTestId("images-timing")).toContainText("Image → Image");
+  await expect
+    .poll(
+      () =>
+        engine.sent.filter(
+          (entry) => entry.path === "/demo/uploads/image" && entry.body?.mode === "query",
+        ).length,
+    )
+    .toBe(uploadsBeforeDrop + 1);
+  await expect
+    .poll(() => engine.imageSearches.length)
+    .toBe(searchesBeforeDrop + 1);
+  expect(engine.imageSearches.at(-1)?.query_blob_id).toBe("blob_uploaded_query");
   await page.getByRole("button", { name: "Effacer la recherche par image" }).click();
 
   // Quick "Importer une image" opens lazy UploadImage modal.

@@ -7,6 +7,7 @@ import { parseServerTiming } from "./phases.mjs";
 const DEFAULT_FEED_LIMIT = 60;
 const DEFAULT_SEARCH_LIMIT = 48;
 const MAX_LIMIT = 100;
+const MAX_FALLBACK_PAGES = 10;
 const MAX_CORPORA = 16;
 const QUERY_CHARS = 500;
 const HYDRATE_CONCURRENCY = 6;
@@ -45,8 +46,25 @@ const normalizeMedia = (raw) => {
   return media;
 };
 
+const isQueryBlobRejected = (response) => {
+  if (!response || (response.status !== 400 && response.status !== 422))
+    return false;
+  const code = String(response.data?.code || "").toLowerCase();
+  if (code === "unknown_query_blob" || code === "unsupported_search")
+    return true;
+  const field = String(response.data?.field || "").toLowerCase();
+  if (field.includes("query_blob_id")) return true;
+  const msg = String(response.data?.message || "").toLowerCase();
+  if (msg.includes("modalit") || msg.includes("include_media")) return false;
+  return (
+    msg.includes("query_blob_id") ||
+    msg.includes("query is required") ||
+    msg.includes("missing required property")
+  );
+};
+
 const shouldFallbackModality = (response) => {
-  if (!response) return false;
+  if (!response || isQueryBlobRejected(response)) return false;
   if (response.status === 400 || response.status === 409) return true;
   if (response.status !== 422) return false;
   const code = String(response.data?.code || "").toLowerCase();
@@ -62,6 +80,10 @@ const shouldFallbackModality = (response) => {
   const msg = String(response.data?.message || "").toLowerCase();
   return msg.includes("modalit") || msg.includes("include_media");
 };
+
+const newestFirst = (a, b) =>
+  (b.created_at || "").localeCompare(a.created_at || "") ||
+  a.record_id.localeCompare(b.record_id);
 
 const toImageItem = (record, version) => {
   const described = describe(record, version, version.accepted_at);
@@ -242,6 +264,49 @@ export function createImages({ upstream, readable, history }) {
     return Number.isInteger(sum) ? sum : undefined;
   }
 
+  async function scanUnfilteredImages(call, corpusIds, limit, signal) {
+    const pageLimit = Math.min(MAX_LIMIT, Math.max(limit * 2, 60));
+    const collected = [];
+    const seen = new Set();
+    let cursor = "";
+    for (let page = 0; page < MAX_FALLBACK_PAGES && collected.length < limit; page++) {
+      const plainQuery = new URLSearchParams({
+        corpus_ids: corpusIds.join(","),
+        order: "accepted_at_desc",
+        limit: String(pageLimit),
+      });
+      if (cursor) plainQuery.set("page_cursor", cursor);
+      const response = await call(
+        `/v0/records?${plainQuery}`,
+        "GET",
+        undefined,
+        8000,
+        signal,
+      );
+      if (response.status !== 200) {
+        if (page === 0)
+          throw failure(
+            503,
+            "Les images sont momentanément indisponibles. Réessayez.",
+          );
+        break;
+      }
+      const pageRecords = Array.isArray(response.data?.items)
+        ? response.data.items
+        : [];
+      const hydrated = await hydrateRecords(call, pageRecords, signal);
+      for (const item of hydrated) {
+        if (seen.has(item.record_id)) continue;
+        seen.add(item.record_id);
+        collected.push(item);
+      }
+      const next = nonEmpty(response.data?.next_page_cursor);
+      if (!next || next === cursor || !pageRecords.length) break;
+      cursor = next;
+    }
+    return collected;
+  }
+
   return {
     /** GET /demo/images/feed?corpora=...&limit=60 */
     async feed(params, signal) {
@@ -274,66 +339,64 @@ export function createImages({ upstream, readable, history }) {
         metadata: JSON.stringify(imagePredicate),
       });
 
-      let response = await timed.call(
+      const response = await timed.call(
         `/v0/records?${filteredQuery}`,
         "GET",
         undefined,
         8000,
         signal,
       );
-      let usedMetadataFilter = true;
 
       if (
         response.status === 422 &&
         response.data?.code === "metadata_filter_unavailable"
       ) {
-        usedMetadataFilter = false;
-        const plainQuery = new URLSearchParams({
-          corpus_ids: ids.join(","),
-          order: "accepted_at_desc",
-          limit: String(limit),
-        });
-        response = await timed.call(
-          `/v0/records?${plainQuery}`,
-          "GET",
-          undefined,
-          8000,
-          signal,
-        );
+        const scanned = await scanUnfilteredImages(timed.call, ids, limit, signal);
+        return {
+          items: scanned.slice(0, limit),
+          total: scanned.length,
+          corpora: ids,
+          timing: {
+            total_ms: Math.round(performance.now() - started),
+            core_ms: timed.ms(),
+          },
+        };
       }
 
       if (response.status !== 200)
         throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
 
-      let records = Array.isArray(response.data?.items) ? response.data.items : [];
+      const records = Array.isArray(response.data?.items) ? response.data.items : [];
       const excluded = Array.isArray(response.data?.excluded_corpora)
         ? response.data.excluded_corpora
             .map((e) => e?.corpus_id)
             .filter((id) => typeof id === "string" && ids.includes(id))
         : [];
-      if (usedMetadataFilter && excluded.length) {
-        const extraQuery = new URLSearchParams({
-          corpus_ids: excluded.join(","),
-          order: "accepted_at_desc",
-          limit: String(limit),
-        });
-        const extra = await timed
-          .call(`/v0/records?${extraQuery}`, "GET", undefined, 8000, signal)
-          .catch(() => null);
-        if (extra?.status === 200 && Array.isArray(extra.data?.items)) {
-          records = [...records, ...extra.data.items];
+
+      const [primaryItems, excludedItems] = await Promise.all([
+        hydrateRecords(timed.call, records, signal),
+        excluded.length
+          ? scanUnfilteredImages(timed.call, excluded, limit, signal).catch(() => [])
+          : Promise.resolve([]),
+      ]);
+
+      let merged = primaryItems;
+      if (excludedItems.length) {
+        const byId = new Map();
+        for (const item of [...primaryItems, ...excludedItems]) {
+          if (!byId.has(item.record_id)) byId.set(item.record_id, item);
         }
+        merged = [...byId.values()].sort(newestFirst);
       }
 
-      const items = (await hydrateRecords(timed.call, records, signal)).slice(
-        0,
-        limit,
-      );
-
-      let total = items.length;
-      if (usedMetadataFilter && response.data?.next_page_cursor) {
+      const items = merged.slice(0, limit);
+      let total = merged.length;
+      if (response.data?.next_page_cursor) {
         const estimated = await estimateImageTotal(timed.call, ids, signal);
-        if (estimated !== undefined && estimated >= items.length) total = estimated;
+        if (estimated !== undefined) {
+          const combined = estimated + excludedItems.length;
+          if (combined >= total) total = combined;
+        }
       }
 
       return {
@@ -473,6 +536,8 @@ export function createImages({ upstream, readable, history }) {
           );
         }
       } else {
+        // ADR 0010 Slice 3 public multimodal search contract (query_blob_id + filter.modalities).
+        // Pre-Slice-3 cores rejecting query_blob_id fail fast with a clear 422 instead of retrying.
         response = await timed.call(
           "/v0/search",
           "POST",
@@ -487,7 +552,8 @@ export function createImages({ upstream, readable, history }) {
           signal,
         );
         if (shouldFallbackModality(response)) {
-          fallback = "unfiltered_image_query";
+          // Keep an image-capable metadata predicate first so non-image hits do not starve the limit.
+          fallback = "source_type_metadata";
           response = await timed.call(
             "/v0/search",
             "POST",
@@ -495,10 +561,37 @@ export function createImages({ upstream, readable, history }) {
               query_blob_id: queryBlobId,
               corpus_ids: ids,
               limit,
+              filter: {
+                metadata: [
+                  { field: "metadata.source_type", any_of: IMAGE_SOURCE_TYPES },
+                ],
+              },
             },
             10000,
             signal,
           );
+          if (
+            !isQueryBlobRejected(response) &&
+            (response.status === 400 ||
+              response.status === 409 ||
+              (response.status === 422 &&
+                response.data?.code === "metadata_filter_unavailable"))
+          ) {
+            // Over-fetch when unfiltered so removing non-image hits after hydration still fills `limit`.
+            fallback = "unfiltered_image_query";
+            const overfetchLimit = Math.min(MAX_LIMIT, Math.max(limit * 3, 60));
+            response = await timed.call(
+              "/v0/search",
+              "POST",
+              {
+                query_blob_id: queryBlobId,
+                corpus_ids: ids,
+                limit: overfetchLimit,
+              },
+              10000,
+              signal,
+            );
+          }
         }
         if (response.status !== 200) {
           const code = response.data?.code;
@@ -647,7 +740,7 @@ export function createImages({ upstream, readable, history }) {
       );
       signal?.throwIfAborted();
 
-      const items = enriched.filter(Boolean);
+      const items = enriched.filter(Boolean).slice(0, limit);
       const phases = parseServerTiming(response.serverTiming);
       const data = {
         mode,

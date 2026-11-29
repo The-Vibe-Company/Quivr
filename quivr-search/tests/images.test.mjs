@@ -13,7 +13,7 @@ const photoRecord = (id, corpus = "demo", extra = {}) => ({
   ...extra,
 });
 
-const photoVersion = (id, { headline, caption, blobId = `blob_${id}`, width = 1600, height = 1200, credit = "Example Pool" } = {}) => ({
+const photoVersion = (id, { headline, caption, blobId = `blob_${id}`, width = 1600, height = 1200, credit = "Example Pool", capturedAt = "2026-05-01T08:30:00Z" } = {}) => ({
   record_id: id,
   version_id: `ver_${id}`,
   accepted_at: "2026-05-01T10:00:00Z",
@@ -42,7 +42,7 @@ const photoVersion = (id, { headline, caption, blobId = `blob_${id}`, width = 16
         headline,
         caption,
         credit,
-        captured_at: "2026-05-01T08:30:00Z",
+        captured_at: capturedAt,
       },
     },
   },
@@ -259,7 +259,83 @@ test("POST /demo/images/search uses hydrated hit.media without extra version rea
   assert.equal(data.timing.phases.encode, 35);
 });
 
-test("POST /demo/images/search Image->Image falls back without filter.modalities and explains inactive image vectors", async () => {
+test("GET /demo/images/feed legacy fallback pages past text-heavy pages and merges excluded corpora newest-first", async () => {
+  // 1. Text-heavy legacy corpus: page 1 has only text records + cursor, page 2 has images.
+  const pageCalls = [];
+  const legacyImages = createImages({
+    readable: async () => ["legacy"],
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?") && path.includes("metadata=")) {
+        return { status: 422, data: { code: "metadata_filter_unavailable" } };
+      }
+      if (path.startsWith("/v0/records?")) {
+        const url = new URL(path, "http://local");
+        const cursor = url.searchParams.get("page_cursor") || "";
+        pageCalls.push(cursor);
+        if (!cursor) {
+          return {
+            status: 200,
+            data: {
+              items: [photoRecord("rec_t1", "legacy"), photoRecord("rec_t2", "legacy")],
+              next_page_cursor: "p2",
+            },
+          };
+        }
+        return {
+          status: 200,
+          data: {
+            items: [photoRecord("rec_i1", "legacy"), photoRecord("rec_i2", "legacy")],
+          },
+        };
+      }
+      if (path.includes("rec_t")) return { status: 200, data: textVersion(path.split("/")[3]) };
+      if (path.includes("rec_i1"))
+        return { status: 200, data: photoVersion("rec_i1", { headline: "Legacy photo 1", capturedAt: "2026-05-02T10:00:00Z" }) };
+      if (path.includes("rec_i2"))
+        return { status: 200, data: photoVersion("rec_i2", { headline: "Legacy photo 2", capturedAt: "2026-05-01T10:00:00Z" }) };
+      return { status: 404, data: {} };
+    },
+  });
+  const paged = await legacyImages.feed(new URLSearchParams({ limit: "2" }));
+  assert.deepEqual(pageCalls, ["", "p2"]);
+  assert.deepEqual(paged.items.map((i) => i.record_id), ["rec_i1", "rec_i2"]);
+  assert.equal(paged.total, 2);
+
+  // 2. Excluded corpus with a newer image merges and sorts newest-first before applying limit.
+  const mixed = createImages({
+    readable: async () => ["modern", "legacy"],
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?") && path.includes("metadata=")) {
+        return {
+          status: 200,
+          data: {
+            items: [photoRecord("rec_old1", "modern"), photoRecord("rec_old2", "modern")],
+            excluded_corpora: [{ corpus_id: "legacy", fields: ["metadata.source_type"] }],
+          },
+        };
+      }
+      if (path.startsWith("/v0/records?")) {
+        return {
+          status: 200,
+          data: { items: [photoRecord("rec_newest", "legacy")] },
+        };
+      }
+      if (path.includes("rec_old1"))
+        return { status: 200, data: photoVersion("rec_old1", { headline: "Old 1", capturedAt: "2026-05-01T08:00:00Z" }) };
+      if (path.includes("rec_old2"))
+        return { status: 200, data: photoVersion("rec_old2", { headline: "Old 2", capturedAt: "2026-05-01T07:00:00Z" }) };
+      if (path.includes("rec_newest"))
+        return { status: 200, data: photoVersion("rec_newest", { headline: "Newest from excluded", capturedAt: "2026-05-05T12:00:00Z" }) };
+      return { status: 404, data: {} };
+    },
+  });
+  const merged = await mixed.feed(new URLSearchParams({ limit: "2" }));
+  assert.deepEqual(merged.items.map((i) => i.record_id), ["rec_newest", "rec_old1"]);
+  assert.equal(merged.total, 3);
+});
+
+test("POST /demo/images/search Image->Image keeps source_type predicate first, over-fetches when unfiltered, and fails fast when query_blob_id is rejected", async () => {
+  // 1. Modality unavailable -> tries source_type predicate -> metadata unavailable -> over-fetches unfiltered.
   const sent = [];
   const images = createImages({
     readable: async () => ["demo"],
@@ -267,22 +343,79 @@ test("POST /demo/images/search Image->Image falls back without filter.modalities
       if (path === "/v0/search") {
         sent.push(body);
         if (body.filter?.modalities) {
-          return { status: 400, data: { code: "modality_filter_unavailable" } };
+          return { status: 409, data: { code: "modality_filter_unavailable" } };
         }
+        if (body.filter?.metadata) {
+          return { status: 422, data: { code: "metadata_filter_unavailable" } };
+        }
+        return {
+          status: 200,
+          data: {
+            items: [
+              { record_id: "rec_text1", version_id: "ver_rec_text1", rank: 1 },
+              { record_id: "rec_img1", version_id: "ver_rec_img1", rank: 2, score: 0.91 },
+              { record_id: "rec_img2", version_id: "ver_rec_img2", rank: 3, score: 0.85 },
+            ],
+          },
+        };
+      }
+      if (path === "/v0/records/rec_text1") return { status: 200, data: photoRecord("rec_text1", "demo") };
+      if (path === "/v0/records/rec_text1/versions/ver_rec_text1") return { status: 200, data: textVersion("rec_text1") };
+      if (path === "/v0/records/rec_img1") return { status: 200, data: photoRecord("rec_img1", "demo") };
+      if (path === "/v0/records/rec_img1/versions/ver_rec_img1") return { status: 200, data: photoVersion("rec_img1", { headline: "Match 1" }) };
+      if (path === "/v0/records/rec_img2") return { status: 200, data: photoRecord("rec_img2", "demo") };
+      if (path === "/v0/records/rec_img2/versions/ver_rec_img2") return { status: 200, data: photoVersion("rec_img2", { headline: "Match 2" }) };
+      return { status: 404, data: {} };
+    },
+  });
+
+  const { data } = await images.search({ query_blob_id: "blob_seed", limit: 2 });
+  assert.equal(sent.length, 3);
+  assert.deepEqual(sent[0].filter, { modalities: ["image"] });
+  assert.deepEqual(sent[1].filter, {
+    metadata: [{ field: "metadata.source_type", any_of: ["image", "photo"] }],
+  });
+  assert.equal(sent[2].filter, undefined);
+  assert.ok(sent[2].limit >= 60, "unfiltered fallback over-fetches to survive non-image filtering");
+  assert.equal(data.fallback, "unfiltered_image_query");
+  assert.deepEqual(data.items.map((i) => i.record_id), ["rec_img1", "rec_img2"]);
+
+  // 2. Pre-Slice-3 core rejecting query_blob_id itself fails fast with 422 (no wasted retries).
+  let calls = 0;
+  const legacyCore = createImages({
+    readable: async () => ["demo"],
+    upstream: async (path) => {
+      if (path === "/v0/search") {
+        calls++;
+        return {
+          status: 400,
+          data: { code: "invalid_request", field: "/query_blob_id", message: "unknown field query_blob_id" },
+        };
+      }
+      return { status: 404, data: {} };
+    },
+  });
+  await assert.rejects(
+    legacyCore.search({ query_blob_id: "blob_seed" }),
+    (err) => err.status === 422 && /espace vectoriel image/i.test(err.message),
+  );
+  assert.equal(calls, 1);
+
+  // 3. Inactive image vectors returns 503 after fallback.
+  const inactive = createImages({
+    readable: async () => ["demo"],
+    upstream: async (path, _method, body) => {
+      if (path === "/v0/search") {
+        if (body.filter?.modalities) return { status: 400, data: { code: "modality_filter_unavailable" } };
         return { status: 503, data: { code: "model_unavailable" } };
       }
       return { status: 404, data: {} };
     },
   });
-
   await assert.rejects(
-    images.search({ query_blob_id: "blob_seed" }),
+    inactive.search({ query_blob_id: "blob_seed" }),
     (err) => err.status === 503 && /espace vectoriel image/i.test(err.message),
   );
-  assert.equal(sent.length, 2);
-  assert.deepEqual(sent[0].filter, { modalities: ["image"] });
-  assert.equal(sent[1].filter, undefined);
-  assert.equal(sent[1].query_blob_id, "blob_seed");
 });
 
 test("server.mjs enforces auth, same-origin CSRF, corpus fence, and Server-Timing on /demo/images/*", async (t) => {
@@ -353,15 +486,43 @@ test("server.mjs enforces auth, same-origin CSRF, corpus fence, and Server-Timin
   let base = "";
   await new Promise((resolve, reject) => {
     let out = "";
-    child.stdout.on("data", (chunk) => {
+    let errOut = "";
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.stdout.off("data", onStdout);
+      child.stderr.off("data", onStderr);
+      child.off("error", onError);
+      child.off("exit", onExit);
+    };
+    const onStdout = (chunk) => {
       out += chunk.toString();
       const match = out.match(/listening on 127\.0\.0\.1:(\d+)/);
       if (match) {
         base = `http://127.0.0.1:${match[1]}`;
+        cleanup();
         resolve();
       }
-    });
-    child.once("exit", (code) => reject(new Error(`server exited ${code}`)));
+    };
+    const onStderr = (chunk) => {
+      errOut += chunk.toString();
+    };
+    const onError = (error) => {
+      cleanup();
+      reject(error);
+    };
+    const onExit = (code, signal) => {
+      cleanup();
+      reject(new Error(`server exited (code=${code}, signal=${signal}): ${errOut.trim()}`));
+    };
+    const timer = setTimeout(() => {
+      cleanup();
+      child.kill();
+      reject(new Error(`server did not become ready within 10s: ${errOut.trim()}`));
+    }, 10000);
+    child.stdout.on("data", onStdout);
+    child.stderr.on("data", onStderr);
+    child.once("error", onError);
+    child.once("exit", onExit);
   });
 
   // 1. Unauthenticated requests are rejected with 401.

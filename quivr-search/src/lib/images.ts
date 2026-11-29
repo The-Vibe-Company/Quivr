@@ -65,13 +65,22 @@ export function fetchImagesFeed(
   );
 }
 
+export type ImageSearchPayload =
+  | {
+      query: string;
+      query_blob_id?: never;
+      corpora?: string[];
+      limit?: number;
+    }
+  | {
+      query_blob_id: string;
+      query?: never;
+      corpora?: string[];
+      limit?: number;
+    };
+
 export function searchImages(
-  payload: {
-    query?: string;
-    query_blob_id?: string;
-    corpora?: string[];
-    limit?: number;
-  },
+  payload: ImageSearchPayload,
   signal?: AbortSignal,
 ): Promise<ImagesSearchResponse> {
   return request<ImagesSearchResponse>(
