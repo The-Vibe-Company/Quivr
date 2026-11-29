@@ -565,7 +565,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     try {
       for (let reads = 0; reads < 3; reads++) {
         const timeout = budget(READ_TIMEOUT_MS);
-        if (timeout <= 0) return { id, response: null };
+        if (timeout <= 0) return { id, deferred: true, lane: { cursor, skip, last } };
         const response = await upstream(recordsPath([id], predicates, limit, cursor), "GET", undefined, timeout, signal);
         if (response.status !== 200) return { id, response };
         const items = response.data?.items || [];
@@ -589,42 +589,44 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // page there, so no later page holds a newer row.
   async function listApart(ids, predicates, limit, { lanes, excluded, done = [] }, signal, budget) {
     const read = await Promise.all(ids.filter((id) => lanes.has(id)).map((id) => lanePage(id, lanes.get(id), predicates, limit, signal, budget)));
-    const failed = read.filter((r) => !r.ok);
+    const deferred = read.filter((r) => r.deferred);
+    const failed = read.filter((r) => !r.ok && !r.deferred);
     const changed = failed.find((r) => r.response?.status === 409);
     if (changed) throw listRefusal(changed.response);
     const ok = read.filter((r) => r.ok);
     if (!ok.length) {
       // None answers: a refusal other than the filter's breadth says why, else that one.
+      if (!failed.length) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
       const other = failed.find((r) => !(r.response?.status === 422 && LIST_ISOLATED.has(r.response.data?.code)));
       throw listRefusal(other ? other.response : failed[0].response);
     }
     const accepted = new Map();
     const readAccepted = async (record) => {
-      if (!record?.current_version_id || accepted.has(record.record_id)) return;
+      if (!record?.current_version_id || accepted.has(record.record_id)) return true;
       const timeout = budget(READ_TIMEOUT_MS);
-      if (timeout <= 0) {
-        accepted.set(record.record_id, -Infinity);
-        return;
-      }
+      if (timeout <= 0) return false;
       const data = await version(record.record_id, record.current_version_id, signal, timeout).catch((error) => {
         if (signal?.aborted) throw error;
         return null;
       });
       const at = Date.parse(data?.accepted_at);
       accepted.set(record.record_id, Number.isFinite(at) ? at : -Infinity);
+      return true;
     };
     const heads = ok.map((r) => ({ ...r, taken: 0 }));
+    let budgetExhausted = false;
     if (ok.length > 1) {
       // Hydrate only the current head of each surviving lane, then lazily read
       // the next row of whichever lane emits — bounding reads to at most
       // ok.length + items.length instead of every fetched row in every lane.
-      await Promise.all(heads.map((h) => (h.items.length ? readAccepted(h.items[0]) : undefined)));
+      const ready = await Promise.all(heads.map((h) => (h.items.length ? readAccepted(h.items[0]) : true)));
       signal?.throwIfAborted();
+      budgetExhausted = ready.some((r) => r === false);
     }
     const time = (r) => accepted.get(r.record_id) ?? -Infinity;
     const newer = (a, b) => time(a) > time(b) || (time(a) === time(b) && a.record_id > b.record_id);
     const items = [];
-    while (items.length < limit) {
+    while (items.length < limit && !budgetExhausted) {
       let best;
       for (const h of heads)
         if (h.taken < h.items.length && (!best || newer(h.items[h.taken], best.items[best.taken]))) best = h;
@@ -632,16 +634,23 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       items.push(best.items[best.taken++]);
       if (best.taken === best.items.length && best.next) break;
       if (ok.length > 1 && items.length < limit && best.taken < best.items.length) {
-        await readAccepted(best.items[best.taken]);
+        const loaded = await readAccepted(best.items[best.taken]);
         signal?.throwIfAborted();
+        if (!loaded) {
+          budgetExhausted = true;
+          break;
+        }
       }
     }
+    if (budgetExhausted && items.length === 0)
+      throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
     const after = new Map();
     for (const h of heads) {
       if (h.taken < h.items.length)
         after.set(h.id, { cursor: h.cursor, skip: h.skip + h.taken, last: h.taken ? h.items[h.taken - 1].record_id : h.last });
       else if (h.next) after.set(h.id, { cursor: h.next, skip: 0, last: null });
     }
+    for (const d of deferred) after.set(d.id, d.lane);
     const left = new Map(excluded.map((e) => [e.corpus_id, e]));
     for (const e of ok.flatMap((r) => r.excluded)) if (!left.has(e.corpus_id)) left.set(e.corpus_id, e);
     for (const r of failed) left.set(r.id, { corpus_id: r.id, fields: [], reason: exclusionReason(r.response) });
@@ -744,14 +753,19 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       .filter((hit) => !seen.has(hit.record_id) && seen.add(hit.record_id));
     const records = [];
     const queue = [...hits.entries()];
+    let hydrationFailed = false;
     await Promise.all(
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
         for (let next; !signal?.aborted && (next = queue.shift()); ) {
           const [index, hit] = next;
           const remaining = SEARCH_TIMEOUT_MS - (Date.now() - startedAt);
-          if (remaining <= 0) break;
+          if (remaining <= 0) {
+            hydrationFailed = true;
+            break;
+          }
           const source = await sourceOf(hit.record_id, signal, Math.min(READ_TIMEOUT_MS, remaining)).catch((error) => {
             if (signal?.aborted) throw error;
+            hydrationFailed = true;
             return null;
           });
           if (source) records[index] = { record_id: hit.record_id, source, withdrawn: false, current_version_id: hit.version_id };
@@ -760,7 +774,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     );
     signal?.throwIfAborted();
     const hydrated = records.filter(Boolean);
-    if (hits.length > 0 && hydrated.length === 0)
+    if (hits.length > 0 && hydrated.length === 0 && hydrationFailed)
       throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
     const timing = parseServerTiming(response.serverTiming);
     return {
