@@ -6,6 +6,9 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
 
@@ -14,7 +17,30 @@ var _ content.FacetReader = RecordStore{}
 // CountFacets aggregates current eligible Record Versions in one statement,
 // so every field sees the same snapshot. Arrays count documents, not members.
 func (s RecordStore) CountFacets(ctx context.Context, org string, q content.FacetQuery) ([]content.Facet, error) {
-	counted, err := facetRows(ctx, database(ctx, s.Pool), org, q, "")
+	db := database(ctx, s.Pool)
+	sql, args, indexed, err := planFacetRows(ctx, db, org, q, "")
+	if err != nil {
+		return nil, err
+	}
+	if pool, ok := db.(*pgxpool.Pool); ok {
+		// A transaction of its own carries the planner settings; inside a
+		// caller's transaction they would outlive this read.
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback(context.WithoutCancel(ctx))
+		if err = customPlans(ctx, tx); err != nil {
+			return nil, err
+		}
+		if indexed {
+			if err = hashJoinsOnly(ctx, tx); err != nil {
+				return nil, err
+			}
+		}
+		db = tx
+	}
+	counted, err := scanFacetRows(ctx, db, len(q.Fields), sql, args)
 	if err != nil {
 		return nil, err
 	}
@@ -45,23 +71,63 @@ func decodeFacets(fields []content.FacetField, counted [][]rawBucket) ([]content
 // facetRows counts each field's buckets; below, when set, keeps only Records
 // whose ID sorts under it: a uniform sample, since Record IDs are hashes.
 func facetRows(ctx context.Context, db querier, org string, q content.FacetQuery, below string) ([][]rawBucket, error) {
-	out := make([][]rawBucket, len(q.Fields))
-	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
-		return out, nil
+	sql, args, _, err := planFacetRows(ctx, db, org, q, below)
+	if err != nil {
+		return nil, err
 	}
-	var sql string
-	var args []any
-	if canUseFilterValuesFacets(q) {
+	return scanFacetRows(ctx, db, len(q.Fields), sql, args)
+}
+
+// planFacetRows picks the statement that counts a query. The third result
+// reports a full scan of the filter-values index, which wants hash joins.
+//
+// Only a count over every Record reads the filter values. A sample of about
+// 15 000 Records is read from projection_metadata instead: finding those
+// Records' values in the filter-values table takes one index probe for each
+// field of each Record, many times the work of reading their metadata rows.
+func planFacetRows(ctx context.Context, db querier, org string, q content.FacetQuery, below string) (string, []any, bool, error) {
+	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
+		return "", nil, false, nil
+	}
+	if below == "" && canUseFilterValuesFacets(q) {
 		ready, err := filterValuesReady(ctx, db, org, q.Records.FilterRoutes)
 		if err != nil {
-			return nil, err
+			return "", nil, false, err
 		}
 		if ready {
-			sql, args = filterValuesFacetRowsSQL(ctx, org, q, below)
+			sql, args := filterValuesFacetRowsSQL(ctx, org, q, below)
+			return sql, args, true, nil
 		}
 	}
+	sql, args := facetRowsSQL(ctx, org, q, below)
+	return sql, args, false, nil
+}
+
+// customPlans plans each facet statement for the values it is given. The
+// connection pool prepares statements, and from its sixth run of one the
+// server may keep a generic plan: it knows neither the Corpus, the field nor
+// how few Records a sample keeps, so it estimates every count as small, and
+// the nested-loop plans it chooses read a field one index probe at a time.
+func customPlans(ctx context.Context, tx querier) error {
+	_, err := tx.Exec(ctx, `SELECT set_config('plan_cache_mode','force_custom_plan',true)`)
+	return err
+}
+
+// hashJoinsOnly makes the planner join with hashes for the rest of the
+// transaction. The filter-values index holds one row for each field of each
+// Record, and the planner takes a field's rows for a handful: it estimates
+// the dates index at about a hundredth of its rows, then joins every one of a
+// million rows to its Record and Version by index probes. Such a count reads
+// every current Record, so hashing the Records once is always the cheaper way.
+func hashJoinsOnly(ctx context.Context, tx querier) error {
+	_, err := tx.Exec(ctx, `SELECT set_config('enable_nestloop','off',true)`)
+	return err
+}
+
+func scanFacetRows(ctx context.Context, db querier, fields int, sql string, args []any) ([][]rawBucket, error) {
+	out := make([][]rawBucket, fields)
 	if sql == "" {
-		sql, args = facetRowsSQL(ctx, org, q, below)
+		return out, nil
 	}
 	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {
@@ -83,14 +149,20 @@ func facetRows(ctx context.Context, db querier, org string, q content.FacetQuery
 
 // canUseFilterValuesFacets reports whether a query can aggregate directly from
 // projection_metadata_filter_values instead of detoasting projection_metadata.data.
-// Only single string / string_array fields without datetime range predicates use
-// the index-only path so timestamp parsing and microsecond bounds keep exact parity.
+// Only a single string, string_array or datetime field, without datetime range
+// predicates, uses the index-only path so timestamp parsing and microsecond
+// bounds keep exact parity. A datetime field is bucketed from the epoch
+// milliseconds stored at publication: projections keep it as a strict
+// millisecond RFC 3339 instant (corpus.FilterDate), which that column holds
+// for every row, so no value is lost by reading the column instead of the JSON.
+// A stored value that is no such instant has no epoch: the index leaves it
+// out of the count, where reading the JSON would fail the whole count.
 func canUseFilterValuesFacets(q content.FacetQuery) bool {
 	if len(q.Fields) != 1 || len(q.Records.FilterRoutes) == 0 {
 		return false
 	}
 	t := q.Fields[0].Type
-	if t != "string" && t != "string_array" {
+	if t != "string" && t != "string_array" && t != "datetime" {
 		return false
 	}
 	for _, route := range q.Records.FilterRoutes {
@@ -157,14 +229,37 @@ func filterValuesFacetRowsSQL(ctx context.Context, org string, q content.FacetQu
 	}
 	where += " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.")
 
-	sql := `SELECT ` + bind(0) + `::int AS idx,fv.value AS value,count(*)::bigint AS count` +
-		` FROM projection_metadata_filter_values fv` +
+	// record_versions stays joined: eligibleVersionSQL reads v.baseline_ready
+	// and v.quarantined, which no other table holds.
+	const from = ` FROM projection_metadata_filter_values fv` +
 		` JOIN records ON records.organization=fv.organization AND records.corpus_id=fv.corpus_id AND records.current_version_id=fv.version_id` +
 		` JOIN record_versions v ON v.organization=records.organization AND v.id=records.current_version_id` +
-		` WHERE ` + where +
+		` WHERE `
+	if f.Type == "datetime" {
+		// Count per UTC day first, in integers, straight from the dates index:
+		// a day, month or year bucket is a whole number of days, so converting
+		// the few distinct days afterwards gives the same buckets as truncating
+		// every instant, and a million dates never go through timestamp code.
+		// Epochs outside years 1-9999 cannot be formatted as a bucket.
+		where += fmt.Sprintf(" AND fv.date_epoch_ms IS NOT NULL AND fv.date_epoch_ms BETWEEN %d AND %d", minFacetEpochMS, maxFacetEpochMS)
+		interval := bind(f.Interval)
+		limit := bind(f.Limit)
+		sql := `SELECT idx,value,count FROM (SELECT ` + bind(0) + `::int AS idx,bucket.value AS value,sum(bucket.documents)::bigint AS count FROM (SELECT ` +
+			`to_jsonb(to_char(date_trunc(` + interval + `::text,(date '0001-01-01'+days.day::int)::timestamp),'YYYY-MM-DD"T"HH24:MI:SS"Z"')) AS value,days.documents` +
+			` FROM (SELECT (fv.date_epoch_ms+` + fmt.Sprint(-minFacetEpochMS) + `)/86400000 AS day,count(*) AS documents` + from + where + ` GROUP BY 1) days) bucket` +
+			` GROUP BY bucket.value ORDER BY count DESC,bucket.value::text COLLATE "C" LIMIT ` + limit + `) counted ORDER BY value::text COLLATE "C"`
+		return sql, args
+	}
+	sql := `SELECT ` + bind(0) + `::int AS idx,fv.value AS value,count(*)::bigint AS count` + from + where +
 		` GROUP BY fv.value ORDER BY count DESC,fv.value::text COLLATE "C" LIMIT ` + bind(f.Limit)
 	return sql, args
 }
+
+// Epoch milliseconds of 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999Z.
+const (
+	minFacetEpochMS = -62135596800000
+	maxFacetEpochMS = 253402300799999
+)
 
 func facetRowsSQL(ctx context.Context, org string, q content.FacetQuery, below string) (string, []any) {
 	args := []any{org, q.Records.CorpusIDs}

@@ -106,6 +106,7 @@ QUIVR_DEMO_URL=https://<live demo> npm run journeys:live --prefix quivr-search/j
 | `QUIVR_API_KEY` | Server-only core credential with corpus/content/search permissions (`connectors:*`, `changes:read` for Sources/Veille; `observability:read` for Admin in combined mode) |
 | `QUIVR_ADMIN_URL`, `QUIVR_ADMIN_KEY` | Optional internal admin listener URL and dedicated `observability:read` key for `/v0/admin/*` when separated from `QUIVR_API_URL` |
 | `QUIVR_DEMO_CORPORA` | Optional comma-separated names (or IDs) of other corpora the demo reads: the Fil, search and the Explorer can span them (at most 16 at a time); sources, alerts and added texts stay on the demo corpus. Every corpus the key can read with that name is read, every other corpus is refused. At startup, one error line names the entries that match no corpus. The key needs read, search and `changes:read` on them |
+| `QUIVR_DEMO_FACET_ACCURACY` | Optional `fast` to answer `/demo/explore/facets` requests that name no `accuracy` from the engine's stored counts or a sample (labelled `as_of` or `approximate`) instead of an exact count, which reads every document and takes seconds on a million. Any other value, and unset, keep exact counts. A request's own `accuracy=` always wins |
 | `DEMO_PASSWORD` | Shared demo password, required on public binds |
 | `HOST`, `PORT` | Bind address/port; defaults `127.0.0.1:5183` |
 | `DEMO_SECURE_COOKIE` | Set `true` behind HTTPS; cookie is always HttpOnly and SameSite=Strict |

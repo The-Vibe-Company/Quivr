@@ -583,7 +583,10 @@ function coalesce(inFlight, key, signal, timeout, run) {
   return awaitWaiter(entry, signal, timeout);
 }
 
-export function createExplorer({ upstream, readable, picked, demo, history }) {
+export function createExplorer({ upstream, readable, picked, demo, history, facetAccuracy }) {
+  // What a facet request without ?accuracy= asks for. Exact unless the
+  // deployment opts into fast counts (QUIVR_DEMO_FACET_ACCURACY).
+  const defaultAccuracy = facetAccuracy === "fast" ? "fast" : "exact";
   // Corpora as the engine describes them, read again after a minute.
   const corpora = new Map();
   const corporaInFlight = new Map();
@@ -1606,13 +1609,14 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     /**
      * GET /demo/explore/facets: each field's values and how many documents
      * have them, or one field's (?field=). ?accuracy=fast lets the engine
-     * answer from its stored counts or a sample. ?modality= scopes the
-     * counts like the list of that mode (Textes counts texts only).
+     * answer from its stored counts or a sample; without it the counts are
+     * exact, unless the deployment sets its default to fast. ?modality=
+     * scopes the counts like the list of that mode (Textes counts texts only).
      */
     async facets(params, signal) {
       const ids = await picked(params);
       const predicates = withModalityPredicates(predicatesOf(params.get("metadata")), modalityOf(params.get("modality")));
-      const accuracy = params.get("accuracy") || "exact";
+      const accuracy = params.get("accuracy") || defaultAccuracy;
       if (!["exact", "fast"].includes(accuracy)) throw failure(422, "Cette précision de comptage n’est pas valide.");
       const infos = await Promise.all(ids.map((id) => corpus(id, signal)));
       let fields = [...COMMON_FIELDS, ...(ids.length === 1 ? infos[0].own : [])];

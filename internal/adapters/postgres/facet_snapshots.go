@@ -137,15 +137,94 @@ func (s RecordStore) snapshotDurationExceedsExactAttempt(ctx context.Context, or
 // run serialized background refreshes pass a non-empty workMem to avoid spills
 // without expanding memory on concurrent request-path fallback queries.
 func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content.FacetQuery, below string, limit time.Duration, workMem string) ([][]rawBucket, error) {
+	var out [][]rawBucket
+	err := s.bounded(ctx, limit, workMem, pgx.ReadCommitted, func(tx pgx.Tx) error {
+		sql, args, indexed, err := planFacetRows(ctx, tx, org, q, below)
+		if err != nil {
+			return err
+		}
+		if indexed {
+			if err = hashJoinsOnly(ctx, tx); err != nil {
+				return err
+			}
+		}
+		out, err = scanFacetRows(ctx, tx, len(q.Fields), sql, args)
+		return err
+	})
+	return out, err
+}
+
+// boundedFieldRows counts every field of a query with no predicate in one
+// repeatable-read snapshot, as a single statement would, but each field that
+// the filter-values index can count by itself as a statement of its own. One
+// statement for all of them reads and detoasts every Record's metadata,
+// where such a field needs only its own rows of the index; the other fields
+// still share one statement.
+func (s RecordStore) boundedFieldRows(ctx context.Context, org string, q content.FacetQuery, limit time.Duration, workMem string) ([][]rawBucket, error) {
+	out := make([][]rawBucket, len(q.Fields))
+	err := s.bounded(ctx, limit, workMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
+		var rest []int
+		for i, f := range q.Fields {
+			one := q
+			one.Fields = []content.FacetField{f}
+			sql, args, indexed, err := planFacetRows(ctx, tx, org, one, "")
+			if err != nil {
+				return err
+			}
+			if !indexed {
+				rest = append(rest, i)
+				continue
+			}
+			if err = hashJoinsOnly(ctx, tx); err != nil {
+				return err
+			}
+			counted, err := scanFacetRows(ctx, tx, 1, sql, args)
+			if err != nil {
+				return err
+			}
+			out[i] = counted[0]
+		}
+		if len(rest) == 0 {
+			return nil
+		}
+		// The remaining fields read projection_metadata, where the planner's
+		// own join choice stands.
+		if _, err := tx.Exec(ctx, `SELECT set_config('enable_nestloop','on',true)`); err != nil {
+			return err
+		}
+		others := q
+		others.Fields = make([]content.FacetField, len(rest))
+		for j, i := range rest {
+			others.Fields[j] = q.Fields[i]
+		}
+		sql, args, _, err := planFacetRows(ctx, tx, org, others, "")
+		if err != nil {
+			return err
+		}
+		counted, err := scanFacetRows(ctx, tx, len(rest), sql, args)
+		if err != nil {
+			return err
+		}
+		for j, i := range rest {
+			out[i] = counted[j]
+		}
+		return nil
+	})
+	return out, err
+}
+
+// bounded runs fn in a read-only transaction under the statement limit and
+// work_mem it names; see boundedFacetRows for why the timeouts are set so.
+func (s RecordStore) bounded(ctx context.Context, limit time.Duration, workMem string, isolation pgx.TxIsoLevel, fn func(pgx.Tx) error) error {
 	conn, err := s.Pool.Acquire(ctx)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	stmtMS := max(limit.Milliseconds(), 1)
 	txMS := min(stmtMS+5000, int64(2147483647))
 	if _, err = conn.Exec(ctx, `SELECT set_config('transaction_timeout',$1,false)`, fmt.Sprint(txMS)); err != nil {
 		conn.Release()
-		return nil, err
+		return err
 	}
 	defer func() {
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
@@ -155,16 +234,19 @@ func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content
 		}
 		conn.Release()
 	}()
-	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly, IsoLevel: isolation})
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
 	if _, err = tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true),CASE WHEN $2<>'' THEN set_config('work_mem',$2,true) END`,
 		fmt.Sprint(stmtMS), workMem); err != nil {
-		return nil, err
+		return err
 	}
-	return facetRows(ctx, tx, org, q, below)
+	if err = customPlans(ctx, tx); err != nil {
+		return err
+	}
+	return fn(tx)
 }
 
 // snapshotScope says whether snapshots can answer the request exactly: no
@@ -434,7 +516,7 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 		}
 	}
 	q := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{corpusID}, FilterRoutes: []content.CatalogFilterRoute{{CorpusID: corpusID, GenerationID: generation}}}, Fields: fields}
-	counted, err := s.boundedFacetRows(ctx, org, q, "", facetSnapshotDeadline, facetSnapshotWorkMem)
+	counted, err := s.boundedFieldRows(ctx, org, q, facetSnapshotDeadline, facetSnapshotWorkMem)
 	if err != nil {
 		shrinkLease()
 		return err

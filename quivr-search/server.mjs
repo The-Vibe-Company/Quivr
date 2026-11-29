@@ -188,6 +188,7 @@ const explorer = createExplorer({
   picked,
   demo: corpora.demo,
   history,
+  facetAccuracy: process.env.QUIVR_DEMO_FACET_ACCURACY,
 });
 const images = createImages({
   upstream: (...args) => upstream(...args),
