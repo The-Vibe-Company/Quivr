@@ -1098,7 +1098,7 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 				searchCtx, cancelSearch = context.WithCancel(ctx)
 				defer cancelSearch()
 				enc = startEncode(ctx, encode, cancelSearch)
-				defer enc.cancel()
+				defer enc.stop()
 				pq.Pending = enc.vector
 			} else {
 				vector, elapsed, err := encode(ctx)
@@ -1133,11 +1133,11 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 			// The encoder's own failure is the error, as when it ran first;
 			// a search that failed first stops the encoder and waits for it.
 			if err != nil {
-				enc.cancel()
+				enc.stop()
 			}
 			<-enc.finished
 			fc.phases.QueryEncoding += enc.elapsed
-			if enc.err != nil {
+			if enc.failed {
 				return fc, enc.err
 			}
 		}
@@ -1150,7 +1150,7 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 	}
 	if len(fallback) > 0 {
 		keywords := pq
-		keywords.Mode, keywords.Space, keywords.Vector, keywords.Hybrid = "lexical", "", nil, nil
+		keywords.Mode, keywords.Space, keywords.Vector, keywords.Pending, keywords.Hybrid = "lexical", "", nil, nil, nil
 		keywords.K = fetchFor(c.K, fallback, keywords.Field)
 		keywords.CorpusIDs = nil
 		for _, route := range fallback {
@@ -1206,9 +1206,20 @@ type pendingEncode struct {
 	vector   *PendingVector
 	cancel   context.CancelFunc
 	finished chan struct{}
-	// elapsed and err are the encoder's own, valid once finished is closed.
+	// stopped is set before the search ends the encoder, so that the
+	// encoder's cancellation is not mistaken for its failure.
+	stopped atomic.Bool
+	// elapsed and err are the encoder's own, valid once finished is closed;
+	// failed reports an error the encoder returned on its own.
 	elapsed time.Duration
 	err     error
+	failed  bool
+}
+
+// stop ends an encoder whose answer the search no longer needs.
+func (e *pendingEncode) stop() {
+	e.stopped.Store(true)
+	e.cancel()
 }
 
 // startEncode runs encode on a new goroutine. A panic is ErrPanicked, as it is
@@ -1225,8 +1236,9 @@ func startEncode(ctx context.Context, encode func(context.Context) ([]float32, t
 			v, enc.elapsed, err = encode(ctx)
 			return err
 		})
+		enc.failed = enc.err != nil && !enc.stopped.Load()
 		resolve(v, enc.err)
-		if enc.err != nil {
+		if enc.failed {
 			onFailure()
 		}
 	}()
