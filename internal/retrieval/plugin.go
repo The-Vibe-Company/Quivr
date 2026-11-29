@@ -1012,7 +1012,7 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 		}
 		text = normalized
 	}
-	pq := Request{EvaluationPlugin: q.EvaluationPlugin, Query: text, CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces, Modalities: q.Modalities, Metadata: q.Metadata, RecordIDs: q.RecordIDs, VersionIDs: q.VersionIDs, GroupBy: c.GroupBy, Space: c.Space, Field: c.EffectiveField(), Limit: c.K, K: fetch(c.K)}
+	pq := Request{EvaluationPlugin: q.EvaluationPlugin, Query: text, CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces, Modalities: q.Modalities, Metadata: q.Metadata, RecordIDs: q.RecordIDs, VersionIDs: q.VersionIDs, GroupBy: c.GroupBy, Space: c.Space, Field: c.EffectiveField(), Limit: c.K}
 	switch c.Primitive {
 	case plugins.PrimitiveBM25:
 		pq.Mode, pq.Space = "lexical", ""
@@ -1040,6 +1040,7 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 			}
 		}
 	}
+	pq.K = fetchFor(c.K, routes, pq.Field)
 	if c.Filter != nil && len(c.Filter.SourceNamespaces) > 0 {
 		pq.SourceNamespaces = c.Filter.SourceNamespaces
 		for _, r := range routes {
@@ -1120,6 +1121,7 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 	if len(fallback) > 0 {
 		keywords := pq
 		keywords.Mode, keywords.Space, keywords.Vector, keywords.Hybrid = "lexical", "", nil, nil
+		keywords.K = fetchFor(c.K, fallback, keywords.Field)
 		keywords.CorpusIDs = nil
 		for _, route := range fallback {
 			keywords.CorpusIDs = append(keywords.CorpusIDs, route.CorpusID)
@@ -1326,15 +1328,37 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 	return nil
 }
 
-// fetch is how many projected objects serving k candidates asks the index
-// for: three per candidate, since a segment has up to three objects (its
-// lexical anchor and one or, while its embedding is replaced, two enriched
-// objects), and never fewer than CandidateLimit, so the index query, and
-// therefore its ranking, does not depend on k. Hybrid fusion normalizes each
-// side over what it retrieved and the vector index widens its search with the
-// limit: a smaller fetch could order the same candidates differently.
+// fetch is how many projected objects serving k candidates asks a legacy
+// (non-item-projected) index for: three per candidate, since a segment has up
+// to three objects (its lexical anchor and one or, while its embedding is
+// replaced, two enriched objects), and never fewer than CandidateLimit, so the
+// index query, and therefore its ranking, does not depend on k.
 func fetch(k int) int {
 	return max(3*k, CandidateLimit)
+}
+
+// fetchFor bounds the projection query depth for the routed generations.
+// Unified item-keyword generations (ItemKeywordsProjected) already deduplicate
+// items/segments inside the projection adapter, so they need only bounded
+// hydration headroom above k instead of the 3x legacy overfetch. FieldLexical
+// still queries the legacy passage path and keeps the 3x floor.
+func fetchFor(k int, routes []Route, field string) int {
+	if len(routes) > 0 && field != FieldLexical {
+		allItemProjected := true
+		for _, r := range routes {
+			if !r.Generation.ItemKeywordsProjected {
+				allItemProjected = false
+				break
+			}
+		}
+		if allItemProjected {
+			if k <= 0 {
+				return CandidateLimit
+			}
+			return k + min(max(k/4, 5), 20)
+		}
+	}
+	return fetch(k)
 }
 
 // hydrate rechecks and reads candidates from canonical storage in one batch,

@@ -122,6 +122,15 @@ class CoreEntrypointTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'QUIVR_QUERY_ENCODER_BACKEND'):
             core_entrypoint.sidecar_commands({**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1',
                                               'QUIVR_QUERY_ENCODER_BACKEND': 'invalid'}, 'api')
+        for max_running in ('1', '2', '8'):
+            commands = core_entrypoint.sidecar_commands({**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1',
+                                                         'QUIVR_QUERY_ENCODER_MAX_RUNNING': max_running}, 'api')
+            encoder_env = next(child for name, _, _, child in commands if name == 'text-encoder')
+            self.assertEqual(encoder_env['QUIVR_QUERY_ENCODER_MAX_RUNNING'], max_running)
+        for bad_running in ('0', '9', 'many'):
+            with self.assertRaisesRegex(ValueError, 'QUIVR_QUERY_ENCODER_MAX_RUNNING'):
+                core_entrypoint.sidecar_commands({**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1',
+                                                  'QUIVR_QUERY_ENCODER_MAX_RUNNING': bad_running}, 'api')
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             python_bin = root / 'python'

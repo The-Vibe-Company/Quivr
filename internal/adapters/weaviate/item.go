@@ -1392,23 +1392,30 @@ func identityConditions(q retrieval.Request) []filter {
 }
 
 func (s *Store) itemWhere(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, kind string) (filter, error) {
+	where, _, err := s.itemWhereMatched(ctx, routes, scope, q, kind)
+	return where, err
+}
+
+func (s *Store) itemWhereMatched(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, kind string) (filter, bool, error) {
 	clauses := make([]filter, 0, len(routes))
 	for _, r := range routes {
 		if !className.MatchString(r.Generation.Collection) || r.Generation.ID == "" {
-			return filter{}, errors.New("invalid projection route")
+			return filter{}, false, errors.New("invalid projection route")
 		}
 		typed, missing, err := corpus.ResolveFilters(q.Metadata, r.Generation.Fields)
 		if err != nil {
-			return filter{}, err
+			return filter{}, false, err
 		}
 		if len(missing) > 0 {
 			continue
 		}
 		if len(typed) > 0 && !r.Generation.MetadataProjected {
-			return filter{}, retrieval.ErrMetadataFilterUnavailable
+			return filter{}, false, retrieval.ErrMetadataFilterUnavailable
 		}
-		if err = s.ensureMetadata(ctx, r.Generation); err != nil {
-			return filter{}, err
+		if len(typed) > 0 {
+			if err = s.ensureMetadata(ctx, r.Generation); err != nil {
+				return filter{}, false, err
+			}
 		}
 		values := make([]filter, 0, 4+len(typed))
 		values = append(values, routeVisibility(ctx, r.CorpusID))
@@ -1424,16 +1431,16 @@ func (s *Store) itemWhere(ctx context.Context, routes []retrieval.Route, scope c
 		clauses = append(clauses, and(values...))
 	}
 	if len(clauses) == 0 {
-		return filter{}, nil
+		return filter{}, false, nil
 	}
-	kinds := equal(itemKind, kind)
-	if kind == "vector" {
-		// Include earlier enriched objects with the passage kind; nearVector
-		// only scores objects carrying this target vector.
-		kinds = or(kinds, equal(itemKind, "passage"), equal(itemKind, segmentKind))
+	var kinds filter
+	if kind == "item" {
+		kinds = equal(itemKind, "item")
 	} else if kind == "passage" {
-		kinds = or(kinds, equal(itemKind, segmentKind))
+		kinds = or(equal(itemKind, "passage"), equal(itemKind, segmentKind))
 	}
+	// When kind == "vector", omit the itemKind OR filter: item anchors have no
+	// vectors, and nearVector already restricts to objects carrying the named vector.
 	all := make([]filter, 0, 5)
 	if tenantFrom(ctx) == "" {
 		all = append(all, equal("organization", scope.Organization))
@@ -1450,11 +1457,11 @@ func (s *Store) itemWhere(ctx context.Context, routes []retrieval.Route, scope c
 	}
 	modality, err := s.modalityFilter(ctx, routes, q.Modalities, property)
 	if err != nil {
-		return filter{}, err
+		return filter{}, false, err
 	}
 	all = append(all, modality)
 	all = append(all, identityConditions(q)...)
-	return and(all...), nil
+	return and(all...), true, nil
 }
 
 type candidateID struct {
@@ -1988,13 +1995,17 @@ func (s *Store) itemSearch(ctx context.Context, routes []retrieval.Route, scope 
 }
 
 func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartition, scope corpus.Scope, q retrieval.Request, limit int, grouped bool, sparse map[candidateID]content.Candidate, densePassages func() map[candidateID]content.Candidate) error {
-	where, err := s.itemWhere(ctx, p.routes, scope, q, "item")
-	if err != nil || where.operator == 0 {
+	where, matched, err := s.itemWhereMatched(ctx, p.routes, scope, q, "item")
+	if err != nil || !matched {
 		return err
 	}
 	requests := itemBM25(p, q.Query)
 	query := itemPassageTerms(q.Query, p.analyzers)
 	items := make(map[candidateID]content.Candidate, limit)
+	stopTarget := limit
+	if grouped {
+		stopTarget = min(limit, max(passageSelectionLimit(q, limit), q.Limit))
+	}
 	// An ownerless item may not yet have passages from the selected
 	// ingestion owner. Allow one refill at twice the candidate depth.
 	for round, depth := 0, limit; round < 2; round, depth = round+1, min(maxItemPassages, depth*2) {
@@ -2020,8 +2031,8 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 		if len(items) == 0 {
 			break
 		}
-		passageWhere, err := s.itemWhere(ctx, p.routes, scope, q, "passage")
-		if err != nil {
+		passageWhere, passageMatched, err := s.itemWhereMatched(ctx, p.routes, scope, q, "passage")
+		if err != nil || !passageMatched {
 			return err
 		}
 		ranked := ordered(items)
@@ -2049,7 +2060,7 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 				}
 			}
 		} else {
-			rows, exhausted, err = s.selectSparseGroupedPassages(ctx, collection, passageWhere, ranked, query, passageSelectionLimit(q, limit), densePassages)
+			rows, exhausted, err = s.selectSparseGroupedPassages(ctx, collection, passageWhere, ranked, query, passageSelectionLimit(q, limit), stopTarget, densePassages)
 			if err != nil {
 				return err
 			}
@@ -2072,14 +2083,14 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 				sparse[id] = c
 			}
 		}
-		if len(chosen) >= limit || !more || depth >= maxItemPassages || exhausted {
+		if len(chosen) >= stopTarget || !more || depth >= maxItemPassages || exhausted {
 			break
 		}
 	}
 	return nil
 }
 
-func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection string, passageWhere filter, ranked []content.Candidate, query []passageTerms, selectK int, densePassages func() map[candidateID]content.Candidate) ([]itemRow, bool, error) {
+func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection string, passageWhere filter, ranked []content.Candidate, query []passageTerms, selectK, minTotal int, densePassages func() map[candidateID]content.Candidate) ([]itemRow, bool, error) {
 	topCount := min(len(ranked), selectK)
 	top := ranked[:topCount]
 	tail := ranked[topCount:]
@@ -2142,7 +2153,11 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 	}
 
 	var exhausted bool
-	if len(tailNeed) > 0 {
+	// Skip tail passage scans once topCovered already satisfies selectK and
+	// the caller's requested candidate count (minTotal). Tail items that also
+	// matched dense were already populated from denseMap above.
+	needTail := len(tailNeed) > 0 && (topCovered < selectK || len(best) < minTotal)
+	if needTail {
 		tailLimit := tailPassageScanLimit(len(tailNeed))
 		tailWhere := and(passageWhere, versionFilter(tailNeed))
 		fetchTail := func(tailCtx context.Context, perMissing int) (map[candidateID]itemRow, map[candidateID][]itemRow, error) {
@@ -2275,8 +2290,8 @@ func itemBM25(p *itemPartition, query string) []searchBranch {
 }
 
 func (s *Store) itemDense(ctx context.Context, collection string, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, limit int, grouped bool) (map[candidateID]content.Candidate, error) {
-	where, err := s.itemWhere(ctx, routes, scope, q, "vector")
-	if err != nil || where.operator == 0 {
+	where, matched, err := s.itemWhereMatched(ctx, routes, scope, q, "vector")
+	if err != nil || !matched {
 		return nil, err
 	}
 	target := ""
@@ -2297,10 +2312,12 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 	branch := searchBranch{mode: "semantic", vector: q.Vector, target: target}
 	dense := make(map[candidateID]content.Candidate, limit)
 	maxDepth := limit
+	startDepth := limit
 	if grouped {
 		maxDepth = min(maxItemPassages, max(limit, min(maxDensePassageScan, max(minDensePassageScan, limit*4))))
+		startDepth = min(maxDepth, limit*2)
 	}
-	for depth := limit; ; depth = min(maxDepth, depth*2) {
+	for depth := startDepth; ; depth = min(maxDepth, depth*2) {
 		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false)
 		if err != nil {
 			return nil, err

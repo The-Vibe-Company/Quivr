@@ -22,14 +22,19 @@ import (
 // scriptedRanker answers each round with answer(request) and records what it
 // was sent.
 type scriptedRanker struct {
-	answer func(context.Context, plugins.SearchRequest) ([]byte, error)
-	sent   []plugins.SearchRequest
+	answer        func(context.Context, plugins.SearchRequest) ([]byte, error)
+	sent          []plugins.SearchRequest
+	maxCandidates int
 }
 
 func (r *scriptedRanker) Manifest() *plugins.Manifest {
+	maxC := r.maxCandidates
+	if maxC == 0 {
+		maxC = 50
+	}
 	return &plugins.Manifest{ID: "example.fusion", Version: "0.1.0", Contributions: plugins.Contributions{Retrieval: &plugins.Retrieval{
 		Profiles: map[string]plugins.RetrievalProfile{"default": {MaxLatencyMS: 2000}, "deep": {MaxLatencyMS: 50, MaxCostCents: 1}},
-		Limits:   plugins.RetrievalLimits{MaxRounds: 3, MaxRequests: 2, MaxCandidates: 50},
+		Limits:   plugins.RetrievalLimits{MaxRounds: 3, MaxRequests: 2, MaxCandidates: maxC},
 	}}}
 }
 func (r *scriptedRanker) Configuration() json.RawMessage { return json.RawMessage(`{}`) }
@@ -561,4 +566,55 @@ func (testQueryEmbedder) Space() content.VectorSpace { return content.VectorSpac
 
 func (b barrierSpaceEncoder) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
 	return nil, content.ErrInvalid
+}
+
+func TestItemProjectedFetchUsesBoundedHeadroomInsteadOfTripleOverfetch(t *testing.T) {
+	run := func(itemProjected bool, field string, k int) int {
+		t.Helper()
+		p := &fakeProjection{candidates: []content.Candidate{{SegmentID: "vec-a", GenerationID: "gen", Score: 1}}}
+		ranker := &scriptedRanker{maxCandidates: 150, answer: func(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
+			if len(q.Served) == 0 {
+				return answer(map[string]any{
+					"requests": []map[string]any{
+						{"primitive": "bm25", "field": field, "query_text": q.Query.Text, "k": k, "group_by": "record"},
+					},
+				})
+			}
+			return answer(map[string]any{"ranking": map[string]any{"hits": []any{}}})
+		}}
+		s := rankedService(p, ranker)
+		s.Routing = spaceRouting{
+			"corpus": {
+				ID: "gen", Collection: "Shared", ProfileVersion: retrieval.ProfileVersion,
+				SpaceID: "space", SourceNamespaceProjected: true, SpacesProjected: true,
+				ItemKeywordsProjected: itemProjected,
+			},
+		}
+		if _, err := s.Search(t.Context(), searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(p.searched) != 1 {
+			t.Fatalf("expected 1 projection search, got %d", len(p.searched))
+		}
+		return p.searched[0].K
+	}
+
+	// ItemKeywordsProjected generations use bounded headroom instead of 3*k / CandidateLimit floor.
+	if got := run(true, plugins.FieldSource, 50); got != 62 {
+		t.Fatalf("ItemKeywordsProjected K(50) = %d, want 62", got)
+	}
+	if got := run(true, plugins.FieldSource, 100); got != 120 {
+		t.Fatalf("ItemKeywordsProjected K(100) = %d, want 120", got)
+	}
+	// FieldLexical still uses the legacy passage path and keeps the 3x/CandidateLimit floor.
+	if got := run(true, plugins.FieldLexical, 100); got != 300 {
+		t.Fatalf("ItemKeywordsProjected FieldLexical K(100) = %d, want 300", got)
+	}
+	// Legacy non-ItemKeywordsProjected generations preserve max(3*k, CandidateLimit).
+	if got := run(false, plugins.FieldSource, 50); got != retrieval.CandidateLimit {
+		t.Fatalf("legacy K(50) = %d, want %d", got, retrieval.CandidateLimit)
+	}
+	if got := run(false, plugins.FieldSource, 100); got != 300 {
+		t.Fatalf("legacy K(100) = %d, want 300", got)
+	}
 }

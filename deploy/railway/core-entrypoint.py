@@ -94,6 +94,11 @@ def encoder_settings(env):
         if backend not in ('auto', 'onnx', 'pytorch'):
             raise ValueError('QUIVR_QUERY_ENCODER_BACKEND must be auto, onnx or pytorch')
         values['QUIVR_QUERY_ENCODER_BACKEND'] = backend
+    max_running = env.get('QUIVR_QUERY_ENCODER_MAX_RUNNING', '').strip()
+    if max_running:
+        if not max_running.isascii() or not max_running.isdecimal() or not 1 <= int(max_running) <= 8:
+            raise ValueError('QUIVR_QUERY_ENCODER_MAX_RUNNING must be an integer from 1 to 8')
+        values['QUIVR_QUERY_ENCODER_MAX_RUNNING'] = max_running
     return values
 
 
@@ -568,6 +573,8 @@ def sidecar_commands(env, role='worker', *, signing=None):
                        'TOKENIZERS_PARALLELISM': 'false'}
         if 'QUIVR_QUERY_ENCODER_BACKEND' in settings:
             encoder_env['QUIVR_QUERY_ENCODER_BACKEND'] = settings['QUIVR_QUERY_ENCODER_BACKEND']
+        if 'QUIVR_QUERY_ENCODER_MAX_RUNNING' in settings:
+            encoder_env['QUIVR_QUERY_ENCODER_MAX_RUNNING'] = settings['QUIVR_QUERY_ENCODER_MAX_RUNNING']
         commands.append(('text-encoder', [ENCODER_PYTHON, '-m', 'deploy.cpu.text_encoder',
                          '--model-dir', ENCODER_MODEL, '--port', '9995',
                          '--threads', str(settings['QUIVR_QUERY_ENCODER_THREADS'])], '/app',
