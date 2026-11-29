@@ -547,7 +547,7 @@ func (*purgeQueryTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQuery
 
 // queueWorkPool creates an isolated, empty database for queue tests, without
 // touching the adapter database.
-func queueWorkPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
+func queueWorkPool(t testing.TB, ctx context.Context) *pgxpool.Pool {
 	t.Helper()
 	configPath := os.Getenv("QUIVR_ADAPTER_CONFIG")
 	if configPath == "" {
@@ -604,7 +604,7 @@ func queueWorkPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	return pool
 }
 
-func seedQueueCorpus(t *testing.T, ctx context.Context, pool *pgxpool.Pool, organization string) {
+func seedQueueCorpus(t testing.TB, ctx context.Context, pool *pgxpool.Pool, organization string) {
 	t.Helper()
 	if _, err := pool.Exec(ctx, `
 INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval)
