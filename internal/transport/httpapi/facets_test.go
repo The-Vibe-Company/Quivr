@@ -147,39 +147,68 @@ func TestFacetRequestAuthorizationAndRouting(t *testing.T) {
 	}
 }
 
-// Owns execution bounds through the real handler with a blocked dependency.
+// Owns execution bounds through the real handler with a controllable dependency.
 // synctest advances fake time; this adds no wall-clock wait to the suite.
-type blockedFacets struct{}
+type blockedFacets struct {
+	release chan struct{}
+}
 
-func (s blockedFacets) CountFacets(ctx context.Context, _ string, _ content.FacetQuery) ([]content.Facet, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
+func (s blockedFacets) CountFacets(ctx context.Context, _ string, q content.FacetQuery) ([]content.Facet, error) {
+	select {
+	case <-s.release:
+		out := make([]content.Facet, len(q.Fields))
+		for i, f := range q.Fields {
+			out[i] = content.Facet{Field: f.Field, Buckets: []content.FacetBucket{}}
+		}
+		return out, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 func TestFacetCapacityAndDeadline(t *testing.T) {
 	routing := &facetRouting{generations: map[string]content.Generation{"corpus_a": {ID: "g_a", MetadataProjected: true}}}
-
-	handler, err := httpapi.New(knownCorpora{}, content.Service{Facets: blockedFacets{}}, retrieval.Service{Routing: routing}, uploads.Service{}, map[string]corpus.Scope{catalogReader: {Organization: "org_a", Actions: []string{"content:read"}, Corpora: []string{"*"}}}, catalogCursorKey)
-	if err != nil {
-		t.Fatal(err)
+	keys := map[string]corpus.Scope{catalogReader: {Organization: "org_a", Actions: []string{"content:read"}, Corpora: []string{"*"}}}
+	newHandler := func(release chan struct{}) http.Handler {
+		t.Helper()
+		h, err := httpapi.New(knownCorpora{}, content.Service{Facets: blockedFacets{release: release}}, retrieval.Service{Routing: routing}, uploads.Service{}, keys, catalogCursorKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
 	}
+	call := func(h http.Handler, ctx context.Context) *httptest.ResponseRecorder {
+		recorder := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/v0/facets", strings.NewReader(`{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language"}]}`)).WithContext(ctx)
+		req.Header.Set("Authorization", "Bearer "+catalogReader)
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	// Saturated slots reject a 9th request after the 250ms admission wait, honor
+	// early caller cancellation while waiting, and time out blocked slots at 25s.
 	synctest.Test(t, func(t *testing.T) {
+		handler := newHandler(nil)
 		start := time.Now()
 		done := make(chan *httptest.ResponseRecorder, 8)
-		request := func() *httptest.ResponseRecorder {
-			recorder := httptest.NewRecorder()
-			req := httptest.NewRequest(http.MethodPost, "/v0/facets", strings.NewReader(`{"corpus_ids":["corpus_a"],"fields":[{"field":"metadata.language"}]}`))
-			req.Header.Set("Authorization", "Bearer "+catalogReader)
-			req.Header.Set("Content-Type", "application/json")
-			handler.ServeHTTP(recorder, req)
-			return recorder
-		}
 		for i := 0; i < 8; i++ {
-			go func() { done <- request() }()
+			go func() { done <- call(handler, context.Background()) }()
 		}
 		synctest.Wait()
-		rejected := request()
-		if rejected.Code != 503 || rejected.Header().Get("Retry-After") != "1" || time.Since(start) != 0 {
-			t.Fatalf("capacity: status=%d retry=%q elapsed=%v", rejected.Code, rejected.Header().Get("Retry-After"), time.Since(start))
+
+		// Caller cancellation during admission wait returns immediately instead of waiting 250ms.
+		cancelCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		canceled := call(handler, cancelCtx)
+		if canceled.Code != 503 || time.Since(start) != 50*time.Millisecond {
+			t.Fatalf("canceled waiter: status=%d elapsed=%v, want 503 at 50ms", canceled.Code, time.Since(start))
+		}
+
+		// A saturated 9th request waits 250ms before failing closed with Retry-After.
+		beforeReject := time.Now()
+		rejected := call(handler, context.Background())
+		if rejected.Code != 503 || rejected.Header().Get("Retry-After") != "1" || time.Since(beforeReject) != 250*time.Millisecond {
+			t.Fatalf("capacity: status=%d retry=%q elapsed=%v", rejected.Code, rejected.Header().Get("Retry-After"), time.Since(beforeReject))
 		}
 		for i := 0; i < 8; i++ {
 			response := <-done
@@ -189,6 +218,35 @@ func TestFacetCapacityAndDeadline(t *testing.T) {
 		}
 		if time.Since(start) != 25*time.Second {
 			t.Fatalf("facet deadline %v, want 25s", time.Since(start))
+		}
+	})
+
+	// When an in-flight slot finishes within the 250ms admission window, a queued
+	// burst request is admitted and succeeds instead of getting a false 503.
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		handler := newHandler(release)
+		start := time.Now()
+		done := make(chan *httptest.ResponseRecorder, 8)
+		for i := 0; i < 8; i++ {
+			go func() { done <- call(handler, context.Background()) }()
+		}
+		synctest.Wait()
+
+		burstDone := make(chan *httptest.ResponseRecorder, 1)
+		go func() { burstDone <- call(handler, context.Background()) }()
+		synctest.Wait()
+
+		<-time.After(100 * time.Millisecond)
+		close(release)
+		burst := <-burstDone
+		if burst.Code != 200 || time.Since(start) != 100*time.Millisecond {
+			t.Fatalf("burst waiter: status=%d elapsed=%v, want 200 at 100ms", burst.Code, time.Since(start))
+		}
+		for i := 0; i < 8; i++ {
+			if response := <-done; response.Code != 200 {
+				t.Fatalf("released slot status=%d", response.Code)
+			}
 		}
 	})
 }

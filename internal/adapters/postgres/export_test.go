@@ -19,6 +19,16 @@ func (s RecordStore) SampleFacets(ctx context.Context, org string, q content.Fac
 	return s.sampleFacets(ctx, org, q)
 }
 
+// FacetRowsBelow counts facets restricted to Record IDs sorting under below,
+// exercising the sampled facetRows SQL path directly on small fixtures.
+func (s RecordStore) FacetRowsBelow(ctx context.Context, org string, q content.FacetQuery, below string) ([]content.Facet, error) {
+	counted, err := facetRows(ctx, database(ctx, s.Pool), org, q, below)
+	if err != nil {
+		return nil, err
+	}
+	return decodeFacets(q.Fields, counted)
+}
+
 // ObserveQueueRecords runs the observation hook every record writer runs in
 // its transaction, for fixtures that write canonical state directly.
 func ObserveQueueRecords(ctx context.Context, pool *pgxpool.Pool, organization string, records ...string) error {

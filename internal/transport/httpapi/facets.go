@@ -16,6 +16,10 @@ import (
 
 const maxConcurrentFacets = 8
 
+// Wait briefly for an in-flight facet slot before rejecting a burst (for
+// example, an explorer page issuing more than maxConcurrentFacets reads at once).
+const facetAdmissionWait = 250 * time.Millisecond
+
 // Exact aggregation has more work than one bounded catalog page. Keep response
 // headroom within the server's 30-second write deadline.
 const facetTimeout = 25 * time.Second
@@ -84,9 +88,20 @@ func (a *API) countFacets(w http.ResponseWriter, r *http.Request, scope corpus.S
 	case a.facets <- struct{}{}:
 		defer func() { <-a.facets }()
 	default:
-		w.Header().Set("Retry-After", "1")
-		writeError(w, publicerr.ContentUnavailable, nil)
-		return
+		wait := time.NewTimer(facetAdmissionWait)
+		select {
+		case a.facets <- struct{}{}:
+			wait.Stop()
+			defer func() { <-a.facets }()
+		case <-wait.C:
+			w.Header().Set("Retry-After", "1")
+			writeError(w, publicerr.ContentUnavailable, nil)
+			return
+		case <-ctx.Done():
+			wait.Stop()
+			writeError(w, ctx.Err(), publicerr.ContentUnavailable)
+			return
+		}
 	}
 	var excluded []corpus.CorpusExclusion
 	counts, err := a.Content.CountFacets(ctx, scope, q, func() (content.FacetQuery, error) {
