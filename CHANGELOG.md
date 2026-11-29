@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.7.0](https://github.com/The-Vibe-Company/quivr/compare/v2.6.1...v2.7.0) (2026-11-29)
+
+
+### Features
+
+* **web:** add Demo Tester Army endpoint and Playwright canary suite ([#4114](https://github.com/The-Vibe-Company/quivr/issues/4114)) ([123f5c1](https://github.com/The-Vibe-Company/quivr/commit/123f5c1ecf65d9f48fdddc95b282a9e804901a1d))
+
+
+### Bug Fixes
+
+* **web:** prevent mobile portrait photo overflow and harden tester army rail sweep ([#4116](https://github.com/The-Vibe-Company/quivr/issues/4116)) ([caecc31](https://github.com/The-Vibe-Company/quivr/commit/caecc311135395a6167aacf806812e3956dc6363))
+
 ## [2.6.1](https://github.com/The-Vibe-Company/quivr/compare/v2.6.0...v2.6.1) (2026-11-29)
 
 
