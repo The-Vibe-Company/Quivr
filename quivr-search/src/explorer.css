@@ -1,8 +1,9 @@
-/* The Explorer (THE-1171, THE-1204, THE-1211): a reading room. The search
-   and the corpus switcher sit in the top bar; below, the timeline and the
-   active filters, then three columns that scroll on their own: facets, the
-   wire list, the preview. Dense and quiet: 12–13 px text, monospace times,
-   hairline borders, the accent tint for what is picked. */
+/* The Explorer (THE-1171, THE-1204, THE-1211), the home page: one roomy
+   search on top, by words or by image, then the mode, the corpora and the
+   folded timeline; below, three columns that scroll on their own (facets,
+   the wire list, the preview), or the gallery. Dense and quiet: 12–13 px
+   text, monospace times, hairline borders, the accent tint for what is
+   picked. */
 .explorer-board {
   --ex-line: var(--line);
   --ex-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -23,7 +24,7 @@
   flex-shrink: 0;
 }
 
-/* The bar's search, as on the other tabs; the switcher at the bar's right. */
+/* The bar keeps the search's place empty: the Explorer's is on the page. */
 .bar-slot {
   grid-column: 2;
   min-width: 0;
@@ -32,19 +33,285 @@
 .bar-slot[data-stale] {
   visibility: hidden;
 }
-.bar-slot > .explorer-search {
+
+/* The search header: the field, with the image search inside it, and the
+   import beside it; below, the mode, the corpora and the timeline's toggle. */
+.explorer-head {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+.explorer-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.explorer-search {
   flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 48px;
+  padding: 0 6px 0 14px;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--panel);
+  box-shadow: var(--shadow-sm);
+  transition: border-color 150ms var(--ease), box-shadow 150ms var(--ease);
 }
-/* The switcher takes the bar's right side but never squeezes the search
-   below 240 px: past that, its corpora scroll sideways. */
-@media (min-width: 1100px) {
-  .shell[data-view="explorer"] .bar {
-    grid-template-columns: minmax(max-content, 1fr) minmax(240px, 460px) minmax(0, max-content);
-  }
-  .shell[data-view="explorer"] .bar-actions {
-    min-width: 0;
+.explorer-search:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.explorer-search-icon {
+  display: inline-flex;
+  flex: none;
+  color: var(--ink-faint);
+}
+.explorer-search input[type="search"] {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 15px;
+}
+.explorer-search input[type="search"]::placeholder {
+  color: var(--ink-faint);
+}
+.explorer-search input[type="search"]::-webkit-search-cancel-button {
+  display: none;
+}
+.explorer-search .bar-kbd {
+  flex: none;
+}
+.explorer-search-clear {
+  flex: none;
+  height: 28px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+}
+.explorer-search-clear:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.explorer-camera {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--ink-soft);
+  transition: background 150ms var(--ease), color 150ms var(--ease);
+}
+.explorer-camera:hover:not(:disabled) {
+  background: var(--tint);
+  color: var(--accent);
+}
+.explorer-camera:disabled {
+  opacity: 0.5;
+}
+/* The image searched for, as a pill inside the field. */
+.explorer-visual {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 34px;
+  padding: 0 4px 0 4px;
+  border-radius: 10px;
+  background: var(--tint);
+  color: var(--accent);
+  font-size: 12.5px;
+  animation: explorer-in 160ms var(--ease-out);
+}
+.explorer-visual-thumb {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  object-fit: cover;
+  background: var(--panel);
+}
+.explorer-visual-label {
+  min-width: 0;
+  max-width: 260px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.explorer-visual-kind {
+  color: color-mix(in srgb, var(--accent) 70%, var(--ink-soft));
+}
+.explorer-visual-name {
+  font-weight: 600;
+}
+.explorer-visual-clear {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+}
+.explorer-visual-clear:hover {
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+}
+.explorer-import {
+  flex: none;
+  min-height: 48px;
+  border-radius: 14px;
+  border-color: var(--line);
+  background: var(--panel);
+  color: var(--ink-soft);
+  font-size: 13px;
+}
+.explorer-import:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+.explorer-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.explorer-controls > .explorer-switch {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.explorer-chrono {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 32px;
+  margin-left: auto;
+  padding: 0 11px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--ink-soft);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 550;
+  transition: background 150ms var(--ease), color 150ms var(--ease);
+}
+.explorer-chrono:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+.explorer-chrono[aria-expanded="true"] {
+  background: var(--tint);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 30%, var(--line));
+}
+/* A quiet line: corpora the gallery leaves out, or an image that failed. */
+.explorer-note {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--subtle);
+  color: var(--ink-soft);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.explorer-note[data-tone="error"] {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 8%, var(--panel));
+}
+.explorer-note .link-button {
+  flex: none;
+  font-size: 12px;
+}
+/* A file dragged over the page: the whole page takes it. */
+.explorer-drop {
+  position: fixed;
+  inset: 12px;
+  z-index: 40;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--accent);
+  border-radius: 20px;
+  background: color-mix(in srgb, var(--bg) 82%, transparent);
+  backdrop-filter: blur(3px);
+  pointer-events: none;
+  animation: explorer-in 150ms var(--ease-out);
+}
+.explorer-drop-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  color: var(--accent);
+  text-align: center;
+}
+.explorer-drop-card p {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+  color: var(--ink);
+}
+.explorer-drop-card span {
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+@keyframes explorer-in {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
   }
 }
+@media (prefers-reduced-motion: reduce) {
+  .explorer-visual,
+  .explorer-drop {
+    animation: none;
+  }
+}
+/* The gallery scrolls on its own on a desktop, like the columns. */
+.explorer-gallery {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  padding: 2px 2px 8px;
+}
+.explorer-gallery .empty {
+  padding: 48px 24px;
+}
+.timeline-loading {
+  height: 118px;
+}
+
 .explorer-switch {
   display: inline-flex;
   max-width: 100%;
@@ -68,6 +335,7 @@
   align-items: baseline;
   gap: 6px;
   height: 28px;
+  transition: background 150ms var(--ease), color 150ms var(--ease);
   padding: 0 10px;
   border: 0;
   border-radius: 7px;
@@ -263,21 +531,22 @@
   flex: none;
   padding: 2px;
   gap: 2px;
-  border-radius: 8px;
+  border-radius: 9px;
   background: var(--panel);
   box-shadow: inset 0 0 0 1px var(--ex-line, var(--line));
 }
 .explorer-modality button {
-  height: 24px;
-  padding: 0 9px;
+  height: 28px;
+  padding: 0 12px;
+  transition: background 150ms var(--ease), color 150ms var(--ease);
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--ink-soft);
   font: inherit;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 550;
-  line-height: 24px;
+  line-height: 28px;
   white-space: nowrap;
 }
 .explorer-modality button:hover {
@@ -323,9 +592,6 @@
   font-weight: 450;
   color: var(--ink-soft);
 }
-.explorer-hint {
-  color: var(--ink-faint);
-}
 .pick-chip {
   display: inline-flex;
   align-items: center;
@@ -360,6 +626,10 @@
   margin-left: auto;
   font-size: 12px;
 }
+.explorer-facets-toggle {
+  flex: none;
+  font-size: 12px;
+}
 
 /* Three columns, each scrolling on its own on a desktop. */
 .explorer-columns {
@@ -368,6 +638,9 @@
   display: grid;
   grid-template-columns: 216px minmax(0, 1fr) 312px;
   gap: 12px;
+}
+.explorer-columns[data-facets="closed"] {
+  grid-template-columns: minmax(0, 1fr) 360px;
 }
 .explorer-columns > * {
   min-height: 0;
@@ -702,16 +975,16 @@
   grid-template-columns: 84px 22px minmax(0, 1fr);
 }
 .wire-row[data-media] {
-  grid-template-columns: 40px 22px minmax(0, 1fr) 52px;
+  grid-template-columns: 40px 22px minmax(0, 1fr) 64px;
 }
 .wire-list:not([data-by-day]) .wire-row[data-media] {
-  grid-template-columns: 84px 22px minmax(0, 1fr) 52px;
+  grid-template-columns: 84px 22px minmax(0, 1fr) 64px;
 }
 .wire-thumb {
   align-self: center;
-  width: 52px;
-  height: 36px;
-  border-radius: 5px;
+  width: 64px;
+  height: 48px;
+  border-radius: 6px;
   overflow: hidden;
   background: var(--subtle);
   box-shadow: inset 0 0 0 1px var(--ex-line);
@@ -794,9 +1067,20 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.wire-corpus {
-  margin-right: 8px;
+.wire-badge {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--hover);
   color: var(--ink-soft);
+  font-size: 11px;
+  font-weight: 550;
+  line-height: 16px;
+}
+.wire-badge[data-kind="image"] {
+  background: var(--tint);
+  color: var(--accent);
 }
 .explorer-more,
 .explorer-end {
@@ -1413,18 +1697,35 @@
   }
 }
 @media (max-width: 760px) {
-  .wire-day {
-    top: 99px;
+  /* The bar holds no search here: it stays one row. */
+  .bar-slot:empty {
+    display: none;
   }
-  .bar-slot {
-    grid-column: 1 / -1;
+  .explorer-search {
+    height: 44px;
+    padding-left: 12px;
+  }
+  .explorer-search .bar-kbd {
+    display: none;
+  }
+  .explorer-import {
+    min-height: 44px;
+    padding-inline: 12px;
+  }
+  .explorer-import span,
+  .explorer-visual-kind {
+    display: none;
+  }
+  .explorer-visual-label {
+    max-width: 96px;
+  }
+  .explorer-controls > .explorer-switch {
+    order: 3;
+    flex-basis: 100%;
   }
   .explorer-board {
     padding-left: 12px;
     padding-right: 12px;
-  }
-  .explorer-hint {
-    display: none;
   }
   .wire-row {
     column-gap: 8px;

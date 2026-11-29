@@ -33,7 +33,7 @@ test("chaque page annonce sa panne de la même façon et s’en remet, sur mobil
     // A tab's name also carries its badge ("Alertes 3, …"). The feed is
     // read when the app opens, so its failure shows on the first load.
     const link = nav.getByRole("link", { name: new RegExp(`^${tab}`) });
-    if (tab === "Fil") await page.goto("/");
+    if (tab === "Fil") await page.goto("/?view=feed");
     else await link.click();
     await expect(link).toHaveAttribute("aria-current", "page");
     const alert = page.getByRole("alert");

@@ -17,7 +17,6 @@ import {
   AlertsIcon,
   ExplorerIcon,
   FeedIcon,
-  ImagesIcon,
   MoonIcon,
   PlusIcon,
   SearchIcon,
@@ -25,7 +24,7 @@ import {
   SunIcon,
 } from "./components/RailIcons";
 import { Brand } from "./components/Logo";
-import { ALL, FeedPage, type Filter } from "./components/feed/FeedPage";
+import type { Filter } from "./components/feed/FeedPage";
 import { LoadingState, Notice } from "./components/ui";
 import { APIError, login, searchProfiles, session } from "./lib/search";
 import { offersDeep } from "./lib/deep";
@@ -40,17 +39,18 @@ import { currentTheme, onSystemTheme, saveTheme, type Theme } from "./lib/theme"
 import { ChartTip } from "./components/ChartTip";
 import { fetchCorpora, scopeOf, type Corpus } from "./lib/corpora";
 
-// The Fil ships with the page; the other tabs and the text form load on first
-// use, and are fetched while the browser is idle so a click does not wait.
+// Every tab loads on first use: the one the address opens on starts with
+// the page, the others and the text form are fetched while the browser is
+// idle so a click does not wait.
 const loaders = {
-  images: () => import("./components/images/ImagesView"),
+  explorer: () => import("./components/explorer/ExplorerView"),
+  feed: () => import("./components/feed/FeedPage"),
   alerts: () => import("./components/alerts/AlertsView"),
   sources: () => import("./components/connectors/ConnectorsView"),
   admin: () => import("./components/admin/AdminView"),
-  explorer: () => import("./components/explorer/ExplorerView"),
   addText: () => import("./components/AddText"),
 };
-const ImagesView = lazy(() => loaders.images().then((m) => ({ default: m.ImagesView })));
+const FeedPage = lazy(() => loaders.feed().then((m) => ({ default: m.FeedPage })));
 const AlertsView = lazy(() => loaders.alerts().then((m) => ({ default: m.AlertsView })));
 const ConnectorsView = lazy(() =>
   loaders.sources().then((m) => ({ default: m.ConnectorsView })),
@@ -60,11 +60,13 @@ const ExplorerView = lazy(() =>
   loaders.explorer().then((m) => ({ default: m.ExplorerView })),
 );
 const AddText = lazy(() => loaders.addText().then((m) => ({ default: m.AddText })));
+// The feed's filter with nothing picked (FeedPage's ALL), kept here so the
+// shell does not load the Fil's code to reset it.
+const ALL: Filter = { read: "all", alerts: [], sources: [] };
+
 function prefetchTabs() {
-  // The Explorer, opened from its address only, is not fetched ahead.
   const load = () => {
-    for (const [name, load] of Object.entries(loaders))
-      if (name !== "explorer") void load().catch(() => {});
+    for (const load of Object.values(loaders)) void load().catch(() => {});
   };
   if ("requestIdleCallback" in window) {
     const id = requestIdleCallback(load, { timeout: 4000 });
@@ -75,32 +77,29 @@ function prefetchTabs() {
 }
 
 type Auth = "loading" | "login" | "ready" | "error";
-type View = "feed" | "images" | "explorer" | "alerts" | "sources" | "admin";
+type View = "explorer" | "feed" | "alerts" | "sources" | "admin";
 export type Doc = { record: string; version: string };
 
-// Fil, Images, Alertes, Sources and the read-only Admin; search lives in the
-// top bar. The Explorer is a test page for now: it has no tab and opens from
-// its address (/?view=explorer).
-type Tab = Exclude<View, "explorer">;
-const TABS: { view: Tab; label: string; href: string }[] = [
-  { view: "feed", label: "Fil", href: "/" },
-  { view: "images", label: "Images", href: "/?view=images" },
+// Explorer, Fil, Alertes, Sources and the read-only Admin. The Explorer is
+// the home page: it searches every corpus, texts and images alike, and holds
+// the former Images tab as its "Images" mode (/?view=images still opens it).
+const TABS: { view: View; label: string; href: string }[] = [
+  { view: "explorer", label: "Explorer", href: "/" },
+  { view: "feed", label: "Fil", href: "/?view=feed" },
   { view: "alerts", label: "Alertes", href: "/?view=alerts" },
   { view: "sources", label: "Sources", href: "/?view=sources" },
   { view: "admin", label: "Admin", href: "/?view=admin" },
 ];
 const TAB_ICONS: Record<View, ComponentType<{ size?: number }>> = {
-  feed: FeedIcon,
-  images: ImagesIcon,
   explorer: ExplorerIcon,
+  feed: FeedIcon,
   alerts: AlertsIcon,
   sources: SourcesIcon,
   admin: AdminIcon,
 };
 const TITLES: Record<View, string> = {
-  feed: "Fil",
-  images: "Images",
   explorer: "Explorer",
+  feed: "Fil",
   alerts: "Alertes",
   sources: "Sources",
   admin: "Admin",
@@ -111,27 +110,42 @@ const EXPLORER_KEYS = ["q", "f", "range", "window", "sort", "selected", "modalit
 
 function urlState() {
   const p = new URLSearchParams(location.search);
-  const view = p.get("view") || "";
+  const raw = p.get("view") || "";
+  // The Fil's older address (?view=veille), and an article open in its
+  // reader from an address written before the Explorer became the home
+  // page, still open the Fil.
+  const view: View =
+    raw === "feed" || raw === "veille" || (!raw && p.get("doc"))
+      ? "feed"
+      : raw === "alerts" || raw === "admin"
+        ? raw
+        : ["sources", "connectors"].includes(raw)
+          ? "sources"
+          : "explorer";
+  // The Explorer's own part of the address; the former Images tab opens
+  // it in its Images mode, with its search and corpora.
+  const explorer = new URLSearchParams();
+  if (view === "explorer") {
+    for (const [key, value] of p) if (EXPLORER_KEYS.includes(key)) explorer.append(key, value);
+    if (raw === "images" && !explorer.has("modality")) explorer.set("modality", "image");
+  }
   return {
-    view: (view === "alerts" || view === "admin" || view === "explorer" || view === "images"
-      ? view
-      : ["sources", "connectors"].includes(view)
-        ? "sources"
-        : "feed") as View,
+    view,
     alert: p.get("alert"),
     // A document's timeline on the Admin tab.
     version: p.get("version"),
-    // The Explorer and Images tabs keep their own search in the address.
-    query: view === "explorer" || view === "images" ? "" : p.get("q") || "",
-    imagesQuery: view === "images" ? p.get("q") || "" : "",
+    // The Fil's search; the Explorer keeps its own.
+    query: view === "feed" ? p.get("q") || "" : "",
     // "Idées proches" is on unless the address turns it off.
     near: p.get("near") !== "0" && p.get("mode") !== "lexical",
     doc:
-      p.get("record") && p.get("doc")
+      view === "feed" && p.get("record") && p.get("doc")
         ? { record: p.get("record")!, version: p.get("doc")! }
         : null,
-    // The corpora the feed, Images or the Explorer spans, the demo corpus by default.
+    // The corpora the feed or the Explorer spans: for the Explorer, every
+    // corpus unless the address names some.
     corpora: (p.get("corpora") || "").split(",").filter(Boolean),
+    explorer: explorer.toString(),
     // A document open in the Explorer.
     explored: view === "explorer" ? p.get("record") : null,
   };
@@ -157,7 +171,7 @@ class TabBoundary extends Component<{ children: ReactNode }, { failed: boolean }
 
 // The tab the address opens on loads with the page, not after the session.
 const opening = urlState().view;
-if (opening !== "feed") void loaders[opening]().catch(() => {});
+void loaders[opening]().catch(() => {});
 
 export default function App() {
   const [auth, setAuth] = useState<Auth>("loading");
@@ -310,25 +324,30 @@ function Dashboard({
   const [feedCorpora, setFeedCorpora] = useState<string[]>(() =>
     initial.view === "feed" && initial.corpora.length ? initial.corpora : [corpus],
   );
+  // The corpora the Explorer spans; none picked is "Tous", every corpus read.
   const [explored, setExplored] = useState<string[]>(() =>
-    initial.view === "explorer" && initial.corpora.length ? initial.corpora : [corpus],
+    initial.view === "explorer" ? initial.corpora : [],
   );
-  // Empty array on Images means "Tous" (all readable corpora).
-  const [imagesCorpora, setImagesCorpora] = useState<string[]>(() =>
-    initial.view === "images" && initial.corpora.length ? initial.corpora : [],
-  );
-  const [imagesQuery, setImagesQuery] = useState(initial.imagesQuery);
   const [record, setRecord] = useState<string | null>(initial.explored);
   // The Explorer's own part of the address: its search, filters, range and
   // the document it previews (THE-1204).
-  const [explorerParams, setExplorerParams] = useState(() => {
-    const own = new URLSearchParams();
-    if (initial.view === "explorer")
-      for (const [key, value] of new URLSearchParams(location.search))
-        if (EXPLORER_KEYS.includes(key)) own.append(key, value);
-    return own.toString();
-  });
+  const [explorerParams, setExplorerParams] = useState(initial.explorer);
+  // A new Explorer from the brand: its search and filters start again.
+  const [explorerKey, setExplorerKey] = useState(0);
   const scope = scopeOf(feedCorpora, corpus);
+  // The corpora the Explorer reads: "Tous" waits for the list of corpora,
+  // and is the demo corpus alone when that list cannot be read.
+  const explorerPicked = useMemo(
+    () =>
+      explored.length
+        ? explored
+        : allCorpora.length
+          ? allCorpora.map((c) => c.corpus_id)
+          : corporaRead
+            ? [corpus]
+            : [],
+    [explored, allCorpora, corporaRead, corpus],
+  );
   const searchRef = useRef<HTMLInputElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const query = input.trim();
@@ -361,8 +380,8 @@ function Dashboard({
           return kept.length === ids.length ? ids : kept.length ? kept : [corpus];
         };
         setFeedCorpora(keep);
-        setExplored(keep);
-        setImagesCorpora((ids) => {
+        // Every corpus named gone: the Explorer spans them all.
+        setExplored((ids) => {
           const kept = ids.filter((id) => known.has(id));
           return kept.length === ids.length ? ids : kept;
         });
@@ -407,18 +426,16 @@ function Dashboard({
 
   useEffect(() => {
     const p = new URLSearchParams();
-    if (view !== "feed") p.set("view", view);
+    if (view !== "explorer") p.set("view", view);
     if (view === "alerts" && alert) p.set("alert", alert);
     if (view === "admin" && version) p.set("version", version);
     if (view === "feed" && query) p.set("q", query);
     if (view === "feed" && query && !near) p.set("near", "0");
     if (view === "feed" && scope) p.set("corpora", scope);
-    if (view === "explorer" && scopeOf(explored, corpus)) p.set("corpora", explored.join(","));
+    if (view === "explorer" && explored.length) p.set("corpora", explored.join(","));
     if (view === "explorer")
       for (const [key, value] of new URLSearchParams(explorerParams)) p.append(key, value);
     if (view === "explorer" && record) p.set("record", record);
-    if (view === "images" && imagesQuery.trim()) p.set("q", imagesQuery.trim());
-    if (view === "images" && imagesCorpora.length) p.set("corpora", imagesCorpora.join(","));
     if (view === "feed" && doc) {
       p.set("record", doc.record);
       p.set("doc", doc.version);
@@ -428,13 +445,14 @@ function Dashboard({
       "",
       p.size ? "?" + p.toString() : location.pathname,
     );
+    const explorerQuery = view === "explorer" ? new URLSearchParams(explorerParams).get("q") : "";
     document.title =
       view === "feed" && query
         ? `${query} — Quivr Veille`
-        : view === "images" && imagesQuery.trim()
-          ? `${imagesQuery.trim()} — Images — Quivr Veille`
+        : explorerQuery
+          ? `${explorerQuery} — Explorer — Quivr Veille`
           : `${TITLES[view]} — Quivr Veille`;
-  }, [view, alert, version, query, near, doc, scope, explored, explorerParams, record, imagesCorpora, imagesQuery, corpus]);
+  }, [view, alert, version, query, near, doc, scope, explored, explorerParams, record]);
 
   // "/" or Ctrl/Cmd+K puts the cursor in the search box, from any page.
   useEffect(() => {
@@ -448,10 +466,8 @@ function Dashboard({
         (event.key === "/" && !typing) ||
         ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k")
       ) {
-        // The Explorer and Images views have their own search field.
-        const field =
-          document.querySelector<HTMLInputElement>("#explorer-search, #images-search") ||
-          searchRef.current;
+        // The Explorer has its own search field.
+        const field = document.querySelector<HTMLInputElement>("#explorer-search") || searchRef.current;
         if (!field) return;
         event.preventDefault();
         field.focus();
@@ -470,16 +486,16 @@ function Dashboard({
   const toCheck = groupSources(sources.connectors).filter((c) =>
     needsCheck(displayState(c)),
   ).length;
-  const badges: Record<Tab, string> = {
+  const badges: Record<View, string> = {
+    explorer: "",
     feed: "",
-    images: "",
     alerts: alertCount ? String(alertCount) : "",
     sources: toCheck ? String(toCheck) : "",
     admin: "",
   };
-  const badgeLabels: Record<Tab, string> = {
+  const badgeLabels: Record<View, string> = {
+    explorer: "",
     feed: "",
-    images: "",
     admin: "",
     alerts: `${alertCount} article${alertCount > 1 ? "s" : ""} non lu${alertCount > 1 ? "s" : ""} attrapé${alertCount > 1 ? "s" : ""} par vos alertes`,
     sources: `${toCheck} source${toCheck > 1 ? "s" : ""} à vérifier`,
@@ -502,10 +518,13 @@ function Dashboard({
           data-tip="Quivr Veille"
           onClick={(event) => {
             event.preventDefault();
-            setView("feed");
-            setInput("");
+            // Home: a new Explorer over every corpus.
+            setView("explorer");
             setDoc(null);
-            setFilter(ALL);
+            setRecord(null);
+            setExplored([]);
+            setExplorerParams("");
+            setExplorerKey((n) => n + 1);
           }}
         >
           <span className="rail-logo" aria-hidden="true" />
@@ -609,8 +628,8 @@ function Dashboard({
           {/* A page's own figures beside its title: its count, what needs a look. */}
           <span className="bar-meta" ref={setBarMeta} data-stale={view !== page || undefined} />
         </span>
-        {/* The Explorer and Images tabs own their own search fields. */}
-        {(view === "explorer" && !record) || view === "images" ? (
+        {/* The Explorer has its own search, at the top of its page. */}
+        {view === "explorer" && !record ? (
           <div className="bar-slot" ref={setBarSearch} data-stale={view !== page || undefined} />
         ) : (
         <form
@@ -710,25 +729,6 @@ function Dashboard({
               notify={notify}
               onUnauthorized={onUnauthorized}
             />
-          ) : page === "images" ? (
-            <ImagesView
-              corpus={corpus}
-              bar={bar}
-              corpora={allCorpora}
-              picked={imagesCorpora}
-              onPicked={setImagesCorpora}
-              query={imagesQuery}
-              onQuery={setImagesQuery}
-              live={feed.live}
-              onExploreRecord={(recordId, corpusId) => {
-                if (corpusId) setExplored([corpusId]);
-                setRecord(recordId);
-                setView("explorer");
-                window.scrollTo(0, 0);
-              }}
-              notify={notify}
-              onUnauthorized={onUnauthorized}
-            />
           ) : page === "alerts" ? (
             <AlertsView
               corpus={corpus}
@@ -756,10 +756,12 @@ function Dashboard({
             />
           ) : page === "explorer" ? (
             <ExplorerView
-              bar={bar}
+              key={explorerKey}
+              corpus={corpus}
               corpora={allCorpora}
               corporaRead={corporaRead}
-              picked={explored}
+              picked={explorerPicked}
+              all={!explored.length}
               onPicked={setExplored}
               record={record}
               onRecord={(id) => {
@@ -768,6 +770,7 @@ function Dashboard({
               }}
               initial={explorerParams}
               onState={setExplorerParams}
+              notify={notify}
               onUnauthorized={onUnauthorized}
             />
           ) : page === "admin" ? (

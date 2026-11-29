@@ -83,7 +83,7 @@ test("coller l’adresse d’un site trouve son flux, dont les articles devienne
 
   // The articles soon become searchable.
   await expect(async () => {
-    await page.goto("/?q=gardiens%20phare%20ocre&mode=lexical");
+    await page.goto("/?view=feed&q=gardiens%20phare%20ocre&mode=lexical");
     await expect(page.locator(".row").first()).toContainText("teinte ocre", {
       timeout: 3000,
     });

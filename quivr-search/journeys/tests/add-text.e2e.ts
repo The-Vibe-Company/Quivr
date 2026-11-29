@@ -8,7 +8,7 @@ import { WRITES_ONLY_LOCALLY, runWord, writable } from '../support/target.ts';
 test('a pasted note is found by search', { session: 'demo', tags: ['local'] }, async ({ app, screen }) => {
   test.skip(!writable(app.baseUrl), WRITES_ONLY_LOCALLY);
   const word = runWord();
-  await app.open('/');
+  await app.open('/?view=feed');
   await screen.getByRole('button', 'Ajouter du texte').first().tap();
   const dialog = screen.getByRole('dialog', 'Ajouter du texte');
   await dialog.getByLabel('Votre texte').fill(`Note ${word}\nUne note collée par un parcours de test.`);

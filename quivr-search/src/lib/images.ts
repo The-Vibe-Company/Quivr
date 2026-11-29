@@ -31,13 +31,6 @@ export interface ImageTiming {
   phases?: Record<string, number>;
 }
 
-export interface ImagesFeedResponse {
-  items: ImageItem[];
-  total: number;
-  corpora: string[];
-  timing?: ImageTiming;
-}
-
 export type ImageSearchMode = "text_to_image" | "image_to_image";
 
 export interface ImagesSearchResponse {
@@ -49,20 +42,6 @@ export interface ImagesSearchResponse {
   excluded_corpora?: Exclusion[];
   retrieval_profile?: SearchResponse["retrieval_profile"];
   timing?: ImageTiming;
-}
-
-export function fetchImagesFeed(
-  corpora: string[],
-  limit = 60,
-  signal?: AbortSignal,
-): Promise<ImagesFeedResponse> {
-  const params = new URLSearchParams({ limit: String(limit) });
-  if (corpora.length) params.set("corpora", corpora.join(","));
-  return request<ImagesFeedResponse>(
-    `/demo/images/feed?${params}`,
-    undefined,
-    signal,
-  );
 }
 
 export type ImageSearchPayload =

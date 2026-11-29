@@ -1,0 +1,119 @@
+import type { CSSProperties } from "react";
+import { Sparkle } from "@phosphor-icons/react";
+import { partContentUrl } from "../../lib/explore";
+import { formatImageDate, formatScore, type ImageItem } from "../../lib/images";
+import "../../images.css";
+
+// Panoramas and tall portraits are cropped to these shapes, never beyond.
+const WIDEST = 2.2;
+const TALLEST = 0.6;
+
+/** A photo's shape, width over height, within the gallery's bounds. */
+export function shapeOf(item: Pick<ImageItem, "media">) {
+  const { width, height } = item.media;
+  const ratio = width && height ? width / height : 4 / 3;
+  return Math.min(WIDEST, Math.max(TALLEST, ratio));
+}
+
+/**
+ * The gallery (Explorer's Images mode): justified rows where each photo
+ * keeps its own shape, a click opens it in the viewer, and the overlay
+ * names its corpus and score and offers "Similaires".
+ */
+export function PhotoGrid({
+  items,
+  label,
+  corpusName,
+  onOpen,
+  onSimilar,
+}: {
+  items: ImageItem[];
+  label: string;
+  corpusName: (id: string) => string;
+  onOpen: (index: number) => void;
+  onSimilar: (item: ImageItem, blobId: string) => void;
+}) {
+  return (
+    <section className="photo-grid" aria-label={label}>
+      {items.map((item, index) => {
+        const shape = shapeOf(item);
+        const score = formatScore(item.score);
+        const meta = [item.source || corpusName(item.corpus_id), formatImageDate(item.created_at)].filter(Boolean);
+        return (
+          <article
+            key={item.record_id}
+            className="photo-card"
+            style={{ "--shape": shape } as CSSProperties}
+          >
+            <button
+              type="button"
+              className="photo-open"
+              onClick={() => onOpen(index)}
+              aria-label={`Ouvrir l’image : ${item.headline}`}
+            >
+              <img
+                src={partContentUrl(item.record_id, item.version_id, item.media.part_key, "thumbnail")}
+                alt={item.headline}
+                width={item.media.width}
+                height={item.media.height}
+                loading="lazy"
+                decoding="async"
+              />
+            </button>
+            <div className="photo-overlay">
+              <span className="photo-tags">
+                {item.corpus_id && <span className="photo-tag">{corpusName(item.corpus_id)}</span>}
+                {score && (
+                  <span className="photo-tag photo-score" title="Score de similarité">
+                    {score}
+                  </span>
+                )}
+              </span>
+              {item.media.blob_id && (
+                <button
+                  type="button"
+                  className="photo-similar"
+                  onClick={() => onSimilar(item, item.media.blob_id!)}
+                  aria-label={`Trouver des images similaires à ${item.headline}`}
+                >
+                  <Sparkle size={13} aria-hidden="true" />
+                  Similaires
+                </button>
+              )}
+            </div>
+            <p className="photo-caption">
+              <span className="photo-title" dir="auto">
+                {item.headline}
+              </span>
+              {meta.length > 0 && <span className="photo-meta">{meta.join(" · ")}</span>}
+            </p>
+          </article>
+        );
+      })}
+    </section>
+  );
+}
+
+/** Photo-shaped placeholders while the first results load; the label is announced once. */
+export function PhotoSkeleton({ count = 10 }: { count?: number }) {
+  return (
+    <div className="photo-grid" aria-busy="true">
+      <p role="status" className="visually-hidden">
+        Chargement des images…
+      </p>
+      {Array.from({ length: count }, (_, i) => {
+        const shape = [1.5, 0.75, 1.33, 1, 1.78, 0.8][i % 6];
+        return (
+          <div
+            key={i}
+            className="photo-card photo-skeleton"
+            aria-hidden="true"
+            style={{ "--shape": shape } as CSSProperties}
+          >
+            <span className="photo-open" />
+          </div>
+        );
+      })}
+    </div>
+  );
+}

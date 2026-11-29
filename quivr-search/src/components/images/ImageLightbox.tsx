@@ -22,6 +22,7 @@ import {
   type ImageItem,
 } from "../../lib/images";
 import { APIError } from "../../lib/search";
+import "../../images.css";
 
 export function ImageLightbox({
   items,
@@ -166,9 +167,9 @@ export function ImageLightbox({
     item.media.blob_id || imagePartOf(detail?.version)?.content.blob_id || "";
   const scoreText = formatScore(item.score);
   const dateText = formatImageDate(item.created_at);
-  const explorerHref = `/?view=explorer${
-    item.corpus_id ? `&corpora=${encodeURIComponent(item.corpus_id)}` : ""
-  }&record=${encodeURIComponent(item.record_id)}`;
+  const explorerHref = `/?${
+    item.corpus_id ? `corpora=${encodeURIComponent(item.corpus_id)}&` : ""
+  }record=${encodeURIComponent(item.record_id)}`;
 
   return (
     <dialog
@@ -279,7 +280,7 @@ export function ImageLightbox({
                   onClick={() => onSimilar(item, resolvedBlobId)}
                 >
                   <MagnifyingGlass size={16} aria-hidden="true" />
-                  Images similaires
+                  Similaires
                 </button>
               )}
               <a
@@ -308,7 +309,7 @@ export function ImageLightbox({
                 }}
               >
                 <Compass size={16} aria-hidden="true" />
-                Voir dans l’Explorer
+                Ouvrir la fiche
               </a>
             </div>
 

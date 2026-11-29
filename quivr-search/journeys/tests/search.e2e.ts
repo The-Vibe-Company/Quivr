@@ -6,7 +6,7 @@ import { headlineWord, resultsFor } from '../support/headline.ts';
 // "Idées proches" on and off. Search modes themselves are owned by
 // quivr-search/tests/dashboard.spec.ts.
 test('a word from a headline finds articles, with and without close ideas', { session: 'demo', tags: ['live'] }, async ({ app, screen }) => {
-  await app.open('/');
+  await app.open('/?view=feed');
   const word = await headlineWord(screen);
   const box = screen.getByRole('searchbox', 'Rechercher dans le fil');
   await box.fill(word);
