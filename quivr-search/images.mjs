@@ -290,7 +290,7 @@ export function createImages({ upstream, readable, history }) {
         },
         accuracy: "fast",
       },
-      1500,
+      3000,
       signal,
     ).catch(() => null);
     if (response?.status !== 200) return undefined;
@@ -385,7 +385,9 @@ export function createImages({ upstream, readable, history }) {
         for (const hit of res.data.items) {
           if (!hit?.record_id) continue;
           combinedHits.push(
-            hit.corpus_id ? hit : { ...hit, corpus_id: entry.corpusId },
+            hit.corpus_id || !entry.corpusId
+              ? hit
+              : { ...hit, corpus_id: entry.corpusId },
           );
         }
       }
@@ -511,7 +513,10 @@ export function createImages({ upstream, readable, history }) {
             id,
             res: await timed
               .call(makeFilteredPath([id]), "GET", undefined, 8000, signal)
-              .catch(() => ({ status: 503, data: {} })),
+              .catch((err) => {
+                if (signal?.aborted) throw err;
+                return { status: 503, data: {} };
+              }),
           })),
         );
         let handled = 0;
@@ -696,7 +701,10 @@ export function createImages({ upstream, readable, history }) {
             if (fast.status === 200) {
               return mergePerCorpusSearch(
                 [
-                  { corpusId: candidates[0], response: fast },
+                  {
+                    corpusId: candidates.length === 1 ? candidates[0] : "",
+                    response: fast,
+                  },
                   ...skipped.map((corpusId) => ({ corpusId, excluded: true })),
                 ],
                 limit,
@@ -723,13 +731,18 @@ export function createImages({ upstream, readable, history }) {
 
         const perCorpus = await Promise.all(
           ids.map(async (corpusId) => {
-            const res = await timed.call(
-              "/v0/search",
-              "POST",
-              buildPrimaryBody([corpusId]),
-              10000,
-              signal,
-            );
+            const res = await timed
+              .call(
+                "/v0/search",
+                "POST",
+                buildPrimaryBody([corpusId]),
+                10000,
+                signal,
+              )
+              .catch((err) => {
+                if (signal?.aborted) throw err;
+                return { status: 503, data: {} };
+              });
             if (res.status === 200) {
               noModalityUntil.delete(corpusId);
               return { corpusId, response: res };

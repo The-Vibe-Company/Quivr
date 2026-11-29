@@ -710,4 +710,74 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
   });
   assert.equal(singleLegacy.data.items.length, 0);
   assert.equal(calls.at(-1).mode, "lexical");
+
+  // 4. Transport failure on one corpus during fan-out does not abort hits from healthy corpora,
+  //    and multi-candidate fast-path preserves true corpus ownership for hits missing corpus_id.
+  const multi = createImages({
+    readable: async () => ["legacy", "photos_a", "photos_b"],
+    upstream: async (path, method, body) => {
+      if (path === "/v0/search" && method === "POST") {
+        if (body.corpus_ids.includes("legacy")) {
+          if (body.corpus_ids.length === 1) throw new Error("timeout");
+          return { status: 422, data: { code: "modality_filter_unavailable" } };
+        }
+        if (body.corpus_ids.length === 2) {
+          // Fast path across ["photos_a", "photos_b"] returning hit without corpus_id.
+          return {
+            status: 200,
+            data: { items: [{ record_id: "rec_b", version_id: "ver_rec_b", rank: 1, score: 0.88 }] },
+          };
+        }
+        const cid = body.corpus_ids[0];
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: `rec_${cid}`,
+                version_id: `ver_${cid}`,
+                corpus_id: cid,
+                headline: `Photo from ${cid}`,
+                rank: 1,
+                score: cid === "photos_b" ? 0.9 : 0.8,
+                media: { part_key: "image", media_type: "image/jpeg", blob_id: `blob_${cid}` },
+              },
+            ],
+          },
+        };
+      }
+      if (path === "/v0/records/rec_b") return { status: 200, data: photoRecord("rec_b", "photos_b") };
+      if (path === "/v0/records/rec_b/versions/ver_rec_b")
+        return { status: 200, data: photoVersion("rec_b", { headline: "From B" }) };
+      return { status: 404, data: {} };
+    },
+  });
+  const partial = await multi.search({ query: "sunset", limit: 5 });
+  assert.deepEqual(
+    partial.data.items.map((i) => i.corpus_id),
+    ["photos_b", "photos_a"],
+  );
+  // Seed negative cache on "legacy" via a clean rejection, then verify multi-candidate fast-path
+  // hydrates the true corpus_id ("photos_b") instead of stamping candidates[0] ("photos_a").
+  const multiCached = createImages({
+    readable: async () => ["legacy", "photos_a", "photos_b"],
+    upstream: async (path, method, body) => {
+      if (path === "/v0/search" && method === "POST") {
+        if (body.corpus_ids.includes("legacy")) {
+          return { status: 422, data: { code: "modality_filter_unavailable" } };
+        }
+        return {
+          status: 200,
+          data: { items: [{ record_id: "rec_b", version_id: "ver_rec_b", rank: 1, score: 0.88 }] },
+        };
+      }
+      if (path === "/v0/records/rec_b") return { status: 200, data: photoRecord("rec_b", "photos_b") };
+      if (path === "/v0/records/rec_b/versions/ver_rec_b")
+        return { status: 200, data: photoVersion("rec_b", { headline: "From B" }) };
+      return { status: 404, data: {} };
+    },
+  });
+  await multiCached.search({ query: "sunset", limit: 5 });
+  const fastRes = await multiCached.search({ query: "sunrise", limit: 5 });
+  assert.equal(fastRes.data.items[0].corpus_id, "photos_b");
 });
