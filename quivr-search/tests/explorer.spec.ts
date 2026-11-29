@@ -189,6 +189,13 @@ test("la marque ramène à l’Explorer, et les anciennes adresses ouvrent toujo
   await expect(page.getByRole("searchbox", { name: "Chercher dans les documents" })).toHaveValue("");
   await expect(corpus(page, "Tous")).toHaveAttribute("aria-pressed", "true");
   expect(new URL(page.url()).search).toBe("");
+  // Home leaves no search behind in the Fil either.
+  await page.goto("/?view=feed&q=port");
+  await expect(page.getByRole("searchbox", { name: "Rechercher dans le fil" })).toHaveValue("port");
+  await page.getByRole("link", { name: "Quivr Veille, accueil" }).click();
+  await page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Fil" }).click();
+  await expect(page.getByRole("searchbox", { name: "Rechercher dans le fil" })).toHaveValue("");
+  await expect(page).toHaveURL(/\/\?view=feed$/);
   // The Explorer's former address, and an article the Fil's reader opened.
   await page.goto("/?view=explorer&corpora=wires");
   await expect(corpus(page, "Dépêches d’agence")).toHaveAttribute("aria-pressed", "true");

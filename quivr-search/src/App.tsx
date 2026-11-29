@@ -521,6 +521,9 @@ function Dashboard({
             // Home: a new Explorer over every corpus.
             setView("explorer");
             setDoc(null);
+            // The Fil's search and filters start again too.
+            setInput("");
+            setFilter(ALL);
             setRecord(null);
             setExplored([]);
             setExplorerParams("");

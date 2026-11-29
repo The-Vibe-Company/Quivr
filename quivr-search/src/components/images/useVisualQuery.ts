@@ -26,6 +26,8 @@ function readAsDataUrl(file: File, readerRef: { current: FileReader | null }): P
       resolve(typeof reader.result === "string" && reader.result.startsWith("data:") ? reader.result : "");
     };
     reader.onerror = () => resolve("");
+    // A read aborted for a newer file settles too: its search stops there.
+    reader.onabort = () => resolve("");
     // Strict CSP (img-src 'self' data:): never URL.createObjectURL / blob:.
     reader.readAsDataURL(file);
   });

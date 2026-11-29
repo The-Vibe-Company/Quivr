@@ -249,5 +249,12 @@ test("la galerie tient sans débordement horizontal à 1440, 900 et 390 px, en c
       expect(fits, `${viewport.width}x${viewport.height} ${scheme}`).toBe(true);
     }
   }
+  // On a short desktop window the gallery scrolls inside the board, never the page.
+  await page.setViewportSize({ width: 1440, height: 480 });
+  await page.goto("/?modality=image");
+  await expect(cards(page)).toHaveCount(3);
+  const gallery = page.getByRole("region", { name: "Images trouvées" });
+  expect(await gallery.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
+  expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight)).toBe(true);
   expect(await csp(page)).toEqual([]);
 });

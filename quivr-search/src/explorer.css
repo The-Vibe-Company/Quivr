@@ -20,7 +20,7 @@
   min-width: 0;
   min-height: 0;
 }
-.explorer > :not(.explorer-columns) {
+.explorer > :not(.explorer-columns, .explorer-gallery) {
   flex-shrink: 0;
 }
 
@@ -298,7 +298,7 @@
 }
 /* The gallery scrolls on its own on a desktop, like the columns. */
 .explorer-gallery {
-  flex: 1 1 auto;
+  flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -1653,6 +1653,11 @@
     align-content: start;
   }
   .explorer-columns > * {
+    overflow: visible;
+  }
+  /* The gallery grows with its photos: the page scrolls, not the gallery. */
+  .explorer-gallery {
+    flex: none;
     overflow: visible;
   }
   .explorer-list,
