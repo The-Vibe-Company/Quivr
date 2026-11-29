@@ -393,7 +393,31 @@ test("Explorer facets propagates abort signal across multiple corpora without pa
   await explorer.facets(new URLSearchParams({ field: "metadata.language" }), controller.signal);
   const corpusCalls = seenSignals.filter((s) => s.path.startsWith("/v0/corpora/"));
   assert.equal(corpusCalls.length, 2);
-  assert.ok(corpusCalls.every((c) => c.signal === controller.signal));
+  assert.ok(corpusCalls.every((c) => c.signal instanceof AbortSignal));
+
+  // Aborting the sole caller propagates abort to in-flight coalesced /v0/corpora/ calls.
+  const abortController = new AbortController();
+  const abortedSignals = [];
+  const abortExplorer = createExplorer({
+    upstream: async (path, _method, _body, _timeout, signal) => {
+      if (path.startsWith("/v0/corpora/")) {
+        return new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            abortedSignals.push(path);
+            reject(signal.reason);
+          });
+        });
+      }
+      return { status: 200, data: { items: [] } };
+    },
+    picked: async () => ["c1", "c2"],
+    demo: () => "c1",
+  });
+  const pendingFacets = abortExplorer.facets(new URLSearchParams({ field: "metadata.language" }), abortController.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  abortController.abort();
+  await assert.rejects(pendingFacets, (err) => err.name === "AbortError");
+  assert.deepEqual(abortedSignals.toSorted(), ["/v0/corpora/c1", "/v0/corpora/c2"]);
 });
 
 test("Explorer search propagates image media descriptor on rows and parsed Server-Timing when present", async () => {
@@ -1403,6 +1427,33 @@ test("Explorer coalesced reads isolate caller aborts and avoid retrying failed o
   assert.deepEqual(page.items.map((i) => i.record_id), ["rec_join"]);
   assert.equal(recordUpstreamCalls, 1);
   assert.equal(versionUpstreamCalls, 1);
+
+  // Concurrent cold corpus reads coalesce into one upstream GET /v0/corpora/{id}.
+  let corpusReads = 0;
+  let releaseCorpus;
+  const corpusGate = new Promise((resolve) => {
+    releaseCorpus = resolve;
+  });
+  const corpusCoalesceExplorer = createExplorer({
+    upstream: async (path) => {
+      if (path === "/v0/corpora/c_cold") {
+        corpusReads++;
+        await corpusGate;
+        return { status: 200, data: { name: "Cold Corpus", effective_retrieval: { fields: [] } } };
+      }
+      return { status: 200, data: { items: [{ field: "metadata.language", buckets: [] }] } };
+    },
+    picked: async () => ["c_cold"],
+    demo: () => "c_cold",
+  });
+  const pendingCorpora = Promise.all([
+    corpusCoalesceExplorer.facets(new URLSearchParams({ field: "metadata.language" })),
+    corpusCoalesceExplorer.facets(new URLSearchParams({ field: "metadata.language" })),
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  releaseCorpus();
+  await pendingCorpora;
+  assert.equal(corpusReads, 1, "concurrent cold corpus reads must coalesce");
 
   // 2. A transient 503 on prefetched version is surfaced once (not retried by hydrate),
   //    and a 404 source detaches from its slow version prefetch without waiting for it.

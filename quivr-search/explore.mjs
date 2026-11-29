@@ -586,25 +586,30 @@ function coalesce(inFlight, key, signal, timeout, run) {
 export function createExplorer({ upstream, readable, picked, demo, history }) {
   // Corpora as the engine describes them, read again after a minute.
   const corpora = new Map();
+  const corporaInFlight = new Map();
   async function corpus(id, signal) {
     signal?.throwIfAborted();
     const known = corpora.get(id);
     if (known && Date.now() - known.at < CORPUS_TTL_MS) return known.value;
-    const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, READ_TIMEOUT_MS, signal);
-    if (response.status >= 500) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
-    // A corpus the key cannot read, or that is gone, is not offered; any
-    // other answer is passing, and the corpus is described again later.
-    if (response.status === 403 || response.status === 404) throw failure(404, "Corpus introuvable.");
-    if (response.status !== 200) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
-    const data = response.data;
-    const value = {
-      corpus_id: id,
-      name: data.name || (id === demo() ? "Espace démo" : id),
-      demo: id === demo(),
-      ...fieldsOf(data),
-    };
-    corpora.set(id, { at: Date.now(), value });
-    return value;
+    return coalesce(corporaInFlight, id, signal, READ_TIMEOUT_MS, async (sharedSignal, sharedTimeout) => {
+      const fresh = corpora.get(id);
+      if (fresh && Date.now() - fresh.at < CORPUS_TTL_MS) return fresh.value;
+      const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, sharedTimeout, sharedSignal);
+      if (response.status >= 500) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
+      // A corpus the key cannot read, or that is gone, is not offered; any
+      // other answer is passing, and the corpus is described again later.
+      if (response.status === 403 || response.status === 404) throw failure(404, "Corpus introuvable.");
+      if (response.status !== 200) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
+      const data = response.data;
+      const value = {
+        corpus_id: id,
+        name: data.name || (id === demo() ? "Espace démo" : id),
+        demo: id === demo(),
+        ...fieldsOf(data),
+      };
+      corpora.set(id, { at: Date.now(), value });
+      return value;
+    });
   }
 
   // How many documents a corpus holds, for the corpus switcher only, read
