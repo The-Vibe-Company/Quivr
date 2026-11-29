@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.7.1](https://github.com/The-Vibe-Company/quivr/compare/v2.7.0...v2.7.1) (2026-11-29)
+
+
+### Performance Improvements
+
+* **ingestion:** accelerate float32 plugin decode, tokenizer IPC, page cleanup, and bulk floor ([#4122](https://github.com/The-Vibe-Company/quivr/issues/4122)) ([6c382b7](https://github.com/The-Vibe-Company/quivr/commit/6c382b7e2676131447d849d676c00671023e0424))
+* **postgres:** accelerate facets, space coverage, and hydration ([#4120](https://github.com/The-Vibe-Company/quivr/issues/4120)) ([4321d4a](https://github.com/The-Vibe-Company/quivr/commit/4321d4a71e2dbfc0fb5be984a2c8d0a1404f0282))
+* **postgres:** fix rebuild auto-activation, validation churn, and lock starvation ([#4118](https://github.com/The-Vibe-Company/quivr/issues/4118)) ([9c19f40](https://github.com/The-Vibe-Company/quivr/commit/9c19f409c425bfb745355b2891edf613f1698001))
+
 ## [2.7.0](https://github.com/The-Vibe-Company/quivr/compare/v2.6.1...v2.7.0) (2026-11-29)
 
 
