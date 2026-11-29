@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  fetchExplore,
   formatTimingDetail,
   imageFactRows,
   imageMetadataOf,
@@ -70,6 +71,49 @@ test("modality round-trips in URL state (omitted for all/invalid) and adds sourc
     [{ field: "metadata.source_type", any_of: ["rss"] }],
   );
   assert.deepEqual(predicatesOf({}, types, undefined, "all"), []);
+  // Calling predicatesOf without the legacy modality arg leaves source_type untouched.
+  assert.deepEqual(predicatesOf({ "metadata.language": ["fr"] }, types), [
+    { field: "metadata.language", any_of: ["fr"] },
+  ]);
+});
+
+test("fetchExplore passes explicit modality query param without forcing metadata.source_type", async () => {
+  const urls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({ items: [] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  try {
+    const types = new Map([["metadata.language", "string"]]);
+    const userPreds = predicatesOf({ "metadata.language": ["fr"] }, types);
+    await fetchExplore(["c1", "c2"], userPreds, { q: "harbor", modality: "image" });
+    await fetchExplore(["c1"], [], { cursor: "cur_1", modality: "text" });
+    await fetchExplore(["c1"], [], { q: "harbor", modality: "all" });
+    await fetchExplore(["c1"], [], { q: "harbor" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  const first = new URL(urls[0], "http://local");
+  assert.equal(first.pathname, "/demo/explore");
+  assert.equal(first.searchParams.get("corpora"), "c1,c2");
+  assert.equal(first.searchParams.get("q"), "harbor");
+  assert.equal(first.searchParams.get("modality"), "image");
+  assert.deepEqual(JSON.parse(first.searchParams.get("metadata")), [
+    { field: "metadata.language", any_of: ["fr"] },
+  ]);
+
+  const second = new URL(urls[1], "http://local");
+  assert.equal(second.searchParams.get("cursor"), "cur_1");
+  assert.equal(second.searchParams.get("modality"), "text");
+  assert.equal(second.searchParams.has("metadata"), false);
+
+  assert.equal(new URL(urls[2], "http://local").searchParams.has("modality"), false);
+  assert.equal(new URL(urls[3], "http://local").searchParams.has("modality"), false);
 });
 
 test("partContentUrl encodes segments and defaults to thumbnail variant", () => {

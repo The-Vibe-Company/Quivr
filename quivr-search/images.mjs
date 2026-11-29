@@ -78,7 +78,8 @@ const isCorpusCapabilityRejection = (response) => {
   return (
     code === "modality_filter_unavailable" ||
     code === "metadata_filter_unavailable" ||
-    code === "unsupported_search"
+    code === "unsupported_search" ||
+    code === "filter_too_broad"
   );
 };
 

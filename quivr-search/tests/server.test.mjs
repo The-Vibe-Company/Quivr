@@ -1505,7 +1505,13 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
   // A text searches the same corpora under the same predicates, relaying
   // the exclusions; its documents come one row each, in rank order.
   const found = await get(`/demo/explore?corpora=demo,wires&q=port&metadata=${encodeURIComponent(JSON.stringify(predicates))}`);
-  assert.deepEqual(searches.at(-1), { query: "port", corpus_ids: ["demo", "wires"], limit: 50, filter: { metadata: predicates } });
+  assert.deepEqual(searches.at(-1), {
+    query: "port",
+    corpus_ids: ["demo", "wires"],
+    limit: 50,
+    include_media: true,
+    filter: { metadata: predicates },
+  });
   assert.deepEqual(found.data.items.map((i) => i.record_id), ["rec_wire"]);
   assert.deepEqual(found.data.excluded_corpora, [{ corpus_id: "demo", fields: ["desk"] }]);
   const ranked = await get("/demo/explore?corpora=demo,wires&q=port");
@@ -1513,6 +1519,17 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
     ["rec_wire", "wires", 1],
     ["rec_note", "demo", 1],
   ]);
+  // Explicit ?modality=image flows through /demo/explore to POST /v0/search with filter.modalities.
+  const imgSearch = await get("/demo/explore?corpora=demo,wires&q=port&modality=image");
+  assert.equal(imgSearch.status, 200);
+  assert.deepEqual(searches.at(-1), {
+    query: "port",
+    corpus_ids: ["demo", "wires"],
+    limit: 50,
+    include_media: true,
+    filter: { modalities: ["image"] },
+  });
+  assert.equal((await get("/demo/explore?corpora=demo&modality=video")).status, 422);
   // The engine counts the facets under the same corpora and predicates, and
   // its exclusions are relayed. A corpus's own fields are counted only when it
   // is picked alone, and a field's own filter is left out of its count.

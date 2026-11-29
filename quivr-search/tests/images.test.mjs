@@ -780,4 +780,39 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
   await multiCached.search({ query: "sunset", limit: 5 });
   const fastRes = await multiCached.search({ query: "sunrise", limit: 5 });
   assert.equal(fastRes.data.items[0].corpus_id, "photos_b");
+
+  // filter_too_broad on one corpus in a mixed search is isolated cleanly too.
+  const broad = createImages({
+    readable: async () => ["archive", "photos"],
+    upstream: async (path, method, body) => {
+      if (path === "/v0/search" && method === "POST") {
+        if (body.corpus_ids.includes("archive")) {
+          return { status: 422, data: { code: "filter_too_broad" } };
+        }
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: "rec_p",
+                version_id: "ver_p",
+                corpus_id: "photos",
+                headline: "Harbor pier",
+                rank: 1,
+                score: 0.9,
+                media: { part_key: "image", media_type: "image/jpeg", blob_id: "blob_p" },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 404, data: {} };
+    },
+  });
+  const broadRes = await broad.search({ query: "pier", limit: 5 });
+  assert.equal(broadRes.data.items.length, 1);
+  assert.equal(broadRes.data.items[0].record_id, "rec_p");
+  assert.deepEqual(broadRes.data.excluded_corpora, [
+    { corpus_id: "archive", fields: ["modality"] },
+  ]);
 });

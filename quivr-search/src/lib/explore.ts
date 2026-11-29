@@ -15,6 +15,10 @@ export interface ExploreItem extends FeedItem {
   metadata: Record<string, Scalar[]>;
   /** Its place among the Versions the demo read of it: 1 for the first. */
   version?: number;
+  /** Similarity / relevance score when returned by search. */
+  score?: number;
+  /** Winning hit modality ("text" | "image" | …) when returned by search. */
+  modality?: string;
 }
 
 export interface ExplorePage {
@@ -24,6 +28,8 @@ export interface ExplorePage {
   retrieval_profile?: SearchResponse["retrieval_profile"];
   /** A search that reached its bound: more documents may match. */
   bounded?: boolean;
+  /** Fallback strategy used when all corpora rejected modality filtering. */
+  fallback?: string;
   /** Parsed engine Server-Timing phase durations (ms) for searches, when reported. */
   timing?: Record<string, number>;
 }
@@ -184,8 +190,13 @@ export const TEXT_SOURCE_TYPES = [
 
 /**
  * The engine's predicates for what is picked: a value list per field, one
- * period for another date field, the timeline's range, and the modality
- * source_type filter when active without an explicit source_type pick.
+ * period for another date field, and the timeline's range.
+ *
+ * Callers that pass `modality` directly to `fetchExplore(..., { modality })`
+ * should omit the legacy `modality` argument here so the facade applies native
+ * multimodal search (`filter.modalities`) instead of forcing a
+ * `metadata.source_type` predicate. The optional 4th argument is retained only
+ * for callers not yet sending `?modality=`.
  */
 export function predicatesOf(
   selection: Selection,
@@ -302,11 +313,15 @@ const query = (corpora: string[], predicates: MetadataFilter[], extra: Record<st
 export const fetchExplore = (
   corpora: string[],
   predicates: MetadataFilter[],
-  { cursor, q }: { cursor?: string; q?: string },
+  { cursor, q, modality }: { cursor?: string; q?: string; modality?: Modality },
   signal?: AbortSignal,
 ) =>
   request<ExplorePage>(
-    `/demo/explore?${query(corpora, predicates, { ...(cursor ? { cursor } : {}), ...(q ? { q } : {}) })}`,
+    `/demo/explore?${query(corpora, predicates, {
+      ...(cursor ? { cursor } : {}),
+      ...(q ? { q } : {}),
+      ...(modality === "image" || modality === "text" ? { modality } : {}),
+    })}`,
     undefined,
     signal,
     "GET",
