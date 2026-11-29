@@ -451,12 +451,11 @@ def _common_metadata(item, document):
     if providers := document.get('provider'):
         if source := bounded(identity(providers[0])):
             result['source'] = source
-    if creators := document.get('creators', []):
-        if values := distinct([identity(value) for value in creators]):
-            result['author'] = values
-    elif is_picture and (by := document.get('by')):
-        if values := distinct([by]):
-            result['author'] = values
+    author_values = distinct([identity(value) for value in document.get('creators', [])])
+    if not author_values and is_picture and (by := document.get('by')):
+        author_values = distinct([by])
+    if author_values:
+        result['author'] = author_values
     if is_picture:
         subject_values = []
         for value in document.get('subjects', []):
@@ -616,8 +615,10 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
             if index == 1:
                 first_document, first_common = item_document, item_common
             if metadata_text := _photo_metadata_text(item, item_document, item_common):
-                item_candidates.append((f'{prefix}metadata-1', 'metadata', metadata_text,
-                                        {'language': language} if language else {}))
+                meta_context = dict(contexts[item])
+                if language:
+                    meta_context['language'] = language
+                item_candidates.append((f'{prefix}metadata-1', 'metadata', metadata_text, meta_context))
         languages.append(language)
         candidates.extend(item_candidates)
     # The Version's advisory metadata describes its first item.
@@ -681,7 +682,7 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
         warnings.append(ResponseWarning(code='extensions_truncated', message='Oversize advisory metadata was omitted within the extension JSON budget; the source Blob retains the complete XML'))
     if merged:
         warnings.append(ResponseWarning(code='paragraphs_grouped', message='Adjacent body Parts were grouped within 64 text Parts'))
-    if not candidates:
+    if not any(role != 'metadata' for _, role, _, _ in candidates):
         warnings.append(ResponseWarning(code='no_text_parts', message='No headline, slugline, caption or supported paragraph text was found; only the source Blob is retained'))
     response = NormalizerResponse(manifest=ManifestContent(parts=parts), extensions=extensions,
                                   language=language or None,

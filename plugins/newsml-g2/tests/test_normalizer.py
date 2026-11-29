@@ -488,30 +488,93 @@ class Normalizer(unittest.TestCase):
         )
         self._validate_document_and_common_schemas(response)
 
-        # Verify square orientation and date-only contentCreated fallback for published_at.
+        # Verify square orientation, date-only contentCreated fallback for published_at,
+        # blank creator -> by fallback, inherited RTL dir on metadata-1, and no_text_parts warning.
         square_xml = (
-            f'<newsItem xmlns="{NAR}" xml:lang="en">'
+            f'<newsItem xmlns="{NAR}" xml:lang="ar" dir="rtl">'
             '<itemMeta><itemClass qcode="ninat:picture"/><firstCreated>2026-04-10T18:00:00Z</firstCreated></itemMeta>'
-            '<contentMeta><contentCreated>2026-04-09</contentCreated></contentMeta>'
+            '<contentMeta><contentCreated>2026-04-09</contentCreated><creator><name>   </name></creator><by>Fallback Photographer</by></contentMeta>'
             '<contentSet><remoteContent href="https://example.com/sq.jpg" width="1200" height="1200"/></contentSet>'
             '</newsItem>'
         )
         sq = expect_response(self.invoke(square_xml))
         self.assertEqual(sq.extensions['quivr.metadata'].data['published_at'], '2026-04-10T18:00:00Z')
+        self.assertEqual(sq.extensions['quivr.metadata'].data['author'], ['Fallback Photographer'])
         self.assertEqual(sq.extensions['newsml-g2.document'].data['content_created'], '2026-04-09')
+        self.assertEqual([w.code for w in sq.warnings or []], ['no_text_parts'])
         sq_meta = next(p for p in sq.manifest.parts if p.key == 'metadata-1')
+        self.assertEqual(sq_meta.extensions['newsml-g2.text'].data, {'language': 'ar', 'dir': 'rtl'})
         self.assertIn('Captured: 2026-04-09', sq_meta.content.text)
         self.assertIn('Orientation: square', sq_meta.content.text)
         self._validate_document_and_common_schemas(sq)
 
     def test_ninat_text_fixtures_preserve_news_item_contract(self):
-        for fixture_name in ('sample.json', 'message.json', 'multi-item.json', 'oversized-header.json'):
+        expected = {
+            'sample.json': (
+                'ar', [],
+                [
+                    ('headline-1', 'title', 'افتتاح الميناء', {'newsml-g2.text': {'language': 'ar', 'dir': 'rtl'}}),
+                    ('slugline-1', 'body', 'الميناء-نقل', {'newsml-g2.text': {'language': 'ar', 'dir': 'rtl'}}),
+                    ('headline-2', 'body', 'Ouverture du port', {'newsml-g2.text': {'language': 'fr', 'dir': 'ltr'}}),
+                    ('paragraph-1', 'body', 'أعيد فتح الميناء اليوم.', {'newsml-g2.text': {'language': 'ar', 'dir': 'rtl'}}),
+                    ('paragraph-2', 'body', 'The ferry resumes tomorrow.', {'newsml-g2.text': {'language': 'en', 'dir': 'ltr'}}),
+                    ('source', 'source', 'application/vnd.iptc.g2.newsitem+xml', {}),
+                ],
+                {
+                    'source_type': 'news_item', 'language': 'ar', 'published_at': '2026-01-02T12:00:00Z',
+                    'source': 'https://example.com/news', 'author': ['urn:example:author:1'],
+                    'subjects': ['medtop:20000902'], 'tags': ['ferry'], 'place': ['الميناء'], 'country': ['MA'],
+                },
+            ),
+            'message.json': (
+                'en', [],
+                [
+                    ('headline-1', 'title', 'Ferry timetable updated', {'newsml-g2.text': {'language': 'en'}}),
+                    ('paragraph-1', 'body', 'The ferry departs at noon.', {'newsml-g2.text': {'language': 'en'}}),
+                    ('source', 'source', 'application/vnd.iptc.g2.newsmessage+xml', {}),
+                ],
+                {'source_type': 'news_item', 'language': 'en'},
+            ),
+            'multi-item.json': (
+                'en', [],
+                [
+                    ('item-1-slugline-1', 'body', 'Morning transport', {'newsml-g2.text': {'language': 'en'}}),
+                    ('item-1-headline-1', 'title', 'Harbour reopened', {'newsml-g2.text': {'language': 'en'}}),
+                    ('item-1-headline-2', 'body', 'Ferry service restored', {'newsml-g2.text': {'language': 'en'}}),
+                    ('item-1-paragraph-1', 'body', 'The morning ferry leaves at nine.', {'newsml-g2.text': {'language': 'en'}}),
+                    ('item-2-headline-1', 'body', 'Le port accueille les voyageurs', {'newsml-g2.text': {'language': 'fr'}}),
+                    ('item-2-slugline-1', 'body', 'Transport maritime', {'newsml-g2.text': {'language': 'fr'}}),
+                    ('item-2-paragraph-1', 'body', 'Le prochain départ est prévu à midi.', {'newsml-g2.text': {'language': 'fr'}}),
+                    ('source', 'source', 'application/vnd.iptc.g2.newsmessage+xml', {}),
+                ],
+                {'source_type': 'news_item', 'language': 'en'},
+            ),
+            'oversized-header.json': (
+                'en', ['extensions_truncated'],
+                [
+                    ('headline-1', 'title', 'Harbour weather update', {'newsml-g2.text': {'language': 'en'}}),
+                    ('paragraph-1', 'body', 'A calm afternoon is forecast for the harbour.', {'newsml-g2.text': {'language': 'en', 'truncated': True}}),
+                    ('source', 'source', 'application/vnd.iptc.g2.newsmessage+xml', {}),
+                ],
+                {'source_type': 'news_item', 'language': 'en'},
+            ),
+        }
+        for fixture_name, (exp_lang, exp_warnings, exp_parts, exp_common) in expected.items():
             with self.subTest(fixture=fixture_name):
                 response = expect_response(invoke_fixture(plugin, ROOT / 'fixtures' / fixture_name))
-                self.assertEqual(response.extensions['quivr.metadata'].data['source_type'], 'news_item')
-                roles = {part.role for part in response.manifest.parts}
-                self.assertNotIn('caption', roles)
-                self.assertNotIn('metadata', roles)
+                actual_parts = [
+                    (
+                        part.key,
+                        part.role,
+                        part.content.text if part.content.kind == 'text' else part.content.media_type,
+                        {k: v.data for k, v in (part.extensions or {}).items()},
+                    )
+                    for part in response.manifest.parts
+                ]
+                self.assertEqual(response.language, exp_lang)
+                self.assertEqual([w.code for w in response.warnings or []], exp_warnings)
+                self.assertEqual(actual_parts, exp_parts)
+                self.assertEqual(response.extensions['quivr.metadata'].data, exp_common)
                 self._validate_document_and_common_schemas(response)
 
     def test_remote_content_metadata_sanitization_and_bounding(self):
