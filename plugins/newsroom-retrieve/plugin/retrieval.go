@@ -19,6 +19,9 @@ import (
 
 const (
 	maxCandidates = 400
+	// defaultRerankInstruction is one rubric for mixed newsroom corpora: it
+	// judges articles and photos (via caption and metadata) against the query.
+	defaultRerankInstruction = "Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query"
 )
 
 const (
@@ -76,6 +79,10 @@ type configuration struct {
 	RerankBandEnd           int     `json:"rerank_band_end"`
 	RerankBandMaxChars      int     `json:"rerank_band_max_chars"`
 	RerankBandWeight        float64 `json:"rerank_band_weight"`
+	RerankPhotoMaxChars     int     `json:"rerank_photo_max_chars"`
+	RerankConfidenceGateLo  float64 `json:"rerank_confidence_gate_lo"`
+	RerankConfidenceGateHi  float64 `json:"rerank_confidence_gate_hi"`
+	RerankDepthPolicy       string  `json:"rerank_depth_policy"`
 	FallbackOnError               *bool   `json:"fallback_on_error"`
 	AdaptiveCascade               bool    `json:"adaptive_cascade"`
 	CascadeJaccardThreshold       float64 `json:"cascade_jaccard_threshold"`
@@ -90,6 +97,14 @@ type configuration struct {
 	VisualQueryPrefix             string  `json:"visual_query_prefix"`
 	ModalityCalibration           string  `json:"modality_calibration"`
 	RerankVisualMode              string  `json:"rerank_visual_mode"`
+}
+
+// scoresOf selects the configured score space from a reranker response.
+func (c configuration) scoresOf(rs rerankScores) []float64 {
+	if c.RerankScoreSpace == "logit" {
+		return rs.logitSpace()
+	}
+	return rs.Prob
 }
 
 func (c configuration) includeLead() bool {
@@ -169,6 +184,11 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		RerankBandEnd:                 80,
 		RerankBandMaxChars:            900,
 		RerankBandWeight:              0.85,
+		RerankInstruction:             defaultRerankInstruction,
+		RerankPhotoMaxChars:           400,
+		RerankConfidenceGateLo:        -2.2,
+		RerankConfidenceGateHi:        2.2,
+		RerankDepthPolicy:             depthPolicyFixed,
 		AdaptiveCascade:               false,
 		CascadeJaccardThreshold:       0.50,
 		CascadeMarginThreshold:        0.15,
@@ -181,7 +201,7 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		VisualDenseK:                  50,
 		VisualQueryPrefix:             "",
 		ModalityCalibration:           "minmax",
-		RerankVisualMode:              "preserve_rank",
+		RerankVisualMode:              "rerank_all",
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -207,10 +227,19 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "modality_calibration must be \"none\" or \"minmax\"")
 	}
 	if cfg.RerankVisualMode == "" {
-		cfg.RerankVisualMode = "preserve_rank"
+		cfg.RerankVisualMode = "rerank_all"
 	}
 	if cfg.RerankVisualMode != "preserve_rank" && cfg.RerankVisualMode != "rerank_all" && cfg.RerankVisualMode != "skip_rerank" {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_mode must be \"preserve_rank\", \"rerank_all\", or \"skip_rerank\"")
+	}
+	if cfg.RerankPhotoMaxChars < 200 || cfg.RerankPhotoMaxChars > 4000 {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_photo_max_chars must be between 200 and 4000")
+	}
+	if cfg.RerankDepthPolicy == "" {
+		cfg.RerankDepthPolicy = depthPolicyFixed
+	}
+	if _, ok := depthBudgetFor(cfg.RerankDepthPolicy); !ok && cfg.RerankDepthPolicy != depthPolicyFixed {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_depth_policy must be \"fixed\", \"map_safe\", or \"map_fast\"")
 	}
 	return cfg, nil
 }
@@ -1222,6 +1251,10 @@ type rerankExecMeta struct {
 	BandGatedByLimit bool
 	Fallback         bool
 	FallbackReason   string
+	// Requests counts reranker HTTP requests; PartialReason is set when a
+	// progressive extension request failed and the probe logits were kept.
+	Requests      int
+	PartialReason string
 }
 
 func recallBandWindow(tier cascadeTier, cfg configuration, reqLimit, topK, tailLen int) (bandStartIdx, tailOffset, bandN int, gatedByLimit bool) {
@@ -1289,6 +1322,9 @@ func logDeepDecision(
 		"band_docs", meta.BandDocs,
 		"band_gated_by_limit", meta.BandGatedByLimit,
 		"parallel_requests", cfg.RerankParallelRequests,
+		"rerank_requests", meta.Requests,
+		"depth_policy", cfg.RerankDepthPolicy,
+		"partial_reason", meta.PartialReason,
 		"fallback", meta.Fallback,
 		"fallback_reason", meta.FallbackReason,
 		"elapsed_ms", time.Since(started).Milliseconds(),
@@ -1346,17 +1382,37 @@ func (r retriever) applyDeepRerank(
 		preRerank[b] = b.FinalScore
 	}
 
-	docs := make([]string, len(head), len(head)+bandN)
-	for i, b := range head {
-		docs[i] = buildSurrogate(b, maxDocChars)
+	var all []float64
+	var err error
+	partialReason := ""
+	if tier == cascadeTierFull && cfg.RerankDepthPolicy != depthPolicyFixed {
+		var pr progressiveResult
+		pr, err = r.scoreProgressive(callCtx, req, cfg, bundles[:topK], bundles, maxDocChars, tier)
+		head, tail, all = pr.head, pr.tail, pr.scores
+		bs, tailOffset, bandN, bandGated = pr.bs, pr.tailOffset, pr.bandN, pr.bandGated
+		partialReason = pr.partialReason
+		meta.DocsSent, meta.Requests = pr.docsSent, pr.requests
+		meta.HeadDocs, meta.BandDocs, meta.BandGatedByLimit = len(head), bandN, bandGated
+		meta.PartialReason = partialReason
+	} else {
+		docs := make([]string, len(head), len(head)+bandN)
+		for i, b := range head {
+			docs[i] = buildRerankDoc(b, maxDocChars, cfg.RerankPhotoMaxChars, false)
+		}
+		for i := 0; i < bandN; i++ {
+			docs = append(docs, buildRerankDoc(tail[tailOffset+i], cfg.RerankBandMaxChars, cfg.RerankPhotoMaxChars, true))
+		}
+		meta.DocsSent = len(docs)
+		var rs rerankScores
+		rs, err = r.callRerankerSharded(callCtx, cfg, req.Query.Text, docs, cfg.RerankParallelRequests)
+		if err == nil {
+			all = cfg.scoresOf(rs)
+		}
+		meta.Requests = 1
+		if n := cfg.RerankParallelRequests; n > 1 && len(docs) >= 2*n {
+			meta.Requests = n
+		}
 	}
-	bandStart := len(docs)
-	for i := 0; i < bandN; i++ {
-		docs = append(docs, buildLeadView(tail[tailOffset+i], cfg.RerankBandMaxChars))
-	}
-	meta.DocsSent = len(docs)
-
-	rs, err := r.callRerankerSharded(callCtx, cfg, req.Query.Text, docs, cfg.RerankParallelRequests)
 	if err != nil {
 		reason := "error"
 		if errors.Is(err, errRerankTimeout) {
@@ -1369,10 +1425,6 @@ func (r retriever) applyDeepRerank(
 			return bundles, meta, nil
 		}
 		return nil, meta, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: err.Error(), Retryable: true}
-	}
-	all := rs.Prob
-	if cfg.RerankScoreSpace == "logit" {
-		all = rs.logitSpace()
 	}
 	scores := all[:len(head)]
 
@@ -1400,11 +1452,15 @@ func (r retriever) applyDeepRerank(
 		for i, b := range reranked {
 			baseScores[i] = b.FinalScore
 		}
-		zb := zScores(baseScores)
-		zr := zScores(scores)
+		// The confidence gate reads margins, so it only applies in logit space.
+		gateLo, gateHi := cfg.RerankConfidenceGateLo, cfg.RerankConfidenceGateHi
+		if cfg.RerankScoreSpace != "logit" {
+			gateLo, gateHi = 0, 0
+		}
+		blended, _ := gatedZBlend(scores, baseScores, cfg.RerankWeight, gateLo, gateHi)
 		exp := fmt.Sprintf("newsroom+deep(zscore,tier=%s)", tier)
 		for i, b := range reranked {
-			b.FinalScore = cfg.RerankWeight*zr[i] + (1.0-cfg.RerankWeight)*zb[i]
+			b.FinalScore = blended[i]
 			b.Explanation = exp
 		}
 	case "linear":
@@ -1427,6 +1483,11 @@ func (r retriever) applyDeepRerank(
 		}
 	}
 	sortBundlesDeterministic(reranked)
+	if partialReason != "" {
+		for _, b := range reranked {
+			b.Explanation = strings.TrimSuffix(b.Explanation, ")") + ",fallback=" + partialReason + ")"
+		}
+	}
 
 	// Shift head strictly above untouched Stage-1 tail so Recall@50 is never truncated.
 	if len(tail) > 0 && len(reranked) > 0 {
@@ -1444,7 +1505,8 @@ func (r retriever) applyDeepRerank(
 	// Recall Band: re-sort [bs, be) straddling the Recall@50 cut in the
 	// configured score space while keeping ranks 0..bs-1 untouched.
 	if bandN > 0 {
-		be := topK + tailOffset + bandN
+		be := len(head) + tailOffset + bandN
+		bandStart := len(head)
 		scoreOf := make(map[*recordBundle]float64, len(head)+bandN)
 		for i, b := range head {
 			scoreOf[b] = all[i]

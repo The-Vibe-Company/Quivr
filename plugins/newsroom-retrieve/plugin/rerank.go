@@ -9,6 +9,8 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"slices"
+	"sort"
 	"sync"
 	"time"
 
@@ -274,4 +276,228 @@ func decodeRerankScoresFull(raw []byte, protocol string, count int) (rerankScore
 		out.Raw = rawScores
 	}
 	return out, nil
+}
+
+// Modality-adaptive progressive reranking (rerank_depth_policy).
+//
+// Instead of one fixed-depth request, a cheap probe request scores a small
+// stratified sample, the probe's best-scoring document reveals the query's
+// intent (text or photo), and at most one extension request scores only the
+// extra documents that intent warrants. Documents scored by the probe are never
+// sent again. Each request is a single unsharded call, so a rerank costs at
+// most two HTTP requests.
+const (
+	depthPolicyFixed   = "fixed"
+	depthPolicyMapSafe = "map_safe"
+	depthPolicyMapFast = "map_fast"
+
+	// probeSingleN is the probe size for a single-modality scope.
+	probeSingleN = 10
+	// probeStratN is the per-modality probe size for a mixed scope.
+	probeStratN = 5
+)
+
+// depthBudget holds the candidate budgets (counted within the Stage-1 rerank
+// window) of one depth policy. TextK and PhotoK apply to single-modality
+// scopes. For mixed scopes the budget is the stratified (text, photo) top-N
+// pair of the intent the probe revealed.
+type depthBudget struct {
+	TextK, PhotoK        int
+	MixTextT, MixTextP   int // text intent: top-T text + top-P photos
+	MixPhotoT, MixPhotoP int // photo intent: top-T text + top-P photos
+}
+
+func depthBudgetFor(policy string) (depthBudget, bool) {
+	switch policy {
+	case depthPolicyMapSafe:
+		return depthBudget{TextK: 45, PhotoK: 30, MixTextT: 25, MixTextP: 10, MixPhotoT: 10, MixPhotoP: 40}, true
+	case depthPolicyMapFast:
+		return depthBudget{TextK: 50, PhotoK: 20, MixTextT: 30, MixTextP: 10, MixPhotoT: 5, MixPhotoP: 15}, true
+	}
+	return depthBudget{}, false
+}
+
+func isPhotoBundle(b *recordBundle) bool { return b.effectiveModality() == "image" }
+
+// firstN returns the indices 0..n-1 clipped to the window length.
+func firstN(window []*recordBundle, n int) []int {
+	n = min(max(n, 0), len(window))
+	out := make([]int, n)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+// stratified returns, in Stage-1 order, the indices of the first text text
+// bundles and the first photo photo bundles of the window.
+func stratified(window []*recordBundle, text, photo int) []int {
+	var out []int
+	nt, np := 0, 0
+	for i, b := range window {
+		if isPhotoBundle(b) {
+			if np < photo {
+				np++
+				out = append(out, i)
+			}
+		} else if nt < text {
+			nt++
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// unionIdx merges index sets into one ascending, duplicate-free slice.
+func unionIdx(sets ...[]int) []int {
+	var out []int
+	for _, s := range sets {
+		out = append(out, s...)
+	}
+	sort.Ints(out)
+	return slices.Compact(out)
+}
+
+func diffIdx(a, b []int) []int {
+	var out []int
+	for _, i := range a {
+		if !slices.Contains(b, i) {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// progressiveResult is the scored head (the scored union, in Stage-1 order),
+// the unscored tail (Stage-1 order) and the scores of the head followed by the
+// Recall Band documents, ready for the shared blend.
+type progressiveResult struct {
+	head, tail            []*recordBundle
+	scores                []float64
+	bs, tailOffset, bandN int
+	bandGated             bool
+	docsSent, requests    int
+	// partialReason is set when the extension request failed and only the
+	// probe documents were scored (fallback_on_error: true).
+	partialReason string
+}
+
+// scoreProgressive runs the probe and extension requests over window (the
+// Stage-1 top rerank_top_k of bundles). A probe failure is returned as an
+// error; an extension failure returns the probe-only result when
+// fallback_on_error is set and the error otherwise.
+func (r retriever) scoreProgressive(
+	ctx context.Context,
+	req *quivrplugin.SearchRequest,
+	cfg configuration,
+	window, bundles []*recordBundle,
+	maxDocChars int,
+	tier cascadeTier,
+) (progressiveResult, error) {
+	budget, _ := depthBudgetFor(cfg.RerankDepthPolicy)
+	modalities := req.Scope.Modalities
+	single := len(modalities) == 1
+
+	var probe []int
+	if single {
+		probe = firstN(window, probeSingleN)
+	} else {
+		probe = stratified(window, probeStratN, probeStratN)
+	}
+	docsOf := func(idx []int) []string {
+		docs := make([]string, len(idx))
+		for i, w := range idx {
+			docs[i] = buildRerankDoc(window[w], maxDocChars, cfg.RerankPhotoMaxChars, false)
+		}
+		return docs
+	}
+	probeDocs := docsOf(probe)
+	res := progressiveResult{docsSent: len(probeDocs), requests: 1}
+	rs, err := r.callRerankerScores(ctx, cfg, req.Query.Text, probeDocs)
+	if err != nil {
+		return res, err
+	}
+	probeScores := cfg.scoresOf(rs)
+
+	// Intent: the scope's modality, or the modality of the probe's best document.
+	photoIntent := single && modalities[0] == "image"
+	if !single && len(probeScores) > 0 {
+		best := 0
+		for i, v := range probeScores {
+			if v > probeScores[best] {
+				best = i
+			}
+		}
+		photoIntent = isPhotoBundle(window[probe[best]])
+	}
+	var want []int
+	switch {
+	case single && photoIntent:
+		want = firstN(window, budget.PhotoK)
+	case single:
+		want = firstN(window, budget.TextK)
+	case photoIntent:
+		want = stratified(window, budget.MixPhotoT, budget.MixPhotoP)
+	default:
+		want = stratified(window, budget.MixTextT, budget.MixTextP)
+	}
+	want = unionIdx(probe, want)
+	extra := diffIdx(want, probe)
+
+	scoreByIdx := make(map[int]float64, len(want))
+	for i, w := range probe {
+		scoreByIdx[w] = probeScores[i]
+	}
+	partition := func(idx []int) (head, tail []*recordBundle) {
+		in := make(map[*recordBundle]bool, len(idx))
+		for _, w := range idx {
+			in[window[w]] = true
+			head = append(head, window[w])
+		}
+		for _, b := range bundles {
+			if !in[b] {
+				tail = append(tail, b)
+			}
+		}
+		return head, tail
+	}
+	head, tail := partition(want)
+	res.bs, res.tailOffset, res.bandN, res.bandGated = recallBandWindow(tier, cfg, req.Limit, len(head), len(tail))
+
+	extDocs := docsOf(extra)
+	for i := 0; i < res.bandN; i++ {
+		extDocs = append(extDocs, buildRerankDoc(tail[res.tailOffset+i], cfg.RerankBandMaxChars, cfg.RerankPhotoMaxChars, true))
+	}
+	var extScores []float64
+	if len(extDocs) > 0 {
+		res.docsSent += len(extDocs)
+		res.requests++
+		ers, err := r.callRerankerScores(ctx, cfg, req.Query.Text, extDocs)
+		if err != nil {
+			if !cfg.fallbackOnError() {
+				return res, err
+			}
+			// Keep the probe logits: rank the probe documents above the rest.
+			reason := "extend_error"
+			if errors.Is(err, errRerankTimeout) {
+				reason = "extend_timeout"
+			}
+			res.head, res.tail = partition(probe)
+			res.scores = probeScores
+			res.bs, res.tailOffset, res.bandN, res.bandGated = 0, 0, 0, false
+			res.partialReason = reason
+			return res, nil
+		}
+		extScores = cfg.scoresOf(ers)
+	}
+	for i, w := range extra {
+		scoreByIdx[w] = extScores[i]
+	}
+	res.head, res.tail = head, tail
+	res.scores = make([]float64, 0, len(want)+res.bandN)
+	for _, w := range want {
+		res.scores = append(res.scores, scoreByIdx[w])
+	}
+	res.scores = append(res.scores, extScores[len(extra):]...)
+	return res, nil
 }

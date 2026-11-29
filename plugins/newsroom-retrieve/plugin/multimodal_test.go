@@ -794,6 +794,8 @@ func TestMultimodalManifestSchemaAndProtocolRoundTrip(t *testing.T) {
 		"bad_visual_mode": {"rerank_visual_mode": "unknown"},
 		"bad_visual_k":    {"visual_dense_k": 401},
 		"long_prefix":     {"visual_query_prefix": strings.Repeat("a", 65)},
+		"bad_depth":       {"rerank_depth_policy": "map_turbo"},
+		"photo_chars_low": {"rerank_photo_max_chars": 199},
 	} {
 		recBad := post(map[string]any{
 			"invocation_id":   "inv_bad_" + name,
@@ -1152,7 +1154,8 @@ func TestIsPureVisualBundleChecksRecordLevelEvidenceAndPhotoSurrogate(t *testing
 		t.Fatalf("missing expected photo surrogate sections:\n%s", gotPartial)
 	}
 
-	// Long caption stays budgeted so trailing [LOCATION]/[DATE]/[TOPICS] survive maxChars.
+	// A long caption stays within maxChars and outranks the trailing metadata
+	// sections, which overflow trims first (see TestPhotoSurrogateCapTrimsTailSectionsFirst).
 	longCapPhoto := *richPhoto
 	longCapPhoto.LeadSeg = &quivrplugin.Candidate{
 		SegmentID: "cap_long",
@@ -1165,8 +1168,8 @@ func TestIsPureVisualBundleChecksRecordLevelEvidenceAndPhotoSurrogate(t *testing
 	if len([]rune(gotBudgeted)) > 240 {
 		t.Fatalf("photo surrogate exceeded maxChars=240: %d runes", len([]rune(gotBudgeted)))
 	}
-	if !strings.Contains(gotBudgeted, "[LOCATION] Marseille, France") || !strings.Contains(gotBudgeted, "[DATE] 2026-03-14") || !strings.Contains(gotBudgeted, "[TOPICS] maritime, trade, harbour") {
-		t.Fatalf("trailing structured metadata was truncated away:\n%s", gotBudgeted)
+	if !strings.HasPrefix(gotBudgeted, "[TITLE] Harbour cranes at dusk\n[CAPTION] Detailed photographic") || strings.Contains(gotBudgeted, "[LOCATION]") {
+		t.Fatalf("long caption must keep title and caption and trim the metadata tail:\n%s", gotBudgeted)
 	}
 
 	// Pure-text article stays 100% untouched (uses [TITLE]: and [LEAD]:, never [CAPTION]).
