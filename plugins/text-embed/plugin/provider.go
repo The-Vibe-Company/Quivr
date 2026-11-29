@@ -52,6 +52,10 @@ func newHTTPClient(timeout time.Duration, maxConcurrent int, loopback bool) *htt
 		cloned.MaxIdleConnsPerHost = max(32, maxConcurrent*2)
 		cloned.IdleConnTimeout = 90 * time.Second
 		cloned.DisableCompression = loopback
+		if loopback {
+			// Far above the provider gate, so it bounds stray sockets without ever queueing a query.
+			cloned.MaxConnsPerHost = max(64, maxConcurrent*8)
+		}
 		transport = cloned
 	}
 	return &http.Client{

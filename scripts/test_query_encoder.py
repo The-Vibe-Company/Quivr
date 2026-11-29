@@ -668,11 +668,14 @@ class OnnxEncoderBackendTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'auto, onnx or pytorch'):
                     text_encoder.load_model(model_dir, threads=4, lock_path=lock_path, backend='invalid')
 
-            # Readiness ran exactly one synthetic encode, padded to the warmup bucket.
-            self.assertEqual(len(recorded['feeds']), 1)
-            _, warm_feeds = recorded['feeds'][0]
-            self.assertEqual(warm_feeds['input_ids'].shape, (1, text_encoder.WARMUP_BUCKET))
-            self.assertEqual(warm_feeds['attention_mask'].tolist(), [[1, 1, 1] + [0] * (text_encoder.WARMUP_BUCKET - 3)])
+            # Readiness ran exactly one synthetic encode per bucket, each masked past its 3 real tokens.
+            self.assertEqual(
+                [feeds['input_ids'].shape for _, feeds in recorded['feeds']],
+                [(1, bucket) for bucket in text_encoder.TOKEN_BUCKETS],
+            )
+            for _, warm_feeds in recorded['feeds']:
+                width = warm_feeds['input_ids'].shape[1]
+                self.assertEqual(warm_feeds['attention_mask'].tolist(), [[1, 1, 1] + [0] * (width - 3)])
 
             self.assertEqual(metadata['backend'], 'onnx')
             self.assertEqual(metadata['precision'], 'int8')
@@ -796,6 +799,11 @@ class QueryTokenBucketTest(unittest.TestCase):
         encoder, session = self.encoder(max_length=1024)
         encoder.encode(['w ' * 300])
         self.assertEqual(session.feeds[-1]['input_ids'].shape, (1, 512))
+
+    def test_warmup_covers_every_bucket_the_cap_allows_exactly_once(self):
+        encoder, session = self.encoder(max_length=64)
+        self.assertEqual(len(encoder.warmup()), 3)
+        self.assertEqual([feeds['input_ids'].shape for feeds in session.feeds], [(1, 16), (1, 32), (1, 64)])
 
     def test_padding_is_masked_so_pooled_vectors_match_the_unpadded_encode(self):
         encoder, session = self.encoder()

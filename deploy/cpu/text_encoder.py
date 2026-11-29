@@ -52,7 +52,6 @@ MIN_QUERY_MAX_TOKENS = 32
 # Static sequence buckets keep ONNX Runtime on a handful of tensor shapes, so its
 # memory arena and kernel plans are reused instead of re-planned per query length.
 TOKEN_BUCKETS = (16, 32, 64, 128, 256)
-WARMUP_BUCKET = 32
 MULTIMODAL_FEATURE_DIM = 512
 ONNX_MATMUL_NBITS_ACCURACY_LEVEL = 4
 _MULTIMODAL_INPUTS = ('image_features', 'video_features', 'audio_features')
@@ -361,6 +360,8 @@ class OnnxTextEncoder:
         pad_id = tokenizer.token_to_id('<pad>')
         self._pad_id = 0 if pad_id is None else pad_id
         self._max_length = max_length
+        # Every shape this encoder can produce, so warmup leaves no first-use cost.
+        self.warmup_buckets = tuple(sorted({min(bucket, max_length) for bucket in TOKEN_BUCKETS}))
         tokenizer.enable_padding(pad_id=self._pad_id, pad_token='<pad>')
         tokenizer.enable_truncation(max_length=max_length)
         self._empty_features = np_module.zeros((0, MULTIMODAL_FEATURE_DIM), dtype=np_module.float32)
@@ -384,8 +385,11 @@ class OnnxTextEncoder:
         return result if convert_to_numpy else result.tolist()
 
     def warmup(self):
-        """Run one encode on the warmup bucket so the first real query skips ORT cold start."""
-        return self._encode_chunk([WARMUP_TEXT], True, min_bucket=WARMUP_BUCKET).tolist()
+        """Run one encode per static bucket so no real query pays ORT arena or kernel cold start."""
+        rows = []
+        for bucket in self.warmup_buckets:
+            rows.extend(self._encode_chunk([WARMUP_TEXT], True, min_bucket=bucket).tolist())
+        return rows
 
     def _encode_chunk(self, batch, normalize_embeddings, *, min_bucket=0):
         np = self._np
@@ -517,10 +521,13 @@ def load_model(model_dir=DEFAULT_MODEL_DIR, *, threads=None, lock_path=None, bac
             intra_op_threads=intra_op_threads, max_tokens=effective_max_tokens,
         )
     runtime_metadata['max_running'] = effective_max_running
-    # One synthetic encode before readiness. The ONNX encoder pads it to the warmup
+    # Warm before readiness. The ONNX encoder runs one synthetic encode per static
     # bucket; the PyTorch path has no static shapes, so it warms with the plain text.
-    warm_vectors = model.warmup() if selected_backend == BACKEND_ONNX else encode_batch(model, [WARMUP_TEXT])
-    response_vectors(warm_vectors, 1)
+    if selected_backend == BACKEND_ONNX:
+        warm_vectors = model.warmup()
+        response_vectors(warm_vectors, len(model.warmup_buckets))
+    else:
+        response_vectors(encode_batch(model, [WARMUP_TEXT]), 1)
     identity.update(runtime_metadata)
     return model, identity
 

@@ -265,9 +265,9 @@ func TestLocalQueryClientPoolsLoopbackConnectionsWithoutCompression(t *testing.T
 	if !ok {
 		t.Fatalf("local query transport = %T, want *http.Transport", i.queries.client.Transport)
 	}
-	if transport.MaxIdleConnsPerHost < 16 || transport.MaxIdleConns < 32 || transport.IdleConnTimeout != 90*time.Second || !transport.DisableCompression {
-		t.Fatalf("local query transport: idle per host %d, idle %d, idle timeout %s, compression disabled %t; want >=16, >=32, 90s, true",
-			transport.MaxIdleConnsPerHost, transport.MaxIdleConns, transport.IdleConnTimeout, transport.DisableCompression)
+	if transport.MaxIdleConnsPerHost < 16 || transport.MaxIdleConns < 32 || transport.IdleConnTimeout != 90*time.Second || !transport.DisableCompression || transport.MaxConnsPerHost < transport.MaxIdleConnsPerHost {
+		t.Fatalf("local query transport: idle per host %d, idle %d, idle timeout %s, compression disabled %t, max per host %d; want >=16, >=32, 90s, true, >= idle per host",
+			transport.MaxIdleConnsPerHost, transport.MaxIdleConns, transport.IdleConnTimeout, transport.DisableCompression, transport.MaxConnsPerHost)
 	}
 
 	// The readiness probe has its own client; count connections from here on.
