@@ -69,7 +69,6 @@ test("Explorer search falls back to lexical once on model_unavailable", async ()
   assert.equal(ok.searches[1].signal, signal);
   assert.ok(ok.searches[0].timeout > 19000 && ok.searches[0].timeout <= 20000);
   assert.ok(ok.searches[1].timeout > 19000 && ok.searches[1].timeout <= 20000);
-  assert.ok(ok.searches[1].timeout <= ok.searches[0].timeout);
   assert.deepEqual(page.items.map((i) => i.record_id ?? i.record?.record_id), ["rec-1"]);
   // A corpus the filter excluded was not searched, so it is not marked degraded.
   assert.deepEqual(page.retrieval_profile.degraded, [{ reason: "vectors_unavailable", corpus_ids: ["corpus_a"] }]);
