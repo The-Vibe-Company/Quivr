@@ -289,14 +289,34 @@ class QueryEncoderHTTPTest(unittest.TestCase):
             def fire(self):
                 self.callback()
 
+        def read_http_response(sock):
+            buf = bytearray()
+            while b'\r\n\r\n' not in buf:
+                chunk = sock.recv(4096)
+                self.assertTrue(chunk, 'unexpected EOF before HTTP headers completed')
+                buf.extend(chunk)
+            header_end = buf.index(b'\r\n\r\n') + 4
+            header_bytes = bytes(buf[:header_end])
+            content_length = 0
+            for line in header_bytes.decode('latin-1').split('\r\n')[1:]:
+                if line.lower().startswith('content-length:'):
+                    content_length = int(line.split(':', 1)[1].strip())
+                    break
+            while len(buf) - header_end < content_length:
+                chunk = sock.recv(4096)
+                self.assertTrue(chunk, 'unexpected EOF before HTTP body completed')
+                buf.extend(chunk)
+            return bytes(buf)
+
         client = None
         with patch.object(text_encoder.threading, 'Timer', ControlledTimer):
             try:
                 client = socket.create_connection(('127.0.0.1', self.server.server_port), timeout=2)
-                # First request completes and keeps the connection alive.
+                # First request completes and keeps the connection alive; consume the
+                # entire response (headers + Content-Length body) before reusing the socket.
                 client.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n')
                 first_timer = timers.get(timeout=1)
-                response = client.recv(4096)
+                response = read_http_response(client)
                 self.assertIn(b' 200 ', response)
                 self.assertIn(b'keep-alive', response.lower())
                 self.assertTrue(first_timer.cancelled.wait(1))
