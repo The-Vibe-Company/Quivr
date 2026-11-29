@@ -70,23 +70,49 @@ const counted = (page: Page) =>
     }, { timeout: 10_000 })
     .then((r) => new URL(r.url()).searchParams);
 
-test("l’Explorer passe d’un corpus à l’autre, filtre par facettes et dit quels corpus il exclut", async ({ page }) => {
-  // A test page for now: no tab leads to it, its address opens it.
+test("l’Explorer a son onglet après le Fil, s’ouvre sur Tous, passe d’un corpus à l’autre, filtre par facettes et dit quels corpus il exclut", async ({ page }) => {
+  // The Fil is the home page; the Explorer is the second tab.
   await page.goto("/");
-  await expect(page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Explorer" })).toHaveCount(0);
+  const nav = page.getByRole("navigation", { name: "Sections" });
+  expect(await nav.locator(".rail-tab").evaluateAll((tabs) => tabs.map((t) => (t as HTMLElement).dataset.tip))).toEqual([
+    "Fil",
+    "Explorer",
+    "Alertes",
+    "Sources",
+    "Admin",
+  ]);
+  await expect(nav.getByRole("link", { name: "Fil" })).toHaveAttribute("aria-current", "page");
+  await expect(nav.getByRole("link", { name: "Fil" })).toHaveAttribute("href", "/");
+  await expect(nav.getByRole("link", { name: "Explorer" })).toHaveAttribute("href", "/?view=explorer");
+  await expect(nav.getByRole("link", { name: "Images" })).toHaveCount(0);
+  await expect(page.getByRole("list", { name: "Derniers éléments" }).locator(".row")).toHaveCount(8);
+
+  // Opened, the Explorer reads every corpus, the search ready, the
+  // timeline folded and not counted.
+  const asked = askedFacets(page);
   answer(engine.ws.articles.map((a) => a.record_id), { fields: [] });
-  await page.goto("/?view=explorer");
-  // The demo corpus first; each corpus says how many documents it holds.
+  let next = listed(page);
+  await nav.getByRole("link", { name: "Explorer" }).click();
+  expect((await next).get("corpora")).toBe("demo,wires");
+  await expect(nav.getByRole("link", { name: "Explorer" })).toHaveAttribute("aria-current", "page");
+  expect(new URL(page.url()).search).toBe("?view=explorer");
   await expect(headlines(page).first()).toHaveText("Orages : la grêle frappe les vergers de la vallée");
-  await expect(corpus(page, "Espace démo")).toHaveAttribute("aria-pressed", "true");
+  await expect(corpus(page, "Tous")).toHaveAttribute("aria-pressed", "true");
+  await expect(corpus(page, "Espace démo")).toHaveAttribute("aria-pressed", "false");
+  await expect(page.getByRole("searchbox", { name: "Chercher dans les documents" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Chronologie" })).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("region", { name: "Chronologie" })).toHaveCount(0);
+  // Each corpus says how many documents it holds.
   await expect(corpus(page, "Dépêches d’agence")).toHaveText("Dépêches d’agence4");
   await expect(page.getByRole("heading", { name: "Champs de Espace démo" })).toHaveCount(0);
+  await expect.poll(() => asked).toContain("metadata.language:fast");
+  expect(asked.filter((a) => a.startsWith("metadata.published_at"))).toEqual([]);
 
   // One corpus at a time and its own field. Its rows come by date, though
   // the cup final was read last, and the next page loads on its own as the
   // end of the list shows.
   answer(WIRES);
-  let next = listed(page);
+  next = listed(page);
   await corpus(page, "Dépêches d’agence").click();
   expect((await next).get("corpora")).toBe("wires");
   await expect(page.getByRole("searchbox", { name: "Chercher dans les documents" })).toHaveAttribute(
@@ -104,19 +130,29 @@ test("l’Explorer passe d’un corpus à l’autre, filtre par facettes et dit 
   await expect(pills(page).getByRole("status")).toHaveText("4 documents");
 
   // A value asks for the engine's predicate and shows as a pill; with a
-  // filter, the count is the dated documents the facade counted.
+  // filter and the timeline folded, the count is the documents listed.
   answer(["rec_wcup", "rec_wport"], { ...WIRE_FACETS, total: 2 });
   next = listed(page);
-  let asked = counted(page);
+  const languages = page.waitForRequest((r) => {
+    const url = new URL(r.url());
+    return url.pathname === "/demo/explore/facets" && url.searchParams.get("field") === "metadata.language" && url.searchParams.has("metadata");
+  });
   await facets(page, "Langue").getByRole("button", { name: /^anglais/ }).click();
   expect(JSON.parse((await next).get("metadata")!)).toEqual([{ field: "metadata.language", any_of: ["en"] }]);
-  const facetsAsked = await asked;
-  expect([facetsAsked.get("corpora"), JSON.parse(facetsAsked.get("metadata")!)]).toEqual([
+  const facetsAsked = new URL((await languages).url()).searchParams;
+  expect([facetsAsked.get("corpora"), facetsAsked.get("accuracy"), JSON.parse(facetsAsked.get("metadata")!)]).toEqual([
     "wires",
+    "fast",
     [{ field: "metadata.language", any_of: ["en"] }],
   ]);
   await expect(headlines(page)).toHaveText(["Port reopens after three-day closure", "Cup final moved to Sunday"]);
   await expect(pills(page).getByRole("button", { name: /^Langue anglais/ })).toBeVisible();
+  await expect(pills(page).getByRole("status")).toHaveText("2 documents");
+  // Opened, the timeline is counted, and the count is the dated documents.
+  const dated = counted(page);
+  await page.getByRole("button", { name: "Chronologie" }).click();
+  expect(JSON.parse((await dated).get("metadata")!)).toEqual([{ field: "metadata.language", any_of: ["en"] }]);
+  await expect(page.getByRole("region", { name: "Chronologie" })).toBeVisible();
   await expect(pills(page).getByRole("status")).toHaveText("2 documents datés");
 
   // The corpus's own field, then every corpus: the field stays picked, the
@@ -130,6 +166,8 @@ test("l’Explorer passe d’un corpus à l’autre, filtre par facettes et dit 
   next = listed(page);
   await corpus(page, "Tous").click();
   expect((await next).get("corpora")).toBe("demo,wires");
+  await expect(page).not.toHaveURL(/corpora=/);
+  await expect(page).toHaveURL(/view=explorer/);
   await expect(page.getByRole("note")).toHaveText("Le corpus « Espace démo » est exclu : il n’a pas le champ « Desk ».");
   // A corpus's own field is offered only while it is picked alone.
   await expect(facets(page, "Desk")).toHaveCount(0);
@@ -148,8 +186,44 @@ test("l’Explorer passe d’un corpus à l’autre, filtre par facettes et dit 
   await expect(headlines(page).first()).toHaveText("Orages : la grêle frappe les vergers de la vallée");
 });
 
+test("la marque ramène au Fil vidé, et les anciennes adresses ouvrent toujours leur page", async ({ page }) => {
+  // From the Explorer, the brand goes home: the Fil, its address bare.
+  await page.goto("/?view=explorer&corpora=wires&q=port");
+  await expect(page.getByRole("searchbox", { name: "Chercher dans les documents" })).toHaveValue("port");
+  await page.getByRole("link", { name: "Quivr Veille, accueil" }).click();
+  await expect(page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Fil" })).toHaveAttribute(
+    "aria-current",
+    "page",
+  );
+  await expect(page.getByRole("list", { name: "Derniers éléments" }).locator(".row")).toHaveCount(8);
+  expect(new URL(page.url()).search).toBe("");
+  // The Fil's search and its reader are cleared too.
+  const storm = engine.ws.articles[0];
+  await page.goto(`/?q=port&record=${storm.record_id}&doc=${storm.version_id}`);
+  await expect(page.getByRole("searchbox", { name: "Rechercher dans le fil" })).toHaveValue("port");
+  await page.getByRole("link", { name: "Quivr Veille, accueil" }).click();
+  await expect(page.getByRole("searchbox", { name: "Rechercher dans le fil" })).toHaveValue("");
+  expect(new URL(page.url()).search).toBe("");
+  // The Fil's older addresses still open it; the Explorer keeps its own.
+  for (const old of ["/?view=feed", "/?view=veille"]) {
+    await page.goto(old);
+    await expect(page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Fil" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  }
+  await page.goto("/?view=explorer&corpora=wires");
+  await expect(corpus(page, "Dépêches d’agence")).toHaveAttribute("aria-pressed", "true");
+  await expect(page).toHaveURL(/\/\?view=explorer&corpora=wires$/);
+});
+
 test("la chronologie choisit une période en glissant, et l’adresse garde la vue au rechargement", async ({ page }) => {
   await page.goto("/?view=explorer&corpora=wires");
+  const toggle = page.getByRole("button", { name: "Chronologie" });
+  const opened = counted(page);
+  await toggle.click();
+  expect((await opened).get("accuracy")).toBe("fast");
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
   const bars = page.getByRole("region", { name: "Chronologie" }).getByRole("group", { name: "Documents par jour" });
   const bar = bars.getByRole("button");
   await expect(bar).toHaveCount(3);
@@ -214,6 +288,8 @@ test("la chronologie choisit une période en glissant, et l’adresse garde la v
   await expect(page).toHaveURL(/selected=rec_wvote/);
   await page.reload();
   await expect(headlines(page)).toHaveText(["Récolte de blé : les prix reculent", "Le conseil vote le budget"]);
+  // The period in the address opens the timeline.
+  await expect(toggle).toHaveAttribute("aria-expanded", "true");
   await expect(pills(page).getByRole("button", { name: /^Langue français/ })).toBeVisible();
   await expect(bar.nth(1)).toHaveAttribute("aria-pressed", "true");
   await expect(rows(page).nth(1)).toHaveAttribute("aria-selected", "true");
@@ -260,6 +336,7 @@ test("les nombres disent comment ils ont été comptés : âge, estimation, puis
       : { ...WIRE_FACETS, as_of: asOf };
   const exactLanguage = hold("metadata.language:exact");
   await page.goto("/?view=explorer&corpora=wires");
+  await page.getByRole("button", { name: "Chronologie" }).click();
   await expect(counts(page, "Langue")).toHaveText(["anglais≈ 1\u202f200", "français≈ 800"]);
   await expect(facets(page, "Langue")).toContainText("estimation, calcul exact…");
   await expect(page.getByRole("complementary", { name: "Filtres" })).toContainText("Nombres comptés il y a 3 min");
@@ -520,8 +597,9 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   const thumb = photoRow.locator(".wire-thumb img");
   await expect(thumb).toHaveAttribute("loading", "lazy");
   await expect(thumb).toHaveAttribute("decoding", "async");
-  await expect(thumb).toHaveAttribute("width", "52");
-  await expect(thumb).toHaveAttribute("height", "36");
+  await expect(thumb).toHaveAttribute("width", "64");
+  await expect(thumb).toHaveAttribute("height", "48");
+  await expect(photoRow.locator(".wire-badge")).toHaveText(["Image"]);
   await expect(thumb).toHaveAttribute(
     "src",
     "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=thumbnail",
@@ -597,37 +675,36 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   await expect(article.locator("details")).not.toContainText("ne sert pas encore les octets");
   await article.getByRole("button", { name: "Tous les documents" }).click();
 
-  // Modality segmented toggle syncs URL and sends server-side source_type predicates.
+  // The mode goes to the facade as ?modality=, the filters left as picked:
+  // Images turns the page into the gallery, kept in the address.
   const modality = page.getByRole("group", { name: "Type de contenu" });
   answer(["rec_photo"], { ...WIRE_FACETS, total: 1 });
   let next = listed(page);
   await modality.getByRole("button", { name: "Images" }).click();
-  expect(JSON.parse((await next).get("metadata")!)).toEqual([
-    { field: "metadata.source_type", any_of: ["image", "photo"] },
-  ]);
+  let asked = await next;
+  expect([asked.get("modality"), asked.has("metadata")]).toEqual(["image", false]);
   await expect(page).toHaveURL(/modality=image/);
   await expect(modality.getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveText([/Harbor at dawn/]);
+  await expect(rows(page)).toHaveCount(0);
   await page.reload();
   await expect(modality.getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
 
-  // Switching to Textes sends the complete text source_type predicate before retrieval.
+  // Textes: the reading room again, texts alone.
   answer(["rec_wport"], { ...WIRE_FACETS, total: 1 });
   next = listed(page);
   await modality.getByRole("button", { name: "Textes" }).click();
-  expect(JSON.parse((await next).get("metadata")!)).toEqual([
-    {
-      field: "metadata.source_type",
-      any_of: ["news_item", "rss", "document", "mail", "social", "text", "article", "web"],
-    },
-  ]);
+  asked = await next;
+  expect([asked.get("modality"), asked.has("metadata")]).toEqual(["text", false]);
   await expect(page).toHaveURL(/modality=text/);
   await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
 
-  // Back to Tous clears modality from the URL and drops the source_type predicate.
+  // Tout: texts and images together, the mode left out of the address.
   answer(["rec_photo", "rec_wport"]);
   next = listed(page);
-  await modality.getByRole("button", { name: "Tous" }).click();
-  expect((await next).has("metadata")).toBe(false);
+  await modality.getByRole("button", { name: "Tout" }).click();
+  asked = await next;
+  expect([asked.has("modality"), asked.has("metadata")]).toEqual([false, false]);
   await expect(page).not.toHaveURL(/modality=/);
   await expect(headlines(page)).toHaveText(["Harbor at dawn", "Port reopens after three-day closure"]);
 

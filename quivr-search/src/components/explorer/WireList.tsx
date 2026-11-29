@@ -66,7 +66,8 @@ export function byDate(items: ExploreItem[]) {
  * The wire list (THE-1204, THE-1211): one dense row per document under a
  * day header that stays on top while its rows scroll, or one run of rows by
  * relevance. A row shows its time, language, version when corrected,
- * headline and subjects. It is a listbox: a click or ↑/↓ selects a row for
+ * headline and subjects, its corpus when several are read, and its image's
+ * thumbnail when it has one. It is a listbox: a click or ↑/↓ selects a row for
  * the preview, Enter or a double click opens it.
  */
 export function WireList({
@@ -178,9 +179,10 @@ export function WireList({
                       {item.title || "Sans titre"}
                     </span>
                   </span>
-                  {(subjects.length > 0 || corpus) && (
+                  {(subjects.length > 0 || corpus || thumb) && (
                     <span className="wire-subjects">
-                      {corpus && <span className="wire-corpus">{corpus}</span>}
+                      {thumb && <span className="wire-badge" data-kind="image">Image</span>}
+                      {corpus && <span className="wire-badge wire-corpus">{corpus}</span>}
                       {subjects.join(" · ")}
                     </span>
                   )}
@@ -191,8 +193,8 @@ export function WireList({
                       key={thumb}
                       src={thumb}
                       alt=""
-                      width={52}
-                      height={36}
+                      width={64}
+                      height={48}
                       loading="lazy"
                       decoding="async"
                       onError={(event) => {
