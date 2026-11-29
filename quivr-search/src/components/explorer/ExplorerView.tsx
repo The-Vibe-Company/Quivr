@@ -137,6 +137,7 @@ export function ExplorerView({
   const [state, setState] = useState<ExplorerState>(() => readState(new URLSearchParams(initial)));
   const [input, setInput] = useState(state.q);
   const [page, setPage] = useState<ExplorePage | null>(null);
+  const [pageKey, setPageKey] = useState("");
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [error, setError] = useState("");
   const [more, setMore] = useState<"idle" | "loading" | "error">("idle");
@@ -300,6 +301,7 @@ export function ExplorerView({
     fetchExplore(picked, predicates, { q: state.q, modality }, controller.signal)
       .then((data) => {
         setPage(data);
+        setPageKey(listKey);
         setLead({ key: listKey, byDate: byDate(data.items)[0]?.record_id, byRank: data.items[0]?.record_id });
         setStatus("ready");
         // Another list starts from its top: the list or gallery's own scroll
@@ -318,9 +320,10 @@ export function ExplorerView({
     // The key holds the corpora, the predicates, the text and the mode.
   }, [listKey, attempt, record, typed, searchingByImage, onUnauthorized]);
 
+  const pageCurrent = pageKey === listKey;
   const loadMore = () => {
     const controller = reads.current;
-    if (!page?.next_cursor || more === "loading" || !controller) return;
+    if (!pageCurrent || !page?.next_cursor || more === "loading" || !controller) return;
     setMore("loading");
     fetchExplore(picked, predicates, { cursor: page.next_cursor, modality }, controller.signal)
       .then((next) => {
@@ -367,7 +370,7 @@ export function ExplorerView({
   const near = useRef(false);
   const loadNext = useRef(loadMore);
   loadNext.current = loadMore;
-  const hasMore = !!page?.next_cursor && more === "idle" && status === "ready" && !visual;
+  const hasMore = pageCurrent && !!page?.next_cursor && more === "idle" && status === "ready" && !visual;
   useEffect(() => {
     const target = sentinel.current;
     if (!hasMore || !target) return;
@@ -667,7 +670,7 @@ export function ExplorerView({
   );
 
   const moreButton = (
-    page?.next_cursor && !visual ? (
+    pageCurrent && page?.next_cursor && !visual ? (
       <div className="explorer-more" ref={sentinel}>
         {more === "error" ? (
           <>
@@ -764,7 +767,7 @@ export function ExplorerView({
       >
         {visual ? foundError : error}
       </Notice>
-    ) : galleryStatus === "loading" && (visual ? !visualReady : !page) ? (
+    ) : (visual ? galleryStatus === "loading" && !visualReady : !pageCurrent) ? (
       <PhotoSkeleton />
     ) : photos.length === 0 && (visual || !page?.next_cursor) ? (
       empty

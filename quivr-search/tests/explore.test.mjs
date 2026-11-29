@@ -1189,3 +1189,58 @@ test("Explorer searchApart merges per-corpus hits when all corpora succeed indiv
   );
   assert.equal(page.excluded_corpora, undefined);
 });
+
+test("Explorer modality=image browse recovers images via bounded page-1 scan newest-first and reports broad/failed exclusions", async () => {
+  let unfilteredPhotosPages = 0;
+  const explorer = createExplorer({
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?")) {
+        const url = new URL(path, "http://local");
+        const cids = url.searchParams.get("corpus_ids");
+        if (url.searchParams.has("metadata")) {
+          return { status: 422, data: { code: "filter_too_broad" } };
+        }
+        if (cids === "photos_old") {
+          return {
+            status: 200,
+            data: { items: [imageRecord("rec_old_img", "photos_old")] },
+          };
+        }
+        if (cids === "photos_new") {
+          unfilteredPhotosPages++;
+          return {
+            status: 200,
+            data: { items: [imageRecord("rec_new_img", "photos_new")], next_page_cursor: "page_2" },
+          };
+        }
+        if (cids === "flaky") {
+          return { status: 503, data: { code: "unavailable" } };
+        }
+        return { status: 200, data: { items: [] } };
+      }
+      if (path === "/v0/records/rec_old_img/versions/ver_rec_old_img") {
+        return { status: 200, data: imageVersion("rec_old_img", "Old photo", "2026-11-28T08:00:00Z") };
+      }
+      if (path === "/v0/records/rec_new_img/versions/ver_rec_new_img") {
+        return { status: 200, data: imageVersion("rec_new_img", "New photo", "2026-11-29T08:00:00Z") };
+      }
+      return { status: 200, data: { name: path.split("/").at(-1), effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["photos_old", "archive", "flaky", "photos_new"],
+    demo: () => "archive",
+    history: { note() {}, of: () => [] },
+  });
+
+  const page = await explorer.page(new URLSearchParams({ modality: "image" }));
+  assert.deepEqual(
+    page.items.map((i) => i.record_id),
+    ["rec_new_img", "rec_old_img"],
+  );
+  assert.equal(unfilteredPhotosPages, 1);
+  assert.equal(page.bounded, true);
+  assert.deepEqual(page.excluded_corpora, [
+    { corpus_id: "flaky", fields: [], reason: "unavailable" },
+    { corpus_id: "archive", fields: [], reason: "filter_too_broad" },
+  ]);
+  assert.equal(page.next_cursor, undefined);
+});

@@ -67,7 +67,7 @@ export function searchImages(
     payload,
     signal,
     "POST",
-    15000,
+    25000,
   );
 }
 
