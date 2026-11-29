@@ -48,6 +48,62 @@ func markRoutingVersion(ctx context.Context, tx pgx.Tx, org, id string) error {
 	return err
 }
 
+// markRoutingVersionsExcludingRebuild marks observing routing operations and
+// any other running rebuild Operations for a batch of Versions covered by
+// excludeOpID. For excludeOpID itself, only pre-existing dirty ledger rows are
+// returned to unchecked so validation can clear covered gaps without inserting
+// fresh self-poisoning dirty rows for unscanned Records.
+func markRoutingVersionsExcludingRebuild(ctx context.Context, tx pgx.Tx, org string, versionIDs []string, excludeOpID string) error {
+	if len(versionIDs) == 0 {
+		return nil
+	}
+	_, err := tx.Exec(ctx, `WITH target_records AS MATERIALIZED (
+ SELECT DISTINCT v.organization,r.corpus_id,v.record_id,COALESCE(r.current_version_id,'') AS current_version_id
+ FROM record_versions v
+ JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
+ WHERE v.organization=$1 AND v.id=ANY($2::text[])
+ ORDER BY v.record_id
+),
+self_dirty AS (
+ UPDATE projection_rebuild_dirty_records d
+ SET version_id=locked.current_version_id,
+     revision=d.revision+1,
+     checked=false
+ FROM (
+  SELECT d2.ctid,t.current_version_id
+  FROM target_records t
+  JOIN projection_rebuild_dirty_records d2
+    ON d2.organization=t.organization
+   AND d2.operation_id=$3
+   AND d2.record_id=t.record_id
+  ORDER BY d2.record_id
+  FOR UPDATE OF d2
+ ) locked
+ WHERE d.ctid=locked.ctid
+),
+other_rebuild_dirty AS (
+ INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id,version_id)
+ SELECT t.organization,s.operation_id,t.record_id,t.current_version_id
+ FROM target_records t
+ JOIN projection_rebuild_validation s ON (s.organization,s.corpus_id)=(t.organization,t.corpus_id)
+ JOIN operations o ON (o.organization,o.id)=(s.organization,s.operation_id) AND o.state='running'
+ WHERE s.operation_id<>$3
+ ORDER BY t.organization,s.operation_id,t.record_id
+ ON CONFLICT(organization,operation_id,record_id) DO UPDATE SET
+  version_id=EXCLUDED.version_id,
+  revision=projection_rebuild_dirty_records.revision+1,
+  checked=false
+)
+INSERT INTO routing_dirty_records(epoch,organization,record_id)
+SELECT o.id,t.organization,t.record_id
+FROM routing_operations o
+CROSS JOIN target_records t
+WHERE o.observing
+ORDER BY o.id,t.organization,t.record_id
+ON CONFLICT(epoch,organization,record_id) DO UPDATE SET revision=routing_dirty_records.revision+1`, org, versionIDs, excludeOpID)
+	return err
+}
+
 func markRoutingCorpus(ctx context.Context, tx pgx.Tx, org, id string) error {
 	_, err := tx.Exec(ctx, `INSERT INTO routing_dirty_corpora(epoch,organization,corpus_id)
  SELECT id,$1,$2 FROM routing_operations WHERE observing
