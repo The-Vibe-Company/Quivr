@@ -27,6 +27,7 @@ type LiveIngestor struct {
 	Owners     IngestionOwners
 	BlobSource content.BlobSource
 	Signer     normalization.Signer
+	Media      content.IngestionMediaReader
 }
 
 var (
@@ -36,13 +37,13 @@ var (
 )
 
 func (l LiveIngestor) now() Ingestor {
-	return Ingestor{Pin: l.Live.Set().Ingestion(), Live: l.Live, BlobSource: l.BlobSource, Signer: l.Signer}
+	return Ingestor{Pin: l.Live.Set().Ingestion(), Live: l.Live, BlobSource: l.BlobSource, Signer: l.Signer, Media: l.Media}
 }
 
 // Ingestor returns one pin bound to the work plan and source route.
 func (l LiveIngestor) Ingestor(ctx context.Context, mediaType string) processing.IngestionPlugin {
 	if pin := l.Live.Ingestor(ctx, mediaType); pin != nil {
-		return Ingestor{Pin: pin, Live: l.Live, BlobSource: l.BlobSource, Signer: l.Signer}
+		return Ingestor{Pin: pin, Live: l.Live, BlobSource: l.BlobSource, Signer: l.Signer, Media: l.Media}
 	}
 	return nil
 }
@@ -50,7 +51,7 @@ func (l LiveIngestor) Ingestor(ctx context.Context, mediaType string) processing
 // ForSpace resolves the declared owner rather than the deployment default.
 func (l LiveIngestor) ForSpace(ctx context.Context, space string) processing.IngestionPlugin {
 	if pin := l.Live.SetFor(ctx).SpaceOwner(space); pin != nil {
-		return Ingestor{Pin: pin, Live: l.Live, BlobSource: l.BlobSource, Signer: l.Signer}
+		return Ingestor{Pin: pin, Live: l.Live, BlobSource: l.BlobSource, Signer: l.Signer, Media: l.Media}
 	}
 	return nil
 }

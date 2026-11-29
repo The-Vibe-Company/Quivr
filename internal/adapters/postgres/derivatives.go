@@ -99,6 +99,48 @@ func (s VersionStore) PartObject(ctx context.Context, org, recordID, versionID, 
 	return corpusID, o, notFound(err)
 }
 
+// ingestionMediaSQL reads each Blob Part of a Version with its preferred
+// image rendition: the thumbnail, or else the preview. One primary-key range
+// scan of each table; no Record fence, since only ingestion of the Version
+// itself reads it.
+const ingestionMediaSQL = `SELECT bp.part_key,coalesce(bp.width,0),coalesce(bp.height,0),
+ coalesce(d.variant,''),coalesce(d.object_key,''),coalesce(d.media_type,''),coalesce(d.byte_length,0),coalesce(d.sha256,''),coalesce(d.width,0),coalesce(d.height,0),coalesce(d.producer,'')
+FROM version_blob_parts bp
+LEFT JOIN LATERAL (
+ SELECT variant,object_key,media_type,byte_length,sha256,width,height,producer FROM version_derivatives
+ WHERE organization=bp.organization AND version_id=bp.version_id AND part_key=bp.part_key
+  AND kind='` + content.DerivativeImageRendition + `' AND variant IN ('` + content.VariantThumbnail + `','` + content.VariantPreview + `')
+ ORDER BY variant='` + content.VariantThumbnail + `' DESC LIMIT 1
+) d ON true
+WHERE bp.organization=$1 AND bp.version_id=$2`
+
+var _ content.IngestionMediaReader = VersionStore{}
+
+// IngestionMedia implements content.IngestionMediaReader.
+func (s VersionStore) IngestionMedia(ctx context.Context, org, versionID string) (map[string]content.IngestionMedia, error) {
+	rows, err := s.Pool.Query(ctx, ingestionMediaSQL, org, versionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]content.IngestionMedia{}
+	for rows.Next() {
+		var key string
+		var width, height, dWidth, dHeight int32
+		var d content.Derivative
+		if err := rows.Scan(&key, &width, &height, &d.Variant, &d.Blob.Key, &d.MediaType, &d.Blob.Size, &d.Blob.SHA256, &dWidth, &dHeight, &d.Producer); err != nil {
+			return nil, err
+		}
+		m := content.IngestionMedia{Width: int(width), Height: int(height)}
+		if d.Blob.Key != "" {
+			d.PartKey, d.Kind, d.Width, d.Height = key, content.DerivativeImageRendition, int(dWidth), int(dHeight)
+			m.Rendition = &d
+		}
+		out[key] = m
+	}
+	return out, rows.Err()
+}
+
 // mediaJSON encodes a normalization's media for its column; nil stays NULL.
 func mediaJSON(m *content.NormalizedMedia) ([]byte, error) {
 	if m.Empty() {

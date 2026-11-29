@@ -2,7 +2,8 @@
 
 Reference for operators choosing a text embedding model. This optional Go
 plugin cuts text and embeds it through OpenAI-compatible or Cohere v2 HTTP
-APIs. It declares one configured vector space on Plugin API 0.18.0. The
+APIs. It declares one configured vector space on Plugin API 0.18.0 (0.23.0
+with [images](#images)). The
 engine's evaluation, backfill, promotion and rollback operations use that
 space normally. Keep `core.ingest` pinned as the rollback target when
 installing this separate plugin.
@@ -88,6 +89,34 @@ ordered evaluation top-10 results must match. Measure query latency under your
 CPU allocation and concurrent traffic. The
 [Railway instructions](../../deploy/railway/README.md#optional-cpu-query-encoding)
 cover the offline image, resource settings, parity CLI and rollback.
+
+## Images
+
+With `"enable_images": true`, an OpenAI-format model that also embeds images,
+such as EmbeddingGemma 2 on the hosted service in `deploy/modal`, indexes
+images and image queries in the same space. Omitted, both image settings are
+off and the manifest, schema and space id stay exactly the text-only ones.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `enable_images` | `false` | Declare Plugin API 0.23.0 and `indexes`/`query_modalities` `["text", "image"]` in a new space |
+| `image_max_edge` | `512` | Long edge, in pixels, the model resizes an image to, 64–1024; only with `enable_images`; another value is another space |
+
+- Caption and metadata Parts are indexed as body text (`modality: "text"`).
+  Each JPEG, PNG or WebP Blob Part of at most 4 MiB gets one full-frame
+  segment (`modality: "image"`, region `0, 0, 1, 1`).
+- A segments-only call (`spaces: []`) returns those segments without reading
+  any Blob or calling the provider. The engine stores them at once, so the
+  caption and metadata are searchable by keyword while vectors are pending.
+- The manifest declares `max_segments: 512`: up to 256 text passages and one
+  segment per Blob Part (at most 256). A Version past that limit is refused
+  with `segmentation_limit` in both calls.
+- An embedding call reads each image from its reference: the engine sends the
+  thumbnail, or the preview when there is no thumbnail, or else the original. It sends
+  `{"type": "image_base64", "media_type", "data", "max_edge"}` inputs, at most
+  8 images and 8 MiB of images per request, to `base_url`.
+- Image queries go to `base_url` too, never to a local CPU query encoder,
+  which is text-only.
 
 ## Generate and pin a package
 
