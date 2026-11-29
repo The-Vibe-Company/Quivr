@@ -1,5 +1,5 @@
 GO ?= go
-.PHONY: dev dev-fast env check verify down reset migrate adapter-postgres test test-go test-python test-eval test-sdk-python test-sdk-go contracts generate demo demo-reset verify-demo demo-perf demo-journeys measure measure-backfill measure-upgrade measure-archive perf-bench eval load docs start-pages docs-site docs-site-check docs-preview denylist migrations migration migration-restamp image-context plugin-boundary conformance conformance-validate migration-compatibility infrastructure-check
+.PHONY: dev dev-fast env check check-changed verify down reset migrate adapter-postgres test test-go test-python test-eval test-sdk-python test-sdk-go contracts generate demo demo-reset verify-demo demo-perf demo-journeys measure measure-backfill measure-upgrade measure-archive perf-bench eval load docs start-pages docs-site docs-site-check docs-preview denylist migrations migration migration-restamp image-context plugin-boundary conformance conformance-validate migration-compatibility infrastructure-check
 
 dev down reset migrate:
 	GO=$(GO) python3 scripts/local.py $@
@@ -22,8 +22,14 @@ demo-perf:
 demo-journeys:
 	GO=$(GO) python3 scripts/demo.py journeys
 # Everything that needs no Docker stack; run it before pushing (about two minutes on a laptop).
+# Groups, and the read-only guards, run side by side with each log printed when it finishes;
+# jobs=1 streams them in order and stops at the first failure, as before.
 check:
-	GO=$(GO) python3 scripts/check.py $(if $(check-group),--group $(check-group))
+	GO=$(GO) python3 scripts/check.py $(if $(check-group),--group $(check-group)) $(if $(jobs),--jobs $(jobs))
+# Only the check groups CI selects for this branch's changes since base (default origin/main),
+# committed or not; an unclassified path runs them all. make check stays the gate before pushing.
+check-changed:
+	GO=$(GO) python3 scripts/check.py --changed $(or $(base),origin/main) $(if $(jobs),--jobs $(jobs))
 # make check, then every part of the stack verification one after another, then the demo.
 # make verify part=<name>[,<name>] runs only those parts, without make check; parts are listed
 # in scripts/local.py (parts) and CI runs them in parallel.

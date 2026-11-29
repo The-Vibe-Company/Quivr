@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "start": "node server.mjs",
-    "test": "node --test tests/server.test.mjs tests/perf-check.test.mjs tests/stats.test.mjs tests/phases.test.mjs tests/feeds.test.mjs tests/alerts.test.mjs tests/admin.test.mjs tests/admin-plugins.test.mjs tests/explore.test.mjs tests/explorer-state.test.mjs tests/images.test.mjs tests/diff.test.mjs tests/demo-tester-army.test.mjs && playwright test",
+    "test": "npm run --silent test:unit && playwright test",
+    "test:unit": "node --test tests/*.test.mjs",
     "test:live-demo": "node scripts/demo-tester-army.mjs",
     "perf": "node perf/measure.mjs"
   },
