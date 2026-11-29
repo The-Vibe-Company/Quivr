@@ -27,10 +27,9 @@ test.setup('sign in to the demo', { sessions: ['demo'] }, async ({ app, browser,
     await browser.setCookies([{ url: base, name: 'quivr_demo', value, httpOnly: true, sameSite: 'Strict' }]);
     await app.open('/');
   }
-  // The Explorer is the home page.
-  const home = screen.getByRole('navigation', 'Sections').getByRole('link', 'Explorer');
+  const fil = screen.getByRole('navigation', 'Sections').getByRole('link', 'Fil');
   try {
-    await expect(home).toHaveAttribute('aria-current', 'page', { timeout: 15_000 });
+    await expect(fil).toHaveAttribute('aria-current', 'page', { timeout: 15_000 });
   } catch (error) {
     if (await screen.getByLabel('Mot de passe').isVisible())
       throw new Error(

@@ -11,7 +11,7 @@ test("ajouter du texte, le retrouver et lire la source exacte", async ({
   });
   const stamp = `Témoignage démo ${Date.now()}`;
   const source = `À Marseille, les ferries pour la Corse circulent normalement.\n\nLe navire Étoile 🌟 reprend ses traversées après inspection. ${stamp}.`;
-  await page.goto("/?view=feed");
+  await page.goto("/");
   // Verification always sets a password, so the page asks for it.
   const password = process.env.QUIVR_DEMO_PASSWORD;
   if (password) {

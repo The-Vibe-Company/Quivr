@@ -64,7 +64,7 @@ test("le fil marque les non-lus, filtre par alerte et par source, et retient les
   page,
 }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto("/?view=feed");
+  await page.goto("/");
   await expect(rows(page)).toHaveCount(8);
   await expect(page.locator(".bar-live")).toHaveText("En direct");
   // A first visit counts the last hour as unread.
@@ -167,7 +167,7 @@ test("le filtre Date liste chaque jour jusqu’au premier article, compté par Q
 }, info) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.goto("/?view=feed");
+  await page.goto("/");
   await expect(rows(page)).toHaveCount(8);
   // Tout counts what Quivr holds, not the articles the feed loaded.
   const total = engine.ws.articles.length + engine.ws.archive.length;
@@ -258,7 +258,7 @@ test("les sujets, les barres et les sources comptent aussi les articles plus anc
 }) => {
   // The feed loads 8 articles; 3 more of "Dépêches exemple" are days older.
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto("/?view=feed");
+  await page.goto("/");
   await expect(rows(page)).toHaveCount(8);
   const topics = side(page).getByRole("list").first().locator(".topic-label");
   // Two older titles share "rouvre": a topic of the last seven days.
@@ -289,7 +289,7 @@ test("les sujets, les barres et les sources comptent aussi les articles plus anc
 test("la recherche passe des mots exacts aux idées proches et devient une alerte", async ({
   page,
 }) => {
-  await page.goto("/?view=feed");
+  await page.goto("/");
   const box = page.getByRole("searchbox", { name: "Rechercher dans le fil" });
   // With "Idées proches" on, a word no article uses still finds the subject.
   await box.fill("tempête");
@@ -357,7 +357,7 @@ test("les commandes du fil restent en place quand la recherche s’allonge ou qu
     });
   });
   await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto("/?view=feed");
+  await page.goto("/");
   const place = (locator: ReturnType<Page["locator"]>) =>
     locator.evaluate((e) => {
       const r = e.getBoundingClientRect();
@@ -389,7 +389,7 @@ test("les commandes du fil restent en place quand la recherche s’allonge ou qu
 test("le lecteur dit pourquoi l’article est attrapé, propose le même sujet et se pilote au clavier", async ({
   page,
 }) => {
-  await page.goto("/?view=feed");
+  await page.goto("/");
   await row(page, "Les conducteurs de tramway").getByRole("link").click();
   const reader = page.getByRole("complementary", { name: /Les conducteurs de tramway/ });
   await expect(reader.getByRole("list", { name: "Pourquoi cet article" })).toContainText(
@@ -894,7 +894,7 @@ test("le tableau de bord tient sur un téléphone, en clair et en sombre", async
     ["mobile", { width: 390, height: 844 }],
   ] as const) {
     await page.setViewportSize(size);
-    await page.goto("/?view=feed");
+    await page.goto("/");
     await expect(rows(page)).toHaveCount(8);
     await page.screenshot({ path: info.outputPath(`${name}-feed.png`) });
     await row(page, "Orages : la grêle").getByRole("link").click();

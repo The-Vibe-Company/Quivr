@@ -8,7 +8,7 @@ import { WRITES_ONLY_LOCALLY, writable } from '../support/target.ts';
 // evaluator, as on 2026-11-02 (THE-2150). The query builder, described
 // alerts and what an alert catches are owned by quivr-search/tests/alerts.spec.ts.
 test('a keyword alert previews what it would have caught, and Annuler saves nothing', { session: 'demo', tags: ['live'] }, async ({ app, screen, browser }) => {
-  await app.open('/?view=feed');
+  await app.open('/');
   const word = await headlineWord(screen);
   await app.open('/?view=alerts');
   await screen.getByRole('button', 'Nouvelle alerte').tap();

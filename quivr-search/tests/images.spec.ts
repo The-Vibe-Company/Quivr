@@ -69,7 +69,7 @@ test("l’ancienne adresse des Images ouvre l’Explorer en mode Images, avec sa
     "wires",
     false,
   ]);
-  await expect(page).toHaveURL(/^[^#]*\/\?corpora=wires&q=harbor&modality=image$/);
+  await expect(page).toHaveURL(/^[^#]*\/\?view=explorer&corpora=wires&q=harbor&modality=image$/);
   const nav = page.getByRole("navigation", { name: "Sections" });
   await expect(nav.getByRole("link", { name: "Images" })).toHaveCount(0);
   await expect(nav.getByRole("link", { name: "Explorer" })).toHaveAttribute("aria-current", "page");
@@ -93,7 +93,7 @@ test("l’ancienne adresse des Images ouvre l’Explorer en mode Images, avec sa
 test("sur Tous, la galerie dit sans alerte quels corpus n’ont pas d’images", async ({ page }) => {
   engine.explorer.excluded = [{ corpus_id: "demo", fields: [], reason: "modality_filter_unavailable" }];
   const next = listed(page);
-  await page.goto("/?modality=image");
+  await page.goto("/?view=explorer&modality=image");
   expect((await next).get("corpora")).toBe("demo,wires");
   await expect(cards(page)).toHaveCount(3);
   await expect(page.getByRole("note")).toHaveText("Sans image ici : « Espace démo ».");
@@ -103,7 +103,7 @@ test("sur Tous, la galerie dit sans alerte quels corpus n’ont pas d’images",
 });
 
 test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvre la fiche", async ({ page }) => {
-  await page.goto("/?modality=image");
+  await page.goto("/?view=explorer&modality=image");
   await expect(cards(page)).toHaveCount(3);
   const shown = await titles(page).allTextContents();
   expect([...shown].sort()).toEqual(["Basketball court at dusk", "Harbor at dawn", "Morning tram crossing the bridge"]);
@@ -168,7 +168,7 @@ test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvr
 
 test("la recherche par image part du sélecteur ou d’un dépôt, s’affiche en vignette et s’efface", async ({ page }) => {
   // From texts and images together: a search by image turns to the gallery.
-  await page.goto("/?corpora=wires&q=port");
+  await page.goto("/?view=explorer&corpora=wires&q=port");
   await expect(page.getByRole("listbox", { name: "Documents" })).toBeVisible();
   await page.locator('input[type="file"][aria-label="Rechercher par image"]').setInputFiles({
     name: "query-sample.png",
@@ -227,7 +227,7 @@ test("la recherche par image part du sélecteur ou d’un dépôt, s’affiche e
 });
 
 test("« Importer une image » ouvre le formulaire d’import", async ({ page }) => {
-  await page.goto("/");
+  await page.goto("/?view=explorer");
   await page.getByRole("button", { name: "Importer une image" }).click();
   await expect(page.getByRole("dialog", { name: "Importer une image" })).toBeVisible();
   await page.getByRole("button", { name: "Fermer l’import d’image" }).click();
@@ -241,7 +241,7 @@ test("la galerie tient sans débordement horizontal à 1440, 900 et 390 px, en c
     { width: 390, height: 844 },
   ]) {
     await page.setViewportSize(viewport);
-    await page.goto("/?modality=image");
+    await page.goto("/?view=explorer&modality=image");
     await expect(cards(page)).toHaveCount(3);
     for (const scheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme: scheme });
@@ -251,7 +251,7 @@ test("la galerie tient sans débordement horizontal à 1440, 900 et 390 px, en c
   }
   // On a short desktop window the gallery scrolls inside the board, never the page.
   await page.setViewportSize({ width: 1440, height: 480 });
-  await page.goto("/?modality=image");
+  await page.goto("/?view=explorer&modality=image");
   await expect(cards(page)).toHaveCount(3);
   const gallery = page.getByRole("region", { name: "Images trouvées" });
   expect(await gallery.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);

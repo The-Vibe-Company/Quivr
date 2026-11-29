@@ -23,7 +23,7 @@ test("sans profil deep servi par un plugin, la recherche reste normale", async (
   page,
 }) => {
   engine.options.profiles = [DEFAULT];
-  await page.goto("/?view=feed&q=gr%C3%AAle");
+  await page.goto("/?q=gr%C3%AAle");
   await expect(page.getByRole("heading", { name: /3 articles sur « grêle »/ })).toBeVisible();
   await expect(page.getByRole("switch", { name: "Idées proches" })).toBeVisible();
   await expect(deepSwitch(page)).toHaveCount(0);
@@ -34,7 +34,7 @@ test("la recherche approfondie re-classe, dit pourquoi et ce qu’elle a coûté
   page,
 }) => {
   engine.options.profiles = [DEFAULT, DEEP];
-  await page.goto("/?view=feed&q=gr%C3%AAle&near=0");
+  await page.goto("/?q=gr%C3%AAle&near=0");
   await expect(page.getByRole("heading", { name: /3 articles sur « grêle »/ })).toBeVisible();
   await expect(deepSwitch(page)).toHaveAttribute("aria-checked", "false");
   await expect(deepSwitch(page)).toHaveAccessibleDescription(/appel payant/);

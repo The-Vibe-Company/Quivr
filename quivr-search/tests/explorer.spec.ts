@@ -70,26 +70,32 @@ const counted = (page: Page) =>
     }, { timeout: 10_000 })
     .then((r) => new URL(r.url()).searchParams);
 
-test("l’Explorer est la page d’accueil sur Tous, passe d’un corpus à l’autre, filtre par facettes et dit quels corpus il exclut", async ({ page }) => {
-  // The home page: the first tab, every corpus, the search ready, the
-  // timeline folded and not counted.
-  const asked = askedFacets(page);
-  answer(engine.ws.articles.map((a) => a.record_id), { fields: [] });
-  let next = listed(page);
+test("l’Explorer a son onglet après le Fil, s’ouvre sur Tous, passe d’un corpus à l’autre, filtre par facettes et dit quels corpus il exclut", async ({ page }) => {
+  // The Fil is the home page; the Explorer is the second tab.
   await page.goto("/");
-  expect((await next).get("corpora")).toBe("demo,wires");
   const nav = page.getByRole("navigation", { name: "Sections" });
   expect(await nav.locator(".rail-tab").evaluateAll((tabs) => tabs.map((t) => (t as HTMLElement).dataset.tip))).toEqual([
-    "Explorer",
     "Fil",
+    "Explorer",
     "Alertes",
     "Sources",
     "Admin",
   ]);
-  await expect(nav.getByRole("link", { name: "Explorer" })).toHaveAttribute("aria-current", "page");
-  await expect(nav.getByRole("link", { name: "Explorer" })).toHaveAttribute("href", "/");
+  await expect(nav.getByRole("link", { name: "Fil" })).toHaveAttribute("aria-current", "page");
+  await expect(nav.getByRole("link", { name: "Fil" })).toHaveAttribute("href", "/");
+  await expect(nav.getByRole("link", { name: "Explorer" })).toHaveAttribute("href", "/?view=explorer");
   await expect(nav.getByRole("link", { name: "Images" })).toHaveCount(0);
-  expect(new URL(page.url()).search).toBe("");
+  await expect(page.getByRole("list", { name: "Derniers éléments" }).locator(".row")).toHaveCount(8);
+
+  // Opened, the Explorer reads every corpus, the search ready, the
+  // timeline folded and not counted.
+  const asked = askedFacets(page);
+  answer(engine.ws.articles.map((a) => a.record_id), { fields: [] });
+  let next = listed(page);
+  await nav.getByRole("link", { name: "Explorer" }).click();
+  expect((await next).get("corpora")).toBe("demo,wires");
+  await expect(nav.getByRole("link", { name: "Explorer" })).toHaveAttribute("aria-current", "page");
+  expect(new URL(page.url()).search).toBe("?view=explorer");
   await expect(headlines(page).first()).toHaveText("Orages : la grêle frappe les vergers de la vallée");
   await expect(corpus(page, "Tous")).toHaveAttribute("aria-pressed", "true");
   await expect(corpus(page, "Espace démo")).toHaveAttribute("aria-pressed", "false");
@@ -161,6 +167,7 @@ test("l’Explorer est la page d’accueil sur Tous, passe d’un corpus à l’
   await corpus(page, "Tous").click();
   expect((await next).get("corpora")).toBe("demo,wires");
   await expect(page).not.toHaveURL(/corpora=/);
+  await expect(page).toHaveURL(/view=explorer/);
   await expect(page.getByRole("note")).toHaveText("Le corpus « Espace démo » est exclu : il n’a pas le champ « Desk ».");
   // A corpus's own field is offered only while it is picked alone.
   await expect(facets(page, "Desk")).toHaveCount(0);
@@ -179,38 +186,39 @@ test("l’Explorer est la page d’accueil sur Tous, passe d’un corpus à l’
   await expect(headlines(page).first()).toHaveText("Orages : la grêle frappe les vergers de la vallée");
 });
 
-test("la marque ramène à l’Explorer, et les anciennes adresses ouvrent toujours leur page", async ({ page }) => {
-  // The Fil has its own address; the brand goes home, every corpus, the search emptied.
-  await page.goto("/?view=feed");
-  await expect(page.getByRole("list", { name: "Derniers éléments" }).locator(".row")).toHaveCount(8);
-  await page.goto("/?corpora=wires&q=port");
+test("la marque ramène au Fil vidé, et les anciennes adresses ouvrent toujours leur page", async ({ page }) => {
+  // From the Explorer, the brand goes home: the Fil, its address bare.
+  await page.goto("/?view=explorer&corpora=wires&q=port");
   await expect(page.getByRole("searchbox", { name: "Chercher dans les documents" })).toHaveValue("port");
   await page.getByRole("link", { name: "Quivr Veille, accueil" }).click();
-  await expect(page.getByRole("searchbox", { name: "Chercher dans les documents" })).toHaveValue("");
-  await expect(corpus(page, "Tous")).toHaveAttribute("aria-pressed", "true");
-  expect(new URL(page.url()).search).toBe("");
-  // Home leaves no search behind in the Fil either.
-  await page.goto("/?view=feed&q=port");
-  await expect(page.getByRole("searchbox", { name: "Rechercher dans le fil" })).toHaveValue("port");
-  await page.getByRole("link", { name: "Quivr Veille, accueil" }).click();
-  await page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Fil" }).click();
-  await expect(page.getByRole("searchbox", { name: "Rechercher dans le fil" })).toHaveValue("");
-  await expect(page).toHaveURL(/\/\?view=feed$/);
-  // The Explorer's former address, and an article the Fil's reader opened.
-  await page.goto("/?view=explorer&corpora=wires");
-  await expect(corpus(page, "Dépêches d’agence")).toHaveAttribute("aria-pressed", "true");
-  await expect(page).toHaveURL(/\/\?corpora=wires$/);
-  const storm = engine.ws.articles[0];
-  await page.goto(`/?record=${storm.record_id}&doc=${storm.version_id}`);
   await expect(page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Fil" })).toHaveAttribute(
     "aria-current",
     "page",
   );
-  await expect(page).toHaveURL(/view=feed/);
+  await expect(page.getByRole("list", { name: "Derniers éléments" }).locator(".row")).toHaveCount(8);
+  expect(new URL(page.url()).search).toBe("");
+  // The Fil's search and its reader are cleared too.
+  const storm = engine.ws.articles[0];
+  await page.goto(`/?q=port&record=${storm.record_id}&doc=${storm.version_id}`);
+  await expect(page.getByRole("searchbox", { name: "Rechercher dans le fil" })).toHaveValue("port");
+  await page.getByRole("link", { name: "Quivr Veille, accueil" }).click();
+  await expect(page.getByRole("searchbox", { name: "Rechercher dans le fil" })).toHaveValue("");
+  expect(new URL(page.url()).search).toBe("");
+  // The Fil's older addresses still open it; the Explorer keeps its own.
+  for (const old of ["/?view=feed", "/?view=veille"]) {
+    await page.goto(old);
+    await expect(page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Fil" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  }
+  await page.goto("/?view=explorer&corpora=wires");
+  await expect(corpus(page, "Dépêches d’agence")).toHaveAttribute("aria-pressed", "true");
+  await expect(page).toHaveURL(/\/\?view=explorer&corpora=wires$/);
 });
 
 test("la chronologie choisit une période en glissant, et l’adresse garde la vue au rechargement", async ({ page }) => {
-  await page.goto("/?corpora=wires");
+  await page.goto("/?view=explorer&corpora=wires");
   const toggle = page.getByRole("button", { name: "Chronologie" });
   const opened = counted(page);
   await toggle.click();
@@ -327,7 +335,7 @@ test("les nombres disent comment ils ont été comptés : âge, estimation, puis
       ? { ...WIRE_FACETS, approximate: true, fields: [facet("metadata.language", [["en", 1200], ["fr", 800]])] }
       : { ...WIRE_FACETS, as_of: asOf };
   const exactLanguage = hold("metadata.language:exact");
-  await page.goto("/?corpora=wires");
+  await page.goto("/?view=explorer&corpora=wires");
   await page.getByRole("button", { name: "Chronologie" }).click();
   await expect(counts(page, "Langue")).toHaveText(["anglais≈ 1\u202f200", "français≈ 800"]);
   await expect(facets(page, "Langue")).toContainText("estimation, calcul exact…");
@@ -355,7 +363,7 @@ test("chaque filtre arrive seul, se réessaie seul, et les autres champs se comp
   const asked = askedFacets(page);
   const desk = hold("desk:fast");
   engine.explorer.fail = new Set(["metadata.subjects:fast"]);
-  await page.goto("/?corpora=wires");
+  await page.goto("/?view=explorer&corpora=wires");
   await expect(counts(page, "Langue")).toHaveText(["anglais2", "français2"]);
   await expect(facets(page, "Desk")).toHaveAttribute("aria-busy", "true");
   await expect(facets(page, "Sujets")).toContainText("Les nombres sont momentanément indisponibles.");
@@ -379,7 +387,7 @@ test("chaque filtre arrive seul, se réessaie seul, et les autres champs se comp
 });
 
 test("le clavier parcourt la liste, l’aperçu montre les versions, Entrée ouvre le document", async ({ page }) => {
-  await page.goto("/?corpora=wires");
+  await page.goto("/?view=explorer&corpora=wires");
   // The first row is previewed: corrected once, with what changed.
   const card = preview(page);
   await expect(card.getByRole("heading", { level: 2 })).toHaveText("Port reopens after three-day closure");
@@ -420,7 +428,7 @@ test("le clavier parcourt la liste, l’aperçu montre les versions, Entrée ouv
 });
 
 test("la recherche cherche dans le corpus choisi, et une liste vide propose d’élargir", async ({ page }) => {
-  await page.goto("/?corpora=wires");
+  await page.goto("/?view=explorer&corpora=wires");
   await expect(rows(page)).toHaveCount(4);
   const search = page.getByRole("searchbox", { name: "Chercher dans les documents" });
   answer(["rec_wport"]);
@@ -448,7 +456,7 @@ for (const view of ["explorer", "feed"] as const) {
   test(`${view} annonce le repli par mots-clés et efface l’avis après reprise`, async ({ page }, info) => {
     const path = view === "explorer" ? "/demo/explore" : "/v0/search";
     const seed = page.waitForResponse((r) => new URL(r.url()).pathname === path);
-    await page.goto(view === "explorer" ? "/?corpora=wires" : "/?view=feed&corpora=demo,wires&q=port");
+    await page.goto(view === "explorer" ? "/?view=explorer&corpora=wires" : "/?corpora=demo,wires&q=port");
     const data = await (await seed).json();
     let degraded = true;
     let empty = false;
@@ -497,7 +505,7 @@ for (const view of ["explorer", "feed"] as const) {
 
 test("sur un écran étroit, l’Explorer tient en une colonne et une ligne ouvre son document", async ({ page }) => {
   await page.setViewportSize({ width: 800, height: 900 });
-  await page.goto("/?corpora=wires");
+  await page.goto("/?view=explorer&corpora=wires");
   await expect(rows(page)).toHaveCount(4);
   await expect(preview(page)).toHaveCount(0);
   const list = (await page.getByRole("region", { name: "Documents trouvés" }).boundingBox())!;
@@ -511,7 +519,7 @@ test("sur un écran étroit, l’Explorer tient en une colonne et une ligne ouvr
 test("un document de l’Explorer montre son texte, ses métadonnées, ce qui a changé et sa source brute", async ({
   page,
 }) => {
-  await page.goto("/?corpora=wires");
+  await page.goto("/?view=explorer&corpora=wires");
   await preview(page).getByRole("button", { name: "Ouvrir" }).click();
   await expect(page).toHaveURL(/record=rec_wport/);
   const article = page.getByRole("article");
@@ -548,7 +556,7 @@ test("un document de l’Explorer montre son texte, ses métadonnées, ce qui a 
 });
 
 test("le fil et la recherche couvrent les corpus choisis, et une dépêche arrive en direct", async ({ page }) => {
-  await page.goto("/?view=feed");
+  await page.goto("/");
   const rows = page.getByRole("list", { name: "Derniers éléments" }).locator(".row");
   await expect(rows).toHaveCount(8);
   const filters = page.getByRole("group", { name: "Filtrer le fil" });
@@ -582,7 +590,7 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   });
 
   answer(["rec_photo", "rec_wport"]);
-  await page.goto("/?corpora=wires");
+  await page.goto("/?view=explorer&corpora=wires");
 
   // Wire row renders a lazy thumbnail with fixed dimensions and loaded PNG bytes.
   const photoRow = rows(page).filter({ hasText: "Harbor at dawn" });

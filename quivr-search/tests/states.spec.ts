@@ -4,7 +4,7 @@ test.beforeEach(async ({ page }) => {
   await page.request.post("/demo/login", {
     data: { password: process.env.QUIVR_DEMO_PASSWORD || "local-browser-demo" },
   });
-  await page.goto("/?view=feed");
+  await page.goto("/");
   await expect(
     page.getByRole("button", { name: "Ajouter du texte", exact: true }),
   ).toBeVisible();

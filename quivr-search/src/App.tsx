@@ -77,29 +77,30 @@ function prefetchTabs() {
 }
 
 type Auth = "loading" | "login" | "ready" | "error";
-type View = "explorer" | "feed" | "alerts" | "sources" | "admin";
+type View = "feed" | "explorer" | "alerts" | "sources" | "admin";
 export type Doc = { record: string; version: string };
 
-// Explorer, Fil, Alertes, Sources and the read-only Admin. The Explorer is
-// the home page: it searches every corpus, texts and images alike, and holds
-// the former Images tab as its "Images" mode (/?view=images still opens it).
+// Fil, Explorer, Alertes, Sources and the read-only Admin. The Fil is the
+// home page; the Explorer searches every corpus, texts and images alike, and
+// holds the former Images tab as its "Images" mode (/?view=images still
+// opens it).
 const TABS: { view: View; label: string; href: string }[] = [
-  { view: "explorer", label: "Explorer", href: "/" },
-  { view: "feed", label: "Fil", href: "/?view=feed" },
+  { view: "feed", label: "Fil", href: "/" },
+  { view: "explorer", label: "Explorer", href: "/?view=explorer" },
   { view: "alerts", label: "Alertes", href: "/?view=alerts" },
   { view: "sources", label: "Sources", href: "/?view=sources" },
   { view: "admin", label: "Admin", href: "/?view=admin" },
 ];
 const TAB_ICONS: Record<View, ComponentType<{ size?: number }>> = {
-  explorer: ExplorerIcon,
   feed: FeedIcon,
+  explorer: ExplorerIcon,
   alerts: AlertsIcon,
   sources: SourcesIcon,
   admin: AdminIcon,
 };
 const TITLES: Record<View, string> = {
-  explorer: "Explorer",
   feed: "Fil",
+  explorer: "Explorer",
   alerts: "Alertes",
   sources: "Sources",
   admin: "Admin",
@@ -111,17 +112,16 @@ const EXPLORER_KEYS = ["q", "f", "range", "window", "sort", "selected", "modalit
 function urlState() {
   const p = new URLSearchParams(location.search);
   const raw = p.get("view") || "";
-  // The Fil's older address (?view=veille), and an article open in its
-  // reader from an address written before the Explorer became the home
-  // page, still open the Fil.
+  // The Fil is the home page (also ?view=feed, and ?view=veille of old);
+  // the former Images tab's address opens the Explorer.
   const view: View =
-    raw === "feed" || raw === "veille" || (!raw && p.get("doc"))
-      ? "feed"
+    raw === "explorer" || raw === "images"
+      ? "explorer"
       : raw === "alerts" || raw === "admin"
         ? raw
         : ["sources", "connectors"].includes(raw)
           ? "sources"
-          : "explorer";
+          : "feed";
   // The Explorer's own part of the address; the former Images tab opens
   // it in its Images mode, with its search and corpora.
   const explorer = new URLSearchParams();
@@ -332,8 +332,6 @@ function Dashboard({
   // The Explorer's own part of the address: its search, filters, range and
   // the document it previews (THE-1204).
   const [explorerParams, setExplorerParams] = useState(initial.explorer);
-  // A new Explorer from the brand: its search and filters start again.
-  const [explorerKey, setExplorerKey] = useState(0);
   const scope = scopeOf(feedCorpora, corpus);
   // The corpora the Explorer reads: "Tous" waits for the list of corpora,
   // and is the demo corpus alone when that list cannot be read.
@@ -426,7 +424,7 @@ function Dashboard({
 
   useEffect(() => {
     const p = new URLSearchParams();
-    if (view !== "explorer") p.set("view", view);
+    if (view !== "feed") p.set("view", view);
     if (view === "alerts" && alert) p.set("alert", alert);
     if (view === "admin" && version) p.set("version", version);
     if (view === "feed" && query) p.set("q", query);
@@ -518,16 +516,11 @@ function Dashboard({
           data-tip="Quivr Veille"
           onClick={(event) => {
             event.preventDefault();
-            // Home: a new Explorer over every corpus.
-            setView("explorer");
-            setDoc(null);
-            // The Fil's search and filters start again too.
+            // Home: the Fil, its search, filters and reader cleared.
+            setView("feed");
             setInput("");
+            setDoc(null);
             setFilter(ALL);
-            setRecord(null);
-            setExplored([]);
-            setExplorerParams("");
-            setExplorerKey((n) => n + 1);
           }}
         >
           <span className="rail-logo" aria-hidden="true" />
@@ -759,7 +752,6 @@ function Dashboard({
             />
           ) : page === "explorer" ? (
             <ExplorerView
-              key={explorerKey}
               corpus={corpus}
               corpora={allCorpora}
               corporaRead={corporaRead}
