@@ -5,24 +5,81 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/operations"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Bound input records before applying coverage predicates. LIMIT on the missing
-// output alone can still walk every covered record in a large corpus. Checking
-// a page takes the same round trips at any page size: one canonical read, then
-// one batch that marks its gaps and deletes its clean rows.
+// output alone can still walk every covered record in a large corpus. Clean
+// pages are evaluated read-only without inserting or deleting scratch rows;
+// only observed gaps enter projection_rebuild_dirty_records.
 const rebuildValidationBatch = 2048
 
+// Bound multi-page validation per call when resuming from a persisted cursor.
+// Each page commits its own short transaction so the shared routing lock is
+// released between pages and exclusive cutovers are never stalled.
+const (
+	rebuildValidationMaxPages = 32
+	rebuildValidationBudget   = 2 * time.Second
+)
+
 // rebuildValidationCleanupBatch bounds the terminal scratch rows one dispatcher
-// poll reclaims. Cleanup holds the exclusive routing fence, which stalls every
-// coverage writer, so each poll stays small and well inside its 100ms budget;
-// later polls reclaim the rest of a canceled Operation's page.
-const rebuildValidationCleanupBatch = 256
+// poll reclaims without holding the exclusive routing fence.
+const (
+	rebuildValidationCleanupBatch   = 1024
+	rebuildValidationCleanupTimeout = 2 * time.Second
+	rebuildRoutingLockTimeout       = "250ms"
+)
+
+func isLockNotAvailable(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "55P03"
+}
+
+func tryAcquireRebuildRoutingFence(ctx context.Context, tx pgx.Tx) (bool, error) {
+	var acquired bool
+	if err := tx.QueryRow(ctx, `WITH mode AS MATERIALIZED (SELECT pg_try_advisory_xact_lock_shared($2) AS acquired) SELECT CASE WHEN acquired THEN pg_try_advisory_xact_lock($1) ELSE false END FROM mode`, projectionRoutingLock, journalModeLock).Scan(&acquired); err != nil {
+		return false, err
+	}
+	return acquired, nil
+}
+
+// acquireRebuildRoutingFenceBlocking waits up to rebuildRoutingLockTimeout for
+// the shared journal mode lock and exclusive projection routing fence so steady
+// live ingestion cannot starve rebuild registration or cutover, then restores
+// the session lock_timeout before subsequent statements run.
+func acquireRebuildRoutingFenceBlocking(ctx context.Context, tx pgx.Tx) (bool, error) {
+	var prevTimeout string
+	if err := tx.QueryRow(ctx, `SHOW lock_timeout`).Scan(&prevTimeout); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout',$1,true)`, rebuildRoutingLockTimeout); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `WITH mode AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared($2)) SELECT pg_advisory_xact_lock($1) FROM mode`, projectionRoutingLock, journalModeLock); err != nil {
+		if isLockNotAvailable(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if _, err := tx.Exec(ctx, `SELECT set_config('lock_timeout',$1,true)`, prevTimeout); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func acquireRebuildRoutingFence(ctx context.Context, tx pgx.Tx) (bool, error) {
+	acquired, err := tryAcquireRebuildRoutingFence(ctx, tx)
+	if err != nil || acquired {
+		return acquired, err
+	}
+	return acquireRebuildRoutingFenceBlocking(ctx, tx)
+}
 
 const markRebuildRecordsSQL = `INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id,version_id)
  SELECT DISTINCT r.organization,s.operation_id,r.id,COALESCE(r.current_version_id,'')
@@ -57,7 +114,8 @@ func rebuildFingerprint(ctx context.Context, tx pgx.Tx, org, id string) ([]byte,
 }
 
 // Registration drains previously admitted coverage preparation before enabling
-// observation. It does no corpus scan and never queues an exclusive request.
+// observation. It does no corpus scan and uses a bounded lock wait so steady
+// live ingestion cannot starve registration.
 func (s RebuildStore) initializeRebuildValidation(ctx context.Context, org, id string) (bool, error) {
 	var exists bool
 	if err := s.Pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2)`, org, id).Scan(&exists); err != nil || exists {
@@ -68,8 +126,8 @@ func (s RebuildStore) initializeRebuildValidation(ctx context.Context, org, id s
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	var acquired bool
-	if err = tx.QueryRow(ctx, `WITH mode AS MATERIALIZED (SELECT pg_try_advisory_xact_lock_shared($2) AS acquired) SELECT CASE WHEN acquired THEN pg_try_advisory_xact_lock($1) ELSE false END FROM mode`, projectionRoutingLock, journalModeLock).Scan(&acquired); err != nil || !acquired {
+	acquired, err := acquireRebuildRoutingFence(ctx, tx)
+	if err != nil || !acquired {
 		return false, err
 	}
 	if err = lockJournal(ctx, tx, org); err != nil {
@@ -106,19 +164,30 @@ type rebuildValidationRecord struct {
 	gap, ownerGap   bool
 }
 
-func (s RebuildStore) advanceRebuildValidation(ctx context.Context, org, id string) error {
+func (s RebuildStore) advanceRebuildValidation(ctx context.Context, org, id string, recheckStale bool) error {
 	initialized, err := s.initializeRebuildValidation(ctx, org, id)
 	if err != nil || !initialized {
 		return err
 	}
+	start := time.Now()
+	for page := 0; page < rebuildValidationMaxPages; page++ {
+		more, err := s.advanceRebuildValidationPage(ctx, org, id, recheckStale)
+		if err != nil || !more || time.Since(start) >= rebuildValidationBudget || ctx.Err() != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s RebuildStore) advanceRebuildValidationPage(ctx context.Context, org, id string, recheckStale bool) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(ctx)
 	var shared bool
 	if err = tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock_shared($1)`, projectionRoutingLock).Scan(&shared); err != nil || !shared {
-		return err
+		return false, err
 	}
 	var previous []byte
 	var cursor, corpusID, target string
@@ -127,113 +196,171 @@ func (s RebuildStore) advanceRebuildValidation(ctx context.Context, org, id stri
  JOIN operations o ON (o.organization,o.id)=(s.organization,s.operation_id)
  WHERE s.organization=$1 AND s.operation_id=$2 AND o.state='running' FOR UPDATE OF s`, org, id).Scan(&previous, &cursor, &scanned, &corpusID, &target)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return operations.ErrNotRunning
+		return false, operations.ErrNotRunning
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	fingerprint, err := rebuildFingerprint(ctx, tx, org, id)
 	if err != nil {
-		return err
+		return false, err
 	}
+	startedFromZero := cursor == ""
 	if !bytes.Equal(previous, fingerprint) {
-		cursor, scanned = "", false
+		cursor, scanned, startedFromZero = "", false, true
 		if _, err = tx.Exec(ctx, `UPDATE projection_rebuild_validation SET owner_gap=false WHERE organization=$1 AND operation_id=$2`, org, id); err != nil {
-			return err
+			return false, err
 		}
 	}
 	var activePlan string
 	if err = tx.QueryRow(ctx, `SELECT COALESCE((SELECT plan_id FROM active_pipeline_plan),'')`).Scan(&activePlan); err != nil {
-		return err
+		return false, err
 	}
 	routing, err := planIngestionRouting(ctx, tx, activePlan)
 	if err != nil {
-		return err
+		return false, err
 	}
 	expected, err := json.Marshal(routing)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var compatible bool
 	err = tx.QueryRow(ctx, `SELECT t.ingestion_routing IS NOT NULL AND ($2::jsonb->>'default'='' OR (COALESCE(t.ingestion_routing->>'default','')=COALESCE($2::jsonb->>'default','') AND COALESCE(t.ingestion_routing->'routes','{}'::jsonb)=COALESCE($2::jsonb->'routes','{}'::jsonb))) FROM `+effectiveGenerationsSQL+` t WHERE t.id=$1`, target, expected).Scan(&compatible)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if !compatible {
 		if _, err = tx.Exec(ctx, `UPDATE projection_rebuild_validation SET owner_gap=true,fingerprint=$3 WHERE organization=$1 AND operation_id=$2`, org, id, fingerprint); err != nil {
-			return err
+			return false, err
 		}
-		return tx.Commit(ctx)
+		return false, tx.Commit(ctx)
 	}
+	foundGaps := false
 	if !scanned {
-		rows, err := tx.Query(ctx, `SELECT id,current_version_id FROM records WHERE organization=$1 AND corpus_id=$2 AND current_version_id>$3 ORDER BY current_version_id LIMIT $4`, org, corpusID, cursor, rebuildValidationBatch)
+		// Evaluate the bounded page read-only first. Clean rows need no scratch
+		// insert or delete because writers arriving after this read still
+		// insert unchecked dirty rows that this scan never deletes.
+		rows, err := tx.Query(ctx, `WITH page AS MATERIALIZED (
+ SELECT * FROM records WHERE organization=$1 AND corpus_id=$2 AND current_version_id>$5 ORDER BY current_version_id LIMIT $6
+)
+SELECT r.id,r.current_version_id,COALESCE((`+rebuildGapSQL+`),false),COALESCE((`+rebuildOwnerGapSQL+`),false)
+FROM page r
+LEFT JOIN LATERAL (SELECT * FROM record_versions WHERE organization=r.organization AND id=r.current_version_id LIMIT 1) v ON true
+ORDER BY r.current_version_id`, org, corpusID, target, expected, cursor, rebuildValidationBatch)
 		if err != nil {
-			return err
+			return false, err
 		}
-		type key struct{ record, version string }
-		keys, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (key, error) {
-			var k key
-			err := r.Scan(&k.record, &k.version)
-			return k, err
+		pageRows, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (rebuildValidationRecord, error) {
+			var out rebuildValidationRecord
+			err := r.Scan(&out.record, &out.version, &out.gap, &out.ownerGap)
+			return out, err
 		})
 		if err != nil {
-			return err
+			return false, err
 		}
-		ids := make([]string, len(keys))
-		for i, k := range keys {
-			ids[i] = k.record
-			cursor = k.version
-		}
-		// Acquire observation rows before the fresh canonical read. Writers
-		// arriving later recreate/increment a dirty row after these effects.
-		if len(ids) > 0 {
-			if _, err = tx.Exec(ctx, `INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id)
- SELECT $1,$2,k FROM unnest($3::text[]) k ORDER BY k ON CONFLICT DO NOTHING`, org, id, ids); err != nil {
-				return err
+		gapIDs := make([]string, 0)
+		for _, r := range pageRows {
+			cursor = r.version
+			if r.gap || r.ownerGap {
+				gapIDs = append(gapIDs, r.record)
 			}
-			rows, err = tx.Query(ctx, `SELECT record_id FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND record_id=ANY($3::text[]) ORDER BY record_id FOR UPDATE`, org, id, ids)
+		}
+		// Only observed gaps enter the dirty ledger; lock and recheck them in
+		// record_id order before marking checked=true.
+		if len(gapIDs) > 0 {
+			slices.Sort(gapIDs)
+			if _, err = tx.Exec(ctx, `INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id)
+ SELECT $1,$2,k FROM unnest($3::text[]) k ORDER BY k ON CONFLICT DO NOTHING`, org, id, gapIDs); err != nil {
+				return false, err
+			}
+			rows, err = tx.Query(ctx, `SELECT record_id FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND record_id=ANY($3::text[]) ORDER BY record_id FOR UPDATE`, org, id, gapIDs)
 			if err != nil {
-				return err
+				return false, err
 			}
 			if _, err = pgx.CollectRows(rows, pgx.RowTo[string]); err != nil {
-				return err
+				return false, err
 			}
-			if err = s.checkRebuildRecords(ctx, tx, org, id, corpusID, target, expected, ids); err != nil {
-				return err
+			gapsRemaining, err := s.checkRebuildRecords(ctx, tx, org, id, corpusID, target, expected, gapIDs)
+			if err != nil {
+				return false, err
 			}
+			foundGaps = gapsRemaining > 0
 		}
-		scanned = len(keys) < rebuildValidationBatch
+		scanned = len(pageRows) < rebuildValidationBatch
 	}
 	// Only unchecked mutations need reconciliation. Checked rows represent
 	// known gaps and return to this queue when coverage/eligibility changes.
 	rows, err := tx.Query(ctx, `SELECT record_id FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND NOT checked ORDER BY record_id LIMIT $3 FOR UPDATE`, org, id, rebuildValidationBatch)
 	if err != nil {
-		return err
+		return false, err
 	}
 	ids, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return err
+		return false, err
 	}
-	if err = s.checkRebuildRecords(ctx, tx, org, id, corpusID, target, expected, ids); err != nil {
-		return err
+	if len(ids) > 0 {
+		gapsRemaining, err := s.checkRebuildRecords(ctx, tx, org, id, corpusID, target, expected, ids)
+		if err != nil {
+			return false, err
+		}
+		if gapsRemaining > 0 {
+			foundGaps = true
+		}
+	}
+	var staleCount int
+	if recheckStale && len(ids) == 0 && !foundGaps {
+		// Self-heal any checked=true row whose concurrent CoverRebuild
+		// committed after this scan first observed it missing.
+		rows, err = tx.Query(ctx, `WITH page AS MATERIALIZED (
+ SELECT record_id FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$5 AND checked ORDER BY version_id LIMIT $6
+)
+SELECT d.record_id
+FROM page p
+JOIN projection_rebuild_dirty_records d ON (d.organization,d.operation_id,d.record_id)=($1,$5,p.record_id)
+LEFT JOIN LATERAL (SELECT * FROM records WHERE organization=$1 AND id=d.record_id LIMIT 1) r ON true
+LEFT JOIN LATERAL (SELECT * FROM record_versions WHERE organization=r.organization AND id=r.current_version_id LIMIT 1) v ON true
+WHERE NOT COALESCE((`+rebuildGapSQL+`),false) AND NOT COALESCE((`+rebuildOwnerGapSQL+`),false)
+ORDER BY d.record_id
+FOR UPDATE OF d`, org, corpusID, target, expected, id, rebuildValidationBatch)
+		if err != nil {
+			return false, err
+		}
+		staleIDs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return false, err
+		}
+		staleCount = len(staleIDs)
+		if staleCount > 0 {
+			gapsRemaining, err := s.checkRebuildRecords(ctx, tx, org, id, corpusID, target, expected, staleIDs)
+			if err != nil {
+				return false, err
+			}
+			if gapsRemaining > 0 {
+				foundGaps = true
+			}
+		}
 	}
 	_, err = tx.Exec(ctx, `UPDATE projection_rebuild_validation SET fingerprint=$3,scan_cursor=$4,scanned=$5 WHERE organization=$1 AND operation_id=$2`, org, id, fingerprint, cursor, scanned)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return tx.Commit(ctx)
+	if err = tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	more := !startedFromZero && !foundGaps && (!scanned || len(ids) == rebuildValidationBatch || staleCount == rebuildValidationBatch)
+	return more, nil
 }
 
-func (s RebuildStore) checkRebuildRecords(ctx context.Context, tx pgx.Tx, org, id, corpusID, target string, expected []byte, ids []string) error {
+func (s RebuildStore) checkRebuildRecords(ctx context.Context, tx pgx.Tx, org, id, corpusID, target string, expected []byte, ids []string) (int, error) {
 	if len(ids) == 0 {
-		return nil
+		return 0, nil
 	}
 	rows, err := tx.Query(ctx, `SELECT r.id,COALESCE(v.id,''),COALESCE((`+rebuildGapSQL+`),false),COALESCE((`+rebuildOwnerGapSQL+`),false)
  FROM unnest($5::text[]) k(record_id)
  JOIN LATERAL (SELECT * FROM records WHERE organization=$1 AND id=k.record_id LIMIT 1) r ON true
  LEFT JOIN LATERAL (SELECT * FROM record_versions WHERE organization=r.organization AND id=r.current_version_id LIMIT 1) v ON true`, org, corpusID, target, expected, ids)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	checked, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (rebuildValidationRecord, error) {
 		var out rebuildValidationRecord
@@ -241,7 +368,7 @@ func (s RebuildStore) checkRebuildRecords(ctx context.Context, tx pgx.Tx, org, i
 		return out, err
 	})
 	if err != nil {
-		return err
+		return 0, err
 	}
 	// Rows disappeared from canonical state are clean; no foreign-key cascade
 	// or mutable record lock is needed while owning their observation rows.
@@ -263,8 +390,10 @@ func (s RebuildStore) checkRebuildRecords(ctx context.Context, tx pgx.Tx, org, i
  FROM unnest($3::text[],$4::text[],$5::bool[]) k(record_id,version_id,owner_gap)
  WHERE d.organization=$1 AND d.operation_id=$2 AND d.record_id=k.record_id`, org, id, gaps, versions, owners)
 	}
-	writes.Queue(`DELETE FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND record_id=ANY($3::text[]) AND NOT(record_id=ANY($4::text[]))`, org, id, ids, gaps)
-	return tx.SendBatch(ctx, writes).Close()
+	if len(gaps) < len(ids) {
+		writes.Queue(`DELETE FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND record_id=ANY($3::text[]) AND NOT(record_id=ANY($4::text[]))`, org, id, ids, gaps)
+	}
+	return len(gaps), tx.SendBatch(ctx, writes).Close()
 }
 
 // Select bounded ledger inputs before canonical checks. Forward ordering still
@@ -285,40 +414,53 @@ func (s RebuildStore) rebuildValidationCandidates(ctx context.Context, org, id, 
 }
 
 // Dispatcher polling reclaims terminal scratch state even if its rebuild
-// workflow has stopped. Each call owns one small batch and skips busy ledgers.
+// workflow has stopped. It skips lock acquisition entirely when no terminal
+// ledger exists, deletes scratch rows in lock-free batches while the parent
+// validation row remains discoverable, and only acquires the exclusive routing
+// fence briefly to remove the final validation row with strict orphan safety.
 func (s OperationStore) cleanupRebuildValidation(parent context.Context) error {
-	ctx, cancel := context.WithTimeout(parent, 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(parent, rebuildValidationCleanupTimeout)
 	defer cancel()
-	tx, err := s.Pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	// Drain writers that observed running before cancellation committed. Without
-	// this fence their late UPSERT could recreate a ledger after its state was
-	// removed, leaving an orphan that no dispatcher could discover.
-	var acquired bool
-	if err = tx.QueryRow(ctx, `WITH mode AS MATERIALIZED (SELECT pg_try_advisory_xact_lock_shared($2) AS acquired) SELECT CASE WHEN acquired THEN pg_try_advisory_xact_lock($1) ELSE false END FROM mode`, projectionRoutingLock, journalModeLock).Scan(&acquired); err != nil || !acquired {
-		return err
-	}
 	var org, id string
-	err = tx.QueryRow(ctx, `SELECT s.organization,s.operation_id FROM projection_rebuild_validation s JOIN operations o ON (o.organization,o.id)=(s.organization,s.operation_id) WHERE o.state NOT IN ('queued','running') ORDER BY s.organization,s.operation_id LIMIT 1 FOR UPDATE OF s SKIP LOCKED`).Scan(&org, &id)
+	err := s.Pool.QueryRow(ctx, `SELECT s.organization,s.operation_id FROM projection_rebuild_validation s JOIN operations o ON (o.organization,o.id)=(s.organization,s.operation_id) WHERE o.state NOT IN ('queued','running') ORDER BY s.organization,s.operation_id LIMIT 1`).Scan(&org, &id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	// Delete the rows this transaction locked by tuple identity: a TID scan
-	// linear in the page. Joining the locked batch can plan as a nested loop
-	// on fresh scratch statistics, quadratic in the page size.
-	_, err = tx.Exec(ctx, `DELETE FROM projection_rebuild_dirty_records WHERE ctid=ANY(ARRAY(
+	// Delete the locked batch by tuple identity: a TID scan linear in the page.
+	// Because projection_rebuild_validation still tracks this terminal
+	// Operation, draining dirty rows needs no exclusive routing fence.
+	tag, err := s.Pool.Exec(ctx, `DELETE FROM projection_rebuild_dirty_records WHERE ctid=ANY(ARRAY(
  SELECT ctid FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 ORDER BY record_id LIMIT $3 FOR UPDATE SKIP LOCKED))`, org, id, rebuildValidationCleanupBatch)
+	if err != nil || tag.RowsAffected() >= rebuildValidationCleanupBatch {
+		return err
+	}
+	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(ctx, `DELETE FROM projection_rebuild_validation s WHERE organization=$1 AND operation_id=$2 AND NOT COALESCE((SELECT true FROM projection_rebuild_dirty_records d WHERE d.organization=s.organization AND d.operation_id=s.operation_id ORDER BY d.record_id LIMIT 1),false)`, org, id)
+	defer tx.Rollback(ctx)
+	// Drain writers that observed running before cancellation committed. Without
+	// this fence their late UPSERT could recreate a ledger row after the
+	// validation row was removed, leaving an orphan no dispatcher could find.
+	acquired, err := tryAcquireRebuildRoutingFence(ctx, tx)
+	if err != nil || !acquired {
+		return err
+	}
+	err = tx.QueryRow(ctx, `SELECT s.organization,s.operation_id FROM projection_rebuild_validation s JOIN operations o ON (o.organization,o.id)=(s.organization,s.operation_id) WHERE s.organization=$1 AND s.operation_id=$2 AND o.state NOT IN ('queued','running') FOR UPDATE OF s SKIP LOCKED`, org, id).Scan(&org, &id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
 	if err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM projection_rebuild_dirty_records WHERE ctid=ANY(ARRAY(
+ SELECT ctid FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 ORDER BY record_id LIMIT $3 FOR UPDATE SKIP LOCKED))`, org, id, rebuildValidationCleanupBatch); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(ctx, `DELETE FROM projection_rebuild_validation s WHERE organization=$1 AND operation_id=$2 AND NOT COALESCE((SELECT true FROM projection_rebuild_dirty_records d WHERE d.organization=s.organization AND d.operation_id=s.operation_id ORDER BY d.record_id LIMIT 1),false)`, org, id); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)

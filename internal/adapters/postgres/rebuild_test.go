@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -767,5 +768,338 @@ func TestRebuildBookkeepingUsesOneStatementPerBatch(t *testing.T) {
 	}
 	if len(saved) != versions || saved[segs[0].VersionID] != "last" || saved[segs[1].VersionID] != "first" {
 		t.Fatalf("saved metadata %v", saved)
+	}
+}
+
+// Owns the self-poisoning and compact-coverage batching contracts of
+// CoverRebuildBatch: covering Versions with embeddings runs one compact
+// coverage batch and one dirty-mark statement, updates only pre-existing dirty
+// rows of the calling Operation (never inserting unscanned rows for itself),
+// and still marks other running rebuild Operations on the same Corpus.
+func TestRebuildCoverBatchAvoidsSelfPoisoningAndBatchesCompactCoverage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	pool := scratchDatabase(t, ctx)
+	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
+		t.Fatal(err)
+	}
+	f := controlFixture{t: t, ctx: ctx, pool: pool, org: "adapter-rebuild-self-poison", store: contentStores(pool)}
+	corpusID := f.corpus("self-poison")
+	scope := corpus.Scope{Organization: f.org, Actions: []string{"content:write"}, Corpora: []string{"*"}}
+	prior, err := f.store.Generation(ctx, f.org, corpusID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest []byte
+	if err = pool.QueryRow(ctx, `SELECT manifest FROM vector_spaces WHERE id=$1`, prior.SpaceID).Scan(&manifest); err != nil {
+		manifest = []byte(`{"fixture":true}`)
+	}
+	const count = 4
+	items := make([]retrieval.RebuildCoverage, 0, count)
+	recordIDs := make([]string, 0, count)
+	for i := range count {
+		seg := rebuildSegmentation(t, ctx, f.store, scope, corpusID, fmt.Sprintf("doc-%d", i))
+		if err = f.store.Promote(ctx, f.org, seg, prior); err != nil {
+			t.Fatal(err)
+		}
+		var recordID string
+		if err = pool.QueryRow(ctx, `SELECT record_id FROM record_versions WHERE organization=$1 AND id=$2`, f.org, seg.VersionID).Scan(&recordID); err != nil {
+			t.Fatal(err)
+		}
+		recordIDs = append(recordIDs, recordID)
+		artifact := content.Embedding{
+			ID:             "artifact-" + seg.Segments[0].ID,
+			DerivationID:   "derivation-" + seg.Segments[0].ID,
+			Organization:   f.org,
+			CorpusID:       corpusID,
+			VersionID:      seg.VersionID,
+			SegmentID:      seg.Segments[0].ID,
+			SegmentationID: seg.ID,
+			SpaceID:        prior.SpaceID,
+		}
+		if err = saveFixtureEmbedding(ctx, f.store, &artifact, content.VectorSpace{ID: prior.SpaceID, Manifest: json.RawMessage(manifest)}); err != nil {
+			t.Fatal(err)
+		}
+		if err = f.store.CommitEnrichment(ctx, f.org, seg, prior, []content.Embedding{artifact}); err != nil {
+			t.Fatal(err)
+		}
+		items = append(items, retrieval.RebuildCoverage{Segmentation: seg, Artifacts: []content.Embedding{artifact}})
+	}
+	opA := f.rebuild(corpusID, "op-a")
+	opB := f.rebuild(corpusID, "op-b")
+	if _, err = f.store.BeginRebuild(ctx, f.org, opA.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.BeginRebuild(ctx, f.org, opB.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.RebuildCandidates(ctx, f.org, opA.ID, count); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.RebuildCandidates(ctx, f.org, opB.ID, count); err != nil {
+		t.Fatal(err)
+	}
+	// Keep recordIDs[0] as a known checked=true gap on opA while leaving
+	// recordIDs[1:] unscanned on both opA and opB.
+	if _, err = pool.Exec(ctx, `DELETE FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND record_id=ANY($3::text[])`, f.org, opA.ID, recordIDs[1:]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `DELETE FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2`, f.org, opB.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	trace := &rebuildStatements{}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = trace
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer traced.Close()
+	store := postgres.RebuildStore{Pool: traced}
+
+	out := store.CoverRebuildBatch(ctx, f.org, opA.ID, items)
+	for i, res := range out {
+		if !res.Covered || res.Err != nil {
+			t.Fatalf("item %d: %+v", i, res)
+		}
+	}
+	const (
+		compactUpsert = `INSERT INTO compact_embedding_coverage`
+		routingMark   = `INSERT INTO routing_dirty_records`
+		projInsert    = `INSERT INTO projection_coverage`
+	)
+	if n := trace.take(compactUpsert, routingMark, projInsert); n[0] != 1 || n[1] != 1 || n[2] != 1 {
+		t.Fatalf("4-version batch with embeddings took %d compact upserts, %d routing marks, %d projection inserts; want 1 each", n[0], n[1], n[2])
+	}
+
+	// opA must only have recordIDs[0] (flipped to checked=false) — zero
+	// self-poisoned rows inserted for recordIDs[1:].
+	rows, err := pool.Query(ctx, `SELECT record_id,checked FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 ORDER BY record_id`, f.org, opA.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type dirtyRow struct {
+		recordID string
+		checked  bool
+	}
+	opADirty, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (dirtyRow, error) {
+		var d dirtyRow
+		return d, r.Scan(&d.recordID, &d.checked)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(opADirty) != 1 || opADirty[0].recordID != recordIDs[0] || opADirty[0].checked {
+		t.Fatalf("opA dirty ledger = %+v, want only pre-existing %s with checked=false", opADirty, recordIDs[0])
+	}
+
+	// opB (another running rebuild on the same corpus) must still observe every
+	// covered record as unchecked.
+	opBRows, err := pool.Query(ctx, `SELECT record_id FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND NOT checked ORDER BY record_id`, f.org, opB.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opBRows.Close()
+	opBDirty, err := pgx.CollectRows(opBRows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOpB := slices.Clone(recordIDs)
+	sort.Strings(wantOpB)
+	if !slices.Equal(opBDirty, wantOpB) {
+		t.Fatalf("opB unchecked dirty records = %v, want %v", opBDirty, wantOpB)
+	}
+	read, err := f.store.Operation(ctx, f.org, opA.ID)
+	if err != nil || read.Counters["versions_covered"] != count || read.Counters["passages_covered"] != count {
+		t.Fatalf("opA counters = %+v err=%v, want %d versions and %d passages", read.Counters, err, count, count)
+	}
+	if done, err := store.ActivateRebuild(ctx, f.org, opA.ID); err != nil || !done {
+		t.Fatalf("opA activation = %v err=%v, want true", done, err)
+	}
+}
+
+// Owns clean-page zero-write validation, multi-page validation progress,
+// stale checked-row self-healing, bounded exclusive fence acquisition under
+// concurrent shared routing lock holders, and lock-free idle/batch cleanup.
+func TestRebuildValidationSkipsCleanWritesAndActivatesUnderSharedLoad(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	pool := scratchDatabase(t, ctx)
+	if err := app.BootstrapDatabase(ctx, pool, app.Config{}.DeploymentSpaces(nil)); err != nil {
+		t.Fatal(err)
+	}
+	f := controlFixture{t: t, ctx: ctx, pool: pool, org: "adapter-rebuild-fast-activate", store: contentStores(pool)}
+	c := f.corpus("fast-activate")
+	scope := corpus.Scope{Organization: f.org, Actions: []string{"content:write"}, Corpora: []string{"*"}}
+	seed := rebuildSegmentation(t, ctx, f.store, scope, c, "seed")
+	prior, err := f.store.Generation(ctx, f.org, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.store.Promote(ctx, f.org, seed, prior); err != nil {
+		t.Fatal(err)
+	}
+	op := f.rebuild(c, "multi-page")
+	if _, err = f.store.BeginRebuild(ctx, f.org, op.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.CoverRebuild(ctx, f.org, op.ID, seed, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Clone 4100 covered records (4101 total -> 3 pages of 2048).
+	for _, sql := range []string{
+		`INSERT INTO records SELECT (jsonb_populate_record(NULL::records,to_jsonb(r)||jsonb_build_object('id','r'||lpad(n::text,6,'0'),'record_key',n::text,'current_version_id','version_zz'||lpad(n::text,6,'0'),'desired_version_id','version_zz'||lpad(n::text,6,'0')))).* FROM records r CROSS JOIN generate_series(1,4100) n WHERE r.organization=$1 AND r.current_version_id=$2`,
+		`INSERT INTO record_versions SELECT (jsonb_populate_record(NULL::record_versions,to_jsonb(v)||jsonb_build_object('id','version_zz'||lpad(n::text,6,'0'),'record_id','r'||lpad(n::text,6,'0'),'provenance','{}'::jsonb))).* FROM record_versions v CROSS JOIN generate_series(1,4100) n WHERE v.organization=$1 AND v.id=$2`,
+		`INSERT INTO accepted_revisions SELECT (jsonb_populate_record(NULL::accepted_revisions,to_jsonb(a)||jsonb_build_object('record_id','r'||lpad(n::text,6,'0'),'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM accepted_revisions a CROSS JOIN generate_series(1,4100) n WHERE a.organization=$1 AND a.version_id=$2`,
+		`INSERT INTO version_parts SELECT (jsonb_populate_record(NULL::version_parts,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0')))).* FROM version_parts p CROSS JOIN generate_series(1,4100) n WHERE p.organization=$1 AND p.version_id=$2`,
+		`INSERT INTO segmentations SELECT (jsonb_populate_record(NULL::segmentations,to_jsonb(s)||jsonb_build_object('id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segmentations s CROSS JOIN generate_series(1,4100) n WHERE s.organization=$1 AND s.version_id=$2`,
+		`INSERT INTO segments SELECT (jsonb_populate_record(NULL::segments,to_jsonb(s)||jsonb_build_object('id','segment'||n,'segmentation_id','seg'||n,'version_id','version_zz'||lpad(n::text,6,'0')))).* FROM segments s CROSS JOIN generate_series(1,4100) n WHERE s.organization=$1 AND s.version_id=$2`,
+		`INSERT INTO projection_coverage SELECT (jsonb_populate_record(NULL::projection_coverage,to_jsonb(p)||jsonb_build_object('version_id','version_zz'||lpad(n::text,6,'0'),'segmentation_id','seg'||n))).* FROM projection_coverage p CROSS JOIN generate_series(1,4100) n WHERE p.organization=$1 AND p.version_id=$2`,
+	} {
+		if _, err = pool.Exec(ctx, sql, f.org, seed.VersionID); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	trace := &rebuildStatements{}
+	cfg := pool.Config()
+	cfg.ConnConfig.Tracer = trace
+	traced, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer traced.Close()
+	store := postgres.RebuildStore{Pool: traced}
+
+	const (
+		dirtyInsert = `INSERT INTO projection_rebuild_dirty_records`
+		dirtyDelete = `DELETE FROM projection_rebuild_dirty_records`
+		tryLock     = `pg_try_advisory_xact_lock`
+	)
+
+	// Call 1 scans page 1 cleanly with zero dirty-ledger INSERTs or DELETEs.
+	if done, err := store.ActivateRebuild(ctx, f.org, op.ID); err != nil || done {
+		t.Fatalf("first page activation = %v err=%v, want false", done, err)
+	}
+	if n := trace.take(dirtyInsert, dirtyDelete); n[0] != 0 || n[1] != 0 {
+		t.Fatalf("clean page validation ran %d dirty inserts and %d dirty deletes, want 0", n[0], n[1])
+	}
+
+	// Inject a stale checked=true row for an already-covered record to verify
+	// ActivateRebuild self-heals a concurrent CoverRebuild/scan race.
+	var seedRecordID string
+	if err = pool.QueryRow(ctx, `SELECT record_id FROM record_versions WHERE organization=$1 AND id=$2`, f.org, seed.VersionID).Scan(&seedRecordID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id,version_id,checked) VALUES($1,$2,$3,$4,true)`, f.org, op.ID, seedRecordID, seed.VersionID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold projectionRoutingLock SHARED while Call 2 runs: Call 2 must finish
+	// pages 2 and 3 in one call, self-heal the stale row, queue behind the
+	// active shared writer, and activate as soon as the writer commits.
+	holder, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback(context.Background())
+	if _, err = holder.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(642003)`); err != nil {
+		t.Fatal(err)
+	}
+	type activateOutcome struct {
+		done bool
+		err  error
+	}
+	resultCh := make(chan activateOutcome, 1)
+	go func() {
+		done, err := store.ActivateRebuild(ctx, f.org, op.ID)
+		resultCh <- activateOutcome{done: done, err: err}
+	}()
+	for {
+		var waiting bool
+		if err = pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_locks WHERE locktype='advisory' AND objid=642003 AND mode='ExclusiveLock' AND NOT granted)`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting {
+			break
+		}
+		select {
+		case res := <-resultCh:
+			t.Fatalf("ActivateRebuild returned before waiting on active shared writer: done=%v err=%v", res.done, res.err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		default:
+		}
+	}
+	if err = holder.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	res := <-resultCh
+	if res.err != nil || !res.done {
+		t.Fatalf("multi-page activation under shared writer = %+v, want done=true", res)
+	}
+	if n := trace.take(dirtyInsert); n[0] != 0 {
+		t.Fatalf("multi-page clean validation inserted %d dirty rows, want 0", n[0])
+	}
+	if got := f.routed(c); got != op.TargetGenerationID {
+		t.Fatalf("routed generation = %s, want %s", got, op.TargetGenerationID)
+	}
+
+	// Idle ClaimOperations must not touch projectionRoutingLock.
+	ops := postgres.OperationStore{Pool: traced}
+	trace.take()
+	if _, err = ops.ClaimOperations(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if n := trace.take(tryLock, dirtyDelete); n[0] != 0 || n[1] != 0 {
+		t.Fatalf("idle ClaimOperations ran %d advisory try-locks and %d dirty deletes, want 0", n[0], n[1])
+	}
+
+	// Terminal cleanup drains dirty rows lock-free while a shared writer holds
+	// projectionRoutingLock, keeping the validation parent row until the writer
+	// finishes for strict orphan safety.
+	stopped := f.rebuild(c, "cleanup-under-load")
+	if _, err = f.store.BeginRebuild(ctx, f.org, stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.RebuildCandidates(ctx, f.org, stopped.ID, 25); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.store.CancelOperation(ctx, f.org, stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err = f.store.ConfirmCancel(ctx, f.org, stopped.ID); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback(context.Background())
+	if _, err = writer.Exec(ctx, `SELECT pg_advisory_xact_lock_shared(642003)`); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err = ops.ClaimOperations(ctx, 5); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var dirtyLeft, validationLeft int
+	if err = pool.QueryRow(ctx, `SELECT (SELECT count(*) FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2),(SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2)`, f.org, stopped.ID).Scan(&dirtyLeft, &validationLeft); err != nil {
+		t.Fatal(err)
+	}
+	if dirtyLeft != 0 || validationLeft != 1 {
+		t.Fatalf("cleanup while writer held shared lock: dirty=%d validation=%d, want 0 and 1", dirtyLeft, validationLeft)
+	}
+	if err = writer.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = ops.ClaimOperations(ctx, 5); err != nil {
+		t.Fatal(err)
+	}
+	if err = pool.QueryRow(ctx, `SELECT count(*) FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2`, f.org, stopped.ID).Scan(&validationLeft); err != nil || validationLeft != 0 {
+		t.Fatalf("validation row remaining after writer released = %d err=%v, want 0", validationLeft, err)
 	}
 }

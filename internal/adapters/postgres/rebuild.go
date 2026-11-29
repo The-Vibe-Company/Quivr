@@ -124,7 +124,7 @@ func (s RebuildStore) beginRebuildAttempt(ctx context.Context, org, id string) (
 }
 
 func (s RebuildStore) RebuildCandidates(ctx context.Context, org, id string, limit int) ([]retrieval.RebuildCandidate, error) {
-	if err := s.advanceRebuildValidation(ctx, org, id); err != nil {
+	if err := s.advanceRebuildValidation(ctx, org, id, false); err != nil {
 		return nil, err
 	}
 	var after string
@@ -291,8 +291,9 @@ const rebuildDigestsSQL = `SELECT s.digest FROM unnest($2::text[],$3::text[]) WI
 
 // prepareRebuildCoverage inserts target coverage for the hinted items, in
 // Version order so concurrent batches lock shared rows in one order. It
-// returns the Versions and passage/space entries each item newly covered.
-func prepareRebuildCoverage(ctx context.Context, tx pgx.Tx, org string, op operations.Operation, items []retrieval.RebuildCoverage, prepared []bool) (indexed, reused []int64, err error) {
+// returns the Versions each item newly covered and the total passage/space
+// entries newly covered across the batch.
+func prepareRebuildCoverage(ctx context.Context, tx pgx.Tx, org string, op operations.Operation, items []retrieval.RebuildCoverage, prepared []bool) (indexed []int64, passages int64, err error) {
 	order := make([]int, 0, len(items))
 	for i := range items {
 		if prepared[i] {
@@ -303,41 +304,43 @@ func prepareRebuildCoverage(ctx context.Context, tx pgx.Tx, org string, op opera
 		return cmp.Compare(items[a].Segmentation.VersionID, items[b].Segmentation.VersionID)
 	})
 	segmentations, versions := make([]string, len(order)), make([]string, len(order))
+	totalArtifacts := 0
 	for n, i := range order {
 		segmentations[n], versions[n] = items[i].Segmentation.ID, items[i].Segmentation.VersionID
+		totalArtifacts += len(items[i].Artifacts)
 	}
 	rows, err := tx.Query(ctx, rebuildDigestsSQL, org, segmentations, versions)
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	digests, err := pgx.CollectRows(rows, pgx.RowTo[*string])
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	for n, i := range order {
 		if digests[n] == nil || *digests[n] != content.SegmentationDigest(items[i].Segmentation) {
-			return nil, nil, itemFailure(items, content.ErrConflict)
+			return nil, 0, itemFailure(items, content.ErrConflict)
 		}
 	}
 	target := content.Generation{ID: op.TargetGenerationID}
 	var spaces []byte
 	if err = tx.QueryRow(ctx, `SELECT space_id,spaces,spaces_projected FROM `+effectiveGenerationsSQL+` WHERE id=$1`, op.TargetGenerationID).Scan(&target.SpaceID, &spaces, &target.SpacesProjected); err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	if target.Spaces, err = scanSpaces(spaces); err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	rows, err = tx.Query(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
  SELECT $1,k.version_id,$2,k.segmentation_id FROM unnest($3::text[],$4::text[]) k(version_id,segmentation_id) ORDER BY k.version_id
  ON CONFLICT DO NOTHING RETURNING version_id`, org, op.TargetGenerationID, versions, segmentations)
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
 	inserted, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
-		return nil, nil, err
+		return nil, 0, err
 	}
-	indexed, reused = make([]int64, len(items)), make([]int64, len(items))
+	indexed = make([]int64, len(items))
 	for _, version := range inserted {
 		for _, i := range order {
 			if items[i].Segmentation.VersionID == version {
@@ -346,16 +349,24 @@ func prepareRebuildCoverage(ctx context.Context, tx pgx.Tx, org string, op opera
 			}
 		}
 	}
+	allArtifacts := make([]content.Embedding, 0, totalArtifacts)
 	for _, i := range order {
-		reused[i], err = insertEmbeddingCoverage(ctx, tx, org, items[i].Segmentation, target, items[i].Artifacts)
-		if err == pgx.ErrNoRows {
-			err = content.ErrConflict
-		}
-		if err != nil {
-			return nil, nil, itemFailure(items, err)
+		seg := items[i].Segmentation
+		for _, a := range items[i].Artifacts {
+			if a.VersionID != seg.VersionID || a.SegmentationID != seg.ID {
+				return nil, 0, itemFailure(items, content.ErrInvalid)
+			}
+			allArtifacts = append(allArtifacts, a)
 		}
 	}
-	return indexed, reused, nil
+	passages, err = insertRebuildEmbeddingCoverageBatch(ctx, tx, org, op.ID, versions, target, allArtifacts)
+	if err == pgx.ErrNoRows {
+		err = content.ErrConflict
+	}
+	if err != nil {
+		return nil, 0, itemFailure(items, err)
+	}
+	return indexed, passages, nil
 }
 
 func (s RebuildStore) coverRebuildAttempt(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) ([]retrieval.RebuildCovered, error) {
@@ -391,10 +402,11 @@ func (s RebuildStore) coverRebuildAttempt(ctx context.Context, org, id string, i
 		prepared[i] = prepared[i] && hintOp.State == operations.StateRunning
 		anyPrepared = anyPrepared || prepared[i]
 	}
-	indexed, reused := make([]int64, len(items)), make([]int64, len(items))
+	indexed := make([]int64, len(items))
+	var preparedPassages int64
 	if anyPrepared {
 		if _, err = prepareJournal(ctx, tx, func(tx pgx.Tx) error {
-			indexed, reused, err = prepareRebuildCoverage(ctx, tx, org, hintOp, items, prepared)
+			indexed, preparedPassages, err = prepareRebuildCoverage(ctx, tx, org, hintOp, items, prepared)
 			return err
 		}); err != nil {
 			return nil, err
@@ -415,7 +427,7 @@ func (s RebuildStore) coverRebuildAttempt(ctx context.Context, org, id string, i
 		return nil, err
 	}
 	out := make([]retrieval.RebuildCovered, len(items))
-	var versions, passages int64
+	var versions int64
 	covered := false
 	for i := range items {
 		switch {
@@ -433,7 +445,6 @@ func (s RebuildStore) coverRebuildAttempt(ctx context.Context, org, id string, i
 		default:
 			out[i].Covered, covered = true, true
 			versions += indexed[i]
-			passages += reused[i]
 		}
 	}
 	if !covered {
@@ -444,7 +455,7 @@ func (s RebuildStore) coverRebuildAttempt(ctx context.Context, org, id string, i
 	if _, err = tx.Exec(ctx, `UPDATE operations SET counters=counters || jsonb_build_object(
  'versions_covered',coalesce((counters->>'versions_covered')::bigint,0)+$3,
  'passages_covered',coalesce((counters->>'passages_covered')::bigint,0)+$4),
- updated_at=now() WHERE organization=$1 AND id=$2`, org, id, versions, passages); err != nil {
+ updated_at=now() WHERE organization=$1 AND id=$2`, org, id, versions, preparedPassages); err != nil {
 		return nil, err
 	}
 	return out, tx.Commit(ctx)
@@ -458,7 +469,7 @@ func (s RebuildStore) ActivateRebuild(ctx context.Context, org, id string) (bool
 		return false, notFound(err)
 	}
 	if state == operations.StateRunning {
-		if err := s.advanceRebuildValidation(ctx, org, id); err != nil {
+		if err := s.advanceRebuildValidation(ctx, org, id, true); err != nil {
 			return false, err
 		}
 	}
@@ -472,17 +483,85 @@ func (s RebuildStore) ActivateRebuild(ctx context.Context, org, id string) (bool
 	return result0, err
 }
 
+// rebuildActivationNeedsFence reports whether activateRebuildAttempt has a
+// ready cutover or terminal transition to apply under the exclusive routing
+// fence, avoiding a blocking lock wait while validation is still scanning or
+// pending gaps remain.
+func (s RebuildStore) rebuildActivationNeedsFence(ctx context.Context, tx pgx.Tx, org, id string) (bool, error) {
+	op, err := scanOperation(tx.QueryRow(ctx, `SELECT `+operationColumns+` FROM operations WHERE organization=$1 AND id=$2`, org, id))
+	if err != nil {
+		return false, err
+	}
+	if op.State != operations.StateRunning {
+		return true, nil
+	}
+	rank, err := rankAgainstRoute(ctx, tx, op)
+	if err != nil {
+		return false, err
+	}
+	if rank.routed == op.TargetGenerationID || rank.failure != nil {
+		return true, nil
+	}
+	var validated []byte
+	var scanned, ownerGap bool
+	err = tx.QueryRow(ctx, `SELECT fingerprint,scanned,owner_gap FROM projection_rebuild_validation WHERE organization=$1 AND operation_id=$2`, org, id).Scan(&validated, &scanned, &ownerGap)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	fingerprint, err := rebuildFingerprint(ctx, tx, org, id)
+	if err != nil {
+		return false, err
+	}
+	if !bytes.Equal(validated, fingerprint) {
+		return false, nil
+	}
+	if ownerGap {
+		return true, nil
+	}
+	if !scanned {
+		return false, nil
+	}
+	var unchecked, incompatible, dirty bool
+	if err = tx.QueryRow(ctx, `SELECT
+ COALESCE((SELECT true FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND NOT checked ORDER BY record_id LIMIT 1),false),
+ COALESCE((SELECT true FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND checked AND owner_gap ORDER BY record_id LIMIT 1),false),
+ COALESCE((SELECT true FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 ORDER BY record_id LIMIT 1),false)`, org, id).Scan(&unchecked, &incompatible, &dirty); err != nil {
+		return false, err
+	}
+	if unchecked {
+		return false, nil
+	}
+	if incompatible {
+		return true, nil
+	}
+	return !dirty, nil
+}
+
 func (s RebuildStore) activateRebuildAttempt(ctx context.Context, org, id string) (bool, error) {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback(ctx)
-	// The exclusive routing fence drains every canonical coverage writer;
-	// acquire it without queueing behind ongoing preparation.
-	var acquired bool
-	if err = tx.QueryRow(ctx, `WITH mode AS MATERIALIZED (SELECT pg_try_advisory_xact_lock_shared($2) AS acquired) SELECT CASE WHEN acquired THEN pg_try_advisory_xact_lock($1) ELSE false END FROM mode`, projectionRoutingLock, journalModeLock).Scan(&acquired); err != nil || !acquired {
+	// The exclusive routing fence drains every canonical coverage writer.
+	// Try non-blocking first; under continuous live ingestion, wait with a
+	// bounded lock_timeout only when the Operation is actually ready to act.
+	acquired, err := tryAcquireRebuildRoutingFence(ctx, tx)
+	if err != nil {
 		return false, err
+	}
+	if !acquired {
+		needsFence, err := s.rebuildActivationNeedsFence(ctx, tx, org, id)
+		if err != nil || !needsFence {
+			return false, err
+		}
+		acquired, err = acquireRebuildRoutingFenceBlocking(ctx, tx)
+		if err != nil || !acquired {
+			return false, err
+		}
 	}
 	if err = lockJournal(ctx, tx, org); err != nil {
 		return false, err

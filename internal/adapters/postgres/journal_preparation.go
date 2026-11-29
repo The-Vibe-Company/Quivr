@@ -116,3 +116,15 @@ func insertEmbeddingCoverage(ctx context.Context, tx pgx.Tx, org string, seg con
 	}
 	return inserted, markRoutingVersion(ctx, tx, org, seg.VersionID)
 }
+
+// insertRebuildEmbeddingCoverageBatch validates and records compact embedding
+// coverage for a batch of Versions covered by one rebuild Operation, then
+// marks observing routes and other running rebuilds without self-poisoning
+// operationID's own dirty ledger.
+func insertRebuildEmbeddingCoverageBatch(ctx context.Context, tx pgx.Tx, org, operationID string, versions []string, g content.Generation, artifacts []content.Embedding) (int64, error) {
+	inserted, err := insertCompactCoverageBatch(ctx, tx, org, g, artifacts)
+	if err != nil {
+		return inserted, err
+	}
+	return inserted, markRoutingVersionsExcludingRebuild(ctx, tx, org, versions, operationID)
+}
