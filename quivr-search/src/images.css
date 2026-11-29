@@ -1,12 +1,25 @@
 /* Dedicated Images gallery, multimodal search bar, and lightbox styles.
    Loaded lazily with ImagesView so initial CSS stays well within budget. */
 
+/* Keep the top bar pinned at natural height and scroll the gallery inside the
+   desktop shell (which fixes height to 100vh with overflow: hidden). */
+.shell[data-view="images"] .bar {
+  flex: none;
+}
+
 .images-page {
   position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  width: 100%;
+  overflow-y: auto;
+  padding: var(--space-5) var(--gutter) var(--space-12);
+}
+
+.images-inner {
   width: 100%;
   max-width: 1320px;
   margin: 0 auto;
-  padding: var(--space-5) var(--gutter) var(--space-12);
 }
 
 .images-bar-count {
@@ -731,6 +744,7 @@
 
 @media (max-width: 760px) {
   .images-page {
+    overflow-y: visible;
     padding: var(--space-3) 12px var(--space-10);
   }
   .images-search-bar {
