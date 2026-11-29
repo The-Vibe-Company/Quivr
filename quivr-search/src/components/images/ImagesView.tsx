@@ -423,6 +423,7 @@ export function ImagesView({
         </div>
       )}
 
+      <div className="images-inner">
       <header className="images-head">
         <div className="images-head-row">
           <div className="images-title-group">
@@ -798,6 +799,7 @@ export function ImagesView({
           />
         </Suspense>
       )}
+      </div>
     </main>
   );
 }

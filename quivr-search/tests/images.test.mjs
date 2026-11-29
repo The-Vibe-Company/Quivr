@@ -582,3 +582,132 @@ test("server.mjs enforces auth, same-origin CSRF, corpus fence, and Server-Timin
   assert.equal(searchData.items.length, 1);
   assert.equal(searchData.items[0].score, 0.92);
 });
+
+test("GET /demo/images/feed isolates filter_too_broad corpora and scopes total count to matched corpora", async () => {
+  const facetCorpora = [];
+  const images = createImages({
+    readable: async () => ["archive", "photos"],
+    upstream: async (path, method, body) => {
+      if (path.startsWith("/v0/records?") && path.includes("metadata=")) {
+        const url = new URL(path, "http://local");
+        const cids = url.searchParams.get("corpus_ids");
+        if (cids === "archive,photos" || cids === "archive") {
+          return { status: 422, data: { code: "filter_too_broad" } };
+        }
+        if (cids === "photos") {
+          return {
+            status: 200,
+            data: {
+              items: [photoRecord("rec_p1", "photos")],
+              next_page_cursor: "next_p",
+            },
+          };
+        }
+      }
+      if (path === "/v0/records/rec_p1/versions/ver_rec_p1") {
+        return {
+          status: 200,
+          data: photoVersion("rec_p1", { headline: "Press photo 1" }),
+        };
+      }
+      if (path === "/v0/facets" && method === "POST") {
+        facetCorpora.push(body.corpus_ids);
+        return {
+          status: 200,
+          data: { items: [{ buckets: [{ value: "image", count: 344 }] }] },
+        };
+      }
+      return { status: 404, data: {} };
+    },
+  });
+
+  const feed = await images.feed(new URLSearchParams({ limit: "20" }));
+  assert.equal(feed.items.length, 1);
+  assert.equal(feed.items[0].record_id, "rec_p1");
+  assert.equal(feed.total, 344);
+  assert.deepEqual(facetCorpora, [["photos"]]);
+});
+
+test("POST /demo/images/search fans out across mixed text-only and multimodal corpora for Text->Image and Image->Image", async () => {
+  const calls = [];
+  const images = createImages({
+    readable: async () => ["legacy", "photos"],
+    upstream: async (path, method, body) => {
+      if (path === "/v0/search" && method === "POST") {
+        calls.push({
+          corpus_ids: body.corpus_ids,
+          query: body.query,
+          query_blob_id: body.query_blob_id,
+          mode: body.mode,
+        });
+        if (body.corpus_ids.includes("legacy")) {
+          if (body.mode === "lexical") {
+            return { status: 200, data: { items: [] } };
+          }
+          return {
+            status: 422,
+            data: {
+              code: body.query_blob_id
+                ? "unsupported_search"
+                : "modality_filter_unavailable",
+            },
+          };
+        }
+        return {
+          status: 200,
+          serverTiming: "encode;dur=14.0, index;dur=8.0",
+          data: {
+            items: [
+              {
+                record_id: "rec_match",
+                version_id: "ver_match",
+                corpus_id: "photos",
+                headline: "Visual match",
+                rank: 1,
+                score: 0.91,
+                modality: "image",
+                media: {
+                  part_key: "image",
+                  media_type: "image/jpeg",
+                  blob_id: "blob_match",
+                  width: 1200,
+                  height: 800,
+                },
+              },
+            ],
+          },
+        };
+      }
+      return { status: 404, data: {} };
+    },
+  });
+
+  // 1. First Text->Image search across "Tous" fans out, returns Photos hits, excludes legacy.
+  const textRes = await images.search({ query: "harbor", limit: 10 });
+  assert.equal(textRes.data.mode, "text_to_image");
+  assert.equal(textRes.data.items.length, 1);
+  assert.equal(textRes.data.items[0].record_id, "rec_match");
+  assert.deepEqual(textRes.data.excluded_corpora, [
+    { corpus_id: "legacy", fields: ["modality"] },
+  ]);
+
+  // 2. Subsequent Image->Image search across "Tous" hits only ["photos"] directly (1 upstream call).
+  const beforeImgCalls = calls.length;
+  const imgRes = await images.search({ query_blob_id: "blob_seed", limit: 10 });
+  assert.equal(calls.length, beforeImgCalls + 1);
+  assert.deepEqual(calls.at(-1).corpus_ids, ["photos"]);
+  assert.equal(imgRes.data.mode, "image_to_image");
+  assert.equal(imgRes.data.items.length, 1);
+  assert.deepEqual(imgRes.data.excluded_corpora, [
+    { corpus_id: "legacy", fields: ["modality"] },
+  ]);
+
+  // 3. Explicit single-corpus Text->Image on "legacy" falls back to lexical cleanly (0 hits, no 422).
+  const singleLegacy = await images.search({
+    query: "harbor",
+    corpora: ["legacy"],
+    limit: 10,
+  });
+  assert.equal(singleLegacy.data.items.length, 0);
+  assert.equal(calls.at(-1).mode, "lexical");
+});
