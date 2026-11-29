@@ -14,6 +14,7 @@ import { pathToFileURL } from "node:url";
 const DEFAULT_REPORT_DIR = ".scratch/demo-tester-army";
 const DEFAULT_TIMEOUT_MS = 20_000;
 const DEFAULT_MAX_CORPORA = 16;
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
 const VIEWPORTS = [
   { name: "desktop", width: 1440, height: 900 },
   { name: "mobile", width: 390, height: 844 },
@@ -94,8 +95,14 @@ export function parseArgs(argv, env = process.env) {
     } catch {
       throw new Error(`Invalid target URL: ${opts.url}`);
     }
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-      throw new Error(`Target URL must use http or https: ${opts.url}`);
+    if (parsed.protocol !== "https:") {
+      const isLoopbackHttp =
+        parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+      if (!isLoopbackHttp) {
+        throw new Error(
+          `Refusing non-HTTPS target URL (${parsed.origin}): remote targets must use https:// (http:// is allowed only for localhost, 127.0.0.1, or [::1]).`,
+        );
+      }
     }
     opts.url = parsed.origin + parsed.pathname.replace(/\/+$/, "");
     opts.origin = parsed.origin;
@@ -794,10 +801,10 @@ const PRE_LOGIN_READ_EARLY_PATHS = new Set([
   "/v0/connectors",
 ]);
 
-function isExpectedClientResponse(pathname, status, loggedIn, adminEnabled) {
+function isExpectedClientResponse(pathname, status, isPreLogin, adminEnabled) {
   if (status < 400 || status >= 500) return false;
-  // Initial unauthenticated readEarly() probes fired by main.tsx before UI login completes.
-  if (!loggedIn && PRE_LOGIN_READ_EARLY_PATHS.has(pathname) && status === 401) return true;
+  // Initial unauthenticated readEarly() probes issued by main.tsx before UI login completes.
+  if (isPreLogin && PRE_LOGIN_READ_EARLY_PATHS.has(pathname) && status === 401) return true;
   // RSS source logos may be absent (404 cached for 1h by server.mjs).
   if (pathname.startsWith("/demo/sources/logo/") && status === 404) return true;
   // Deployments without observability:read return 403 on admin routes.
@@ -837,7 +844,7 @@ async function waitForPageSettled(page, timeout) {
     () => !document.querySelector(".loading-state, .photo-skeleton, .wire-skeleton"),
     undefined,
     { timeout },
-  ).catch(() => {});
+  );
 }
 
 async function runBrowserPhase(opts, discovered) {
@@ -858,15 +865,21 @@ async function runBrowserPhase(opts, discovered) {
       const pageErrors = [];
       const serverErrors = [];
       const unexpectedClientErrors = [];
+      const preLoginRequests = new WeakSet();
       let loggedIn = false;
+      let expectedPreLogin401s = 0;
       let trackingPublishedAt = false;
       let publishedAtFacetCalls = 0;
 
       page.on("console", (msg) => {
         if (msg.type() === "error") {
           const text = redactSecret(msg.text(), opts.password);
-          // Ignore browser's own 401 console log from the expected pre-login /demo/session probe.
-          if (!loggedIn && /status of 401/i.test(text)) return;
+          // Ignore browser's own 401 console log from expected pre-login readEarly() probes
+          // (all post-login 401s are strictly caught by the response listener below).
+          if (/Failed to load resource.*status of 401/i.test(text) && (!loggedIn || expectedPreLogin401s > 0)) {
+            if (expectedPreLogin401s > 0) expectedPreLogin401s--;
+            return;
+          }
           if (/Failed to load resource.*status of 404/i.test(text)) {
             // Checked via response listener for exact URL filtering.
             return;
@@ -881,6 +894,7 @@ async function runBrowserPhase(opts, discovered) {
       });
 
       page.on("request", (req) => {
+        if (!loggedIn) preLoginRequests.add(req);
         if (!trackingPublishedAt) return;
         try {
           const u = new URL(req.url());
@@ -894,6 +908,7 @@ async function runBrowserPhase(opts, discovered) {
 
       page.on("response", (res) => {
         const status = res.status();
+        const isPreLogin = preLoginRequests.has(res.request());
         let pathname = res.url();
         try {
           pathname = new URL(res.url()).pathname;
@@ -902,8 +917,12 @@ async function runBrowserPhase(opts, discovered) {
         }
         if (status >= 500) {
           serverErrors.push(`${status} ${res.request().method()} ${pathname}`);
-        } else if (status >= 400 && !isExpectedClientResponse(pathname, status, loggedIn, discovered.adminEnabled)) {
-          unexpectedClientErrors.push(`${status} ${res.request().method()} ${pathname}`);
+        } else if (status >= 400) {
+          if (isPreLogin && PRE_LOGIN_READ_EARLY_PATHS.has(pathname) && status === 401) {
+            expectedPreLogin401s++;
+          } else if (!isExpectedClientResponse(pathname, status, isPreLogin, discovered.adminEnabled)) {
+            unexpectedClientErrors.push(`${status} ${res.request().method()} ${pathname}`);
+          }
         }
       });
 
@@ -1404,11 +1423,13 @@ async function main() {
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     console.error("Run with --help for usage.");
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
   if (opts.help) {
     process.stdout.write(USAGE);
-    process.exit(0);
+    process.exitCode = 0;
+    return;
   }
 
   const { report, markdown } = await runDemoTesterArmy(opts);
@@ -1417,12 +1438,12 @@ async function main() {
   } else {
     process.stdout.write(markdown);
   }
-  process.exit(report.summary.passed_all ? 0 : 1);
+  process.exitCode = report.summary.passed_all ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   main().catch((error) => {
     console.error(error instanceof Error ? error.message : String(error));
-    process.exit(1);
+    process.exitCode = 1;
   });
 }
