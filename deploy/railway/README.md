@@ -335,7 +335,7 @@ The core image bakes in [`alerts`](../../plugins/alerts/README.md), which the **
 Set `QUIVR_DEMO_PLUGINS=1` on api and worker, then redeploy them. `core-entrypoint.py`:
 
 - pins pdf-text on `127.0.0.1:9900` (`application/pdf`) and alerts on `127.0.0.1:9910`; worker runs both, api also runs alerts for previews. A sidecar exit stops its container for Railway to restart;
-- enables external [described alerts](https://docs.quivr.thevibecompany.co/guides/described-alerts) when `TYPESAFE_API_KEY` is the same on api and worker; alerts receives it, as does the API's Jev sidecar when enabled. Set `DEMO_DESCRIBED_ALERTS=true` on web to offer them. Setting `ALERTS_CLASSIFY_URL` (an open `/v1/classify` server) on api and worker enables them too, and alerts also receives `ALERTS_CLASSIFY_API_KEY`, `_MODEL`, `_ROLE_ORDER`, `_CAL_A`, `_CAL_B` and `_INSTRUCTION` when set (see the [alerts README](../../plugins/alerts/README.md));
+- enables external [described alerts](https://docs.quivr.thevibecompany.co/guides/described-alerts) when `TYPESAFE_API_KEY` is the same on api and worker; alerts receives it, as does the API's Jev sidecar when enabled. Set `DEMO_DESCRIBED_ALERTS=true` on web to offer them. Setting `ALERTS_CLASSIFY_URL` (an open `/v1/classify` server) on api and worker enables them too, and alerts also receives `ALERTS_CLASSIFY_API_KEY`, `_MODEL`, `_ROLE_ORDER`, `_CAL_A`, `_CAL_B`, `_INSTRUCTION`, `_ARTICLE_PROBES`, `_PROBE_INSTRUCTION` and `_PROBE_WEIGHTS` when set (see the [alerts README](../../plugins/alerts/README.md));
 - grants the demo key `monitoring:read` and `monitoring:write`.
 
 The web app creates alerts without a delivery destination and reads Matches through the API. No webhook receiver or signing secret is needed.

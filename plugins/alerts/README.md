@@ -360,9 +360,12 @@ whichever backend the plugin environment selects.
 | `ALERTS_CLASSIFY_API_KEY` | none | Sent as `Authorization: Bearer ...` |
 | `ALERTS_CLASSIFY_MODEL` | `Qwen/Qwen3-Reranker-4B` | Model name recorded in the evidence |
 | `ALERTS_CLASSIFY_ROLE_ORDER` | `article_first` | `article_first` shares the article's KV cache across alerts; `canonical` |
-| `ALERTS_CLASSIFY_INSTRUCTION` | server default | Optional rubric, at most 2048 bytes |
+| `ALERTS_CLASSIFY_INSTRUCTION` | polarity rubric | Rubric, at most 2048 bytes. Unset or blank sends the built-in polarity-aware rubric: an article that reports the opposite outcome (a rate cut for a hike, a merger approved for blocked) is a "no". Set your own to replace it |
 | `ALERTS_CLASSIFY_CAL_A`, `ALERTS_CLASSIFY_CAL_B` | `1.0`, `0.0` | Platt calibration `sigmoid(a * raw_margin + b)`, applied by the endpoint |
 | `ALERTS_CLASSIFY_TIMEOUT_SECONDS` | `15` | Per request |
+| `ALERTS_CLASSIFY_ARTICLE_PROBES` | `false` | `true` turns on the article polarity probes below |
+| `ALERTS_CLASSIFY_PROBE_INSTRUCTION` | built-in | Instruction of the probe request, at most 2048 bytes |
+| `ALERTS_CLASSIFY_PROBE_WEIGHTS` | `-0.0952, -0.1447` | `w_neg, w_down`, the weights of the two probe margins |
 
 The article is rendered once as text (title, source and mapped fields, then the body, cut
 to 16 KiB at a word boundary) and the descriptions go in requests of at most 64. The
@@ -380,6 +383,31 @@ cannot be compared (not ready, another space), the gate lets the alert through. 
 `sigmoid(joint_wz * raw_margin + joint_wc * max_cosine + joint_b)`. The core sends query
 vectors only for expressions selected by the manifest's `query_expression_schema`, which
 today is `meaning_check: "vectors"`.
+
+**Article polarity probes (optional, off by default).** With `ALERTS_CLASSIFY_ARTICLE_PROBES=true`,
+the plugin also asks the endpoint, once per article and never per alert, whether two
+alert-independent statements are true of it: the article reports that an expected or ongoing
+event was cancelled, averted, lifted, denied or reversed (`neg`), and that something
+decreased, fell or was cut (`down`). Their raw margins `z_neg` and `z_down` join the joint
+logit, which therefore needs a gate threshold, the three `joint_*` values and a query vector:
+
+```text
+logit = joint_wz * z + joint_wc * c_max + w_neg * z_neg + w_down * z_down + joint_b
+```
+
+Without a pair scored jointly no probe request is made. A probe failure raises with the errors
+above and is never replaced by a neutral value, because the joint values are fitted with the probes.
+The probes use `article_first` and their own instruction, and never the Platt calibration.
+Reference values measured on a polarity evaluation set (re-fit them on your own data):
+
+| Mode | `stage1_gate_threshold` | `joint_wz` | `joint_wc` | `joint_b` | `w_neg`, `w_down` |
+| --- | --- | --- | --- | --- | --- |
+| Default rubric, no probes | `0.60` | `0.7686` | `23.2620` | `-16.9474` | none |
+| With probes | `0.60` | `0.7619` | `28.0997` | `-22.4142` | `-0.0952`, `-0.1447` |
+
+Nothing changes for existing settings: `role_order: canonical`, your own instruction, your own
+calibration and Jev behave as before. The built-in rubric is the only changed default; to keep the
+endpoint's own rubric, point `ALERTS_CLASSIFY_INSTRUCTION` at it.
 
 ## Text notation
 

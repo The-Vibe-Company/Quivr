@@ -157,7 +157,8 @@ def plugins_enabled(env):
 # the rest tune it, so nothing is forwarded without the URL. The key is a plugin secret.
 CLASSIFY_VARIABLES = ('ALERTS_CLASSIFY_URL', 'ALERTS_CLASSIFY_API_KEY', 'ALERTS_CLASSIFY_MODEL',
                       'ALERTS_CLASSIFY_ROLE_ORDER', 'ALERTS_CLASSIFY_CAL_A', 'ALERTS_CLASSIFY_CAL_B',
-                      'ALERTS_CLASSIFY_INSTRUCTION')
+                      'ALERTS_CLASSIFY_INSTRUCTION', 'ALERTS_CLASSIFY_ARTICLE_PROBES',
+                      'ALERTS_CLASSIFY_PROBE_INSTRUCTION', 'ALERTS_CLASSIFY_PROBE_WEIGHTS')
 
 
 def classify_enabled(env):

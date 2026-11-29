@@ -366,7 +366,7 @@ secrets:
     description: TypeSafe API key for Jev meaning checks. Not required for keyword or local-vector decisions; an unresolved Jev check without it is unavailable.
     required: false
   - name: ALERTS_CLASSIFY_API_KEY
-    description: Optional Bearer token for the /v1/classify endpoint named by ALERTS_CLASSIFY_URL (also ALERTS_CLASSIFY_MODEL, ROLE_ORDER, INSTRUCTION, CAL_A, CAL_B and TIMEOUT_SECONDS; see README.md). Without ALERTS_CLASSIFY_URL, classifier checks use Jev.
+    description: Optional Bearer token for the /v1/classify endpoint named by ALERTS_CLASSIFY_URL (also ALERTS_CLASSIFY_MODEL, ROLE_ORDER, INSTRUCTION, CAL_A, CAL_B, TIMEOUT_SECONDS, ARTICLE_PROBES, PROBE_INSTRUCTION and PROBE_WEIGHTS; see README.md). Without ALERTS_CLASSIFY_URL, classifier checks use Jev.
     required: false
 run:
   command: [python3, -m, alerts]

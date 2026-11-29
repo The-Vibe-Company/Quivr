@@ -694,7 +694,9 @@ class CoreEntrypointTest(unittest.TestCase):
                     'ALERTS_CLASSIFY_API_KEY': 'placeholder-classify-key',
                     'ALERTS_CLASSIFY_MODEL': 'example/reranker', 'ALERTS_CLASSIFY_ROLE_ORDER': 'article_first',
                     'ALERTS_CLASSIFY_CAL_A': '1.5', 'ALERTS_CLASSIFY_CAL_B': '-0.25',
-                    'ALERTS_CLASSIFY_INSTRUCTION': 'Judge whether the article matches.'}
+                    'ALERTS_CLASSIFY_INSTRUCTION': 'Judge whether the article matches.',
+                    'ALERTS_CLASSIFY_ARTICLE_PROBES': 'true', 'ALERTS_CLASSIFY_PROBE_INSTRUCTION': 'Is the statement true?',
+                    'ALERTS_CLASSIFY_PROBE_WEIGHTS': '-0.1,-0.2'}
         env = {**ENV, 'QUIVR_DEMO_PLUGINS': '1', 'PATH': '/usr/bin', 'TYPESAFE_API_KEY': 'placeholder-typesafe-key'}
 
         def children(extra, role='worker'):
