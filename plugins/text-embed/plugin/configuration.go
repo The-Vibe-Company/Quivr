@@ -173,7 +173,11 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if c.Dimensions < 1 || c.Dimensions > 4096 || (c.Metric != "cosine" && c.Metric != "dot" && c.Metric != "l2") {
 		return c, fmt.Errorf("invalid dimensions or metric")
 	}
-	if c.MaxTokens < 8 || c.MaxTokens > 32768 || c.BatchSize < 1 || c.BatchSize > 128 || c.BatchTokens < c.MaxTokens || c.BatchTokens > 1048576 {
+	maxBatchSize := 128
+	if c.Format == "cohere" {
+		maxBatchSize = 96
+	}
+	if c.MaxTokens < 8 || c.MaxTokens > 32768 || c.BatchSize < 1 || c.BatchSize > maxBatchSize || c.BatchTokens < c.MaxTokens || c.BatchTokens > 1048576 {
 		return c, fmt.Errorf("invalid segment or batch limits")
 	}
 	// Without a tokenizer, UTF-8 bytes conservatively count as tokens. The

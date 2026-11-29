@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -297,5 +298,15 @@ func TestTokenizerSpecialOmitsOffsetsAndJSONSizeExact(t *testing.T) {
 				t.Fatalf("tokenInputJSONSize(%q, %v) = %d, want %d (raw=%q)", s, special, got, len(raw), raw)
 			}
 		}
+	}
+
+	// Oversized first row (> 4 MiB JSON line cap) is rejected before Encode is called.
+	counter := &countingWordCounter{}
+	oversized := []tokenInput{{Text: strings.Repeat("a", maxTokenizerLineBytes), Special: true}}
+	if _, err := encodeBatch(t.Context(), counter, oversized); err == nil {
+		t.Fatal("expected oversized first row to be rejected")
+	}
+	if got := counter.calls.Load(); got != 0 {
+		t.Fatalf("Encode called %d times for oversized first row, want 0", got)
 	}
 }

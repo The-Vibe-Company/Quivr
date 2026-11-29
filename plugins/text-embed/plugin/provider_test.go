@@ -212,8 +212,14 @@ func TestProviderRetriesTransientTransportErrorsAndConfigCaps(t *testing.T) {
 			t.Fatalf("lifted cap values mismatch: %+v", atCap)
 		}
 
+		cohereAtCap, err := parseConfiguration([]byte(`{"format":"cohere","base_url":"http://example.org","auth":"none","model":"cohere-embed","dimensions":768,"batch_size":96}`))
+		if err != nil || cohereAtCap.BatchSize != 96 {
+			t.Fatalf("cohere batch_size 96 rejected: cfg=%+v err=%v", cohereAtCap, err)
+		}
+
 		for _, tc := range []struct{ raw, reason string }{
 			{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"google/embeddinggemma-2","dimensions":768,"batch_size":129}`, "invalid segment or batch limits"},
+			{`{"format":"cohere","base_url":"http://example.org","auth":"none","model":"cohere-embed","dimensions":768,"batch_size":97}`, "invalid segment or batch limits"},
 			{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"google/embeddinggemma-2","dimensions":768,"max_concurrent_requests":65}`, "max_concurrent_requests must be between 1 and 64"},
 			{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"google/embeddinggemma-2","dimensions":768,"request_timeout_ms":30001}`, "invalid timeout or retry bounds"},
 		} {

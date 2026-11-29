@@ -131,7 +131,7 @@ func encodeBatch(ctx context.Context, t tokenCounter, inputs []tokenInput) ([]to
 				}
 				if lineBytes+add > maxTokenizerLineBytes {
 					if end == start {
-						return nil, quivrplugin.TerminalIngestError("segmentation_limit", "tokenizer input exceeds helper line limit")
+						return nil, quivrplugin.RetryableIngestError("tokenizer_unavailable", "configured model tokenizer unavailable")
 					}
 					break
 				}
