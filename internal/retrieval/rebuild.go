@@ -117,6 +117,13 @@ type SpaceDeriver interface {
 	Gone(ctx context.Context, cause error) (*content.Diagnostic, error)
 }
 
+// DerivationPrefetcher is an optional SpaceDeriver capability that preloads
+// immutable stored derivation metadata for a batch of Versions and returns a
+// context decorator exposing that batch snapshot to Derive and Segment calls.
+type DerivationPrefetcher interface {
+	PrefetchDerivation(ctx context.Context, org string, versions []content.Version, g content.Generation) func(context.Context) context.Context
+}
+
 // GenerationRouter resolves the generation a Corpus is routed to.
 type GenerationRouter interface {
 	Generation(ctx context.Context, org, corpusID string) (content.Generation, error)
@@ -124,16 +131,24 @@ type GenerationRouter interface {
 
 // rebuildBatch bounds candidate buffering, the checkpoint completion interval
 // and the Versions one canonical read or one publication batch carries.
-const rebuildBatch = 25
+const rebuildBatch = 160
 
 // rebuildPipelineDepth is how many batches may wait around the derivation
-// stage: one being read ahead of it and one being published behind it.
-const rebuildPipelineDepth = 2
+// stage: read ahead of it, queued for publication, and overlapping projection
+// with canonical coverage commits behind it.
+const rebuildPipelineDepth = 3
+
+// rebuildCoverDepth bounds how many projected batches may await canonical
+// coverage commit while projection already starts the next batch.
+const rebuildCoverDepth = 2
+
+// DefaultRebuildStepBudget is the default admission window for one rebuild Step.
+const DefaultRebuildStepBudget = time.Minute
 
 // Rebuild concurrency bounds Version work inside one activity. Plugin/provider
 // limits remain authoritative; activity slots are configured independently.
 const (
-	DefaultRebuildConcurrency = 8
+	DefaultRebuildConcurrency = 48
 	MaxRebuildConcurrency     = 256
 )
 
@@ -145,10 +160,15 @@ type Cancellation interface {
 // Rebuilder reconstructs a Corpus projection from canonical text and stored
 // vectors, then activates it through canonical PostgreSQL routing.
 type Rebuilder struct {
-	// Concurrency bounds Versions deriving at once per Step; zero selects 8.
-	// The supported range is 1–256; 1 derives one Version at a time. Up to
-	// two batches more are read ahead of derivation or published behind it.
-	Concurrency  int
+	// Concurrency bounds Versions deriving at once per Step; zero selects
+	// DefaultRebuildConcurrency (48). The supported range is 1–256; 1 derives
+	// one Version at a time. Up to rebuildPipelineDepth batches more are read
+	// ahead of derivation or published behind it.
+	Concurrency int
+	// StepBudget bounds how long one Step admits new Versions before draining
+	// in-flight work; zero selects DefaultRebuildStepBudget (1 minute). Always
+	// capped to half the remaining parent deadline when bounded.
+	StepBudget   time.Duration
 	Cancellation Cancellation
 	Store        RebuildStore
 	Content      RebuildContent
@@ -221,7 +241,10 @@ func (r Rebuilder) step(ctx context.Context, org, operationID string, idle *bool
 	defer cancel(nil)
 	turnEnded := errors.New("rebuild turn ended")
 	// Leave half the remaining attempt for cleanup in short/legacy histories.
-	budget := time.Minute
+	budget := r.StepBudget
+	if budget <= 0 {
+		budget = DefaultRebuildStepBudget
+	}
 	if deadline, ok := ctx.Deadline(); ok {
 		budget = min(budget, max(time.Until(deadline)/2, 0))
 	}
@@ -499,16 +522,24 @@ type rebuildJob struct {
 	candidate RebuildCandidate
 	version   content.Version
 	read      bool
+	decorate  func(context.Context) context.Context
 	seg       content.Segmentation
 	data      []content.EmbeddingData
 	published chan error
 	done      chan error
 }
 
-// rebuildPipeline reads, derives and publishes the admitted Versions of one
-// Step, in admission order, under the Step's work context. A Version holds its
-// work lease (workqueue.Track) from the start of its derivation until it is
-// covered, so Versions read ahead of a busy derivation stage stay waiting.
+// publishedBatch is a batch of projected Versions awaiting canonical coverage
+// commit in coverStage while publishStage projects the next batch.
+type publishedBatch struct {
+	jobs  []*rebuildJob
+	items []RebuildCoverage
+}
+
+// rebuildPipeline reads, derives, projects and covers the admitted Versions of
+// one Step, in admission order, under the Step's work context. A Version holds
+// its work lease (workqueue.Track) from the start of its derivation until it
+// is covered, so Versions read ahead of a busy derivation stage stay waiting.
 type rebuildPipeline struct {
 	r               Rebuilder
 	work, admission context.Context
@@ -518,14 +549,23 @@ type rebuildPipeline struct {
 	read            chan *rebuildJob
 	derive          chan *rebuildJob
 	publish         chan *rebuildJob
+	coverCh         chan publishedBatch
 	stages, tracked sync.WaitGroup
+	routeMu         sync.Mutex
+	routedOK        bool
+	routed          content.Generation
 }
 
 // startPipeline starts the stages. window bounds admitted Versions, so
 // admission never blocks on the read queue.
 func (r Rebuilder) startPipeline(work, admission context.Context, abort context.CancelCauseFunc, org string, target RebuildTarget, concurrency, window int) *rebuildPipeline {
-	p := &rebuildPipeline{r: r, work: work, admission: admission, abort: abort, org: org, target: target,
-		read: make(chan *rebuildJob, window), derive: make(chan *rebuildJob, rebuildBatch), publish: make(chan *rebuildJob, rebuildBatch)}
+	p := &rebuildPipeline{
+		r: r, work: work, admission: admission, abort: abort, org: org, target: target,
+		read:    make(chan *rebuildJob, window),
+		derive:  make(chan *rebuildJob, rebuildBatch),
+		publish: make(chan *rebuildJob, rebuildBatch),
+		coverCh: make(chan publishedBatch, rebuildCoverDepth),
+	}
 	var derivers sync.WaitGroup
 	for range concurrency {
 		derivers.Go(p.deriveStage)
@@ -536,7 +576,28 @@ func (r Rebuilder) startPipeline(work, admission context.Context, abort context.
 		close(p.publish)
 	})
 	p.stages.Go(p.publishStage)
+	p.stages.Go(p.coverStage)
 	return p
+}
+
+// routedGeneration caches the Corpus's currently routed generation once per
+// Step so !VectorsRequired Versions do not re-query routing per document.
+func (p *rebuildPipeline) routedGeneration(ctx context.Context) (content.Generation, error) {
+	p.routeMu.Lock()
+	defer p.routeMu.Unlock()
+	if p.routedOK {
+		return p.routed, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return content.Generation{}, err
+	}
+	g, err := p.r.Routing.Generation(ctx, p.org, p.target.Operation.CorpusID)
+	if err != nil {
+		return content.Generation{}, err
+	}
+	p.routed = g
+	p.routedOK = true
+	return g, nil
 }
 
 // stop joins every stage and lease. Callers stop only after all admitted jobs
@@ -587,12 +648,14 @@ func takeRebuildBatch(first *rebuildJob, queue <-chan *rebuildJob) []*rebuildJob
 	return out
 }
 
-// readStage reads the canonical content of a batch at once. A Version the
-// batch omits, or a failed batch read, falls back to TrustedVersion during
-// derivation, which keeps its error classification exact.
+// readStage reads the canonical content of a batch at once and preloads stored
+// derivation metadata when the plugin supports it. A Version the batch omits,
+// or a failed batch read, falls back to TrustedVersion during derivation, which
+// keeps its error classification exact.
 func (p *rebuildPipeline) readStage() {
 	defer close(p.derive)
 	reader, batched := p.r.Content.(BatchRebuildContent)
+	prefetcher, canPrefetch := p.r.Plugin.(DerivationPrefetcher)
 	for first := range p.read {
 		jobs := takeRebuildBatch(first, p.read)
 		if batched && p.admission.Err() == nil {
@@ -601,9 +664,25 @@ func (p *rebuildPipeline) readStage() {
 				ids[i] = job.candidate.VersionID
 			}
 			if versions, err := reader.TrustedVersionsContent(p.work, p.org, p.target.Operation.CorpusID, ids); err == nil {
+				var prefetched []content.Version
+				if canPrefetch {
+					prefetched = make([]content.Version, 0, len(versions))
+				}
 				for _, job := range jobs {
 					if v, ok := versions[job.candidate.VersionID]; ok && v.RecordID == job.candidate.RecordID {
 						job.version, job.read = v, true
+						if canPrefetch {
+							prefetched = append(prefetched, v)
+						}
+					}
+				}
+				if canPrefetch && len(prefetched) > 0 && p.admission.Err() == nil {
+					if decorate := prefetcher.PrefetchDerivation(p.work, p.org, prefetched, p.target.Generation); decorate != nil {
+						for _, job := range jobs {
+							if job.read {
+								job.decorate = decorate
+							}
+						}
 					}
 				}
 			}
@@ -662,7 +741,7 @@ func (p *rebuildPipeline) cover(ctx context.Context, job *rebuildJob, free func(
 		free()
 		return err
 	}
-	ready, err := p.r.deriveDocument(ctx, p.org, p.target, job)
+	ready, err := p.r.deriveDocument(ctx, p.org, p.target, job, p.routedGeneration)
 	if !ready {
 		p.halt(err)
 		free()
@@ -674,26 +753,30 @@ func (p *rebuildPipeline) cover(ctx context.Context, job *rebuildJob, free func(
 }
 
 func (p *rebuildPipeline) publishStage() {
+	defer close(p.coverCh)
 	for first := range p.publish {
 		p.publishBatch(takeRebuildBatch(first, p.publish))
 	}
 }
 
-// publishBatch projects derived Versions together, then records their target
-// coverage together. A failed publication leaves every Version of the batch
-// unfinished, as a failed Publish left its own.
+func (p *rebuildPipeline) settle(job *rebuildJob, err error) {
+	p.halt(err)
+	job.published <- err
+}
+
+func (p *rebuildPipeline) failBatch(jobs []*rebuildJob, err error) {
+	for _, job := range jobs {
+		p.settle(job, err)
+	}
+}
+
+// publishBatch projects derived Versions together, then hands the batch to
+// coverStage so projection of batch N+1 overlaps canonical coverage commit of
+// batch N. A failed publication leaves every Version of the batch unfinished,
+// as a failed Publish left its own.
 func (p *rebuildPipeline) publishBatch(jobs []*rebuildJob) {
-	settle := func(job *rebuildJob, err error) {
-		p.halt(err)
-		job.published <- err
-	}
-	fail := func(err error) {
-		for _, job := range jobs {
-			settle(job, err)
-		}
-	}
 	if err := p.work.Err(); err != nil {
-		fail(err)
+		p.failBatch(jobs, err)
 		return
 	}
 	docs := make([]DocumentProjection, len(jobs))
@@ -707,15 +790,27 @@ func (p *rebuildPipeline) publishBatch(jobs []*rebuildJob) {
 		items[i] = RebuildCoverage{Segmentation: job.seg, Artifacts: artifacts}
 	}
 	if err := PublishDocuments(p.work, p.r.Projection, p.target.Generation, p.org, p.target.Operation.CorpusID, docs); err != nil {
-		fail(err)
+		p.failBatch(jobs, err)
 		return
 	}
-	for i, out := range p.r.coverRebuild(p.work, p.org, p.target.Operation.ID, items) {
-		err := out.Err
-		if errors.Is(err, content.ErrConflict) || errors.Is(err, content.ErrInvalid) {
-			err = terminal{failure: operations.Error{Code: "segmentation_mismatch", Message: "reconstructed segmentation differs from the durable artifact"}}
+	p.coverCh <- publishedBatch{jobs: jobs, items: items}
+}
+
+// coverStage records canonical target coverage for projected batches in order
+// so durable checkpoints only advance after both projection and coverage commit.
+func (p *rebuildPipeline) coverStage() {
+	for batch := range p.coverCh {
+		if err := p.work.Err(); err != nil {
+			p.failBatch(batch.jobs, err)
+			continue
 		}
-		settle(jobs[i], err)
+		for i, out := range p.r.coverRebuild(p.work, p.org, p.target.Operation.ID, batch.items) {
+			err := out.Err
+			if errors.Is(err, content.ErrConflict) || errors.Is(err, content.ErrInvalid) {
+				err = terminal{failure: operations.Error{Code: "segmentation_mismatch", Message: "reconstructed segmentation differs from the durable artifact"}}
+			}
+			p.settle(batch.jobs[i], err)
+		}
 	}
 }
 
@@ -735,10 +830,14 @@ func (r Rebuilder) coverRebuild(ctx context.Context, org, operationID string, it
 // deriveDocument reads one Version unless its batch already did, and derives
 // its segmentation and vectors. It reports ready when the Version must be
 // published and covered; a withdrawn Version is finished without effects.
-func (r Rebuilder) deriveDocument(ctx context.Context, org string, target RebuildTarget, job *rebuildJob) (bool, error) {
+func (r Rebuilder) deriveDocument(ctx context.Context, org string, target RebuildTarget, job *rebuildJob, routedGeneration func(context.Context) (content.Generation, error)) (bool, error) {
 	corpusID := target.Operation.CorpusID
 	c := job.candidate
 	v := job.version
+	if job.decorate != nil {
+		ctx = job.decorate(ctx)
+		job.decorate = nil
+	}
 	if !job.read {
 		var err error
 		v, err = r.Content.TrustedVersion(ctx, org, corpusID, c.RecordID, c.VersionID)
@@ -766,7 +865,7 @@ func (r Rebuilder) deriveDocument(ctx context.Context, org string, target Rebuil
 	}
 	req := processing.DerivationRequest{CorpusID: corpusID, Version: v, Target: target.Generation, Kind: processing.Vectors}
 	if !c.VectorsRequired {
-		routed, routeErr := r.Routing.Generation(ctx, org, corpusID)
+		routed, routeErr := routedGeneration(ctx)
 		if routeErr != nil {
 			return false, routeErr
 		}

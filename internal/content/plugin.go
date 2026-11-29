@@ -48,6 +48,13 @@ type SegmentationStore interface {
 	StoredSegmentation(ctx context.Context, org, versionID, recipe string) (StoredSegmentation, error)
 }
 
+// BatchSegmentationStore is an optional SegmentationStore capability that
+// reads stored segmentations for many Versions of one recipe at once, keyed by
+// Version ID. Absent Versions are omitted from the returned map.
+type BatchSegmentationStore interface {
+	StoredSegmentations(ctx context.Context, org string, versionIDs []string, recipe string) (map[string]StoredSegmentation, error)
+}
+
 // PluginSegmentation builds the Segmentation of an ingestion plugin's
 // segments. Segments are numbered in order; each carries the Version's title
 // when it has exactly one text Part with the role title, as the built-in
@@ -144,9 +151,18 @@ func (s Service) PluginSegmentationOf(ctx context.Context, org string, v Version
 	if !ok {
 		return Segmentation{}, corpus.ErrNotFound
 	}
-	stored, err := store.StoredSegmentation(ctx, org, v.ID, recipe)
-	if err != nil {
-		return Segmentation{}, err
+	var stored StoredSegmentation
+	var err error
+	if prefetched, found, hit := prefetchedSegmentation(ctx, org, v.ID, recipe); hit {
+		if !found {
+			return Segmentation{}, corpus.ErrNotFound
+		}
+		stored = prefetched
+	} else {
+		stored, err = store.StoredSegmentation(ctx, org, v.ID, recipe)
+		if err != nil {
+			return Segmentation{}, err
+		}
 	}
 	in := make([]SegmentInput, len(stored.Segments))
 	for i, p := range stored.Segments {

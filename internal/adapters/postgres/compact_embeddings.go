@@ -60,6 +60,85 @@ func (s EmbeddingStore) EmbeddingGroup(ctx context.Context, org, segmentation, s
 	return f, artifacts, rows.Err()
 }
 
+// EmbeddingGroups reads the embedding file and ordered compact artifact
+// descriptors for many Segmentations of one space in one statement, keyed by
+// Segmentation ID.
+func (s EmbeddingStore) EmbeddingGroups(ctx context.Context, org string, segmentationIDs []string, space string) (map[string]content.StoredEmbeddingGroup, error) {
+	out := map[string]content.StoredEmbeddingGroup{}
+	if len(segmentationIDs) == 0 {
+		return out, nil
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT f.id,o.organization,f.corpus_id,f.version_id,f.segmentation_id,f.recipe,sp.space_id,
+ f.producer,f.object_key,f.sha256,f.byte_length,f.dimensions,f.row_count,f.presence,
+ k.segment_id,e.ordinal,e.vector_sha256,e.artifact_sha256,sg.part_key,sg.text_sha256,sg.derivation
+ FROM storage_organizations o
+ JOIN storage_spaces sp ON sp.space_id=$3
+ JOIN embedding_files f ON f.organization_id=o.id AND f.space_id=sp.id AND f.segmentation_id=ANY($2::text[])
+ LEFT JOIN compact_embeddings e ON e.file_id=f.id
+ LEFT JOIN storage_segments k ON (k.organization_id,k.id)=(e.organization_id,e.segment_id)
+ LEFT JOIN segments sg ON sg.organization=$1 AND sg.id=k.segment_id
+ WHERE o.organization=$1
+ ORDER BY f.id,e.ordinal`, org, segmentationIDs, space)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	orgPrefix := content.Hash([]byte(org)) + "/sha256/"
+	files := map[int64]*content.EmbeddingFile{}
+	for rows.Next() {
+		var f content.EmbeddingFile
+		var sha, vectorSHA, artifactSHA, derivation []byte
+		var segmentID, partKey, sliceSHA *string
+		var ordinal *int
+		if err = rows.Scan(&f.ID, &f.Organization, &f.CorpusID, &f.VersionID, &f.SegmentationID, &f.Recipe, &f.SpaceID,
+			&f.Producer, &f.Blob.Key, &sha, &f.Blob.Size, &f.Dimensions, &f.RowCount, &f.Presence,
+			&segmentID, &ordinal, &vectorSHA, &artifactSHA, &partKey, &sliceSHA, &derivation); err != nil {
+			return nil, err
+		}
+		fp, ok := files[f.ID]
+		if !ok {
+			f.Blob.SHA256 = hex.EncodeToString(sha)
+			copyFile := f
+			fp = &copyFile
+			files[f.ID] = fp
+			out[fp.SegmentationID] = content.StoredEmbeddingGroup{File: *fp}
+		}
+		if segmentID != nil && ordinal != nil && partKey != nil && sliceSHA != nil {
+			var d content.SegmentDerivation
+			if err = json.Unmarshal(derivation, &d); err != nil {
+				return nil, err
+			}
+			vectorHex := hex.EncodeToString(vectorSHA)
+			e := content.Embedding{
+				ID:             hex.EncodeToString(artifactSHA),
+				Organization:   org,
+				CorpusID:       fp.CorpusID,
+				VersionID:      fp.VersionID,
+				SegmentationID: fp.SegmentationID,
+				SegmentID:      *segmentID,
+				PartKey:        *partKey,
+				Recipe:         fp.Recipe,
+				SpaceID:        fp.SpaceID,
+				Producer:       fp.Producer,
+				SliceSHA:       *sliceSHA,
+				SourceSHA:      d.NormalizedSHA256,
+				InputSHA:       d.ModelInputSHA256,
+				InputBytes:     len(d.ModelInput),
+				DerivationID:   content.StableID("embedding-derivation", org, *segmentID, space, d.ModelInputSHA256, fp.Producer),
+				Ordinal:        *ordinal,
+				Payload:        content.Blob{Key: orgPrefix + vectorHex, SHA256: vectorHex, Size: int64(4 * fp.Dimensions)},
+				File:           fp,
+			}
+			group := out[fp.SegmentationID]
+			group.Artifacts = append(group.Artifacts, e)
+			out[fp.SegmentationID] = group
+		}
+	}
+	return out, rows.Err()
+}
+
+var _ content.BatchEmbeddingFileRepository = EmbeddingStore{}
+
 // internEmbeddingKeysSQL interns shared lookup keys across independent tables
 // before lookupEmbeddingGroupStateSQL reads them in a fresh READ COMMITTED
 // snapshot.

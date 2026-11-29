@@ -198,6 +198,44 @@ func (d PluginDeriver) Owns(ctx context.Context, space string) bool {
 	return d.Plugin != nil && d.forSpace(ctx, space).owns(space)
 }
 
+// PrefetchDerivation bulk-loads immutable stored segmentations, embedding
+// group descriptors, and pending page-0 flags for a batch of Versions,
+// returning a context decorator that exposes the batch snapshot to Derive and
+// Segment calls. It returns nil when the underlying stores do not support
+// batch prefetch or when nothing was prefetched.
+func (d PluginDeriver) PrefetchDerivation(ctx context.Context, org string, versions []content.Version, g content.Generation) func(context.Context) context.Context {
+	if d.Plugin == nil || len(versions) == 0 {
+		return nil
+	}
+	byRecipe := map[string]int{}
+	var batches []content.DerivationPrefetchBatch
+	for _, v := range versions {
+		owner := d.forVersion(ctx, v)
+		if owner.Plugin == nil || owner.descriptor == nil || owner.descriptor.Recipe == "" {
+			continue
+		}
+		recipe := owner.descriptor.Recipe
+		idx, ok := byRecipe[recipe]
+		if !ok {
+			idx = len(batches)
+			byRecipe[recipe] = idx
+			batches = append(batches, content.DerivationPrefetchBatch{
+				Recipe: recipe,
+				Spaces: owner.owned(g),
+				Paged:  owner.descriptor.Paged,
+			})
+		}
+		batches[idx].VersionIDs = append(batches[idx].VersionIDs, v.ID)
+	}
+	prefetch := d.Content.PrefetchDerivation(ctx, org, batches)
+	if prefetch == nil {
+		return nil
+	}
+	return func(c context.Context) context.Context {
+		return content.WithDerivationPrefetch(c, prefetch)
+	}
+}
+
 func (d PluginDeriver) owns(space string) bool { return d.Plugin != nil && d.descriptor.Owns(space) }
 
 // Segment returns a Version's plugin segmentation for its baseline: the

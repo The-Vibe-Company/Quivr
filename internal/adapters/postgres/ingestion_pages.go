@@ -67,7 +67,32 @@ func (s ProjectionStore) DeleteIngestionPages(ctx context.Context, org, version,
 	return tx.Commit(ctx)
 }
 
-var _ content.IngestionPageStore = ProjectionStore{}
+// HasIngestionPages reports which Versions of a batch still have a stored
+// page 0 for a recipe, using the primary key index in one statement.
+func (s ProjectionStore) HasIngestionPages(ctx context.Context, org string, versionIDs []string, recipe string) (map[string]bool, error) {
+	out := map[string]bool{}
+	if len(versionIDs) == 0 {
+		return out, nil
+	}
+	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT DISTINCT version_id FROM ingestion_pages WHERE organization=$1 AND version_id=ANY($2::text[]) AND recipe=$3 AND page_number=0`, org, versionIDs, recipe)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var versionID string
+		if err = rows.Scan(&versionID); err != nil {
+			return nil, err
+		}
+		out[versionID] = true
+	}
+	return out, rows.Err()
+}
+
+var (
+	_ content.IngestionPageStore      = ProjectionStore{}
+	_ content.BatchIngestionPageStore = ProjectionStore{}
+)
 
 func deleteIngestionPageBatch(ctx context.Context, tx pgx.Tx, org, version, recipe, key string, limit int) (int, error) {
 	tag, err := tx.Exec(ctx, `WITH candidates AS MATERIALIZED (

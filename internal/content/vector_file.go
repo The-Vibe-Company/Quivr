@@ -14,6 +14,7 @@ import (
 	"math/bits"
 	"reflect"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -46,6 +47,20 @@ type EmbeddingFileRepository interface {
 	// expected is the prior descriptor digest; an empty digest means absent.
 	// False means another writer won. No external IO occurs in this transaction.
 	SaveEmbeddingGroup(context.Context, EmbeddingFile, VectorSpace, []Embedding, string) (bool, error)
+}
+
+// StoredEmbeddingGroup pairs an EmbeddingFile descriptor with its ordered
+// compact embedding artifact descriptors.
+type StoredEmbeddingGroup struct {
+	File      EmbeddingFile
+	Artifacts []Embedding
+}
+
+// BatchEmbeddingFileRepository is an optional EmbeddingFileRepository
+// capability that reads embedding group descriptors for many Segmentations of
+// one space at once, keyed by Segmentation ID. Absent groups are omitted.
+type BatchEmbeddingFileRepository interface {
+	EmbeddingGroups(ctx context.Context, org string, segmentationIDs []string, space string) (map[string]StoredEmbeddingGroup, error)
 }
 
 // embeddingFileIDSaver is an EmbeddingFileRepository whose save also reports
@@ -270,43 +285,58 @@ func (s Service) LoadEmbeddingData(ctx context.Context, artifacts []Embedding) (
 	}
 	// Decode only requested rows; do not retain whole decoded matrices across
 	// all documents of a rebuild or subscription batch.
-	var ids artifactHasher
-	for _, group := range files {
-		if err := func() error {
-			f := group.descriptor
-			release, err := reserveVectorRead(ctx, f)
-			if err != nil {
-				return err
-			}
-			defer release()
-			raw, err := s.readVectorFileBytes(ctx, f)
-			if err != nil {
-				return err
-			}
-			matrix, err := embeddingFileMatrix(f, raw)
-			if err != nil {
-				return err
-			}
-			for _, i := range group.indices {
-				e := artifacts[i]
-				if e.Ordinal < 0 || e.Ordinal >= f.RowCount || !Present(f.Presence, e.Ordinal) || e.Organization != f.Organization || e.VersionID != f.VersionID || e.SegmentationID != f.SegmentationID || e.SpaceID != f.SpaceID || e.Producer != f.Producer {
-					return ErrArtifactCorrupt
-				}
-				row := matrix[e.Ordinal*4*f.Dimensions : (e.Ordinal+1)*4*f.Dimensions]
-				vector, err := ReadVector(row)
-				expected := e
-				expected.ID = ""
-				expected.Manifest = Blob{}
-				manifest := embeddingManifest(expected)
-				if err != nil || Hash(row) != e.Payload.SHA256 || e.ID != ids.id(manifest, row) {
-					return ErrArtifactCorrupt
-				}
-				result[i] = EmbeddingData{e, vector}
-			}
-			return nil
-		}(); err != nil {
-			return nil, err
+	loadGroup := func(loadCtx context.Context, group *fileGroup) error {
+		var ids artifactHasher
+		f := group.descriptor
+		release, err := reserveVectorRead(loadCtx, f)
+		if err != nil {
+			return err
 		}
+		defer release()
+		raw, err := s.readVectorFileBytes(loadCtx, f)
+		if err != nil {
+			return err
+		}
+		matrix, err := embeddingFileMatrix(f, raw)
+		if err != nil {
+			return err
+		}
+		for _, i := range group.indices {
+			e := artifacts[i]
+			if e.Ordinal < 0 || e.Ordinal >= f.RowCount || !Present(f.Presence, e.Ordinal) || e.Organization != f.Organization || e.VersionID != f.VersionID || e.SegmentationID != f.SegmentationID || e.SpaceID != f.SpaceID || e.Producer != f.Producer {
+				return ErrArtifactCorrupt
+			}
+			row := matrix[e.Ordinal*4*f.Dimensions : (e.Ordinal+1)*4*f.Dimensions]
+			vector, err := ReadVector(row)
+			expected := e
+			expected.ID = ""
+			expected.Manifest = Blob{}
+			manifest := embeddingManifest(expected)
+			if err != nil || Hash(row) != e.Payload.SHA256 || e.ID != ids.id(manifest, row) {
+				return ErrArtifactCorrupt
+			}
+			result[i] = EmbeddingData{e, vector}
+		}
+		return nil
+	}
+	if len(files) <= 1 {
+		for _, group := range files {
+			if err := loadGroup(ctx, group); err != nil {
+				return nil, err
+			}
+		}
+		return result, nil
+	}
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(min(len(files), 8))
+	for _, group := range files {
+		if gctx.Err() != nil {
+			break
+		}
+		g.Go(func() error { return loadGroup(gctx, group) })
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 	return result, nil
 }
@@ -317,7 +347,16 @@ func (s Service) LoadEmbeddingGroup(ctx context.Context, inputs []Embedding) ([]
 	if len(inputs) == 0 {
 		return nil, false, ErrInvalid
 	}
-	_, artifacts, err := s.Embeddings.EmbeddingGroup(ctx, inputs[0].Organization, inputs[0].SegmentationID, inputs[0].SpaceID)
+	var artifacts []Embedding
+	var err error
+	if group, found, hit := prefetchedEmbeddingGroup(ctx, inputs[0].Organization, inputs[0].SegmentationID, inputs[0].SpaceID); hit {
+		if !found {
+			return nil, false, nil
+		}
+		artifacts = group.Artifacts
+	} else {
+		_, artifacts, err = s.Embeddings.EmbeddingGroup(ctx, inputs[0].Organization, inputs[0].SegmentationID, inputs[0].SpaceID)
+	}
 	if err == nil {
 		bySegment := map[string]Embedding{}
 		for _, e := range artifacts {

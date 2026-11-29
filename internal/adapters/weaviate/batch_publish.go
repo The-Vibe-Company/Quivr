@@ -5,8 +5,19 @@ import (
 	"errors"
 	"slices"
 
+	"golang.org/x/sync/errgroup"
+
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+)
+
+// gRPC batching bounds for unified document publication. REST retains
+// projectionBatch (100) for both lookups and inserts.
+const (
+	grpcInsertBatch     = 500
+	grpcInsertMaxBytes  = 16 << 20
+	grpcClassifyBatch   = 250
+	classifyConcurrency = 4
 )
 
 // documentPlan holds the objects a document leaves in an item-keyword
@@ -166,35 +177,74 @@ func (s *Store) planDocument(g content.Generation, org, corpusID string, d retri
 }
 
 // classifyDocuments looks up every projected object of the planned documents,
-// one query per chunk of up to projectionBatch segments, and returns the
-// documents with nothing projected and those whose objects are exactly the
-// planned ones. Any other document is left to the per-document path.
+// one query per chunk of segments, and returns the documents with nothing
+// projected and those whose objects are exactly the planned ones. Any other
+// document is left to the per-document path.
 func (s *Store) classifyDocuments(ctx context.Context, g content.Generation, org string, plans []documentPlan) (fresh, replayed []int, err error) {
+	chunkLimit := projectionBatch
+	if s.grpc != nil {
+		chunkLimit = grpcClassifyBatch
+	}
+	type classifyGroup struct {
+		chunk    []int
+		segments int
+	}
+	var groups []classifyGroup
 	var chunk []int
 	segments := 0
-	lookup := func() error {
+	flush := func() {
 		if len(chunk) == 0 {
-			return nil
+			return
 		}
-		f, r, err := s.classifyChunk(ctx, g, org, plans, chunk, segments)
-		fresh, replayed = append(fresh, f...), append(replayed, r...)
-		chunk, segments = chunk[:0], 0
-		return err
+		groups = append(groups, classifyGroup{chunk: chunk, segments: segments})
+		chunk, segments = nil, 0
 	}
 	for i, plan := range plans {
 		if plan.legacy {
 			continue
 		}
-		if len(chunk) > 0 && (segments+len(plan.segments) > projectionBatch || len(chunk) == projectionBatch) {
-			if err := lookup(); err != nil {
-				return nil, nil, err
-			}
+		if len(chunk) > 0 && (segments+len(plan.segments) > chunkLimit || len(chunk) == chunkLimit) {
+			flush()
 		}
 		chunk = append(chunk, i)
 		segments += len(plan.segments)
 	}
-	if err := lookup(); err != nil {
+	flush()
+	if len(groups) == 0 {
+		return nil, nil, nil
+	}
+	if len(groups) == 1 || s.grpc == nil {
+		for _, grp := range groups {
+			f, r, err := s.classifyChunk(ctx, g, org, plans, grp.chunk, grp.segments)
+			if err != nil {
+				return nil, nil, err
+			}
+			fresh, replayed = append(fresh, f...), append(replayed, r...)
+		}
+		return fresh, replayed, nil
+	}
+	type chunkOutcome struct {
+		fresh, replayed []int
+	}
+	outcomes := make([]chunkOutcome, len(groups))
+	eg, ectx := errgroup.WithContext(ctx)
+	eg.SetLimit(min(len(groups), classifyConcurrency))
+	for idx, grp := range groups {
+		eg.Go(func() error {
+			f, r, err := s.classifyChunk(ectx, g, org, plans, grp.chunk, grp.segments)
+			if err != nil {
+				return err
+			}
+			outcomes[idx] = chunkOutcome{fresh: f, replayed: r}
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
 		return nil, nil, err
+	}
+	for _, o := range outcomes {
+		fresh = append(fresh, o.fresh...)
+		replayed = append(replayed, o.replayed...)
 	}
 	return fresh, replayed, nil
 }
@@ -264,37 +314,111 @@ func (s *Store) classifyChunk(ctx context.Context, g content.Generation, org str
 	return fresh, replayed, nil
 }
 
+// estimatedObjectBytes returns a conservative encoded-size estimate for one
+// projectionObject so large gRPC batches stay safely within server message limits.
+func estimatedObjectBytes(o projectionObject) int {
+	size := 256 + len(o.ID) + len(o.Class) + len(o.Tenant)
+	for name, vec := range o.Vectors {
+		size += len(name)
+		if raw, ok := o.encoded[name]; ok {
+			size += len(raw)
+		} else {
+			size += len(vec) * 4
+		}
+	}
+	for k, v := range o.Properties {
+		size += len(k)
+		switch val := v.(type) {
+		case string:
+			size += len(val)
+		case []string:
+			for _, item := range val {
+				size += len(item)
+			}
+		default:
+			size += 16
+		}
+	}
+	return size
+}
+
 // insertDocuments writes the fresh documents' objects in batches of up to
-// projectionBatch, keeping a document in one batch when it fits and its item
-// anchor beside its last segment otherwise.
+// grpcInsertBatch (500, bounded by grpcInsertMaxBytes) over gRPC or
+// projectionBatch (100) over REST, keeping a document in one batch when it
+// fits and its item anchor beside its last segment otherwise.
 func (s *Store) insertDocuments(ctx context.Context, plans []documentPlan, fresh []int) error {
-	batch := make([]projectionObject, 0, projectionBatch)
-	flush := func() error {
-		err := s.insertBatch(ctx, batch)
-		batch = batch[:0]
-		return err
+	if len(fresh) == 0 {
+		return nil
+	}
+	limit := projectionBatch
+	maxBytes := 0
+	if s.grpc != nil {
+		limit = grpcInsertBatch
+		maxBytes = grpcInsertMaxBytes
+	}
+	var chunks [][]projectionObject
+	batch := make([]projectionObject, 0, min(limit, len(fresh)*3))
+	batchBytes := 0
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		chunks = append(chunks, batch)
+		batch = nil
+		batchBytes = 0
+	}
+	sliceBytes := func(objs []projectionObject) int {
+		if maxBytes == 0 {
+			return 0
+		}
+		total := 0
+		for _, o := range objs {
+			total += estimatedObjectBytes(o)
+		}
+		return total
 	}
 	for _, i := range fresh {
 		objects := plans[i].objects
-		if len(batch)+len(objects) > projectionBatch && len(batch) > 0 {
-			if err := flush(); err != nil {
-				return err
-			}
+		objBytes := sliceBytes(objects)
+		if len(batch) > 0 && (len(batch)+len(objects) > limit || (maxBytes > 0 && batchBytes+objBytes > maxBytes)) {
+			flush()
 		}
-		for len(objects) > projectionBatch {
-			n := projectionBatch
+		for len(objects) > limit {
+			n := limit
 			if len(objects)-n == 1 {
 				n--
 			}
-			batch = append(batch, objects[:n]...)
-			if err := flush(); err != nil {
-				return err
-			}
+			chunks = append(chunks, objects[:n])
 			objects = objects[n:]
 		}
-		batch = append(batch, objects...)
+		if len(objects) > 0 {
+			if batch == nil {
+				batch = make([]projectionObject, 0, min(limit, max(len(objects), projectionBatch)))
+			}
+			batch = append(batch, objects...)
+			batchBytes += sliceBytes(objects)
+		}
 	}
-	return flush()
+	flush()
+	if len(chunks) == 0 {
+		return nil
+	}
+	if len(chunks) == 1 || s.grpc == nil {
+		for _, chunk := range chunks {
+			if err := s.insertBatch(ctx, chunk); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	eg, ectx := errgroup.WithContext(ctx)
+	eg.SetLimit(min(len(chunks), bulkWriteConcurrency))
+	for _, chunk := range chunks {
+		eg.Go(func() error {
+			return s.insertBatch(ectx, chunk)
+		})
+	}
+	return eg.Wait()
 }
 
 // publishLegacyDocuments batches the immutable passage anchors of every

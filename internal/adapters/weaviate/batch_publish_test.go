@@ -401,8 +401,8 @@ func publishEach(ctx context.Context, s *Store, g content.Generation, docs []ret
 	return nil
 }
 
-// Fifty documents of two segments land in one identity lookup and two
-// inserts, leave exactly the objects the per-document path leaves, and never
+// Fifty documents of two segments land in one identity lookup and one gRPC
+// insert, leave exactly the objects the per-document path leaves, and never
 // write, read back or retire a seed.
 func TestPublishDocumentsMatchesPerDocumentPublication(t *testing.T) {
 	ctx := context.Background()
@@ -417,11 +417,11 @@ func TestPublishDocumentsMatchesPerDocumentPublication(t *testing.T) {
 	if err := batched.store().PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
 		t.Fatal(err)
 	}
-	if got := batched.grpcCalls(); got > 3 {
-		t.Fatalf("batched gRPC calls=%d, want at most 3", got)
+	if got := batched.grpcCalls(); got > 2 {
+		t.Fatalf("batched gRPC calls=%d, want at most 2", got)
 	}
-	if batched.searches != 1 || batched.batches != 2 || batched.restCalls() != 0 {
-		t.Fatalf("batched searches=%d batches=%d rest=%v, want 1 lookup, 2 inserts and no object request", batched.searches, batched.batches, batched.rest)
+	if batched.searches != 1 || batched.batches != 1 || batched.restCalls() != 0 {
+		t.Fatalf("batched searches=%d batches=%d rest=%v, want 1 lookup, 1 insert and no object request", batched.searches, batched.batches, batched.rest)
 	}
 	if got := reference.grpcCalls() + reference.restCalls(); got < 300 {
 		t.Fatalf("per-document requests=%d, want the ~7 per document this replaces", got)
@@ -430,6 +430,28 @@ func TestPublishDocumentsMatchesPerDocumentPublication(t *testing.T) {
 	if kinds := batched.kinds(); kinds["segment+vectors"] != 100 || kinds["item"] != 50 || len(kinds) != 2 {
 		t.Fatalf("stored kinds=%v, want 100 enriched segments and 50 items", kinds)
 	}
+}
+
+// Two hundred documents of two segments (600 objects) exceed the 500-object
+// gRPC insert chunk bound, land in two gRPC inserts and two lookups with zero
+// REST calls, and leave byte-identical objects to per-document publication.
+func TestPublishDocumentsGRPCChunksAt500Objects(t *testing.T) {
+	ctx := context.Background()
+	g := batchGeneration(true)
+	docs := batchDocuments(t, g, 200, 2, 8, 1)
+
+	reference := newFakeWeaviate()
+	if err := publishEach(ctx, reference.store(), g, docs); err != nil {
+		t.Fatal(err)
+	}
+	batched := newFakeWeaviate()
+	if err := batched.store().PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
+		t.Fatal(err)
+	}
+	if batched.batches != 2 || batched.searches != 2 || batched.restCalls() != 0 {
+		t.Fatalf("200 docs (600 objects): searches=%d batches=%d rest=%v, want 2 lookups, 2 inserts and 0 REST calls", batched.searches, batched.batches, batched.rest)
+	}
+	sameSnapshots(t, batched.snapshot(t), reference.snapshot(t))
 }
 
 // A replay over either path's result verifies the objects in place and writes

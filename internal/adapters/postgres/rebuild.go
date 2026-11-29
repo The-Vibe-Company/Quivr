@@ -341,12 +341,13 @@ func prepareRebuildCoverage(ctx context.Context, tx pgx.Tx, org string, op opera
 		return nil, 0, err
 	}
 	indexed = make([]int64, len(items))
+	byVersion := make(map[string]int, len(order))
+	for _, i := range order {
+		byVersion[items[i].Segmentation.VersionID] = i
+	}
 	for _, version := range inserted {
-		for _, i := range order {
-			if items[i].Segmentation.VersionID == version {
-				indexed[i]++
-				break
-			}
+		if i, ok := byVersion[version]; ok {
+			indexed[i]++
 		}
 	}
 	allArtifacts := make([]content.Embedding, 0, totalArtifacts)
