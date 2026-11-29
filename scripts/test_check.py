@@ -10,39 +10,48 @@ from unittest import mock
 
 import check
 
-# Each target is a tiny Python program: the two guards meet before either exits, so a runner that
-# ran them one after another would fail them both on the meeting's deadline instead of hanging.
-MEET = '''import pathlib, sys, time
-mine, other = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-mine.touch()
-deadline = time.monotonic() + 20
-while not other.exists():
-    if time.monotonic() > deadline:
-        sys.exit('ran alone')
-    time.sleep(0.01)
-print('met', mine.name)
-'''
+class RecordingPool:
+    """Stands in for the thread pool: records its size and units, then runs them in order."""
+    made = []
+
+    def __init__(self, max_workers):
+        self.max_workers, self.units = max_workers, []
+        RecordingPool.made.append(self)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def map(self, fn, units):
+        self.units = list(units)
+        return [fn(unit) for unit in self.units]
 
 
 class Concurrent(unittest.TestCase):
     def test_every_unit_runs_and_reports_with_the_first_declared_failure(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            meet = root / 'meet.py'
-            meet.write_text(MEET)
             programs = {
-                'first': [str(meet), str(root / 'first'), str(root / 'second')],
-                'second': [str(meet), str(root / 'second'), str(root / 'first')],
-                'broken': ['-c', 'import sys; print("broken guard"); sys.exit(3)'],
-                'fails': ['-c', 'import sys; print("group failure"); sys.exit(5)'],
-                'skipped': ['-c', 'open(r"%s", "w")' % (root / 'skipped-ran')],
+                'first': 'print("first guard")',
+                'broken': 'import sys; print("broken guard"); sys.exit(3)',
+                'second': 'print("second guard")',
+                'fails': 'import sys; print("group failure"); sys.exit(5)',
+                'skipped': 'open(r"%s", "w")' % (root / 'skipped-ran'),
             }
             groups = {'guards': ['first', 'broken', 'second'], 'tests': ['fails', 'skipped']}
             output = io.StringIO()
+            RecordingPool.made.clear()
             with mock.patch.object(check, 'GROUPS', groups), mock.patch.object(check, 'REPORTS', root / 'reports'), \
-                    mock.patch.object(check, 'target_command', lambda group, target: [sys.executable, *programs[target]]), \
+                    mock.patch.object(check, 'target_command', lambda group, target: [sys.executable, '-c', programs[target]]), \
+                    mock.patch.object(check.concurrent.futures, 'ThreadPoolExecutor', RecordingPool), \
                     mock.patch.dict('os.environ', {'GITHUB_ACTIONS': ''}), contextlib.redirect_stdout(output):
                 code = check.run_concurrently(['guards', 'tests'], jobs=4)
+            [pool] = RecordingPool.made
+            self.assertEqual(pool.max_workers, 4)
+            self.assertEqual([targets for _, _, targets in pool.units], [['first'], ['broken'], ['second'], ['fails', 'skipped']],
+                             'each guard is its own unit; any other group is one unit')
             self.assertEqual(code, 3, 'the first failure in declared order sets the exit code')
             steps = json.loads((root / 'reports/guards.json').read_text())['steps']
             self.assertEqual([(s['target'], s['exit_code']) for s in steps], [('first', 0), ('broken', 3), ('second', 0)])
@@ -50,7 +59,7 @@ class Concurrent(unittest.TestCase):
             self.assertEqual([(s['target'], s['exit_code']) for s in steps], [('fails', 5)])
             self.assertFalse((root / 'skipped-ran').exists(), 'a group still stops at its first failed target')
             text = output.getvalue()
-            for line in ('met first', 'met second', 'broken guard', 'group failure', 'check: failed: broken, tests'):
+            for line in ('first guard', 'second guard', 'broken guard', 'group failure', 'check: failed: broken, tests'):
                 self.assertIn(line, text)
             self.assertTrue((root / 'reports/check-guards-broken.log').read_text().startswith('broken guard'))
 
