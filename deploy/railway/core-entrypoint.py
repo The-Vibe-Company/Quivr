@@ -99,6 +99,11 @@ def encoder_settings(env):
         if not max_running.isascii() or not max_running.isdecimal() or not 1 <= int(max_running) <= 8:
             raise ValueError('QUIVR_QUERY_ENCODER_MAX_RUNNING must be an integer from 1 to 8')
         values['QUIVR_QUERY_ENCODER_MAX_RUNNING'] = max_running
+    max_tokens = env.get('QUIVR_QUERY_ENCODER_MAX_TOKENS', '').strip()
+    if max_tokens:
+        if not max_tokens.isascii() or not max_tokens.isdecimal() or not 1 <= int(max_tokens) <= 2048:
+            raise ValueError('QUIVR_QUERY_ENCODER_MAX_TOKENS must be an integer from 1 to 2048')
+        values['QUIVR_QUERY_ENCODER_MAX_TOKENS'] = max_tokens
     return values
 
 
@@ -570,11 +575,14 @@ def sidecar_commands(env, role='worker', *, signing=None):
         encoder_env = {'PATH': env.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
                        'PYTHONUNBUFFERED': '1', 'HF_HUB_OFFLINE': '1',
                        'TRANSFORMERS_OFFLINE': '1', 'HF_HUB_DISABLE_TELEMETRY': '1',
-                       'TOKENIZERS_PARALLELISM': 'false'}
+                       'TOKENIZERS_PARALLELISM': 'false',
+                       'OMP_WAIT_POLICY': 'PASSIVE'}
         if 'QUIVR_QUERY_ENCODER_BACKEND' in settings:
             encoder_env['QUIVR_QUERY_ENCODER_BACKEND'] = settings['QUIVR_QUERY_ENCODER_BACKEND']
         if 'QUIVR_QUERY_ENCODER_MAX_RUNNING' in settings:
             encoder_env['QUIVR_QUERY_ENCODER_MAX_RUNNING'] = settings['QUIVR_QUERY_ENCODER_MAX_RUNNING']
+        if 'QUIVR_QUERY_ENCODER_MAX_TOKENS' in settings:
+            encoder_env['QUIVR_QUERY_ENCODER_MAX_TOKENS'] = settings['QUIVR_QUERY_ENCODER_MAX_TOKENS']
         commands.append(('text-encoder', [ENCODER_PYTHON, '-m', 'deploy.cpu.text_encoder',
                          '--model-dir', ENCODER_MODEL, '--port', '9995',
                          '--threads', str(settings['QUIVR_QUERY_ENCODER_THREADS'])], '/app',

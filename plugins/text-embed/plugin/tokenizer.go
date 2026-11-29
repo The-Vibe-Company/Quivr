@@ -14,7 +14,10 @@ import (
 	"unicode/utf8"
 )
 
-const specialTokens = 8
+const (
+	specialTokens           = 8
+	queryTokenizerProcesses = 2
+)
 
 type tokenizerConfiguration struct {
 	Python string `json:"python"`
@@ -60,14 +63,24 @@ func (byteCounter) Encode(_ context.Context, inputs []tokenInput) ([]tokenEncodi
 
 // A bounded pool keeps checksum-pinned helpers loaded across documents.
 // A slot has exclusive ownership of its process until an exchange is reaped.
+// querySlots isolates live search queries from bulk ingestion/rebuild bursts.
 type localTokenizer struct {
-	slots     chan *tokenizerProcess
-	closed    chan struct{}
-	closeOnce sync.Once
-	ready     chan struct{}
-	log       *slog.Logger
-	helpers   atomic.Int64
-	restarts  atomic.Int64
+	slots      chan *tokenizerProcess
+	querySlots chan *tokenizerProcess
+	closed     chan struct{}
+	closeOnce  sync.Once
+	ready      chan struct{}
+	log        *slog.Logger
+	helpers    atomic.Int64
+	restarts   atomic.Int64
+}
+
+type queryTokenizer struct {
+	local *localTokenizer
+}
+
+func (q queryTokenizer) Encode(ctx context.Context, inputs []tokenInput) ([]tokenEncoding, error) {
+	return q.local.encodeOn(ctx, q.local.querySlots, inputs)
 }
 
 type tokenizerProcess struct {
@@ -83,7 +96,18 @@ func newLocalTokenizer(config tokenizerConfiguration, processes int, log *slog.L
 	if processes == 0 {
 		processes = min(runtime.GOMAXPROCS(0), 4)
 	}
-	t := &localTokenizer{slots: make(chan *tokenizerProcess, processes), closed: make(chan struct{}), ready: make(chan struct{}), log: log}
+	t := &localTokenizer{
+		slots:      make(chan *tokenizerProcess, processes),
+		querySlots: make(chan *tokenizerProcess, queryTokenizerProcesses),
+		closed:     make(chan struct{}),
+		ready:      make(chan struct{}),
+		log:        log,
+	}
+	// Populate the dedicated query lane with unstarted processes so non-query
+	// callers pay no startup cost; helpers start on first query or warmQuery.
+	for range queryTokenizerProcesses {
+		t.querySlots <- &tokenizerProcess{config: config, pool: t}
+	}
 	var starting sync.WaitGroup
 	for range processes {
 		starting.Go(func() {
@@ -100,12 +124,38 @@ func newLocalTokenizer(config tokenizerConfiguration, processes int, log *slog.L
 	return t
 }
 
+func (t *localTokenizer) queryCounter() tokenCounter {
+	return queryTokenizer{local: t}
+}
+
+// warmQuery prestarts one dedicated query tokenizer helper so the first live
+// search query avoids subprocess startup latency.
+func (t *localTokenizer) warmQuery(ctx context.Context) {
+	var p *tokenizerProcess
+	select {
+	case <-ctx.Done():
+		return
+	case <-t.closed:
+		return
+	case p = <-t.querySlots:
+	}
+	defer func() { t.querySlots <- p }()
+	warmCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := p.exchange(warmCtx, nil, 0); err != nil {
+		t.log.Warn("query tokenizer helper startup failed", "helper_count", t.helpers.Load(), "restarts", t.restarts.Load())
+	}
+}
+
 // Close stops admission and reaps every helper after its current exchange ends.
 func (t *localTokenizer) Close() {
 	t.closeOnce.Do(func() {
 		close(t.closed)
 		for range cap(t.slots) {
 			(<-t.slots).stop()
+		}
+		for range cap(t.querySlots) {
+			(<-t.querySlots).stop()
 		}
 	})
 }
@@ -230,6 +280,10 @@ func (p *tokenizerProcess) exchange(ctx context.Context, raw []byte, count int) 
 }
 
 func (t *localTokenizer) Encode(ctx context.Context, inputs []tokenInput) ([]tokenEncoding, error) {
+	return t.encodeOn(ctx, t.slots, inputs)
+}
+
+func (t *localTokenizer) encodeOn(ctx context.Context, slots chan *tokenizerProcess, inputs []tokenInput) ([]tokenEncoding, error) {
 	// Keep the caller's cancellation channel at admission. Waiting calls hold no
 	// serialized copy or helper goroutine; the hard deadline bounds the lease.
 	deadline := time.Now().Add(10 * time.Second)
@@ -246,12 +300,12 @@ func (t *localTokenizer) Encode(ctx context.Context, inputs []tokenInput) ([]tok
 		return nil, errTokenizer
 	case <-t.closed:
 		return nil, errTokenizer
-	case p = <-t.slots:
+	case p = <-slots:
 	}
 	release := true
 	defer func() {
 		if release {
-			t.slots <- p
+			slots <- p
 		}
 	}()
 	select {
@@ -278,7 +332,7 @@ func (t *localTokenizer) Encode(ctx context.Context, inputs []tokenInput) ([]tok
 		hardCtx, cancel := context.WithDeadline(context.Background(), deadline)
 		defer cancel()
 		out, err := p.exchange(hardCtx, raw, len(inputs))
-		t.slots <- p
+		slots <- p
 		done <- result{out, err}
 	}()
 	select {

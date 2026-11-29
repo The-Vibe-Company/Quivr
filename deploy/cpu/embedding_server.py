@@ -193,7 +193,10 @@ def main(argv=None):
         marker = _marker_path(args.model_dir, args.installation_marker)
         if not _check_marker(marker):
             raise RuntimeError('installation model marker is missing')
-        model, metadata = load_model(args.model_dir, threads=args.threads)
+        model, metadata = load_model(
+            args.model_dir, threads=args.threads,
+            max_tokens=text_encoder.MAX_SEQUENCE_LENGTH,
+        )
         server = create_server(model, token=token, metadata=metadata,
                                host=args.host, port=args.port)
         try:

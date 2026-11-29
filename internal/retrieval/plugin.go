@@ -1421,11 +1421,7 @@ func (sv *server) encode(ctx context.Context, space, text string) ([]float32, ti
 	// The shared query-vector cache recovers a panic on its own goroutine; this
 	// guard covers an encoder that runs on the search's goroutine. Either way
 	// the encoder did not answer: ErrModelUnavailable.
-	var vector []float32
-	err := guard(ctx, "query.encode", func() (err error) {
-		vector, err = sv.s.encodeQuery(ctx, sv.scope.Organization, space, text)
-		return err
-	})
+	vector, err := sv.s.EncodeQuery(ctx, sv.scope.Organization, space, text)
 	elapsed := time.Since(started)
 	if err != nil {
 		if errors.Is(err, ErrUnavailable) {
@@ -1445,11 +1441,8 @@ func (sv *server) encode(ctx context.Context, space, text string) ([]float32, ti
 // caller's goroutine is ErrUnavailable; the shared query-vector cache recovers
 // a panic on its own flight goroutine.
 func (s Service) EncodeQuery(ctx context.Context, org, space, text string) (vector []float32, err error) {
-	err = guard(ctx, "query.encode", func() (err error) {
-		vector, err = s.encodeQuery(ctx, org, space, text)
-		return err
-	})
-	return vector, err
+	defer recovered(ctx, "query.encode", &err)
+	return s.encodeQuery(ctx, org, space, text)
 }
 
 // A live encoder must return the actual serving encoder alongside its identity.
@@ -1463,11 +1456,17 @@ func (s Service) encodeQuery(ctx context.Context, org, space, text string) ([]fl
 	if ctx.Err() != nil {
 		return nil, ErrUnavailable
 	}
+	keyText := normalizeQueryCacheText(text)
 	switch {
 	case s.Embedder != nil && space == s.Embedder.Space().ID:
 		// The legacy space ID identifies the engine's pinned model and template.
-		return s.QueryVectors.encode(ctx, queryVectorKey("engine", org, space, text), func(ctx context.Context) ([]float32, error) {
-			vector, err := s.Embedder.Embed(ctx, "query: "+text)
+		key := queryVectorKey4("engine", org, space, keyText)
+		if vector, ok := s.QueryVectors.lookup(key); ok {
+			return vector, nil
+		}
+		embedder := s.Embedder
+		return s.QueryVectors.encode(ctx, key, func(ctx context.Context) ([]float32, error) {
+			vector, err := embedder.Embed(ctx, "query: "+keyText)
 			if err != nil {
 				return nil, ErrUnavailable
 			}
@@ -1482,8 +1481,12 @@ func (s Service) encodeQuery(ctx context.Context, org, space, text string) ([]fl
 				return nil, ErrUnavailable
 			}
 			if encoder != nil {
-				return s.QueryVectors.encode(ctx, queryVectorKey("plugin", org, space, pin, text), func(ctx context.Context) ([]float32, error) {
-					return encodePluginQuery(ctx, encoder, org, space, text)
+				key := queryVectorKey5("plugin", org, space, pin, keyText)
+				if vector, ok := s.QueryVectors.lookup(key); ok {
+					return vector, nil
+				}
+				return s.QueryVectors.encode(ctx, key, func(ctx context.Context) ([]float32, error) {
+					return encodePluginQuery(ctx, encoder, org, space, keyText)
 				})
 			}
 			return nil, ErrUnsupported
