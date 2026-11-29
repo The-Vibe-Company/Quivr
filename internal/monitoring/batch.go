@@ -387,7 +387,15 @@ func loadVectors(ctx context.Context, evaluator EvaluationPort, reader VersionRe
 	if !ok || !requester.WantsVectors() {
 		return nil
 	}
-	if !itemsNeedVectors(items) {
+	needsVectors := itemsNeedVectors(items)
+	if !needsVectors {
+		// Plugins that declare vectors.parts without vectors.query need article
+		// part vectors even when no BatchItem carries QueryVectors.
+		if partsOnly, ok := evaluator.(interface{ WantsPartVectorsWithoutQuery() bool }); ok && partsOnly.WantsPartVectorsWithoutQuery() {
+			needsVectors = true
+		}
+	}
+	if !needsVectors {
 		return nil
 	}
 	vectors, ok := reader.(VectorReader)

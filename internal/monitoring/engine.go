@@ -116,7 +116,11 @@ type IntentCompletion struct {
 
 // IntentBatchStore optionally completes intents and commits negative decisions
 // in batches for one Organization. Outcomes from CommitNoMatches follow input
-// order.
+// order. Unlike CommitMatches, CommitNoMatches may commit correction notices
+// (prior positive Matches on other Versions) in separate journal-locked
+// transactions before completing plain negative intents together; on a partial
+// failure, callers retry the batch safely because Retry only updates intents
+// that remain pending.
 type IntentBatchStore interface {
 	CompleteIntents(ctx context.Context, items []IntentCompletion) error
 	CommitNoMatches(ctx context.Context, intents []Intent) ([]string, error)

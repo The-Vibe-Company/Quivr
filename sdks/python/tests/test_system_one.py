@@ -86,9 +86,10 @@ class Transport(unittest.TestCase):
                 system_one.connect_socket(('cached.example.invalid', port), time.monotonic() + 2, [])
             self.assertEqual(run_dns.call_count, 2)
 
-    def test_keep_alive_reuses_connection_and_recovers_from_stale_socket(self):
+    def test_keep_alive_reuses_connection_discards_closed_idle_socket_and_never_resends_post(self):
         accepted = []
-        close_after_reply = threading.Event()
+        received_posts = []
+        drop_after_read = threading.Event()
 
         class KeepAliveServer(ThreadingHTTPServer):
             def get_request(self):
@@ -105,6 +106,10 @@ class Transport(unittest.TestCase):
             def do_POST(self):
                 length = int(self.headers.get('Content-Length') or 0)
                 body = json.loads(self.rfile.read(length))
+                received_posts.append(body)
+                if drop_after_read.is_set():
+                    self.close_connection = True
+                    return
                 answers = {qid: {'type': 'noul', 'noul': 0.75} for qid in body['questions']}
                 payload = json.dumps({'model': MODEL, 'answers': answers, 'usage': {'input_tokens': 10}}).encode()
                 self.send_response(200)
@@ -112,8 +117,6 @@ class Transport(unittest.TestCase):
                 self.send_header('Content-Length', str(len(payload)))
                 self.end_headers()
                 self.wfile.write(payload)
-                if close_after_reply.is_set():
-                    self.close_connection = True
 
         server = KeepAliveServer(('127.0.0.1', 0), Handler)
         threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
@@ -130,12 +133,32 @@ class Transport(unittest.TestCase):
             self.assertEqual(res.paid_calls, 1)
         self.assertEqual(len(accepted), 1)
 
-        # Force the server side to drop the idle socket without telling the client,
-        # then verify the next call retries cleanly on a fresh socket.
+        # Force the server side to close the idle socket before the next call:
+        # _checkout_connection detects the peer FIN before sending and opens a fresh socket.
         accepted[0].shutdown(socket.SHUT_RDWR)
         accepted[0].close()
+        deadline = time.monotonic() + 1.0
+        pool_key = ('http', '127.0.0.1', server.server_address[1])
+        while time.monotonic() < deadline:
+            with system_one._POOL_LOCK:
+                bucket = system_one._POOL.get(pool_key)
+                alive = bool(bucket) and system_one._is_socket_alive(bucket[-1][1])
+            if not alive:
+                break
+            time.sleep(0.005)
         res = SystemOne('fixture-key', url).judge({'article': {'text': 'hi'}}, {'q0': {}}, time.monotonic() + 5)
         self.assertEqual(res.reason, '')
         self.assertEqual(res.scores, {'q0': 0.75})
         self.assertEqual(res.paid_calls, 1)
         self.assertEqual(len(accepted), 2)
+
+        # If the server drops the pooled connection AFTER reading the POST body,
+        # SystemOne must never resend the paid POST or hide paid_calls/input_tokens.
+        posts_before = len(received_posts)
+        drop_after_read.set()
+        res = SystemOne('fixture-key', url).judge({'article': {'text': 'hi'}}, {'q0': {}}, time.monotonic() + 5)
+        self.assertEqual(res.reason, 'transport failure')
+        self.assertTrue(res.retryable)
+        self.assertEqual(res.paid_calls, 1)
+        self.assertEqual(res.input_tokens, system_one.MAX_TOKENS)
+        self.assertEqual(len(received_posts) - posts_before, 1)

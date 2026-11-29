@@ -206,6 +206,13 @@ class SubscriptionTest(unittest.TestCase):
                 q_problems = protocol_errors("subscription-request.schema.json", bad_q)
                 self.assertTrue(any(p.startswith("/evaluations/0/query_vector/vector") for p in q_problems), q_problems)
 
+        # Container-level failure must report the original un-elided vector, not [0.0].
+        container_bad = request()
+        container_bad["record"]["parts"][0]["vectors"] = [{"segment_id": "seg-1", "vector": [0.25, 0.75], "extra": True}]
+        container_problems = protocol_errors("subscription-request.schema.json", container_bad)
+        self.assertTrue(container_problems)
+        self.assertNotIn("[0.0]", "; ".join(container_problems))
+
     def test_manifest_caches_compiled_schema_validators(self):
         from unittest.mock import patch
         from quivr_plugin import manifest as manifest_mod
@@ -220,6 +227,17 @@ class SubscriptionTest(unittest.TestCase):
                 self.assertEqual(self.plugin.manifest.validate_expression(expr), [])
                 self.assertEqual(self.plugin.manifest.validate_subscription_configuration({}), [])
                 self.plugin.manifest.validate_configuration({"mode": "ok"})
+
+        # Mutating a nested schema invalidates the cached validator cleanly.
+        cfg_schema = self.plugin.manifest.model.configuration.schema
+        original_enum = list(cfg_schema["properties"]["mode"]["enum"])
+        try:
+            cfg_schema["properties"]["mode"]["enum"] = ["strict_only"]
+            with self.assertRaises(Exception):
+                self.plugin.manifest.validate_configuration({"mode": "ok"})
+            self.plugin.manifest.validate_configuration({"mode": "strict_only"})
+        finally:
+            cfg_schema["properties"]["mode"]["enum"] = original_enum
 
 
 if __name__ == "__main__":

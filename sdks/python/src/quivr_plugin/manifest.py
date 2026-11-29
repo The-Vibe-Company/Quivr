@@ -95,7 +95,7 @@ class LoadedManifest:
         if schema is None:
             return None
         validator = self._validators.get(key)
-        if validator is None:
+        if validator is None or validator.schema != schema:
             validator = compile_schema(schema)
             self._validators[key] = validator
         return validator

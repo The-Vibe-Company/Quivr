@@ -122,8 +122,11 @@ def _format(errors) -> list[str]:
 def protocol_errors(schema_file: str, value: Any) -> list[str]:
     """Return "<JSON pointer>: <message>" problems of value against a protocol schema file,
     such as "normalizer-request.schema.json"."""
-    target = _elide_valid_subscription_vectors(value) if schema_file == "subscription-request.schema.json" else value
-    return _format(_validator(schema_file).iter_errors(target))
+    validator = _validator(schema_file)
+    if schema_file == "subscription-request.schema.json":
+        if next(validator.iter_errors(_elide_valid_subscription_vectors(value)), None) is None:
+            return []
+    return _format(validator.iter_errors(value))
 
 
 @lru_cache(maxsize=128)
