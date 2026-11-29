@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.5.1](https://github.com/The-Vibe-Company/quivr/compare/v2.5.0...v2.5.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **web:** handle mixed text-only and multimodal corpora on Images page ([#4101](https://github.com/The-Vibe-Company/quivr/issues/4101)) ([3766311](https://github.com/The-Vibe-Company/quivr/commit/3766311271eb5de57e9183d4abd4e594cc15a675))
+
 ## [2.5.0](https://github.com/The-Vibe-Company/quivr/compare/v2.4.1...v2.5.0) (2026-11-29)
 
 
