@@ -419,10 +419,16 @@ class QueryEncoderHTTPTest(unittest.TestCase):
                 text_encoder._resolve_max_running(threads=4)
         with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_TOKENS': '512'}, clear=False):
             self.assertEqual(text_encoder._resolve_max_tokens(), 512)
-        for bad_tokens in ('0', '2049', 'bad'):
+        for edge in ('32', '2048'):
+            with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_TOKENS': edge}, clear=False):
+                self.assertEqual(text_encoder._resolve_max_tokens(), int(edge))
+        for bad_tokens in ('0', '31', '-32', '2049', 'bad'):
             with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_TOKENS': bad_tokens}, clear=False):
-                with self.assertRaises(ValueError):
+                with self.assertRaises(ValueError, msg=bad_tokens):
                     text_encoder._resolve_max_tokens()
+        for bad_tokens in (0, 31, 2049, True, '256'):
+            with self.assertRaises(ValueError, msg=repr(bad_tokens)):
+                text_encoder._resolve_max_tokens(bad_tokens)
 
 
 def _pb_varint(value):
@@ -662,6 +668,12 @@ class OnnxEncoderBackendTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'auto, onnx or pytorch'):
                     text_encoder.load_model(model_dir, threads=4, lock_path=lock_path, backend='invalid')
 
+            # Readiness ran exactly one synthetic encode, padded to the warmup bucket.
+            self.assertEqual(len(recorded['feeds']), 1)
+            _, warm_feeds = recorded['feeds'][0]
+            self.assertEqual(warm_feeds['input_ids'].shape, (1, text_encoder.WARMUP_BUCKET))
+            self.assertEqual(warm_feeds['attention_mask'].tolist(), [[1, 1, 1] + [0] * (text_encoder.WARMUP_BUCKET - 3)])
+
             self.assertEqual(metadata['backend'], 'onnx')
             self.assertEqual(metadata['precision'], 'int8')
             self.assertEqual(metadata['threads'], 4)
@@ -700,3 +712,96 @@ class OnnxEncoderBackendTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class _WordTokenizer:
+    """Whitespace tokenizer with the HF contract: truncate, then pad to the longest row."""
+
+    def __init__(self):
+        self.max_length = None
+        self.pad_id = None
+
+    def token_to_id(self, token):
+        return 7 if token == '<pad>' else None
+
+    def enable_padding(self, *, pad_id, pad_token):
+        self.pad_id = pad_id
+
+    def enable_truncation(self, *, max_length):
+        self.max_length = max_length
+
+    def encode_batch(self, texts):
+        rows = [[100 + index for index, _ in enumerate(text.split())][:self.max_length] for text in texts]
+        width = max(len(row) for row in rows)
+        return [
+            types.SimpleNamespace(
+                ids=row + [self.pad_id] * (width - len(row)),
+                attention_mask=[1] * len(row) + [0] * (width - len(row)),
+            )
+            for row in rows
+        ]
+
+
+class _MaskedMeanSession:
+    """Stands in for a graph that pools token states with attention_mask."""
+
+    def __init__(self):
+        self.feeds = []
+
+    def get_inputs(self):
+        return [types.SimpleNamespace(name=name) for name in ('input_ids', 'attention_mask')]
+
+    def get_outputs(self):
+        return [types.SimpleNamespace(name='sentence_embedding')]
+
+    def run(self, _outputs, feeds):
+        self.feeds.append(feeds)
+        rows = []
+        for ids, mask in zip(feeds['input_ids'].tolist(), feeds['attention_mask'].tolist()):
+            kept = [(token, position) for position, (token, keep) in enumerate(zip(ids, mask)) if keep]
+            rows.append([
+                sum(token for token, _ in kept) / len(kept),
+                sum(position for _, position in kept) / len(kept),
+            ] + [0.0] * (text_encoder.DIMENSIONS - 2))
+        return [_FakeNumpyArray(rows, dtype='float32')]
+
+
+class QueryTokenBucketTest(unittest.TestCase):
+    def encoder(self, max_length=256):
+        session = _MaskedMeanSession()
+        return text_encoder.OnnxTextEncoder(session, _WordTokenizer(), _FakeNumpy, max_length=max_length), session
+
+    def test_query_pads_to_the_smallest_static_bucket_and_truncates_at_the_cap(self):
+        encoder, session = self.encoder()
+        cases = [
+            (1, 16), (16, 16), (17, 32), (32, 32), (33, 64), (64, 64),
+            (65, 128), (128, 128), (129, 256), (256, 256), (257, 256), (5000, 256),
+        ]
+        for words, bucket in cases:
+            with self.subTest(words=words):
+                encoder.encode(['w ' * words])
+                feeds = session.feeds[-1]
+                self.assertEqual(feeds['input_ids'].shape, (1, bucket))
+                self.assertEqual(feeds['attention_mask'].tolist()[0], [1] * min(words, 256) + [0] * (bucket - min(words, 256)))
+        # A batch pads to its longest row; shorter rows keep their own mask.
+        encoder.encode(['w w', 'w ' * 20])
+        self.assertEqual(session.feeds[-1]['input_ids'].shape, (2, 32))
+        self.assertEqual(sum(session.feeds[-1]['attention_mask'].tolist()[0]), 2)
+
+    def test_a_raised_cap_never_pads_past_itself(self):
+        encoder, session = self.encoder(max_length=300)
+        for words, bucket in ((257, 300), (900, 300)):
+            encoder.encode(['w ' * words])
+            self.assertEqual(session.feeds[-1]['input_ids'].shape, (1, bucket))
+        encoder, session = self.encoder(max_length=1024)
+        encoder.encode(['w ' * 300])
+        self.assertEqual(session.feeds[-1]['input_ids'].shape, (1, 512))
+
+    def test_padding_is_masked_so_pooled_vectors_match_the_unpadded_encode(self):
+        encoder, session = self.encoder()
+        padded = encoder.encode(['w ' * 5], normalize_embeddings=False)
+        feeds = session.feeds[-1]
+        self.assertEqual(feeds['input_ids'].tolist()[0][5:], [7] * 11)
+        self.assertEqual(feeds['attention_mask'].tolist()[0][5:], [0] * 11)
+        # Pooling the five real tokens alone: mean token id and mean position.
+        self.assertEqual(padded.tolist()[0][:2], [102.0, 2.0])

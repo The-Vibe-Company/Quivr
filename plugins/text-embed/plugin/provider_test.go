@@ -7,11 +7,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 )
 
 type fakeNetTimeoutErr struct{}
@@ -228,4 +230,62 @@ func TestProviderRetriesTransientTransportErrorsAndConfigCaps(t *testing.T) {
 			}
 		}
 	})
+}
+
+// Owns the loopback query transport: tiny JSON bodies are never compressed and
+// idle connections stay pooled, so query bursts do not redial the local encoder.
+func TestLocalQueryClientPoolsLoopbackConnectionsWithoutCompression(t *testing.T) {
+	var newConns, gzipRequests atomic.Int32
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_, _ = w.Write([]byte(`{"status":"ok","model":"test-model","model_revision":"914f7f89142e33e7","source_revision":"914f7f89142e33e77833254d9c9b90c3cef7303b","dimensions":8}`))
+			return
+		}
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			gzipRequests.Add(1)
+		}
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}]}`))
+	}))
+	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	server.Start()
+	defer server.Close()
+
+	c := testConfig("openai", "http://127.0.0.1:9")
+	c.Revision = "914f7f89142e33e7"
+	i := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+	if err := i.localQueries(t.Context(), server.URL+"/v1"); err != nil {
+		t.Fatal(err)
+	}
+
+	transport, ok := i.queries.client.Transport.(*http.Transport)
+	if !ok {
+		t.Fatalf("local query transport = %T, want *http.Transport", i.queries.client.Transport)
+	}
+	if transport.MaxIdleConnsPerHost < 16 || transport.MaxIdleConns < 32 || transport.IdleConnTimeout != 90*time.Second || !transport.DisableCompression {
+		t.Fatalf("local query transport: idle per host %d, idle %d, idle timeout %s, compression disabled %t; want >=16, >=32, 90s, true",
+			transport.MaxIdleConnsPerHost, transport.MaxIdleConns, transport.IdleConnTimeout, transport.DisableCompression)
+	}
+
+	// The readiness probe has its own client; count connections from here on.
+	before := newConns.Load()
+	for range 5 {
+		if _, err := i.EmbedQuery(t.Context(), queryRequest(c, "renewable energy")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := newConns.Load() - before; got != 1 {
+		t.Fatalf("5 sequential local queries opened %d connections, want 1 reused connection", got)
+	}
+	if got := gzipRequests.Load(); got != 0 {
+		t.Fatalf("%d local query requests advertised gzip, want none", got)
+	}
+
+	// Remote providers keep default compression: only the loopback path opts out.
+	if remote, ok := newProviderHTTPClient(time.Second, 4).Transport.(*http.Transport); !ok || remote.DisableCompression {
+		t.Fatalf("remote provider transport must keep compression: %T", remote)
+	}
 }
