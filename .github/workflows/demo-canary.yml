@@ -1,0 +1,91 @@
+name: Demo canary
+'on':
+  schedule:
+  - cron: 17 */6 * * *
+  workflow_dispatch:
+    inputs:
+      skip_browser:
+        description: Run HTTP endpoint sweep only (skip Playwright browser checks)
+        type: boolean
+        required: false
+        default: false
+  workflow_run:
+    workflows:
+    - Release images
+    types:
+    - completed
+permissions:
+  contents: read
+concurrency:
+  group: demo-canary
+  cancel-in-progress: false
+env:
+  npm_config_fetch_retries: '0'
+jobs:
+  canary:
+    name: Demo tester army
+    if: (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success') && vars.DEMO_URL != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        persist-credentials: false
+    - name: Verify canary configuration
+      id: config
+      env:
+        DEMO_URL: ${{ vars.DEMO_URL }}
+        DEMO_PASSWORD: ${{ secrets.DEMO_PASSWORD }}
+      run: |
+        if [ -z "$DEMO_URL" ] || [ -z "$DEMO_PASSWORD" ]; then
+          echo "configured=false" >> "$GITHUB_OUTPUT"
+          echo "Skipping Demo Tester Army: DEMO_URL or DEMO_PASSWORD is not configured." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        echo "configured=true" >> "$GITHUB_OUTPUT"
+    - if: steps.config.outputs.configured == 'true'
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+      with:
+        node-version: 24.21.0
+        cache: npm
+        cache-dependency-path: quivr-search/package-lock.json
+    - if: steps.config.outputs.configured == 'true' && inputs.skip_browser != true
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-${{ runner.os }}-${{ hashFiles('quivr-search/package-lock.json') }}
+    - if: steps.config.outputs.configured == 'true'
+      name: Install quivr-search dependencies
+      run: python3 scripts/ci_fetch.py -- npm ci --prefix quivr-search
+    - if: steps.config.outputs.configured == 'true' && inputs.skip_browser != true
+      name: Install Playwright Chromium
+      run: python3 scripts/ci_fetch.py -- quivr-search/node_modules/.bin/playwright install chromium
+    - if: steps.config.outputs.configured == 'true'
+      name: Run Demo Tester Army
+      env:
+        DEMO_URL: ${{ vars.DEMO_URL }}
+        DEMO_PASSWORD: ${{ secrets.DEMO_PASSWORD }}
+        SKIP_BROWSER: ${{ inputs.skip_browser == true && 'true' || 'false' }}
+      run: |
+        extra_args=()
+        if [ "$SKIP_BROWSER" = "true" ]; then
+          extra_args+=(--skip-browser)
+        fi
+        npm --prefix quivr-search run test:live-demo -- --report-dir "$GITHUB_WORKSPACE/.scratch/demo-tester-army" "${extra_args[@]}"
+    - if: always() && steps.config.outputs.configured == 'true'
+      name: Publish Markdown summary
+      run: |
+        if [ -f .scratch/demo-tester-army/report.md ]; then
+          cat .scratch/demo-tester-army/report.md >> "$GITHUB_STEP_SUMMARY"
+        fi
+    - if: always() && steps.config.outputs.configured == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      with:
+        name: demo-canary-report
+        path: |
+          .scratch/demo-tester-army/report.json
+          .scratch/demo-tester-army/report.md
+          .scratch/demo-tester-army/screenshots/**
+        if-no-files-found: ignore
+        retention-days: 7
+        overwrite: true
