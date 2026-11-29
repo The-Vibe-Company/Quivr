@@ -74,15 +74,34 @@ type snapshotField struct {
 type dayRange struct{ from, to time.Time }
 
 func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.FacetQuery) (content.FacetCounts, error) {
+	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
+		items, err := decodeFacets(q.Fields, make([][]rawBucket, len(q.Fields)))
+		return content.FacetCounts{Items: items}, err
+	}
 	// Shared snapshots contain corpus-wide counts. Delegated reads instead
 	// take the bounded live count below, then a caller-scoped sample on timeout.
+	checkedSlow, skipExact := false, false
 	if _, enforced := visibility.Principals(ctx); !enforced {
-		if days, ok := snapshotScope(q); ok && len(q.Records.FilterRoutes) > 0 {
-			counts, ok, err := s.snapshotFacets(ctx, org, q, days)
+		if days, ok := snapshotScope(q); ok {
+			counts, ok, slow, err := s.snapshotFacets(ctx, org, q, days)
 			if err != nil || ok {
 				return counts, err
 			}
+			checkedSlow, skipExact = true, slow
 		}
+	}
+	if !checkedSlow {
+		slow, err := s.snapshotDurationExceedsExactAttempt(ctx, org, q.Records.FilterRoutes)
+		if err != nil {
+			return content.FacetCounts{}, err
+		}
+		skipExact = slow
+	}
+	// If prior snapshot builds for these corpora already exceeded facetExactAttempt,
+	// skip the doomed 1s exact attempt and go straight to sampling. Small corpora
+	// still return exact unmarked counts because sampleFacets sets below="".
+	if skipExact {
+		return s.sampleFacets(ctx, org, q)
 	}
 	counted, err := s.boundedFacetRows(ctx, org, q, "", facetExactAttempt, "")
 	var pgErr *pgconn.PgError
@@ -94,6 +113,19 @@ func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.
 	}
 	items, err := decodeFacets(q.Fields, counted)
 	return content.FacetCounts{Items: items}, err
+}
+
+func (s RecordStore) snapshotDurationExceedsExactAttempt(ctx context.Context, org string, routes []content.CatalogFilterRoute) (bool, error) {
+	ids := make([]string, 0, len(routes))
+	for _, r := range routes {
+		ids = append(ids, r.CorpusID)
+	}
+	var slow bool
+	err := database(ctx, s.Pool).QueryRow(ctx, `SELECT COALESCE(SUM(s.duration_ms),0) > $3
+ FROM corpora c JOIN facet_snapshots s ON s.organization=c.organization AND s.corpus_id=c.id
+ WHERE c.organization=$1 AND c.id=ANY($2::text[]) AND NOT c.archived AND s.data IS NOT NULL`,
+		org, ids, facetExactAttempt.Milliseconds()).Scan(&slow)
+	return slow, err
 }
 
 // boundedFacetRows counts in a read-only transaction whose statement
@@ -186,8 +218,10 @@ func wholeDay(bound string, before time.Duration) (time.Time, bool) {
 
 // snapshotFacets merges the routed Corpora's snapshots. It answers only when
 // every Corpus has one of its routed generation and, across several Corpora,
-// every field kept all its values; it refreshes those missing or old.
-func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.FacetQuery, days dayRange) (content.FacetCounts, bool, error) {
+// every field kept all its values; it refreshes those missing or old. The third
+// return value reports whether the non-archived routed Corpora's stored snapshot
+// durations already exceed facetExactAttempt.
+func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.FacetQuery, days dayRange) (content.FacetCounts, bool, bool, error) {
 	routes := map[string]string{}
 	ids := []string{}
 	for _, r := range q.Records.FilterRoutes {
@@ -195,14 +229,16 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 		ids = append(ids, r.CorpusID)
 	}
 	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT c.id,c.archived,s.generation_id,s.data,s.taken_at,
- s.taken_at < now()-greatest($3::float8*interval '1 second',s.duration_ms*$4::float8*interval '1 millisecond')
+ s.taken_at < now()-greatest($3::float8*interval '1 second',s.duration_ms*$4::float8*interval '1 millisecond'),
+ COALESCE(s.duration_ms,0)
  FROM corpora c LEFT JOIN facet_snapshots s ON s.organization=c.organization AND s.corpus_id=c.id AND s.data IS NOT NULL
  WHERE c.organization=$1 AND c.id=ANY($2::text[])`, org, ids, facetSnapshotMinAge.Seconds(), float64(facetSnapshotCost))
 	if err != nil {
-		return content.FacetCounts{}, false, err
+		return content.FacetCounts{}, false, false, err
 	}
 	snapshots := []facetSnapshot{}
 	var asOf *time.Time
+	var totalDurationMS int64
 	usable := true
 	refresh := []string{}
 	for rows.Next() {
@@ -212,14 +248,16 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 		var data []byte
 		var taken *time.Time
 		var old *bool
-		if err = rows.Scan(&id, &archived, &generation, &data, &taken, &old); err != nil {
+		var durationMS int64
+		if err = rows.Scan(&id, &archived, &generation, &data, &taken, &old, &durationMS); err != nil {
 			rows.Close()
-			return content.FacetCounts{}, false, err
+			return content.FacetCounts{}, false, false, err
 		}
 		// An archived Corpus counts nothing, as in a live count.
 		if archived {
 			continue
 		}
+		totalDurationMS += durationMS
 		if generation == nil || *generation != routes[id] {
 			usable = false
 			refresh = append(refresh, id)
@@ -228,7 +266,7 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 		var snap facetSnapshot
 		if err = json.Unmarshal(data, &snap); err != nil {
 			rows.Close()
-			return content.FacetCounts{}, false, err
+			return content.FacetCounts{}, false, false, err
 		}
 		if *old {
 			refresh = append(refresh, id)
@@ -240,7 +278,7 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 	}
 	rows.Close()
 	if err = rows.Err(); err != nil {
-		return content.FacetCounts{}, false, err
+		return content.FacetCounts{}, false, false, err
 	}
 	stale := []snapshotTarget{}
 	for _, id := range refresh {
@@ -251,18 +289,19 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 	if len(stale) > 0 {
 		s.refreshLater(ctx, org, stale)
 	}
+	skipExact := totalDurationMS > facetExactAttempt.Milliseconds()
 	if !usable {
-		return content.FacetCounts{}, false, nil
+		return content.FacetCounts{}, false, skipExact, nil
 	}
 	merged := make([][]rawBucket, len(q.Fields))
 	for i, f := range q.Fields {
 		var ok bool
 		if merged[i], ok = mergeSnapshots(snapshots, f, days); !ok {
-			return content.FacetCounts{}, false, nil
+			return content.FacetCounts{}, false, skipExact, nil
 		}
 	}
 	items, err := decodeFacets(q.Fields, merged)
-	return content.FacetCounts{Items: items, AsOf: asOf}, err == nil, err
+	return content.FacetCounts{Items: items, AsOf: asOf}, err == nil, skipExact, err
 }
 
 // mergeSnapshots selects a field's buckets as the live aggregation does:

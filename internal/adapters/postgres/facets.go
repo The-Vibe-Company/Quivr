@@ -49,6 +49,124 @@ func facetRows(ctx context.Context, db querier, org string, q content.FacetQuery
 	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
 		return out, nil
 	}
+	var sql string
+	var args []any
+	if canUseFilterValuesFacets(q) {
+		ready, err := filterValuesReady(ctx, db, org, q.Records.FilterRoutes)
+		if err != nil {
+			return nil, err
+		}
+		if ready {
+			sql, args = filterValuesFacetRowsSQL(ctx, org, q, below)
+		}
+	}
+	if sql == "" {
+		sql, args = facetRowsSQL(ctx, org, q, below)
+	}
+	rows, err := db.Query(ctx, sql, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var i int
+		var raw []byte
+		b := rawBucket{}
+		if err = rows.Scan(&i, &raw, &b.Count); err != nil {
+			return nil, err
+		}
+		b.Value = raw
+		out[i] = append(out[i], b)
+	}
+	return out, rows.Err()
+}
+
+// canUseFilterValuesFacets reports whether a query can aggregate directly from
+// projection_metadata_filter_values instead of detoasting projection_metadata.data.
+// Only single string / string_array fields without datetime range predicates use
+// the index-only path so timestamp parsing and microsecond bounds keep exact parity.
+func canUseFilterValuesFacets(q content.FacetQuery) bool {
+	if len(q.Fields) != 1 || len(q.Records.FilterRoutes) == 0 {
+		return false
+	}
+	t := q.Fields[0].Type
+	if t != "string" && t != "string_array" {
+		return false
+	}
+	for _, route := range q.Records.FilterRoutes {
+		for _, rf := range route.Filters {
+			if rf.Gte != "" || rf.Lte != "" || len(rf.AnyOf) == 0 {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func filterValuesReady(ctx context.Context, db querier, org string, routes []content.CatalogFilterRoute) (bool, error) {
+	gens := make([]string, 0, len(routes))
+	seen := make(map[string]bool, len(routes))
+	for _, r := range routes {
+		if !seen[r.GenerationID] {
+			seen[r.GenerationID] = true
+			gens = append(gens, r.GenerationID)
+		}
+	}
+	var ready bool
+	err := db.QueryRow(ctx, `SELECT
+ (SELECT count(*)=4 FROM pg_index WHERE indexrelid IN
+  (to_regclass('projection_metadata_filter_source'),to_regclass('projection_metadata_filter_values_lookup'),
+   to_regclass('projection_metadata_filter_dates_lookup'),to_regclass('projection_metadata_filter_pending')) AND indisvalid)
+ AND NOT EXISTS(SELECT FROM projection_metadata WHERE organization=$1 AND generation_id=ANY($2::text[]) AND NOT filter_indexed)`, org, gens).Scan(&ready)
+	return ready, err
+}
+
+func filterValuesFacetRowsSQL(ctx context.Context, org string, q content.FacetQuery, below string) (string, []any) {
+	args := []any{org, q.Records.CorpusIDs}
+	bind := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
+	rangeQuery := q.Records
+	rangeQuery.Metadata = nil
+	where := catalogRange(rangeQuery, &args)
+	where += visibilityPredicate(ctx, &args, "records")
+
+	f := q.Fields[0]
+	where += " AND fv.organization=$1 AND fv.field=" + bind(f.Field) + "::text"
+
+	branches := make([]string, 0, len(q.Records.FilterRoutes))
+	for _, route := range q.Records.FilterRoutes {
+		conds := []string{
+			"fv.corpus_id=" + bind(route.CorpusID),
+			"fv.generation_id=" + bind(route.GenerationID),
+		}
+		for _, rf := range route.Filters {
+			rawVals := make([]string, 0, len(rf.AnyOf))
+			for _, v := range rf.AnyOf {
+				raw, _ := json.Marshal(v)
+				rawVals = append(rawVals, string(raw))
+			}
+			conds = append(conds, "EXISTS(SELECT 1 FROM projection_metadata_filter_values mf WHERE mf.organization=fv.organization AND mf.corpus_id=fv.corpus_id AND mf.generation_id=fv.generation_id AND mf.version_id=fv.version_id AND mf.field="+bind(rf.Field)+"::text AND mf.value=ANY("+bind(rawVals)+"::text[]::jsonb[]))")
+		}
+		branches = append(branches, "("+strings.Join(conds, " AND ")+")")
+	}
+	where += " AND (" + strings.Join(branches, " OR ") + ")"
+	if len(q.SourceNamespaces) > 0 {
+		where += " AND records.namespace=ANY(" + bind(q.SourceNamespaces) + "::text[])"
+	}
+	if below != "" {
+		where += ` AND records.id COLLATE "C" >= ` + bind(recordIDPrefix) + ` AND records.id COLLATE "C" < ` + bind(below)
+	}
+	where += " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.")
+
+	sql := `SELECT ` + bind(0) + `::int AS idx,fv.value AS value,count(*)::bigint AS count` +
+		` FROM projection_metadata_filter_values fv` +
+		` JOIN records ON records.organization=fv.organization AND records.corpus_id=fv.corpus_id AND records.current_version_id=fv.version_id` +
+		` JOIN record_versions v ON v.organization=records.organization AND v.id=records.current_version_id` +
+		` WHERE ` + where +
+		` GROUP BY fv.value ORDER BY count DESC,fv.value::text COLLATE "C" LIMIT ` + bind(f.Limit)
+	return sql, args
+}
+
+func facetRowsSQL(ctx context.Context, org string, q content.FacetQuery, below string) (string, []any) {
 	args := []any{org, q.Records.CorpusIDs}
 	bind := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
 	rangeQuery := q.Records
@@ -88,12 +206,15 @@ func facetRows(ctx context.Context, db querier, org string, q content.FacetQuery
 	var sql string
 	if len(q.Fields) == 1 {
 		// A single field aggregates directly in a parallel scan without
-		// materializing intermediate rows.
+		// materializing intermediate rows. Build exactly one branch so every
+		// bound placeholder is referenced in the SQL.
 		f := q.Fields[0]
-		branch := "(SELECT " + bind(0) + "::int AS idx,m.f0 AS value,count(*)::bigint AS count FROM matched m WHERE m.f0 IS NOT NULL GROUP BY 2 ORDER BY count DESC,m.f0::text COLLATE \"C\" LIMIT " + bind(f.Limit) + ")"
+		var branch string
 		if f.Type == "string_array" {
 			// Count equal arrays first so repeated arrays deduplicate once.
 			branch = "(SELECT " + bind(0) + "::int AS idx,member.value AS value,sum(grouped.documents)::bigint AS count FROM (SELECT m.f0 AS raw_value,count(*) AS documents FROM matched m WHERE m.f0 IS NOT NULL GROUP BY 1) grouped CROSS JOIN LATERAL (SELECT DISTINCT value FROM jsonb_array_elements(grouped.raw_value)) member GROUP BY 2 ORDER BY count DESC,member.value::text COLLATE \"C\" LIMIT " + bind(f.Limit) + ")"
+		} else {
+			branch = "(SELECT " + bind(0) + "::int AS idx,m.f0 AS value,count(*)::bigint AS count FROM matched m WHERE m.f0 IS NOT NULL GROUP BY 2 ORDER BY count DESC,m.f0::text COLLATE \"C\" LIMIT " + bind(f.Limit) + ")"
 		}
 		sql = "WITH matched AS NOT MATERIALIZED (SELECT " + columns[0] + baseFrom + where + ") SELECT idx,value,count FROM " + branch + " counted ORDER BY idx,CASE WHEN idx=ANY(" + bind(dateFields) + `::int[]) THEN value::text END COLLATE "C",count DESC,value::text COLLATE "C"`
 	} else {
@@ -118,21 +239,5 @@ func facetRows(ctx context.Context, db querier, org string, q content.FacetQuery
 		valCase := "CASE " + strings.Join(valCases, " ") + " END"
 		sql = "WITH grouped AS MATERIALIZED (SELECT CASE " + strings.Join(idxCases, " ") + " END AS idx," + valCase + " AS value,count(*)::bigint AS documents FROM (SELECT " + strings.Join(columns, ",") + baseFrom + where + ") s GROUP BY GROUPING SETS (" + strings.Join(sets, ",") + ") HAVING " + valCase + " IS NOT NULL) SELECT idx,value,count FROM (" + strings.Join(branches, " UNION ALL ") + ") counted ORDER BY idx,CASE WHEN idx=ANY(" + bind(dateFields) + `::int[]) THEN value::text END COLLATE "C",count DESC,value::text COLLATE "C"`
 	}
-
-	rows, err := db.Query(ctx, sql, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var i int
-		var raw []byte
-		b := rawBucket{}
-		if err = rows.Scan(&i, &raw, &b.Count); err != nil {
-			return nil, err
-		}
-		b.Value = raw
-		out[i] = append(out[i], b)
-	}
-	return out, rows.Err()
+	return sql, args
 }

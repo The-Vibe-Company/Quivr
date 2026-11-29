@@ -478,15 +478,165 @@ func TestFastFacets(t *testing.T) {
 	if err = pool.QueryRow(ctx, `SELECT refreshing_until IS NOT NULL AND refreshing_until <= now() + interval '1 minute' FROM facet_snapshots WHERE organization=$1 AND corpus_id=$2`, scope.Organization, broken.ID).Scan(&leaseShort); err != nil || !leaseShort {
 		t.Fatalf("failed refresh lease shrunk = %t (%v), want <= 1m back-off", leaseShort, err)
 	}
+
+	// When a Corpus's stored snapshot duration_ms already exceeds
+	// facetExactAttempt (1s), CountFacetsFast skips the doomed 1s exact attempt
+	// and goes straight to sampling on both unfiltered misses and filtered reads.
+	if _, err = pool.Exec(ctx, `UPDATE facet_snapshots SET duration_ms=2500,generation_id='retired' WHERE organization=$1 AND corpus_id=$2`, scope.Organization, sampled); err != nil {
+		t.Fatal(err)
+	}
+	skipTracer := &facetConfigTracer{}
+	skipCfg := pool.Config().Copy()
+	skipCfg.ConnConfig.Tracer = skipTracer
+	skipPool, err := pgxpool.NewWithConfig(ctx, skipCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer skipPool.Close()
+	skipStore := postgres.RecordStore{Pool: skipPool}
+
+	unfilteredMiss := routed(fields[:1], nil, sampled)
+	unfilteredMiss.Declared = nil
+	gotMiss, err := skipStore.CountFacetsFast(ctx, scope.Organization, unfilteredMiss)
+	if err != nil {
+		t.Fatalf("slow-snapshot unfiltered miss: %v", err)
+	}
+	if gotMiss.SampleFraction <= 0 || gotMiss.SampleFraction >= 1 || gotMiss.AsOf != nil {
+		t.Fatalf("slow-snapshot unfiltered miss markers = %#v, want sampled", gotMiss)
+	}
+	if skipTracer.sawStmtTimeout("1000") {
+		t.Fatalf("slow-snapshot unfiltered miss still ran 1s exact attempt: timeouts=%v", skipTracer.stmtTimeouts)
+	}
+
+	skipTracer.reset()
+	filteredMiss := routed(fields[:1], []corpus.TypedFilter{{MetadataFilter: corpus.MetadataFilter{Field: "metadata.language", AnyOf: []any{"en"}}, Type: "string"}}, sampled)
+	filteredMiss.Declared = nil
+	gotFiltered, err := skipStore.CountFacetsFast(ctx, scope.Organization, filteredMiss)
+	if err != nil {
+		t.Fatalf("slow-snapshot filtered read: %v", err)
+	}
+	if gotFiltered.SampleFraction <= 0 || gotFiltered.SampleFraction >= 1 || gotFiltered.AsOf != nil {
+		t.Fatalf("slow-snapshot filtered read markers = %#v, want sampled", gotFiltered)
+	}
+	if skipTracer.sawStmtTimeout("1000") {
+		t.Fatalf("slow-snapshot filtered read still ran 1s exact attempt: timeouts=%v", skipTracer.stmtTimeouts)
+	}
+}
+
+// Owns single-field facet execution across every declared field type on real
+// PostgreSQL, catching parameter-binding bugs (e.g., SQLSTATE 42P18 on single
+// string_array fields) and asserting exact parity with multi-field aggregation
+// across CountFacets, CountFacetsFast, and sampled facetRows (below != "").
+func TestFacetsSingleField(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	stores := contentStores(pool)
+	rs := postgres.RecordStore{Pool: pool}
+	svc := content.Service{Submissions: stores, Receipts: stores, Materialization: stores, Facets: rs}
+	cs := corpus.Service{Store: postgres.Store{Pool: pool}}
+	scope := corpus.Scope{Organization: fmt.Sprintf("adapter-single-facet-%d", time.Now().UnixNano()), Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
+	c, _, err := cs.Create(ctx, scope, corpus.CreateInput{Key: "single", Name: "Single Field"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := (postgres.ProjectionStore{Pool: pool}).Generation(ctx, scope.Organization, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	publish := func(key string, meta map[string]any) {
+		t.Helper()
+		publishFaceted(t, ctx, pool, svc, scope, g.ID, c.ID, key, meta)
+	}
+	publish("one", map[string]any{"metadata.language": "en", "metadata.tags": []string{"sea", "sea", "wind"}, "rating": float64(2), "flag": true, "metadata.published_at": "2026-02-01T01:00:00+02:00"})
+	publish("two", map[string]any{"metadata.language": "en", "metadata.tags": []string{"sea", "alpha"}, "rating": float64(2), "flag": false, "metadata.published_at": "2026-02-01T00:00:00Z"})
+	publish("three", map[string]any{"metadata.language": "fr", "metadata.tags": []string{"wind", "alpha"}, "rating": float64(3), "flag": true, "metadata.published_at": "2026-01-01T01:00:00+02:00"})
+	publish("four", map[string]any{"metadata.language": nil, "metadata.tags": []string{}, "rating": nil, "flag": nil, "metadata.published_at": nil})
+
+	allFields := []content.FacetField{
+		{Field: "metadata.language", Type: "string", Limit: 10},
+		{Field: "metadata.tags", Type: "string_array", Limit: 10},
+		{Field: "rating", Type: "number", Limit: 10},
+		{Field: "flag", Type: "boolean", Limit: 10},
+		{Field: "metadata.published_at", Type: "datetime", Interval: "month", Limit: 10},
+	}
+	base := content.FacetQuery{
+		Records: content.RecordQuery{
+			CorpusIDs:    []string{c.ID},
+			FilterRoutes: []content.CatalogFilterRoute{{CorpusID: c.ID, GenerationID: g.ID}},
+		},
+		Fields: allFields,
+	}
+
+	multiExact, err := rs.CountFacets(ctx, scope.Organization, base)
+	if err != nil {
+		t.Fatalf("multi CountFacets: %v", err)
+	}
+	const sampleBelow = "record_80"
+	multiSampled, err := rs.FacetRowsBelow(ctx, scope.Organization, base, sampleBelow)
+	if err != nil {
+		t.Fatalf("multi FacetRowsBelow: %v", err)
+	}
+
+	for i, f := range allFields {
+		t.Run(f.Type, func(t *testing.T) {
+			single := base
+			single.Fields = []content.FacetField{f}
+
+			gotExact, err := rs.CountFacets(ctx, scope.Organization, single)
+			if err != nil {
+				t.Fatalf("single CountFacets(%s): %v", f.Type, err)
+			}
+			if !reflect.DeepEqual(gotExact[0].Buckets, multiExact[i].Buckets) {
+				t.Fatalf("single CountFacets(%s) = %#v, want %#v", f.Type, gotExact[0].Buckets, multiExact[i].Buckets)
+			}
+
+			gotFast, err := rs.CountFacetsFast(ctx, scope.Organization, single)
+			if err != nil {
+				t.Fatalf("single CountFacetsFast(%s): %v", f.Type, err)
+			}
+			if !reflect.DeepEqual(gotFast.Items[0].Buckets, multiExact[i].Buckets) {
+				t.Fatalf("single CountFacetsFast(%s) = %#v, want %#v", f.Type, gotFast.Items[0].Buckets, multiExact[i].Buckets)
+			}
+
+			gotBelow, err := rs.FacetRowsBelow(ctx, scope.Organization, single, sampleBelow)
+			if err != nil {
+				t.Fatalf("single FacetRowsBelow(%s): %v", f.Type, err)
+			}
+			if !reflect.DeepEqual(gotBelow[0].Buckets, multiSampled[i].Buckets) {
+				t.Fatalf("single FacetRowsBelow(%s) = %#v, want %#v", f.Type, gotBelow[0].Buckets, multiSampled[i].Buckets)
+			}
+		})
+	}
 }
 
 type facetConfigTracer struct {
-	mu          sync.Mutex
-	sawTx       bool
-	sawStmt     bool
-	stmtTimeout string
-	txTimeout   string
-	workMem     string
+	mu           sync.Mutex
+	sawTx        bool
+	sawStmt      bool
+	stmtTimeout  string
+	stmtTimeouts []string
+	txTimeout    string
+	workMem      string
+}
+
+func (t *facetConfigTracer) reset() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.sawTx, t.sawStmt = false, false
+	t.stmtTimeout, t.txTimeout, t.workMem = "", "", ""
+	t.stmtTimeouts = nil
+}
+
+func (t *facetConfigTracer) sawStmtTimeout(ms string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, s := range t.stmtTimeouts {
+		if s == ms {
+			return true
+		}
+	}
+	return false
 }
 
 func (t *facetConfigTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
@@ -499,6 +649,7 @@ func (t *facetConfigTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d 
 	if strings.Contains(d.SQL, "set_config('statement_timeout'") && len(d.Args) == 2 {
 		t.sawStmt = true
 		t.stmtTimeout = fmt.Sprint(d.Args[0])
+		t.stmtTimeouts = append(t.stmtTimeouts, t.stmtTimeout)
 		t.workMem = fmt.Sprint(d.Args[1])
 	}
 	return ctx

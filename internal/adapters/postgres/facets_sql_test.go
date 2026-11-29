@@ -1,0 +1,380 @@
+package postgres
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"reflect"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
+)
+
+var sqlPlaceholderPattern = regexp.MustCompile(`\$([0-9]+)`)
+
+func assertAllPlaceholdersBound(t *testing.T, label, sql string, args []any) {
+	t.Helper()
+	seen := map[int]bool{}
+	for _, m := range sqlPlaceholderPattern.FindAllStringSubmatch(sql, -1) {
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			t.Fatalf("%s: invalid placeholder %q: %v", label, m[0], err)
+		}
+		if n < 1 || n > len(args) {
+			t.Fatalf("%s: placeholder $%d out of range [1..%d] in SQL: %s", label, n, len(args), sql)
+		}
+		seen[n] = true
+	}
+	for i := 1; i <= len(args); i++ {
+		if !seen[i] {
+			t.Fatalf("%s: bound argument $%d (%#v) is unused in SQL (len(args)=%d): %s", label, i, args[i-1], len(args), sql)
+		}
+	}
+}
+
+// Owns placeholder parity between SQL text and bound arguments for both facet
+// SQL builders, catching orphaned parameters (SQLSTATE 42P18) without a database.
+func TestFacetSQLPlaceholderBindings(t *testing.T) {
+	after := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	before := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	singleFieldTypes := []content.FacetField{
+		{Field: "metadata.language", Type: "string", Limit: 20},
+		{Field: "metadata.subjects", Type: "string_array", Limit: 20},
+		{Field: "rating", Type: "number", Limit: 10},
+		{Field: "flag", Type: "boolean", Limit: 10},
+		{Field: "metadata.published_at", Type: "datetime", Interval: "day", Limit: 30},
+		{Field: "metadata.published_at", Type: "datetime", Interval: "month", Limit: 12},
+		{Field: "metadata.published_at", Type: "datetime", Interval: "year", Limit: 5},
+	}
+	anyOfFilters := []corpus.TypedFilter{
+		{MetadataFilter: corpus.MetadataFilter{Field: "metadata.language", AnyOf: []any{"en", "fr"}}, Type: "string"},
+		{MetadataFilter: corpus.MetadataFilter{Field: "metadata.subjects", AnyOf: []any{"sea"}}, Type: "string_array"},
+	}
+	allFilters := append(append([]corpus.TypedFilter(nil), anyOfFilters...),
+		corpus.TypedFilter{MetadataFilter: corpus.MetadataFilter{Field: "metadata.published_at", Gte: "2026-01-01T00:00:00Z", Lte: "2026-12-31T23:59:59.999Z"}, Type: "datetime"},
+	)
+
+	contexts := []struct {
+		name string
+		ctx  context.Context
+	}{
+		{"unrestricted", context.Background()},
+		{"delegated", visibility.WithPrincipals(context.Background(), []string{"user:alice"})},
+	}
+
+	makeQuery := func(fields []content.FacetField, multiCorpus bool, filters []corpus.TypedFilter, withExtras bool) content.FacetQuery {
+		q := content.FacetQuery{
+			Records: content.RecordQuery{
+				CorpusIDs:    []string{"corpus_a"},
+				FilterRoutes: []content.CatalogFilterRoute{{CorpusID: "corpus_a", GenerationID: "gen_a", Filters: filters}},
+			},
+			Fields: fields,
+		}
+		if multiCorpus {
+			q.Records.CorpusIDs = []string{"corpus_a", "corpus_b"}
+			q.Records.FilterRoutes = append(q.Records.FilterRoutes, content.CatalogFilterRoute{CorpusID: "corpus_b", GenerationID: "gen_b", Filters: filters})
+		}
+		if withExtras {
+			q.SourceNamespaces = []string{"src_a", "src_b"}
+			q.Records.AcceptedAfter = &after
+			q.Records.AcceptedBefore = &before
+		}
+		return q
+	}
+
+	for _, c := range contexts {
+		for _, below := range []string{"", "record_0800"} {
+			for _, multiCorpus := range []bool{false, true} {
+				for _, withExtras := range []bool{false, true} {
+					for _, f := range singleFieldTypes {
+						q := makeQuery([]content.FacetField{f}, multiCorpus, allFilters, withExtras)
+						label := fmt.Sprintf("pm/single/%s/%s/below=%t/multi=%t/extras=%t", f.Type, c.name, below != "", multiCorpus, withExtras)
+						sql, args := facetRowsSQL(c.ctx, "org_a", q, below)
+						assertAllPlaceholdersBound(t, label, sql, args)
+
+						if f.Type == "string" || f.Type == "string_array" {
+							for _, filters := range [][]corpus.TypedFilter{nil, anyOfFilters} {
+								fvq := makeQuery([]content.FacetField{f}, multiCorpus, filters, withExtras)
+								if !canUseFilterValuesFacets(fvq) {
+									t.Fatalf("expected canUseFilterValuesFacets=true for %s", label)
+								}
+								fvLabel := fmt.Sprintf("fv/single/%s/%s/filters=%d/below=%t/multi=%t/extras=%t", f.Type, c.name, len(filters), below != "", multiCorpus, withExtras)
+								fvSQL, fvArgs := filterValuesFacetRowsSQL(c.ctx, "org_a", fvq, below)
+								assertAllPlaceholdersBound(t, fvLabel, fvSQL, fvArgs)
+							}
+						}
+					}
+					multi := makeQuery(singleFieldTypes[:5], multiCorpus, allFilters, withExtras)
+					label := fmt.Sprintf("pm/multi/%s/below=%t/multi=%t/extras=%t", c.name, below != "", multiCorpus, withExtras)
+					sql, args := facetRowsSQL(c.ctx, "org_a", multi, below)
+					assertAllPlaceholdersBound(t, label, sql, args)
+				}
+			}
+		}
+	}
+}
+
+type facetSQLTracer struct {
+	mu   sync.Mutex
+	sqls []string
+}
+
+func (t *facetSQLTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	t.mu.Lock()
+	t.sqls = append(t.sqls, d.SQL)
+	t.mu.Unlock()
+	return ctx
+}
+
+func (*facetSQLTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func (t *facetSQLTracer) reset() {
+	t.mu.Lock()
+	t.sqls = nil
+	t.mu.Unlock()
+}
+
+func (t *facetSQLTracer) saw(substr string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, s := range t.sqls {
+		if strings.Contains(s, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+// Owns byte-identical bucket parity between the projection_metadata_filter_values
+// index-only path and the canonical projection_metadata path on real PostgreSQL 17,
+// including tie-breaking, duplicate/empty/null arrays, eligibility fences, ACLs,
+// metadata AnyOf filters, sampling (below), and fallback when filter_indexed=false.
+func TestFacetsFilterValuesIndexParity(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := queueWorkPool(t, ctx)
+	if err := Migrate(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	if err := EnsureIndexes(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+
+	const org = "fv-parity"
+	const gen = "gen-parity"
+	exec := func(sql string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, sql, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, c := range []struct {
+		id       string
+		archived bool
+	}{{"ca", false}, {"cb", false}, {"cc", true}} {
+		exec(`INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval,archived) VALUES($1,$2,$2,'\x'::bytea,$2,'{}'::jsonb,$3)`, org, c.id, c.archived)
+	}
+	exec(`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES($1,'b1','k1','s1',1)`, org)
+	exec(`INSERT INTO visibility_grants(organization,corpus_id,source_namespace,visibility,allowed_principals) VALUES
+		($1,'ca','pub','public','{}'),
+		($1,'cb','pub','public','{}'),
+		($1,'ca','priv','restricted',ARRAY['user:alice']),
+		($1,'cb','priv','restricted',ARRAY['user:bob'])`, org)
+
+	seedDoc := func(corpusID, recordID, ns, versionID string, acceptedAt string, acl []string, withdrawn, ready, quarantined, tombstoned bool, meta map[string]any) {
+		t.Helper()
+		exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id,current_accepted_at,withdrawn,record_acl)
+			VALUES($1,$2,$3,$4,$2,$5,$6::timestamptz,$7,$8)`, org, recordID, corpusID, ns, versionID, acceptedAt, withdrawn, acl)
+		exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready,quarantined)
+			VALUES($1,$2,$3,'text',$2,1,'','{}'::jsonb,'b1','b1',$4,$5)`, org, versionID, recordID, ready, quarantined)
+		if tombstoned {
+			exec(`INSERT INTO tombstones(organization,record_id) VALUES($1,$2)`, org, recordID)
+		}
+		raw, err := json.Marshal(meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES($1,$2,$3,$4::jsonb)`, org, versionID, gen, string(raw))
+	}
+
+	// Eligible documents covering duplicate array members, ties in C byte order,
+	// empty array, explicit null, missing field, and ACL overrides.
+	seedDoc("ca", "record_10", "pub", "v1", "2026-10-01T00:00:00Z", nil, false, true, false, false, map[string]any{
+		"metadata.language": "en",
+		"metadata.subjects": []string{"sea", "sea", "wind", "alpha"},
+	})
+	seedDoc("ca", "record_20", "priv", "v2", "2026-10-02T00:00:00Z", nil, false, true, false, false, map[string]any{
+		"metadata.language": "fr",
+		"metadata.subjects": []string{"wind", "beta"},
+	})
+	seedDoc("cb", "record_30", "pub", "v3", "2026-10-03T00:00:00Z", nil, false, true, false, false, map[string]any{
+		"metadata.language": "en",
+		"metadata.subjects": []string{"sea", "beta"},
+	})
+	// Record-level ACL override granting alice access on bob's restricted source.
+	seedDoc("cb", "record_90", "priv", "v4", "2026-10-04T00:00:00Z", []string{"user:alice"}, false, true, false, false, map[string]any{
+		"metadata.language": "fr",
+		"metadata.subjects": []string{"alpha", "zeta"},
+	})
+	// Empty array and null/missing values must not produce buckets.
+	seedDoc("ca", "record_a0", "pub", "v5", "2026-10-05T00:00:00Z", nil, false, true, false, false, map[string]any{
+		"metadata.language": nil,
+		"metadata.subjects": []string{},
+	})
+	seedDoc("cb", "record_b0", "pub", "v6", "2026-10-06T00:00:00Z", nil, false, true, false, false, map[string]any{})
+	// Archived corpus must be excluded.
+	seedDoc("cc", "record_40", "pub", "v7", "2026-10-01T00:00:00Z", nil, false, true, false, false, map[string]any{
+		"metadata.language": "archived",
+		"metadata.subjects": []string{"archived"},
+	})
+	// Ineligible documents: withdrawn, quarantined, unready, tombstoned.
+	seedDoc("ca", "record_50", "pub", "v8", "2026-10-01T00:00:00Z", nil, true, true, false, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}})
+	seedDoc("ca", "record_60", "pub", "v9", "2026-10-01T00:00:00Z", nil, false, true, true, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}})
+	seedDoc("cb", "record_70", "pub", "v10", "2026-10-01T00:00:00Z", nil, false, false, false, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}})
+	seedDoc("cb", "record_80", "pub", "v11", "2026-10-01T00:00:00Z", nil, false, true, false, true, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}})
+	// Superseded non-current version must not be counted.
+	exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready,quarantined)
+		VALUES($1,'v1_old','record_10','old','v1_old',0,'','{}'::jsonb,'b1','b1',true,false)`, org)
+	exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES($1,'v1_old',$2,'{"metadata.language":"stale","metadata.subjects":["stale"]}'::jsonb)`, org, gen)
+
+	tracer := &facetSQLTracer{}
+	cfg := pool.Config().Copy()
+	cfg.ConnConfig.Tracer = tracer
+	tracedPool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tracedPool.Close()
+
+	runSQL := func(qCtx context.Context, sql string, args []any) [][]rawBucket {
+		t.Helper()
+		rows, err := tracedPool.Query(qCtx, sql, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		out := make([][]rawBucket, 1)
+		for rows.Next() {
+			var i int
+			var raw []byte
+			var b rawBucket
+			if err := rows.Scan(&i, &raw, &b.Count); err != nil {
+				t.Fatal(err)
+			}
+			b.Value = raw
+			out[i] = append(out[i], b)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	routes := []content.CatalogFilterRoute{
+		{CorpusID: "ca", GenerationID: gen},
+		{CorpusID: "cb", GenerationID: gen},
+		{CorpusID: "cc", GenerationID: gen},
+	}
+	after := time.Date(2026, 10, 2, 0, 0, 0, 0, time.UTC)
+	before := time.Date(2026, 10, 5, 0, 0, 0, 0, time.UTC)
+	filteredRoutes := []content.CatalogFilterRoute{
+		{CorpusID: "ca", GenerationID: gen, Filters: []corpus.TypedFilter{{MetadataFilter: corpus.MetadataFilter{Field: "metadata.subjects", AnyOf: []any{"wind", "alpha"}}, Type: "string_array"}}},
+		{CorpusID: "cb", GenerationID: gen, Filters: []corpus.TypedFilter{{MetadataFilter: corpus.MetadataFilter{Field: "metadata.subjects", AnyOf: []any{"wind", "alpha"}}, Type: "string_array"}}},
+	}
+
+	cases := []struct {
+		name  string
+		ctx   context.Context
+		q     content.FacetQuery
+		below string
+	}{
+		{
+			name: "string_unfiltered",
+			ctx:  ctx,
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}, Fields: []content.FacetField{{Field: "metadata.language", Type: "string", Limit: 10}}},
+		},
+		{
+			name: "string_array_unfiltered",
+			ctx:  ctx,
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}, Fields: []content.FacetField{{Field: "metadata.subjects", Type: "string_array", Limit: 10}}},
+		},
+		{
+			name: "string_array_tie_limit",
+			ctx:  ctx,
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: []content.FacetField{{Field: "metadata.subjects", Type: "string_array", Limit: 3}}},
+		},
+		{
+			name: "string_array_acl_alice",
+			ctx:  visibility.WithPrincipals(ctx, []string{"user:alice"}),
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: []content.FacetField{{Field: "metadata.subjects", Type: "string_array", Limit: 10}}},
+		},
+		{
+			name: "string_array_anyof_filter",
+			ctx:  ctx,
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: filteredRoutes}, Fields: []content.FacetField{{Field: "metadata.subjects", Type: "string_array", Limit: 10}}},
+		},
+		{
+			name: "string_anyof_and_namespace_and_time",
+			ctx:  ctx,
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: filteredRoutes, AcceptedAfter: &after, AcceptedBefore: &before}, SourceNamespaces: []string{"priv"}, Fields: []content.FacetField{{Field: "metadata.language", Type: "string", Limit: 10}}},
+		},
+		{
+			name:  "string_array_sampled_below",
+			ctx:   ctx,
+			q:     content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: []content.FacetField{{Field: "metadata.subjects", Type: "string_array", Limit: 10}}},
+			below: "record_80",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tracer.reset()
+			got, err := facetRows(tc.ctx, tracedPool, org, tc.q, tc.below)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !tracer.saw("FROM projection_metadata_filter_values fv") {
+				t.Fatalf("expected index-only projection_metadata_filter_values query")
+			}
+			if tracer.saw("JOIN projection_metadata pm") {
+				t.Fatalf("unexpected join on projection_metadata when filter_indexed=true")
+			}
+			pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, tc.below)
+			want := runSQL(tc.ctx, pmSQL, pmArgs)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("fv buckets = %#v, want exact pm parity %#v", got, want)
+			}
+		})
+	}
+
+	// Flipping one row to filter_indexed=false must fall back to projection_metadata
+	// and preserve exact bucket parity.
+	exec(`UPDATE projection_metadata SET filter_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
+	tc := cases[1]
+	tracer.reset()
+	got, err := facetRows(tc.ctx, tracedPool, org, tc.q, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tracer.saw("JOIN projection_metadata pm") {
+		t.Fatalf("expected fallback to projection_metadata when filter_indexed=false")
+	}
+	if tracer.saw("FROM projection_metadata_filter_values fv") {
+		t.Fatalf("unexpected projection_metadata_filter_values scan when filter_indexed=false")
+	}
+	pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, "")
+	want := runSQL(tc.ctx, pmSQL, pmArgs)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("fallback buckets = %#v, want %#v", got, want)
+	}
+}
