@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.6.0](https://github.com/The-Vibe-Company/quivr/compare/v2.5.2...v2.6.0) (2026-11-29)
+
+
+### Features
+
+* **web:** integrate redesigned multimodal Explorer and retire Images tab ([#4108](https://github.com/The-Vibe-Company/quivr/issues/4108)) ([2ba3ec9](https://github.com/The-Vibe-Company/quivr/commit/2ba3ec984e4cb4401635d98daab6b2d450db7923))
+* **web:** support unified multimodal search in Explorer facade ([#4106](https://github.com/The-Vibe-Company/quivr/issues/4106)) ([c7a9261](https://github.com/The-Vibe-Company/quivr/commit/c7a9261c3e97d138d13759a79574cfd7847da301))
+
+
+### Bug Fixes
+
+* **retrieval,web:** scope plugin modality checks to target routes and harden mixed-corpus fan-out ([#4109](https://github.com/The-Vibe-Company/quivr/issues/4109)) ([8ceb416](https://github.com/The-Vibe-Company/quivr/commit/8ceb41608a9ac36104c4d0b5874879bffe01100e))
+
 ## [2.5.2](https://github.com/The-Vibe-Company/quivr/compare/v2.5.1...v2.5.2) (2026-11-29)
 
 
