@@ -1,5 +1,27 @@
 # Changelog
 
+## [2.5.0](https://github.com/The-Vibe-Company/quivr/compare/v2.4.1...v2.5.0) (2026-11-29)
+
+
+### Features
+
+* **deploy:** bundle image-metadata and object-storage-prefix in multicall binaries ([#4090](https://github.com/The-Vibe-Company/quivr/issues/4090)) ([270a3ea](https://github.com/The-Vibe-Company/quivr/commit/270a3eadab12f19a5146abdc9c9c70ce865310f5))
+* **modal:** enable multimodal image and text encoding on embeddinggemma-2 ([#4089](https://github.com/The-Vibe-Company/quivr/issues/4089)) ([ae00e30](https://github.com/The-Vibe-Company/quivr/commit/ae00e303ab6fb35d85e31fb68e5b40a571c0888a))
+* **multimodal:** add HTTP image query, modality filter, and post-recheck media thumbnails ([#4099](https://github.com/The-Vibe-Company/quivr/issues/4099)) ([74d0ed3](https://github.com/The-Vibe-Company/quivr/commit/74d0ed31d989a024ba6db28407f15d6537435168))
+* **multimodal:** add image preview derivative, Stage-1 fast lexical, and text-embed image indexing ([#4098](https://github.com/The-Vibe-Company/quivr/issues/4098)) ([164e145](https://github.com/The-Vibe-Company/quivr/commit/164e1458392fef03e4a6cbdf03b700729425e36a))
+* **multimodal:** add Plugin API 0.23.0 multimodal contracts and Weaviate modality projection ([#4093](https://github.com/The-Vibe-Company/quivr/issues/4093)) ([4845268](https://github.com/The-Vibe-Company/quivr/commit/484526829f7bb04ed67a7837c44555016601ab44))
+* **newsml-g2:** extract photo captions and remoteContent rendition metadata ([#4088](https://github.com/The-Vibe-Company/quivr/issues/4088)) ([3de26e3](https://github.com/The-Vibe-Company/quivr/commit/3de26e34d723b4b1ee16f4f7aaf47135d31cbb72))
+* **newsroom-retrieve:** add multimodal v0.3.0 retrieval with per-modality calibration ([#4097](https://github.com/The-Vibe-Company/quivr/issues/4097)) ([553d0e9](https://github.com/The-Vibe-Company/quivr/commit/553d0e900e72dd7ec9b1d6b997766508cbe44c7c))
+* **web:** add dedicated Images page with Text-to-Image and Image-to-Image search ([#4100](https://github.com/The-Vibe-Company/quivr/issues/4100)) ([3344109](https://github.com/The-Vibe-Company/quivr/commit/33441095032bee6790e47f1a93381d28bd500d7b))
+* **web:** add image upload endpoint, UploadImage modal, and S3 images preset ([#4094](https://github.com/The-Vibe-Company/quivr/issues/4094)) ([0dcaf67](https://github.com/The-Vibe-Company/quivr/commit/0dcaf672d96a529f95a1b8323e1379f1831e0ace))
+* **web:** show image thumbnails, EXIF metadata, and modality filter in Explorer ([#4095](https://github.com/The-Vibe-Company/quivr/issues/4095)) ([d44d9e8](https://github.com/The-Vibe-Company/quivr/commit/d44d9e868a66fd39943abb7bbe201f2640773b09))
+* **web:** stream image part content and describe image records ([#4091](https://github.com/The-Vibe-Company/quivr/issues/4091)) ([a9bb387](https://github.com/The-Vibe-Company/quivr/commit/a9bb38788528321d001694363b0674d87283e7f4))
+
+
+### Bug Fixes
+
+* **modal:** unify text and image encoding into single [@modal](https://github.com/modal).batched method ([#4096](https://github.com/The-Vibe-Company/quivr/issues/4096)) ([b28a073](https://github.com/The-Vibe-Company/quivr/commit/b28a0735ddf7ed8f2d6ee264e4ed5ed18a7c5599))
+
 ## [2.4.1](https://github.com/The-Vibe-Company/quivr/compare/v2.4.0...v2.4.1) (2026-11-28)
 
 
