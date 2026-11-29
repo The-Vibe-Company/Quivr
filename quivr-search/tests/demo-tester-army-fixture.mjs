@@ -13,9 +13,9 @@ export const ROOT = resolve(HERE, "..");
 export const SCRIPT = resolve(ROOT, "scripts/demo-tester-army.mjs");
 export const SERVER = resolve(ROOT, "server.mjs");
 
-// Minimal valid 1x1 PNG (68 bytes) for streaming image content checks.
+// Minimal valid 1x1 PNG (68 bytes, verified IHDR/IDAT/IEND CRCs) for streaming image content checks.
 const TINY_PNG = Buffer.from(
-  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8b0AAAAASUVORK5CYII=",
+  "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
   "base64",
 );
 
@@ -544,10 +544,14 @@ export async function startDemoServer(corePort, password) {
 
   const baseUrl = await new Promise((resolveUrl, reject) => {
     let stdout = "";
-    const timer = setTimeout(
-      () => reject(new Error(`Demo server failed to start.\nstdout: ${stdout}\nstderr: ${stderr}`)),
-      10_000,
-    );
+    const timer = setTimeout(() => {
+      try {
+        if (child.exitCode === null) child.kill("SIGKILL");
+      } catch {
+        // Process already exited.
+      }
+      reject(new Error(`Demo server failed to start.\nstdout: ${stdout}\nstderr: ${stderr}`));
+    }, 10_000);
     child.stdout.on("data", (chunk) => {
       stdout += chunk.toString();
       const match = stdout.match(/listening on ([^:\s]+):(\d+)/);

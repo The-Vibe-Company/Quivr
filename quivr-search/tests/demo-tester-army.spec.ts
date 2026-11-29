@@ -111,11 +111,18 @@ test.describe("demo-tester-army Playwright end-to-end self-test", () => {
       expect(res.code).not.toBe(0);
 
       // Piped --json stdout must flush completely before exit.
+      const jsonRaw = await readFile(join(reportDir, "report.json"), "utf8");
+      const mdRaw = await readFile(join(reportDir, "report.md"), "utf8");
       const piped = JSON.parse(res.stdout) as ArmyReport;
-      const report = JSON.parse(await readFile(join(reportDir, "report.json"), "utf8")) as ArmyReport;
+      const report = JSON.parse(jsonRaw) as ArmyReport;
       expect(piped.summary.passed_all).toBe(false);
       expect(report.summary.passed_all).toBe(false);
       expect(report.summary.failed).toBeGreaterThan(0);
+
+      for (const blob of [res.stdout, res.stderr, jsonRaw, mdRaw]) {
+        expect(blob).not.toContain(secretPassword);
+        expect(blob).not.toContain("quivr_demo=");
+      }
 
       const failedNames = report.failures.map((f) => `${f.phase}:${f.name}`);
       expect(failedNames).toContain("endpoints:connectors_list");
