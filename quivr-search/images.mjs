@@ -72,9 +72,9 @@ const isQueryBlobRejected = (response) => {
 
 const isCorpusCapabilityRejection = (response) => {
   if (!response || isBlobSchemaRejected(response)) return false;
-  if (response.status === 409) return true;
-  if (response.status !== 400 && response.status !== 422) return false;
   const code = String(response.data?.code || "").toLowerCase();
+  if (response.status === 409) return code === "modality_filter_unavailable";
+  if (response.status !== 400 && response.status !== 422) return false;
   return (
     code === "modality_filter_unavailable" ||
     code === "metadata_filter_unavailable" ||
@@ -85,14 +85,15 @@ const isCorpusCapabilityRejection = (response) => {
 
 const shouldFallbackModality = (response) => {
   if (!response || isQueryBlobRejected(response)) return false;
-  if (response.status === 400 || response.status === 409) return true;
-  if (response.status !== 422) return false;
   const code = String(response.data?.code || "").toLowerCase();
+  if (response.status === 409) return code === "modality_filter_unavailable";
+  if (response.status !== 400 && response.status !== 422) return false;
   if (
     code === "modality_filter_unavailable" ||
     code === "invalid_request" ||
     code === "unknown_field" ||
-    code === "validation_error"
+    code === "validation_error" ||
+    code === "invalid_schema"
   )
     return true;
   const field = String(response.data?.field || "").toLowerCase();

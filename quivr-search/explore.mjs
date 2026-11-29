@@ -98,7 +98,7 @@ const exclusionReason = (response) =>
 const modalityExclusionReason = (response) => {
   const code = String(response?.data?.code || "").toLowerCase();
   if (response?.status === 422 && EXCLUSION_REASONS.has(code)) return code;
-  if (response?.status === 409 || (response?.status === 422 && code === "unsupported_search"))
+  if (response?.status === 422 && code === "unsupported_search")
     return "modality_filter_unavailable";
   return "unavailable";
 };
@@ -241,23 +241,23 @@ function mergeMedia(fromVersion, fromHit) {
 }
 
 function isModalitySearchIsolated(response) {
-  if (!response) return false;
-  if (response.status === 409) return true;
-  if (response.status !== 400 && response.status !== 422) return false;
+  if (!response || response.status !== 422) return false;
   return MODALITY_SEARCH_ISOLATED.has(rejectionCode(response));
 }
 
 function isModalityFallbackCandidate(response) {
-  if (!response) return false;
-  if (response.status === 400 || response.status === 409) return true;
-  if (response.status !== 422) return false;
+  if (!response || (response.status !== 400 && response.status !== 422)) return false;
   const code = rejectionCode(response);
   if (
-    code === "modality_filter_unavailable" ||
-    code === "unsupported_search" ||
+    response.status === 422 &&
+    (code === "modality_filter_unavailable" || code === "unsupported_search")
+  )
+    return true;
+  if (
     code === "invalid_request" ||
     code === "unknown_field" ||
-    code === "validation_error"
+    code === "validation_error" ||
+    code === "invalid_schema"
   )
     return true;
   const field = String(response.data?.field || "").toLowerCase();
@@ -623,10 +623,12 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     const collected = [];
     const seen = new Set();
     let cursor = "";
+    let bounded = false;
     for (let page = 0; page < maxPages && collected.length < limit; page++) {
       const timeout = budget(READ_TIMEOUT_MS);
       if (timeout <= 0) {
         if (page === 0) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+        bounded = true;
         break;
       }
       const query = new URLSearchParams({
@@ -638,22 +640,36 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       const response = await upstream(`/v0/records?${query}`, "GET", undefined, timeout, signal);
       if (response.status !== 200) {
         if (page === 0) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+        bounded = true;
         break;
       }
       const pageRecords = Array.isArray(response.data?.items) ? response.data.items : [];
       const hydrated = await hydrate(pageRecords, signal);
+      let truncatedPage = false;
       for (const entry of hydrated) {
         if (seen.has(entry.record.record_id)) continue;
         if (!describe(entry.record, entry.version, entry.version.accepted_at).media) continue;
+        if (collected.length >= limit) {
+          truncatedPage = true;
+          break;
+        }
         seen.add(entry.record.record_id);
         collected.push(entry.record);
-        if (collected.length >= limit) break;
       }
       const next = nonEmpty(response.data?.next_page_cursor);
-      if (!next || next === cursor || !pageRecords.length) break;
+      const hasMore = Boolean(next && next !== cursor && pageRecords.length);
+      if (truncatedPage || (collected.length >= limit && hasMore)) {
+        bounded = true;
+        break;
+      }
+      if (!hasMore) break;
+      if (page + 1 >= maxPages) {
+        bounded = true;
+        break;
+      }
       cursor = next;
     }
-    return collected;
+    return { items: collected, ...(bounded ? { bounded: true } : {}) };
   }
 
   // One listing page of the corpora under the predicates, newest first.
@@ -687,13 +703,12 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     if (ids.length === 1 && modality === "image" && !predicates.length && !cursor) {
       const code = rejectionCode(response);
       if (response.status === 422 && code === "metadata_filter_unavailable") {
-        const items = await scanUnfilteredImages(ids, limit, signal, listBudget);
-        return { items };
+        return scanUnfilteredImages(ids, limit, signal, listBudget);
       }
       if (response.status === 422 && code === "filter_too_broad") {
-        const items = await scanUnfilteredImages(ids, limit, signal, listBudget, { maxPages: 1 });
+        const scanned = await scanUnfilteredImages(ids, limit, signal, listBudget, { maxPages: 1 });
         return {
-          items,
+          ...scanned,
           excluded_corpora: [{ corpus_id: ids[0], fields: [], reason: "filter_too_broad" }],
         };
       }
@@ -711,8 +726,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
         return await listApart(ids, effective, limit, { lanes, excluded: [], done: [] }, signal, listBudget, isolatedCodes);
       } catch (error) {
         if (modality === "image" && !predicates.length && error.code === "metadata_filter_unavailable") {
-          const items = await scanUnfilteredImages(ids, limit, signal, listBudget);
-          return { items };
+          return scanUnfilteredImages(ids, limit, signal, listBudget);
         }
         throw error;
       }
@@ -941,7 +955,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
         const reason = reasonOf(a.response);
         if (cacheModality && isolated(a.response)) {
           const code = rejectionCode(a.response);
-          if (cacheAllReasons || a.response?.status === 409 || MODALITY_ONLY_REJECTION_CODES.has(code)) {
+          if (cacheAllReasons || MODALITY_ONLY_REJECTION_CODES.has(code)) {
             rememberNoModality(a.id, reason);
           }
         }
@@ -989,7 +1003,10 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       // Fast path across mixed corpora: skip corpora recently cached as lacking modality support.
       if (ids.length > 1) {
         const { candidates, skipped } = splitModalityCache(ids);
-        if (candidates.length > 0 && skipped.length > 0) {
+        if (candidates.length === 0) {
+          response = { status: 200, data: { items: [] } };
+          left = skipped;
+        } else if (skipped.length > 0) {
           const fast = await searchOnce(candidates, body, signal, budget);
           if (fast.status === 200) {
             response = fast;
@@ -1090,6 +1107,8 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       throw failure(422, "Cette recherche est trop longue.");
     if (response.status === 422 && response.data?.code === "unsupported_search")
       throw failure(422, "La recherche par sens est indisponible. Réessayez par mots-clés.", "unsupported_search");
+    if (response.status === 409)
+      throw failure(409, "La recherche est en conflit. Réessayez.", response.data?.code);
     if (response.status === 422) throw failure(422, "Cette recherche n’est pas valide.");
     if (response.status !== 200) throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
     const excluded = [...(response.data.excluded_corpora || []), ...left];

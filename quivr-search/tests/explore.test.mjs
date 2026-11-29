@@ -808,7 +808,8 @@ test("Explorer modality=all search sends include_media:true, preserves hit media
   );
 });
 
-test("Explorer modality=image search isolates mixed corpora, caches rejections for 30s, and falls back only when all corpora reject", async () => {
+test("Explorer modality=image search isolates mixed corpora, caches rejections for 30s, and falls back only when all corpora reject", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
   const calls = [];
   const explorer = createExplorer({
     upstream: async (path, _method, body) => {
@@ -864,6 +865,7 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
 
   // 2. Subsequent search within 30s hits ONLY ["photos"] directly (1 upstream search call)
   //    and preserves excluded_corpora with reason.
+  t.mock.timers.tick(15_000);
   const beforeSecond = calls.length;
   const second = await explorer.page(new URLSearchParams({ q: "lighthouse", modality: "image" }));
   assert.equal(calls.length, beforeSecond + 1);
@@ -874,7 +876,25 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
     { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
   ]);
 
-  // 3. When ALL corpora reject modality filtering, falls back to metadata.source_type (+ lexical on model_unavailable).
+  // 2b. Advancing past the 30s TTL expires the negative cache: the next search re-probes legacy
+  //     and caches its rejection anew so the following search skips legacy again.
+  t.mock.timers.tick(15_001);
+  const beforeExpired = calls.length;
+  const afterExpiry = await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  const reprobed = calls.slice(beforeExpired);
+  assert.ok(reprobed.some((b) => b.corpus_ids.includes("legacy")), "expired cache must re-probe legacy");
+  assert.equal(afterExpiry.items.length, 1);
+  assert.deepEqual(afterExpiry.excluded_corpora, [
+    { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
+  ]);
+  const beforeRecached = calls.length;
+  await explorer.page(new URLSearchParams({ q: "boats", modality: "image" }));
+  assert.equal(calls.length, beforeRecached + 1);
+  assert.deepEqual(calls.at(-1).corpus_ids, ["photos"]);
+
+  // 3. When ALL corpora reject modality filtering, falls back to metadata.source_type (+ lexical on model_unavailable),
+  //    and caches every rejecting corpus so a subsequent multi-corpus request when all are cached returns empty 200
+  //    with skipped exclusions without re-probing upstream.
   const fbCalls = [];
   const allLegacy = createExplorer({
     upstream: async (path, _method, body) => {
@@ -915,6 +935,36 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
   assert.deepEqual(fbPage.retrieval_profile.degraded, [
     { reason: "vectors_unavailable", corpus_ids: ["legacy_a", "legacy_b"] },
   ]);
+
+  // All selected corpora cached as modality-incompatible: returns empty 200 with skipped exclusions and zero upstream calls.
+  const callsBeforeAllCached = fbCalls.length;
+  const allCachedPage = await allLegacy.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  assert.equal(fbCalls.length, callsBeforeAllCached);
+  assert.deepEqual(allCachedPage.items, []);
+  assert.deepEqual(allCachedPage.excluded_corpora, [
+    { corpus_id: "legacy_a", fields: [], reason: "modality_filter_unavailable" },
+    { corpus_id: "legacy_b", fields: [], reason: "modality_filter_unavailable" },
+  ]);
+
+  // Real HTTP 409 conflicts are NOT misclassified as unsupported modality and propagate cleanly.
+  let conflictCalls = 0;
+  const conflictExplorer = createExplorer({
+    upstream: async (path) => {
+      if (path === "/v0/search") {
+        conflictCalls++;
+        return { status: 409, data: { code: "generation_conflict", message: "Generation changed" } };
+      }
+      return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["c1", "c2"],
+    demo: () => "c1",
+    history: { note() {}, of: () => [] },
+  });
+  await assert.rejects(
+    conflictExplorer.page(new URLSearchParams({ q: "harbor", modality: "image" })),
+    (err) => err.status === 409 && err.code === "generation_conflict",
+  );
+  assert.equal(conflictCalls, 1);
 });
 
 test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_unavailable via split cursor and scans legacy corpora", async () => {
@@ -971,9 +1021,10 @@ test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_u
     upstream: async (path) => {
       if (path.startsWith("/v0/records?")) {
         const url = new URL(path, "http://local");
-        const rawMeta = url.searchParams.get("metadata");
-        legacyCalls.push(rawMeta ? JSON.parse(rawMeta) : null);
-        if (rawMeta) {
+        const hasMetadata = url.searchParams.has("metadata");
+        const parsedMeta = hasMetadata ? JSON.parse(url.searchParams.get("metadata")) : null;
+        legacyCalls.push({ hasMetadata, metadata: parsedMeta });
+        if (hasMetadata) {
           return { status: 422, data: { code: "metadata_filter_unavailable" } };
         }
         return {
@@ -993,10 +1044,42 @@ test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_u
   });
   const scanned = await legacyBrowse.page(new URLSearchParams({ modality: "image" }));
   assert.deepEqual(legacyCalls, [
-    [{ field: "metadata.source_type", any_of: ["image", "photo"] }],
-    null,
+    { hasMetadata: true, metadata: [{ field: "metadata.source_type", any_of: ["image", "photo"] }] },
+    { hasMetadata: false, metadata: null },
   ]);
   assert.deepEqual(scanned.items.map((i) => i.record_id), ["rec_img"]);
+  assert.equal("bounded" in scanned, false);
+
+  // When unfiltered fallback scan hits its maxPages bound with a remaining next_page_cursor, marks bounded: true.
+  const boundedBrowse = createExplorer({
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?")) {
+        const url = new URL(path, "http://local");
+        if (url.searchParams.has("metadata")) {
+          return { status: 422, data: { code: "filter_too_broad" } };
+        }
+        return {
+          status: 200,
+          data: {
+            items: [imageRecord("rec_img", "huge")],
+            next_page_cursor: "more_records",
+          },
+        };
+      }
+      if (path === "/v0/records/rec_img/versions/ver_rec_img")
+        return { status: 200, data: imageVersion("rec_img", "Huge corpus photo", "2026-10-04T08:00:00Z") };
+      return { status: 200, data: { name: "Huge", effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["huge"],
+    demo: () => "huge",
+    history: { note() {}, of: () => [] },
+  });
+  const boundedPage = await boundedBrowse.page(new URLSearchParams({ modality: "image" }));
+  assert.deepEqual(boundedPage.items.map((i) => i.record_id), ["rec_img"]);
+  assert.equal(boundedPage.bounded, true);
+  assert.deepEqual(boundedPage.excluded_corpora, [
+    { corpus_id: "huge", fields: [], reason: "filter_too_broad" },
+  ]);
 });
 
 test("Explorer modality=text keeps text source_type filtering with per-corpus isolation for search and browse", async () => {
