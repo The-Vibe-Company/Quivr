@@ -7,6 +7,9 @@
   flex-wrap: wrap;
   gap: 10px;
   min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 /* The last row keeps the shapes instead of stretching to the edge. */
 .photo-grid::after {
@@ -68,9 +71,12 @@
 .photo-card:focus-within .photo-overlay {
   opacity: 1;
 }
-.photo-card:hover .photo-open img {
-  transform: scale(1.015);
-  filter: brightness(0.96);
+/* Only a pointer that hovers zooms: a tap would leave the photo zoomed. */
+@media (hover: hover) {
+  .photo-card:hover .photo-open img {
+    transform: scale(1.015);
+    filter: brightness(0.96);
+  }
 }
 .photo-tags {
   display: flex;

@@ -105,7 +105,6 @@ export function UploadImage({
       clearTimeout(timer);
     };
     // Poll owns the successive receipt snapshots until completion or explicit retry.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [receipt?.receipt_id, pollAttempt]);
 
   function clearSelection() {

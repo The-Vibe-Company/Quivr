@@ -4,7 +4,7 @@ import {
   ArrowRight,
   ArrowSquareOut,
   Compass,
-  MagnifyingGlass,
+  Sparkle,
   X,
 } from "@phosphor-icons/react";
 import {
@@ -279,7 +279,7 @@ export function ImageLightbox({
                   className="button primary"
                   onClick={() => onSimilar(item, resolvedBlobId)}
                 >
-                  <MagnifyingGlass size={16} aria-hidden="true" />
+                  <Sparkle size={16} aria-hidden="true" />
                   Similaires
                 </button>
               )}

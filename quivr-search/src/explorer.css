@@ -1,5 +1,5 @@
-/* The Explorer (THE-1171, THE-1204, THE-1211), the home page: one roomy
-   search on top, by words or by image, then the mode, the corpora and the
+/* The Explorer (THE-1171, THE-1204, THE-1211), the tab after the Fil: one
+   roomy search on top, by words or by image, then the mode, the corpora and the
    folded timeline; below, three columns that scroll on their own (facets,
    the wire list, the preview), or the gallery. Dense and quiet: 12–13 px
    text, monospace times, hairline borders, the accent tint for what is
@@ -115,7 +115,8 @@
   width: 36px;
   height: 36px;
   border: 0;
-  border-radius: 10px;
+  /* Concentric with the field: its 14 px less the 6 px around the button. */
+  border-radius: 8px;
   background: transparent;
   color: var(--ink-soft);
   transition: background 150ms var(--ease), color 150ms var(--ease);
@@ -166,12 +167,13 @@
 .explorer-visual-name {
   font-weight: 600;
 }
+/* At least 24 px once the desktop's 95 % zoom is applied (WCAG 2.5.8). */
 .explorer-visual-clear {
   flex: none;
   display: inline-grid;
   place-items: center;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
   border: 0;
   border-radius: 6px;
   background: transparent;
@@ -1646,9 +1648,6 @@
 /* Narrower screens: one column, the page scrolls, the filters fold and
    the corpus switcher scrolls sideways on one row. */
 @media (max-width: 1099px) {
-  .explorer > .explorer-switch {
-    align-self: flex-start;
-  }
   .explorer-columns {
     grid-template-columns: minmax(0, 1fr);
     align-content: start;

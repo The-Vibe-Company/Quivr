@@ -176,34 +176,13 @@ export const partContentUrl = (
 
 export type Modality = "all" | "text" | "image";
 
-export const IMAGE_SOURCE_TYPES = ["image", "photo"] as const;
-export const TEXT_SOURCE_TYPES = [
-  "news_item",
-  "rss",
-  "document",
-  "mail",
-  "social",
-  "text",
-  "article",
-  "web",
-] as const;
-
 /**
  * The engine's predicates for what is picked: a value list per field, one
- * period for another date field, and the timeline's range.
- *
- * Callers that pass `modality` directly to `fetchExplore(..., { modality })`
- * should omit the legacy `modality` argument here so the facade applies native
- * multimodal search (`filter.modalities`) instead of forcing a
- * `metadata.source_type` predicate. The optional 4th argument is retained only
- * for callers not yet sending `?modality=`.
+ * period for another date field, and the timeline's range. The mode is not
+ * a predicate: it goes to the facade as `?modality=` (`fetchExplore`), which
+ * searches texts and images natively.
  */
-export function predicatesOf(
-  selection: Selection,
-  types: Map<string, Field["type"]>,
-  range?: Range,
-  modality?: Modality,
-) {
+export function predicatesOf(selection: Selection, types: Map<string, Field["type"]>, range?: Range) {
   const out = Object.entries(selection)
     // A field of unknown type cannot be filtered on yet, and a date value
     // that is not a period cannot bound one: both are left out.
@@ -220,13 +199,6 @@ export function predicatesOf(
         : { field, any_of: values.map((v) => typed(v, types.get(field))) },
     );
   if (range) out.push({ field: TIMELINE_FIELD, ...rangeBounds(range) });
-  if (!selection["metadata.source_type"]?.length) {
-    if (modality === "image") {
-      out.push({ field: "metadata.source_type", any_of: [...IMAGE_SOURCE_TYPES] });
-    } else if (modality === "text") {
-      out.push({ field: "metadata.source_type", any_of: [...TEXT_SOURCE_TYPES] });
-    }
-  }
   return out.sort((a, b) => a.field.localeCompare(b.field));
 }
 
