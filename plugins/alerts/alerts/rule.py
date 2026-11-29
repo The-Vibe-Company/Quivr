@@ -73,6 +73,7 @@ def evaluate(invocation: SubscriptionInvocation) -> list[Decision]:
     decisions: dict[str, Decision] = {}
     ready_described = []
     keyword_outcomes = {}
+    prepared_vectors: vectors.PreparedVectors | None = None
     for evaluation in invocation.evaluations:
         kind = evaluation.expression.get("kind")
         if kind not in WAITS_BY_DEFAULT:
@@ -96,7 +97,12 @@ def evaluate(invocation: SubscriptionInvocation) -> list[Decision]:
         elif kind == "keywords":
             decisions[evaluation.id] = decide_keywords(article, evaluation)
         elif backend == "vectors":
-            decisions[evaluation.id] = with_keywords(vectors.decide(record, evaluation, invocation.configuration), article, evaluation, outcome)
+            if prepared_vectors is None:
+                prepared_vectors = vectors.prepare(record)
+            decisions[evaluation.id] = with_keywords(
+                vectors.decide(record, evaluation, invocation.configuration, prepared=prepared_vectors),
+                article, evaluation, outcome,
+            )
         else:
             ready_described.append(evaluation)
     if ready_described:

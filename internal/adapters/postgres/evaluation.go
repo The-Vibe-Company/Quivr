@@ -27,7 +27,11 @@ type EvaluationStore struct {
 	Page int
 }
 
-var _ monitoring.EvaluationStore = EvaluationStore{}
+var (
+	_ monitoring.EvaluationStore  = EvaluationStore{}
+	_ monitoring.TargetBatchStore = EvaluationStore{}
+	_ monitoring.IntentBatchStore = EvaluationStore{}
+)
 
 func (s EvaluationStore) page() int {
 	if s.Page > 0 {
@@ -323,6 +327,99 @@ WHERE v.organization=$1 AND v.id=$2`, in.Organization, in.SubscriptionVersionID,
 	return t, unmarshalNumbers(definition, &t.Definition)
 }
 
+// Targets reads targets for multiple intents of one Organization in a single
+// query, computing embedding enrichment once per distinct (version_id, corpus_id).
+func (s EvaluationStore) Targets(ctx context.Context, intents []monitoring.Intent) ([]monitoring.TargetResult, error) {
+	if len(intents) == 0 {
+		return nil, nil
+	}
+	org := intents[0].Organization
+	subVersions := make([]string, len(intents))
+	versionIDs := make([]string, len(intents))
+	corpusIDs := make([]string, len(intents))
+	sequences := make([]int64, len(intents))
+	for i, in := range intents {
+		if in.Organization != org {
+			return nil, errors.New("target batch must name one organization")
+		}
+		subVersions[i] = in.SubscriptionVersionID
+		versionIDs[i] = in.VersionID
+		corpusIDs[i] = in.CorpusID
+		sequences[i] = in.Sequence
+	}
+	rows, err := s.Pool.Query(ctx, `WITH requested AS (
+  SELECT * FROM unnest($2::text[],$3::text[],$4::text[],$5::bigint[])
+    WITH ORDINALITY AS x(subscription_version_id,version_id,corpus_id,sequence,ordinal)),
+enrichment AS MATERIALIZED (
+  SELECT d.version_id,d.corpus_id,
+    EXISTS(SELECT 1 FROM segments sg JOIN LATERAL `+embeddingCoverageForSegmentSQL("sg.organization", "sg.id")+` ec ON true
+      WHERE sg.organization=$1 AND sg.version_id=d.version_id AND ec.generation_id=`+routedGenerationSQL("$1", "d.corpus_id")+`) AS enriched
+  FROM (SELECT DISTINCT version_id,corpus_id FROM requested) d)
+SELECT x.ordinal,
+  (v.id IS NOT NULL AND s.id IS NOT NULL AND q.id IS NOT NULL) AS found,
+  coalesce(s.enabled,false),
+  CASE WHEN v.id IS NOT NULL THEN `+supersededPointSQL("v", "x.sequence")+` ELSE false END,
+  coalesce(v.subscription_id,''),
+  coalesce(v.id,''),
+  coalesce(v.saved_query_id,''),
+  coalesce(v.saved_query_version_id,''),
+  coalesce(v.evaluator,'{}'::jsonb),
+  coalesce(v.destination_id,''),
+  coalesce(v.activation_position,0),
+  coalesce(q.corpus_ids,'{}'::text[]),
+  coalesce(q.definition,'{}'::jsonb),
+  coalesce(s.owner,''),
+  e.enriched,
+  EXISTS(SELECT 1 FROM evaluation_intents d WHERE d.organization=$1 AND d.subscription_version_id=x.subscription_version_id
+    AND d.record_version_id=x.version_id AND d.sequence<>x.sequence AND d.kind='evaluation' AND d.state='done' AND d.outcome IN `+decidedOutcomes+`),
+  coalesce(q.query_vectors,'[]'::jsonb)
+FROM requested x
+JOIN enrichment e ON e.version_id=x.version_id AND e.corpus_id=x.corpus_id
+LEFT JOIN subscription_versions v ON v.organization=$1 AND v.id=x.subscription_version_id
+LEFT JOIN subscriptions s ON (s.organization,s.id)=(v.organization,v.subscription_id)
+LEFT JOIN saved_query_versions q ON (q.organization,q.id)=(v.organization,v.saved_query_version_id)
+ORDER BY x.ordinal`, org, subVersions, versionIDs, corpusIDs, sequences)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	results := make([]monitoring.TargetResult, 0, len(intents))
+	for rows.Next() {
+		var ordinal int
+		var found bool
+		var t monitoring.Target
+		v := &t.Subscription
+		var evaluator, definition, vectors []byte
+		if err = rows.Scan(&ordinal, &found, &t.Enabled, &t.Superseded, &v.SubscriptionID, &v.VersionID, &v.SavedQueryID, &v.SavedQueryVersionID, &evaluator, &v.DestinationID, &v.ActivationPosition, &v.CorpusIDs, &definition, &v.Owner, &t.Enriched, &t.Decided, &vectors); err != nil {
+			return nil, err
+		}
+		if ordinal != len(results)+1 {
+			return nil, errors.New("target batch order differs from inputs")
+		}
+		if !found {
+			results = append(results, monitoring.TargetResult{Found: false})
+			continue
+		}
+		if err = unmarshalNumbers(evaluator, &v.Evaluator); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal(vectors, &t.QueryVectors); err != nil {
+			return nil, err
+		}
+		if err = unmarshalNumbers(definition, &t.Definition); err != nil {
+			return nil, err
+		}
+		results = append(results, monitoring.TargetResult{Target: t, Found: true})
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(results) != len(intents) {
+		return nil, errors.New("target batch count differs from inputs")
+	}
+	return results, nil
+}
+
 func (s EvaluationStore) Complete(ctx context.Context, in monitoring.Intent, outcome string) error {
 	tx, err := s.Pool.Begin(ctx)
 	if err != nil {
@@ -337,6 +434,79 @@ func (s EvaluationStore) Complete(ctx context.Context, in monitoring.Intent, out
 	}
 	return tx.Commit(ctx)
 }
+
+// CompleteIntents completes a batch of pending intents of one Organization in
+// a single transaction, updating record_versions.evaluated_at and queue backlog
+// totals once for the batch.
+func (s EvaluationStore) CompleteIntents(ctx context.Context, items []monitoring.IntentCompletion) error {
+	if len(items) == 0 {
+		return nil
+	}
+	org := items[0].Intent.Organization
+	versions := make([]string, len(items))
+	sequences := make([]int64, len(items))
+	outcomes := make([]string, len(items))
+	for i, item := range items {
+		if item.Intent.Organization != org {
+			return errors.New("intent completion batch must name one organization")
+		}
+		versions[i] = item.Intent.SubscriptionVersionID
+		sequences[i] = item.Intent.Sequence
+		outcomes[i] = item.Outcome
+	}
+	tx, err := s.Pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, completeIntentsBatchSQL, org, versions, sequences, outcomes); err != nil {
+		return err
+	}
+	if err = observeQueueIntents(ctx, tx, org, versions, sequences); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// completeIntentsBatchSQL completes pending intents in one statement and sets
+// record_versions.evaluated_at once when every evaluation intent of a Version
+// has settled. It guards against both pre-existing and newly-written not_ready
+// intents in the same batch.
+const completeIntentsBatchSQL = `WITH requested AS (
+  SELECT DISTINCT ON (subscription_version_id,sequence) subscription_version_id,sequence,outcome
+  FROM unnest($2::text[],$3::bigint[],$4::text[])
+    WITH ORDINALITY AS x(subscription_version_id,sequence,outcome,ordinal)
+  ORDER BY subscription_version_id,sequence,ordinal),
+done AS (
+  UPDATE evaluation_intents i SET state='done',outcome=x.outcome,error_code='',lease_until='-infinity'
+  FROM requested x WHERE i.organization=$1 AND i.subscription_version_id=x.subscription_version_id
+    AND i.sequence=x.sequence AND i.state='pending'
+  RETURNING i.organization,i.record_version_id,i.kind,i.subscription_id,i.subscription_version_id,i.sequence,i.outcome),
+evaluated AS (
+  SELECT DISTINCT organization,record_version_id FROM done WHERE kind='evaluation' AND outcome<>'not_ready')
+UPDATE record_versions v SET evaluated_at=clock_timestamp() FROM evaluated
+WHERE v.organization=evaluated.organization AND v.id=evaluated.record_version_id
+  AND v.evaluated_at IS NULL AND v.materialized_at IS NOT NULL
+  AND NOT EXISTS(SELECT 1 FROM evaluation_intents p WHERE p.organization=v.organization AND p.record_version_id=v.id
+    AND p.kind='evaluation' AND p.state='pending'
+    AND NOT EXISTS(SELECT 1 FROM done d WHERE d.organization=p.organization
+      AND d.subscription_version_id=p.subscription_version_id AND d.sequence=p.sequence))
+  AND NOT EXISTS(SELECT 1 FROM evaluation_intents n WHERE n.organization=v.organization AND n.record_version_id=v.id
+    AND n.outcome='not_ready'
+    AND NOT EXISTS(SELECT 1 FROM subscription_versions e JOIN evaluation_intents d ON d.organization=e.organization AND d.subscription_version_id=e.id
+      WHERE e.organization=n.organization AND e.subscription_id=n.subscription_id
+      AND d.record_version_id=n.record_version_id AND d.kind='evaluation' AND d.state='done' AND d.outcome<>'not_ready')
+    AND NOT EXISTS(SELECT 1 FROM subscription_versions e JOIN done d ON d.organization=e.organization AND d.subscription_version_id=e.id
+      WHERE e.organization=n.organization AND e.subscription_id=n.subscription_id
+      AND d.record_version_id=n.record_version_id AND d.kind='evaluation' AND d.outcome<>'not_ready'))
+  AND NOT EXISTS(SELECT 1 FROM done n WHERE n.organization=v.organization AND n.record_version_id=v.id
+    AND n.kind='evaluation' AND n.outcome='not_ready'
+    AND NOT EXISTS(SELECT 1 FROM subscription_versions e JOIN evaluation_intents d ON d.organization=e.organization AND d.subscription_version_id=e.id
+      WHERE e.organization=n.organization AND e.subscription_id=n.subscription_id
+      AND d.record_version_id=n.record_version_id AND d.kind='evaluation' AND d.state='done' AND d.outcome<>'not_ready')
+    AND NOT EXISTS(SELECT 1 FROM subscription_versions e JOIN done d ON d.organization=e.organization AND d.subscription_version_id=e.id
+      WHERE e.organization=n.organization AND e.subscription_id=n.subscription_id
+      AND d.record_version_id=n.record_version_id AND d.kind='evaluation' AND d.outcome<>'not_ready'))`
 
 // completeIntentSQL completes a pending intent. When it leaves every
 // Subscription asked about its Record Version decided, the same statement
@@ -416,6 +586,82 @@ func (s EvaluationStore) CommitNoMatch(ctx context.Context, in monitoring.Intent
 		return monitoring.OutcomeNoMatch, s.Complete(ctx, in, monitoring.OutcomeNoMatch)
 	}
 	return s.commit(ctx, in, func(tx pgx.Tx) (string, error) { return commitNoMatch(ctx, tx, in) })
+}
+
+// CommitNoMatches records negative decisions for a batch of intents of one
+// Organization. Intents without a prior positive Match on another Version
+// complete together in a single transaction; corrections with a prior Match
+// commit under the Organization journal lock.
+func (s EvaluationStore) CommitNoMatches(ctx context.Context, intents []monitoring.Intent) ([]string, error) {
+	if len(intents) == 0 {
+		return []string{}, nil
+	}
+	org := intents[0].Organization
+	records := make([]string, len(intents))
+	subscriptions := make([]string, len(intents))
+	versions := make([]string, len(intents))
+	for i, in := range intents {
+		if in.Organization != org {
+			return nil, errors.New("no-match batch must name one organization")
+		}
+		records[i] = in.RecordID
+		subscriptions[i] = in.SubscriptionID
+		versions[i] = in.VersionID
+	}
+	rows, err := s.Pool.Query(ctx, `SELECT x.ordinal,
+  EXISTS(SELECT 1 FROM matches m WHERE m.organization=$1 AND m.record_id=x.record_id
+    AND m.subscription_id=x.subscription_id AND m.record_version_id<>x.version_id)
+FROM unnest($2::text[],$3::text[],$4::text[]) WITH ORDINALITY AS x(record_id,subscription_id,version_id,ordinal)
+ORDER BY x.ordinal`, org, records, subscriptions, versions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var plain []monitoring.IntentCompletion
+	var plainIdx []int
+	var alertedIdx []int
+	seen := 0
+	for rows.Next() {
+		var ordinal int
+		var alerted bool
+		if err = rows.Scan(&ordinal, &alerted); err != nil {
+			return nil, err
+		}
+		if ordinal != seen+1 {
+			return nil, errors.New("no-match batch order differs from inputs")
+		}
+		if alerted {
+			alertedIdx = append(alertedIdx, seen)
+		} else {
+			plain = append(plain, monitoring.IntentCompletion{Intent: intents[seen], Outcome: monitoring.OutcomeNoMatch})
+			plainIdx = append(plainIdx, seen)
+		}
+		seen++
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if seen != len(intents) {
+		return nil, errors.New("no-match batch count differs from inputs")
+	}
+	outcomes := make([]string, len(intents))
+	for _, idx := range alertedIdx {
+		in := intents[idx]
+		outcome, err := s.commit(ctx, in, func(tx pgx.Tx) (string, error) { return commitNoMatch(ctx, tx, in) })
+		if err != nil {
+			return nil, err
+		}
+		outcomes[idx] = outcome
+	}
+	if len(plain) > 0 {
+		if err := s.CompleteIntents(ctx, plain); err != nil {
+			return nil, err
+		}
+		for _, idx := range plainIdx {
+			outcomes[idx] = monitoring.OutcomeNoMatch
+		}
+	}
+	return outcomes, nil
 }
 
 // CommitWithdrawal consumes a withdrawal intent. It does not run the positive

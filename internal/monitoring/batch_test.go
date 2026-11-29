@@ -22,6 +22,8 @@ type phraseEvaluator struct {
 	err      error
 	// poison fails every call carrying this expression text.
 	poison string
+	// notReady returns DecisionNotReady for items carrying this expression text.
+	notReady string
 	// failAll fails every call with this error.
 	failAll error
 	mu      sync.Mutex
@@ -51,6 +53,10 @@ func (p *phraseEvaluator) Evaluate(_ context.Context, b monitoring.Batch) ([]mon
 	out := make([]monitoring.Outcome, len(b.Items))
 	for i, item := range b.Items {
 		text, _ := item.Expression["text"].(string)
+		if p.notReady != "" && text == p.notReady {
+			out[i] = monitoring.Outcome{Evaluation: monitoring.Evaluation{Decision: monitoring.DecisionNotReady}}
+			continue
+		}
 		out[i] = monitoring.Outcome{Evaluation: monitoring.Evaluation{Decision: monitoring.DecisionNoMatch}}
 		for _, part := range b.Article.Parts {
 			if strings.Contains(part.Text, text) {
@@ -288,4 +294,243 @@ func TestEngineDoesNotAskADecidedPairAgain(t *testing.T) {
 	if fmt.Sprint(store.completed) != "[duplicate]" {
 		t.Fatalf("completed %v", store.completed)
 	}
+}
+
+type vectorCountingVersions struct {
+	parts
+	vectorCalls int
+	vectors     *monitoring.ArticleVectors
+}
+
+func (v *vectorCountingVersions) ArticleVectors(context.Context, string, string, string) (*monitoring.ArticleVectors, error) {
+	v.vectorCalls++
+	return v.vectors, nil
+}
+
+type vectorAwareEvaluator struct {
+	*phraseEvaluator
+	partsOnly bool
+}
+
+func (vectorAwareEvaluator) WantsVectors() bool                   { return true }
+func (v vectorAwareEvaluator) WantsPartVectorsWithoutQuery() bool { return v.partsOnly }
+
+// Article vectors are loaded only when at least one BatchItem carries QueryVectors,
+// or when the evaluator explicitly requests article part vectors without query vectors.
+func TestEngineLoadsVectorsOnlyWhenBatchCarriesQueryVectors(t *testing.T) {
+	articleVectors := &monitoring.ArticleVectors{SpaceID: "space-1", Ready: true, Parts: map[string][]monitoring.SegmentVector{"body": {{SegmentID: "s1", Vector: []float32{1, 0}}}}}
+
+	t.Run("no query vectors skips ArticleVectors", func(t *testing.T) {
+		base := &phraseEvaluator{max: 32}
+		store, engine, _ := batchScenario(base, "strike", "election")
+		versions := &vectorCountingVersions{parts: parts{{Key: "title", Role: "title", Text: "Harbour strike"}}, vectors: articleVectors}
+		engine.Versions = versions
+		engine.Evaluators = monitoring.Evaluators{alertsKey: vectorAwareEvaluator{phraseEvaluator: base}}
+		if progressed, err := engine.Step(context.Background()); !progressed || err != nil {
+			t.Fatal(progressed, err)
+		}
+		if versions.vectorCalls != 0 {
+			t.Fatalf("ArticleVectors called %d times without QueryVectors, want 0", versions.vectorCalls)
+		}
+		if len(base.calls) != 1 || base.calls[0].Article.Vectors != nil {
+			t.Fatalf("expected nil Article.Vectors, got %+v", base.calls)
+		}
+		if len(store.matched) != 1 || len(store.negatives) != 1 {
+			t.Fatalf("matched=%v negatives=%v", store.matched, store.negatives)
+		}
+	})
+
+	t.Run("present query vector loads ArticleVectors once", func(t *testing.T) {
+		base := &phraseEvaluator{max: 32}
+		store, engine, _ := batchScenario(base, "strike", "election")
+		withVec := store.targets["subv-1"]
+		withVec.QueryVectors = []monitoring.QueryVector{{SpaceID: "space-1", Vector: []float32{1, 0}}}
+		store.targets["subv-1"] = withVec
+		versions := &vectorCountingVersions{parts: parts{{Key: "title", Role: "title", Text: "Harbour strike"}}, vectors: articleVectors}
+		engine.Versions = versions
+		engine.Evaluators = monitoring.Evaluators{alertsKey: vectorAwareEvaluator{phraseEvaluator: base}}
+		if progressed, err := engine.Step(context.Background()); !progressed || err != nil {
+			t.Fatal(progressed, err)
+		}
+		if versions.vectorCalls != 1 {
+			t.Fatalf("ArticleVectors called %d times, want 1", versions.vectorCalls)
+		}
+		if len(base.calls) != 1 || base.calls[0].Article.Vectors != articleVectors {
+			t.Fatalf("expected Article.Vectors populated, got %+v", base.calls)
+		}
+	})
+
+	t.Run("parts-only evaluator loads ArticleVectors without QueryVectors", func(t *testing.T) {
+		base := &phraseEvaluator{max: 32}
+		_, engine, _ := batchScenario(base, "strike", "election")
+		versions := &vectorCountingVersions{parts: parts{{Key: "title", Role: "title", Text: "Harbour strike"}}, vectors: articleVectors}
+		engine.Versions = versions
+		engine.Evaluators = monitoring.Evaluators{alertsKey: vectorAwareEvaluator{phraseEvaluator: base, partsOnly: true}}
+		if progressed, err := engine.Step(context.Background()); !progressed || err != nil {
+			t.Fatal(progressed, err)
+		}
+		if versions.vectorCalls != 1 {
+			t.Fatalf("ArticleVectors called %d times for parts-only evaluator, want 1", versions.vectorCalls)
+		}
+		if len(base.calls) != 1 || base.calls[0].Article.Vectors != articleVectors {
+			t.Fatalf("expected Article.Vectors populated for parts-only evaluator, got %+v", base.calls)
+		}
+	})
+}
+
+type batchedEvalStore struct {
+	*fakeEvaluation
+	mu                 sync.Mutex
+	targetBatchCalls   int
+	completeBatchCalls int
+	noMatchBatchCalls  int
+	matchBatchCalls    int
+	failNoMatches      bool
+	missing            map[string]bool
+	batchCompletions   []monitoring.IntentCompletion
+}
+
+func (b *batchedEvalStore) Targets(_ context.Context, intents []monitoring.Intent) ([]monitoring.TargetResult, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.targetBatchCalls++
+	out := make([]monitoring.TargetResult, len(intents))
+	for i, in := range intents {
+		if b.missing[in.SubscriptionVersionID] {
+			continue
+		}
+		t, ok := b.targets[in.SubscriptionVersionID]
+		if !ok {
+			t = b.target
+		}
+		out[i] = monitoring.TargetResult{Target: t, Found: true}
+	}
+	return out, nil
+}
+
+func (b *batchedEvalStore) CompleteIntents(_ context.Context, items []monitoring.IntentCompletion) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.completeBatchCalls++
+	b.batchCompletions = append(b.batchCompletions, items...)
+	for _, item := range items {
+		b.completed = append(b.completed, item.Outcome)
+	}
+	return nil
+}
+
+func (b *batchedEvalStore) CommitNoMatches(_ context.Context, intents []monitoring.Intent) ([]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.noMatchBatchCalls++
+	if b.failNoMatches {
+		return nil, fmt.Errorf("storage unavailable")
+	}
+	out := make([]string, len(intents))
+	for i, in := range intents {
+		b.negative++
+		b.negatives = append(b.negatives, in.SubscriptionVersionID)
+		out[i] = monitoring.OutcomeNoMatch
+	}
+	return out, nil
+}
+
+func (b *batchedEvalStore) CommitMatches(_ context.Context, matches []monitoring.MatchCommit) ([]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.matchBatchCalls++
+	out := make([]string, len(matches))
+	for i, m := range matches {
+		b.committed = append(b.committed, m.Evidence)
+		b.matched = append(b.matched, m.Intent.SubscriptionVersionID)
+		out[i] = monitoring.OutcomeMatched
+	}
+	return out, nil
+}
+
+// When the store implements TargetBatchStore, IntentBatchStore and MatchBatchStore,
+// admission reads all related targets in one query, rejected intents complete together,
+// and interleaved positive, negative and not_ready decisions across distinct
+// Subscriptions each flush in one batch call.
+func TestEngineUsesBatchedTargetAndIntentStores(t *testing.T) {
+	base, engine, _ := batchScenario(&phraseEvaluator{max: 32, notReady: "wait"}, "strike", "miss-1", "wait", "strike", "miss-2", "wait", "disabled", "missing")
+	disabled := base.targets["subv-6"]
+	disabled.Enabled = false
+	base.targets["subv-6"] = disabled
+	store := &batchedEvalStore{fakeEvaluation: base, missing: map[string]bool{"subv-7": true}}
+	engine.Store = store
+
+	if progressed, err := engine.Step(context.Background()); !progressed || err != nil {
+		t.Fatal(progressed, err)
+	}
+	// Only the first intent used single Target(); the 7 related intents used one Targets() batch.
+	if store.targeted != 1 || store.targetBatchCalls != 1 {
+		t.Fatalf("targeted=%d targetBatchCalls=%d, want 1 and 1", store.targeted, store.targetBatchCalls)
+	}
+	// CompleteIntents ran twice: once for the 2 admission rejections (disabled + missing)
+	// and once for the 2 interleaved DecisionNotReady evaluations.
+	if store.completeBatchCalls != 2 || len(store.batchCompletions) != 4 {
+		t.Fatalf("completeBatchCalls=%d completions=%+v", store.completeBatchCalls, store.batchCompletions)
+	}
+	gotCompletions := make([]string, len(store.batchCompletions))
+	for i, c := range store.batchCompletions {
+		gotCompletions[i] = c.Intent.SubscriptionVersionID + ":" + c.Outcome
+	}
+	if fmt.Sprint(gotCompletions) != "[subv-6:subscription_disabled subv-7:ineligible subv-2:not_ready subv-5:not_ready]" {
+		t.Fatalf("batchCompletions=%v", gotCompletions)
+	}
+	// Interleaved match/no_match across distinct Subscriptions flushed in 1 CommitMatches + 1 CommitNoMatches.
+	if store.matchBatchCalls != 1 || store.noMatchBatchCalls != 1 {
+		t.Fatalf("matchBatchCalls=%d noMatchBatchCalls=%d, want 1 and 1", store.matchBatchCalls, store.noMatchBatchCalls)
+	}
+	if got := sorted(store.matched); fmt.Sprint(got) != "[subv-0 subv-3]" {
+		t.Fatalf("matched=%v", got)
+	}
+	if got := sorted(store.negatives); fmt.Sprint(got) != "[subv-1 subv-4]" {
+		t.Fatalf("negatives=%v", got)
+	}
+
+	// A failed CommitNoMatches retries every intent in that batch with storage_unavailable.
+	base2, engine2, _ := batchScenario(&phraseEvaluator{max: 32}, "miss-1", "miss-2")
+	store2 := &batchedEvalStore{fakeEvaluation: base2, failNoMatches: true}
+	engine2.Store = store2
+	if progressed, err := engine2.Step(context.Background()); !progressed || err != nil {
+		t.Fatal(progressed, err)
+	}
+	if store2.noMatchBatchCalls != 1 || fmt.Sprint(store2.retried) != "[storage_unavailable storage_unavailable]" {
+		t.Fatalf("failed batch no-match: calls=%d retried=%v", store2.noMatchBatchCalls, store2.retried)
+	}
+
+	// Engine.Run wraps e.Store in matchCommitter; verify unwrapping still routes
+	// related targets and negative decisions through TargetBatchStore and IntentBatchStore.
+	base3, engine3, _ := batchScenario(&phraseEvaluator{max: 32}, "miss-1", "miss-2", "miss-3")
+	store3 := &batchedEvalStore{fakeEvaluation: base3}
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	origNoMatch := store3.CommitNoMatches
+	doneRun := make(chan struct{})
+	wrapper := &cancelOnNoMatchStore{batchedEvalStore: store3, onNoMatch: func(ctx context.Context, intents []monitoring.Intent) ([]string, error) {
+		defer cancel()
+		return origNoMatch(ctx, intents)
+	}}
+	engine3.Store = wrapper
+	engine3.Workers = 1
+	go func() {
+		engine3.Run(runCtx)
+		close(doneRun)
+	}()
+	<-doneRun
+	if store3.targetBatchCalls != 1 || store3.noMatchBatchCalls != 1 || len(store3.negatives) != 3 {
+		t.Fatalf("Engine.Run bypassed batch store through matchCommitter: targetBatchCalls=%d noMatchBatchCalls=%d negatives=%v",
+			store3.targetBatchCalls, store3.noMatchBatchCalls, store3.negatives)
+	}
+}
+
+type cancelOnNoMatchStore struct {
+	*batchedEvalStore
+	onNoMatch func(context.Context, []monitoring.Intent) ([]string, error)
+}
+
+func (c *cancelOnNoMatchStore) CommitNoMatches(ctx context.Context, intents []monitoring.Intent) ([]string, error) {
+	return c.onNoMatch(ctx, intents)
 }

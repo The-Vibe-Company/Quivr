@@ -137,6 +137,22 @@ class Vectors(unittest.TestCase):
         self.assertEqual(self.ask([({**expression(), "sources": ["elsewhere"]}, {})],
                                  record={"vectors_ready": False})[0]["decision"], "no_match")
 
+    def test_batch_normalizes_article_segment_vectors_once_per_request(self):
+        from alerts import vectors as alerts_vectors
+
+        parts = [
+            {"key": "title", "role": "title", "text": "Labour news", "vectors": [segment([0, 1], "title-1")]},
+            {"key": "body", "role": "body", "text": "Dockers stopped work.",
+             "vectors": [segment([0, -1], "body-1"), segment([3, 0], "body-2")]},
+        ]
+        evaluations = [(expression(), {}) for _ in range(5)]
+        query_vectors = [{"vector_space_id": SPACE, "vector": [2, 0]} for _ in range(5)]
+        with patch("alerts.vectors._unit", wraps=alerts_vectors._unit) as unit_spy:
+            decisions = self.ask(evaluations, parts=parts, query_vectors=query_vectors)
+        self.assertEqual([item["decision"] for item in decisions], ["match"] * 5)
+        # 3 article segments normalized once + 5 query vectors = 8 calls (not 3*5 + 5 = 20).
+        self.assertEqual(unit_spy.call_count, 8)
+
 
 if __name__ == "__main__":
     unittest.main()

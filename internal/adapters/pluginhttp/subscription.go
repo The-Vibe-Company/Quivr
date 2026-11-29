@@ -37,6 +37,14 @@ func (e Evaluator) WantsVectors() bool {
 	return vectors != nil && (vectors.Parts || vectors.Query)
 }
 
+// WantsPartVectorsWithoutQuery reports a plugin that declares vectors.parts
+// without vectors.query: it inspects article part vectors even when no
+// BatchItem carries QueryVectors.
+func (e Evaluator) WantsPartVectorsWithoutQuery() bool {
+	vectors := e.contribution().Vectors
+	return vectors != nil && vectors.Parts && !vectors.Query
+}
+
 func (e Evaluator) QueryText(expression map[string]any) string {
 	vectors := e.contribution().Vectors
 	if vectors == nil || !vectors.Query || !e.Pin.Offers(expression) {

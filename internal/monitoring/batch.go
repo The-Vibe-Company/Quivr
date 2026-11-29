@@ -51,6 +51,8 @@ const (
 	maxPartKeys    = 100
 	maxBackoff     = 5 * time.Minute
 	defaultGroup   = 64
+	// defaultWorkers is used when Engine.Workers is unset (<= 0).
+	defaultWorkers = 8
 	// maxConcurrentCalls bounds the evaluator calls one step runs at once.
 	maxConcurrentCalls = 4
 	// splitCallsPerChunk bounds the calls spent isolating a failing
@@ -63,7 +65,10 @@ func (e Engine) Run(ctx context.Context) {
 	var stop func()
 	e.Store, stop = startMatchCommitter(ctx, e.Store)
 	defer stop()
-	workers, poll := max(e.Workers, 1), e.Poll
+	workers, poll := e.Workers, e.Poll
+	if workers <= 0 {
+		workers = defaultWorkers
+	}
 	if poll <= 0 {
 		poll = 200 * time.Millisecond
 	}
@@ -183,6 +188,34 @@ func (e Engine) processIntent(ctx context.Context, in Intent) (worked bool, step
 			// The first intent alone still makes progress.
 			slog.WarnContext(ctx, "related evaluation claim unavailable", "error", boundedError(err))
 		}
+		if len(related) > 0 {
+			group = append(group, e.admitRelated(ctx, related, key)...)
+		}
+	}
+	article, err := e.Versions.Article(ctx, in.Organization, in.CorpusID, in.RecordID, in.VersionID)
+	if err != nil {
+		return true, e.retryAll(ctx, group, "content_unavailable")
+	}
+	items := distinctItems(group)
+	if err := loadVectors(ctx, evaluator, e.Versions, in.Organization, in.CorpusID, in.VersionID, &article, items); err != nil {
+		return true, e.retryAll(ctx, group, "content_unavailable")
+	}
+	batch := Batch{Organization: in.Organization, CorpusID: in.CorpusID, RecordID: in.RecordID, VersionID: in.VersionID, Enriched: first.target.Enriched, Article: article, Items: items}
+	outcomes, calls := e.evaluate(ctx, evaluator, batch)
+	e.Metrics.observeRecordVersion(calls)
+	for _, p := range group {
+		telemetry.Fail(span, outcomes[p.item].Err)
+	}
+	return true, e.applyGroup(ctx, group, article.Parts, outcomes)
+}
+
+// admitRelated reads targets for all related intents in one batch query when
+// the store supports TargetBatchStore, and batch-completes any rejected
+// intents when the store supports IntentBatchStore.
+func (e Engine) admitRelated(ctx context.Context, related []Intent, key string) []pending {
+	targetStore, batched := unwrapEvaluationStore(e.Store).(TargetBatchStore)
+	if !batched {
+		var admitted []pending
 		for _, r := range related {
 			p, ok, err := e.admit(ctx, r)
 			if err != nil {
@@ -195,24 +228,77 @@ func (e Engine) processIntent(ctx context.Context, in Intent) (worked bool, step
 				_ = e.retry(ctx, r, "evaluator_unavailable")
 				continue
 			}
-			group = append(group, p)
+			admitted = append(admitted, p)
+		}
+		return admitted
+	}
+	results, err := targetStore.Targets(ctx, related)
+	if err != nil || len(results) != len(related) {
+		if err != nil {
+			slog.WarnContext(ctx, "evaluation admission unavailable", "error", boundedError(err))
+		}
+		for _, r := range related {
+			if retryErr := e.retry(ctx, r, "storage_unavailable"); retryErr != nil {
+				slog.WarnContext(ctx, "evaluation admission unavailable", "error", boundedError(retryErr))
+			}
+		}
+		return nil
+	}
+	var admitted []pending
+	var completions []IntentCompletion
+	for i, r := range related {
+		res := results[i]
+		if !res.Found {
+			completions = append(completions, IntentCompletion{Intent: r, Outcome: OutcomeIneligible})
+			continue
+		}
+		if outcome, rejected := rejectedOutcome(res.Target); rejected {
+			completions = append(completions, IntentCompletion{Intent: r, Outcome: outcome})
+			continue
+		}
+		if EvaluatorKey(res.Target.Subscription.Evaluator) != key {
+			_ = e.retry(ctx, r, "evaluator_unavailable")
+			continue
+		}
+		admitted = append(admitted, pending{in: r, target: res.Target})
+	}
+	if len(completions) > 0 {
+		if err := e.completeIntents(ctx, completions); err != nil {
+			slog.WarnContext(ctx, "evaluation admission unavailable", "error", boundedError(err))
 		}
 	}
-	article, err := e.Versions.Article(ctx, in.Organization, in.CorpusID, in.RecordID, in.VersionID)
-	if err != nil {
-		return true, e.retryAll(ctx, group, "content_unavailable")
+	return admitted
+}
+
+func rejectedOutcome(target Target) (string, bool) {
+	if !target.Enabled {
+		return OutcomeSubscriptionDisabled, true
 	}
-	if err := loadVectors(ctx, evaluator, e.Versions, in.Organization, in.CorpusID, in.VersionID, &article); err != nil {
-		return true, e.retryAll(ctx, group, "content_unavailable")
+	if target.Superseded {
+		return OutcomeVersionSuperseded, true
 	}
-	items := distinctItems(group)
-	batch := Batch{Organization: in.Organization, CorpusID: in.CorpusID, RecordID: in.RecordID, VersionID: in.VersionID, Enriched: first.target.Enriched, Article: article, Items: items}
-	outcomes, calls := e.evaluate(ctx, evaluator, batch)
-	e.Metrics.observeRecordVersion(calls)
-	for _, p := range group {
-		telemetry.Fail(span, outcomes[p.item].Err)
+	if target.Decided {
+		// Another trigger of the same Version (enrichment after searchable)
+		// found the pair already decided: do not ask the evaluator again.
+		return OutcomeDuplicate, true
 	}
-	return true, e.applyGroup(ctx, group, article.Parts, outcomes)
+	return "", false
+}
+
+func (e Engine) completeIntents(ctx context.Context, items []IntentCompletion) error {
+	if len(items) == 0 {
+		return nil
+	}
+	if store, ok := unwrapEvaluationStore(e.Store).(IntentBatchStore); ok {
+		return store.CompleteIntents(ctx, items)
+	}
+	var errs []error
+	for _, item := range items {
+		if err := e.Store.Complete(ctx, item.Intent, item.Outcome); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // admit reads an intent's target and completes or retries an intent that
@@ -225,16 +311,8 @@ func (e Engine) admit(ctx context.Context, in Intent) (pending, bool, error) {
 	if err != nil {
 		return pending{}, false, e.retry(ctx, in, "storage_unavailable")
 	}
-	if !target.Enabled {
-		return pending{}, false, e.Store.Complete(ctx, in, OutcomeSubscriptionDisabled)
-	}
-	if target.Superseded {
-		return pending{}, false, e.Store.Complete(ctx, in, OutcomeVersionSuperseded)
-	}
-	if target.Decided {
-		// Another trigger of the same Version (enrichment after searchable)
-		// found the pair already decided: do not ask the evaluator again.
-		return pending{}, false, e.Store.Complete(ctx, in, OutcomeDuplicate)
+	if outcome, rejected := rejectedOutcome(target); rejected {
+		return pending{}, false, e.Store.Complete(ctx, in, outcome)
 	}
 	return pending{in: in, target: target}, true, nil
 }
@@ -295,9 +373,29 @@ type VectorReader interface {
 	ArticleVectors(context.Context, string, string, string) (*ArticleVectors, error)
 }
 
-func loadVectors(ctx context.Context, evaluator EvaluationPort, reader VersionReader, org, corpusID, versionID string, article *Article) error {
+func itemsNeedVectors(items []BatchItem) bool {
+	for _, item := range items {
+		if len(item.QueryVectors) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func loadVectors(ctx context.Context, evaluator EvaluationPort, reader VersionReader, org, corpusID, versionID string, article *Article, items []BatchItem) error {
 	requester, ok := evaluator.(interface{ WantsVectors() bool })
 	if !ok || !requester.WantsVectors() {
+		return nil
+	}
+	needsVectors := itemsNeedVectors(items)
+	if !needsVectors {
+		// Plugins that declare vectors.parts without vectors.query need article
+		// part vectors even when no BatchItem carries QueryVectors.
+		if partsOnly, ok := evaluator.(interface{ WantsPartVectorsWithoutQuery() bool }); ok && partsOnly.WantsPartVectorsWithoutQuery() {
+			needsVectors = true
+		}
+	}
+	if !needsVectors {
 		return nil
 	}
 	vectors, ok := reader.(VectorReader)
@@ -384,52 +482,231 @@ func (e Engine) evaluate(ctx context.Context, evaluator EvaluationPort, b Batch)
 	return outcomes, calls
 }
 
-// applyGroup commits consecutive validated positives together when the store
-// supports it. Flushing before another decision preserves the group's order,
-// including corrections whose negative and positive decisions may interact.
+func hasDuplicateSubscriptions(group []pending) bool {
+	if len(group) <= 1 {
+		return false
+	}
+	seen := make(map[string]struct{}, len(group))
+	for _, p := range group {
+		if _, exists := seen[p.in.SubscriptionID]; exists {
+			return true
+		}
+		seen[p.in.SubscriptionID] = struct{}{}
+	}
+	return false
+}
+
+// applyGroup commits decisions in batches when the store supports it. When
+// every intent in the group belongs to a distinct Subscription, independent
+// positive, negative and not_ready decisions share one batch per TraceContext;
+// if two intents share a Subscription, group order is preserved by flushing
+// between different decision kinds.
 func (e Engine) applyGroup(ctx context.Context, group []pending, parts []Part, outcomes []Outcome) error {
-	store, batched := e.Store.(MatchBatchStore)
-	var matches []MatchCommit
-	var errs []error
-	flush := func() {
-		if len(matches) == 0 {
-			return
+	matchStore, matchBatched := e.Store.(MatchBatchStore)
+	intentStore, intentBatched := unwrapEvaluationStore(e.Store).(IntentBatchStore)
+	if (matchBatched || intentBatched) && !hasDuplicateSubscriptions(group) {
+		return e.applyIndependentGroup(ctx, group, parts, outcomes, matchStore, matchBatched, intentStore, intentBatched)
+	}
+	return e.applyOrderedGroup(ctx, group, parts, outcomes, matchStore, matchBatched, intentStore, intentBatched)
+}
+
+func (e Engine) flushMatches(ctx context.Context, parentTrace string, store MatchBatchStore, matches []MatchCommit) error {
+	if len(matches) == 0 {
+		return nil
+	}
+	commitCtx, commitSpan := commitContext(ctx, parentTrace, matches[0].Intent.TraceContext)
+	if commitSpan != nil {
+		defer commitSpan.End()
+	}
+	committed, err := store.CommitMatches(commitCtx, matches)
+	if commitSpan != nil {
+		telemetry.Fail(commitSpan, err)
+	}
+	if err != nil || len(committed) != len(matches) {
+		var errs []error
+		for _, match := range matches {
+			if retryErr := e.retry(commitCtx, match.Intent, "storage_unavailable"); retryErr != nil {
+				errs = append(errs, retryErr)
+			}
 		}
-		commitCtx, commitSpan := commitContext(ctx, group[0].in.TraceContext, matches[0].Intent.TraceContext)
-		if commitSpan != nil {
-			defer commitSpan.End()
+		return errors.Join(errs...)
+	}
+	for i, match := range matches {
+		e.observeMatch(commitCtx, match.Intent, match.Evidence, committed[i])
+	}
+	return nil
+}
+
+func (e Engine) flushNoMatches(ctx context.Context, parentTrace string, store IntentBatchStore, intents []Intent) error {
+	if len(intents) == 0 {
+		return nil
+	}
+	commitCtx, commitSpan := commitContext(ctx, parentTrace, intents[0].TraceContext)
+	if commitSpan != nil {
+		defer commitSpan.End()
+	}
+	committed, err := store.CommitNoMatches(commitCtx, intents)
+	if commitSpan != nil {
+		telemetry.Fail(commitSpan, err)
+	}
+	if err != nil || len(committed) != len(intents) {
+		var errs []error
+		for _, in := range intents {
+			if retryErr := e.retry(commitCtx, in, "storage_unavailable"); retryErr != nil {
+				errs = append(errs, retryErr)
+			}
 		}
-		committed, err := store.CommitMatches(commitCtx, matches)
-		if commitSpan != nil {
-			telemetry.Fail(commitSpan, err)
+		return errors.Join(errs...)
+	}
+	for i, in := range intents {
+		slog.InfoContext(commitCtx, "evaluation committed", "organization", in.Organization, "subscription_id", in.SubscriptionID, "record_version_id", in.VersionID, "outcome", committed[i])
+	}
+	return nil
+}
+
+func (e Engine) flushCompletions(ctx context.Context, parentTrace string, store IntentBatchStore, items []IntentCompletion) error {
+	if len(items) == 0 {
+		return nil
+	}
+	commitCtx, commitSpan := commitContext(ctx, parentTrace, items[0].Intent.TraceContext)
+	if commitSpan != nil {
+		defer commitSpan.End()
+	}
+	err := store.CompleteIntents(commitCtx, items)
+	if commitSpan != nil {
+		telemetry.Fail(commitSpan, err)
+	}
+	return err
+}
+
+func (e Engine) applyIndependentGroup(ctx context.Context, group []pending, parts []Part, outcomes []Outcome, matchStore MatchBatchStore, matchBatched bool, intentStore IntentBatchStore, intentBatched bool) error {
+	type bucket struct {
+		trace     string
+		matches   []MatchCommit
+		noMatches []Intent
+		notReady  []IntentCompletion
+		other     []pending
+	}
+	byTrace := make(map[string]int, 1)
+	var buckets []*bucket
+	bucketFor := func(traceCtx string) *bucket {
+		if idx, ok := byTrace[traceCtx]; ok {
+			return buckets[idx]
 		}
-		if err != nil || len(committed) != len(matches) {
-			for _, match := range matches {
-				if err := e.retry(commitCtx, match.Intent, "storage_unavailable"); err != nil {
-					errs = append(errs, err)
+		b := &bucket{trace: traceCtx}
+		byTrace[traceCtx] = len(buckets)
+		buckets = append(buckets, b)
+		return b
+	}
+	for _, p := range group {
+		b := bucketFor(p.in.TraceContext)
+		result := outcomes[p.item]
+		if result.Err == nil {
+			switch result.Decision {
+			case DecisionMatch:
+				if matchBatched {
+					evidence := MatchEvidence{Evaluator: p.target.Subscription.Evaluator, Explanation: result.Explanation, PartKeys: result.PartKeys, Details: result.Details}
+					if validEvidence(evidence, parts) {
+						b.matches = append(b.matches, MatchCommit{Intent: p.in, Evidence: evidence})
+						continue
+					}
+				}
+			case DecisionNoMatch:
+				if intentBatched {
+					b.noMatches = append(b.noMatches, p.in)
+					continue
+				}
+			case DecisionNotReady:
+				if intentBatched {
+					b.notReady = append(b.notReady, IntentCompletion{Intent: p.in, Outcome: OutcomeNotReady})
+					continue
 				}
 			}
-		} else {
-			for i, match := range matches {
-				e.observeMatch(commitCtx, match.Intent, match.Evidence, committed[i])
+		}
+		b.other = append(b.other, p)
+	}
+	parentTrace := group[0].in.TraceContext
+	var errs []error
+	for _, b := range buckets {
+		if err := e.flushCompletions(ctx, parentTrace, intentStore, b.notReady); err != nil {
+			errs = append(errs, err)
+		}
+		if err := e.flushNoMatches(ctx, parentTrace, intentStore, b.noMatches); err != nil {
+			errs = append(errs, err)
+		}
+		if err := e.flushMatches(ctx, parentTrace, matchStore, b.matches); err != nil {
+			errs = append(errs, err)
+		}
+		for _, p := range b.other {
+			commitCtx, commitSpan := commitContext(ctx, parentTrace, p.in.TraceContext)
+			err := e.apply(commitCtx, p, parts, outcomes[p.item])
+			if commitSpan != nil {
+				telemetry.Fail(commitSpan, err)
+				commitSpan.End()
+			}
+			if err != nil {
+				errs = append(errs, err)
 			}
 		}
+	}
+	return errors.Join(errs...)
+}
+
+func (e Engine) applyOrderedGroup(ctx context.Context, group []pending, parts []Part, outcomes []Outcome, matchStore MatchBatchStore, matchBatched bool, intentStore IntentBatchStore, intentBatched bool) error {
+	parentTrace := group[0].in.TraceContext
+	var matches []MatchCommit
+	var noMatches []Intent
+	var notReady []IntentCompletion
+	var errs []error
+	flushAll := func() {
+		if err := e.flushMatches(ctx, parentTrace, matchStore, matches); err != nil {
+			errs = append(errs, err)
+		}
 		matches = nil
+		if err := e.flushNoMatches(ctx, parentTrace, intentStore, noMatches); err != nil {
+			errs = append(errs, err)
+		}
+		noMatches = nil
+		if err := e.flushCompletions(ctx, parentTrace, intentStore, notReady); err != nil {
+			errs = append(errs, err)
+		}
+		notReady = nil
 	}
 	for _, p := range group {
 		result := outcomes[p.item]
-		if batched && result.Err == nil && result.Decision == DecisionMatch {
-			evidence := MatchEvidence{Evaluator: p.target.Subscription.Evaluator, Explanation: result.Explanation, PartKeys: result.PartKeys, Details: result.Details}
-			if validEvidence(evidence, parts) {
-				if len(matches) > 0 && matches[0].Intent.TraceContext != p.in.TraceContext {
-					flush()
+		if result.Err == nil {
+			switch result.Decision {
+			case DecisionMatch:
+				if matchBatched {
+					evidence := MatchEvidence{Evaluator: p.target.Subscription.Evaluator, Explanation: result.Explanation, PartKeys: result.PartKeys, Details: result.Details}
+					if validEvidence(evidence, parts) {
+						if len(noMatches) > 0 || len(notReady) > 0 || (len(matches) > 0 && matches[0].Intent.TraceContext != p.in.TraceContext) {
+							flushAll()
+						}
+						matches = append(matches, MatchCommit{Intent: p.in, Evidence: evidence})
+						continue
+					}
 				}
-				matches = append(matches, MatchCommit{Intent: p.in, Evidence: evidence})
-				continue
+			case DecisionNoMatch:
+				if intentBatched {
+					if len(matches) > 0 || len(notReady) > 0 || (len(noMatches) > 0 && noMatches[0].TraceContext != p.in.TraceContext) {
+						flushAll()
+					}
+					noMatches = append(noMatches, p.in)
+					continue
+				}
+			case DecisionNotReady:
+				if intentBatched {
+					if len(matches) > 0 || len(noMatches) > 0 || (len(notReady) > 0 && notReady[0].Intent.TraceContext != p.in.TraceContext) {
+						flushAll()
+					}
+					notReady = append(notReady, IntentCompletion{Intent: p.in, Outcome: OutcomeNotReady})
+					continue
+				}
 			}
 		}
-		flush()
-		commitCtx, commitSpan := commitContext(ctx, group[0].in.TraceContext, p.in.TraceContext)
+		flushAll()
+		commitCtx, commitSpan := commitContext(ctx, parentTrace, p.in.TraceContext)
 		err := e.apply(commitCtx, p, parts, result)
 		if commitSpan != nil {
 			telemetry.Fail(commitSpan, err)
@@ -439,7 +716,7 @@ func (e Engine) applyGroup(ctx context.Context, group []pending, parts []Part, o
 			errs = append(errs, err)
 		}
 	}
-	flush()
+	flushAll()
 	return errors.Join(errs...)
 }
 

@@ -1,52 +1,109 @@
 """Local meaning checks over the core's stored Part and query vectors."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import math
+import operator
 from typing import Any
 
 from quivr_plugin import Decision, Evaluation, TerminalError, match, no_match, not_ready
+
+_NUMBER_TYPES = frozenset((float, int))
 
 
 def _unit(vector: Any) -> list[float] | None:
     if not isinstance(vector, list) or not vector:
         return None
-    if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in vector):
-        return None
+    types = set(map(type, vector))
+    if not types.issubset(_NUMBER_TYPES):
+        if any(isinstance(value, bool) or not isinstance(value, (int, float)) for value in vector):
+            return None
     try:
-        values = [float(value) for value in vector]
+        values = vector if types == {float} else list(map(float, vector))
     except (OverflowError, ValueError):
         return None
-    if not all(math.isfinite(value) for value in values):
+    if not math.isfinite(sum(values)) and not all(map(math.isfinite, values)):
         return None
-    scale = max(abs(value) for value in values)
-    if scale == 0:
+    scale = max(map(abs, values))
+    if scale == 0.0:
         return None
-    scaled = [value / scale for value in values]
-    norm = math.sqrt(math.fsum(value * value for value in scaled))
-    return [value / norm for value in scaled]
+    inv_scale = 1.0 / scale
+    if math.isfinite(inv_scale) and inv_scale != 0.0:
+        scaled = [value * inv_scale for value in values]
+    else:
+        scaled = [value / scale for value in values]
+    norm = math.sqrt(math.fsum(map(operator.mul, scaled, scaled)))
+    inv_norm = 1.0 / norm
+    return [value * inv_norm for value in scaled]
 
 
-def decide(record: dict[str, Any], evaluation: Evaluation, configuration: dict[str, Any]) -> Decision:
+@dataclass(frozen=True)
+class PreparedVectors:
+    """Pre-normalized article segment vectors grouped by dimension, built once per request."""
+
+    space: str
+    ready: bool
+    by_dim: dict[int, list[tuple[list[float], str, str]]]
+
+
+def prepare(record: dict[str, Any]) -> PreparedVectors:
+    """Normalize every valid segment vector of record once so all evaluations reuse them."""
     space = record.get("vector_space_id")
-    query = evaluation.to_dict().get("query_vector")
-    if (record.get("vectors_ready") is not True or not isinstance(space, str) or not space
-            or not isinstance(query, dict) or query.get("vector_space_id") != space):
+    ready = record.get("vectors_ready") is True and isinstance(space, str) and bool(space)
+    by_dim: dict[int, list[tuple[list[float], str, str]]] = {}
+    if not ready:
+        return PreparedVectors(space=space if isinstance(space, str) else "", ready=False, by_dim=by_dim)
+    for part in record.get("parts", []):
+        part_key = part["key"]
+        for segment in part.get("vectors") or ():
+            vector = _unit(segment.get("vector"))
+            if vector is None:
+                continue
+            by_dim.setdefault(len(vector), []).append((vector, part_key, segment["segment_id"]))
+    return PreparedVectors(space=space, ready=True, by_dim=by_dim)
+
+
+def _query_vector_fields(evaluation: Evaluation) -> tuple[str | None, Any]:
+    qv = getattr(evaluation, "query_vector", None)
+    if qv is None:
+        return None, None
+    if isinstance(qv, dict):
+        return qv.get("vector_space_id"), qv.get("vector")
+    return getattr(qv, "vector_space_id", None), getattr(qv, "vector", None)
+
+
+def decide(
+    record: dict[str, Any],
+    evaluation: Evaluation,
+    configuration: dict[str, Any],
+    *,
+    prepared: PreparedVectors | None = None,
+) -> Decision:
+    if prepared is None:
+        prepared = prepare(record)
+    query_space, raw_query_vector = _query_vector_fields(evaluation)
+    if not prepared.ready or query_space != prepared.space:
         return not_ready(evaluation, "Waiting for article and query vectors in the same vector space.")
-    query_vector = _unit(query.get("vector"))
+    query_vector = _unit(raw_query_vector)
     if query_vector is None:
         return not_ready(evaluation, "Waiting for a valid query vector.")
-    best = None
-    for part in record.get("parts", []):
-        for segment in part.get("vectors") or []:
-            vector = _unit(segment.get("vector"))
-            if vector is None or len(vector) != len(query_vector):
-                continue
-            similarity = max(-1.0, min(1.0, math.fsum(left * right for left, right in zip(query_vector, vector))))
-            if best is None or similarity > best[0]:
-                best = (similarity, part["key"], segment["segment_id"])
-    if best is None:
+    candidates = prepared.by_dim.get(len(query_vector))
+    if not candidates:
         return not_ready(evaluation, "Waiting for valid article vectors with the query's dimensions.")
+    best: tuple[float, str, str] | None = None
+    fsum = math.fsum
+    mul = operator.mul
+    for vector, part_key, segment_id in candidates:
+        similarity = fsum(map(mul, query_vector, vector))
+        if similarity > 1.0:
+            similarity = 1.0
+        elif similarity < -1.0:
+            similarity = -1.0
+        if best is None or similarity > best[0]:
+            best = (similarity, part_key, segment_id)
+    assert best is not None
     similarity, part_key, segment_id = best
+    space = prepared.space
     threshold = evaluation.configuration.get("threshold", configuration.get("vectors", {}).get("thresholds", {}).get(space))
     if threshold is None:
         raise TerminalError("vector_threshold_required", f"Set vectors.thresholds[{space!r}] on the alerts plugin "

@@ -95,6 +95,37 @@ type MatchBatchStore interface {
 	CommitMatches(ctx context.Context, matches []MatchCommit) ([]string, error)
 }
 
+// TargetResult is one intent's target lookup in a batch. Found is false when
+// the intent's pinned Subscription Version no longer exists (ErrNotFound).
+type TargetResult struct {
+	Target Target
+	Found  bool
+}
+
+// TargetBatchStore optionally reads targets for multiple intents of one
+// Organization in a single round trip. Results follow input order.
+type TargetBatchStore interface {
+	Targets(ctx context.Context, intents []Intent) ([]TargetResult, error)
+}
+
+// IntentCompletion pairs a pending intent with its terminal outcome.
+type IntentCompletion struct {
+	Intent  Intent
+	Outcome string
+}
+
+// IntentBatchStore optionally completes intents and commits negative decisions
+// in batches for one Organization. Outcomes from CommitNoMatches follow input
+// order. Unlike CommitMatches, CommitNoMatches may commit correction notices
+// (prior positive Matches on other Versions) in separate journal-locked
+// transactions before completing plain negative intents together; on a partial
+// failure, callers retry the batch safely because Retry only updates intents
+// that remain pending.
+type IntentBatchStore interface {
+	CompleteIntents(ctx context.Context, items []IntentCompletion) error
+	CommitNoMatches(ctx context.Context, intents []Intent) ([]string, error)
+}
+
 // Backlog is the bounded diagnostic view of evaluation work.
 type Backlog struct {
 	Pending  int
