@@ -636,9 +636,16 @@ export function ExplorerView({
   );
 }
 
-/** One exclusion per corpus, with every field it lacks. */
+/** One exclusion per corpus, with every field it lacks, or else why it was left out. */
 function mergeExclusions(list: Exclusion[]) {
-  const out = new Map<string, Set<string>>();
-  for (const e of list) out.set(e.corpus_id, new Set([...(out.get(e.corpus_id) || []), ...e.fields]));
-  return [...out].map(([corpus_id, fields]) => ({ corpus_id, fields: [...fields] }));
+  const out = new Map<string, { fields: Set<string>; reason?: Exclusion["reason"] }>();
+  for (const e of list) {
+    const known = out.get(e.corpus_id);
+    out.set(e.corpus_id, { fields: new Set([...(known?.fields || []), ...e.fields]), reason: known?.reason ?? e.reason });
+  }
+  return [...out].map(([corpus_id, { fields, reason }]): Exclusion => ({
+    corpus_id,
+    fields: [...fields],
+    ...(reason && !fields.size ? { reason } : {}),
+  }));
 }

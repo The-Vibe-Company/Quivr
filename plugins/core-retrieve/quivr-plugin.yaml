@@ -3,7 +3,7 @@
 # configurable weight, depth and fusion. Every stack pins it unless another retrieval
 # plugin is pinned. Check it with: quivr plugin inspect . && quivr plugin test .
 id: core.retrieve
-version: 1.3.0
+version: 1.3.1
 description: Keywords (BM25F on title and body), the served vector space, or both with configurable weight, candidate depth and fusion; defaults to alpha 0.5 by relative score.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
@@ -13,7 +13,7 @@ contributions:
     profiles:
       default:
         description: The index's ranking for the search mode, using the pin's weight, candidate depth and fusion settings; hybrid defaults to alpha 0.5 by relative score.
-        max_latency_ms: 500
+        max_latency_ms: 1500
         max_cost_cents: 0
       # Reserved for re-ranking and query rewriting (Spec 15 experiments); it
       # ranks like default until then, so clients can already select it.

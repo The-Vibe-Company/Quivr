@@ -14,7 +14,7 @@ Two plugins can each declare a profile called `deep`, and they are different pro
 
 | Full name | What it does; latency target and maximum reported cost |
 | --- | --- |
-| `core.retrieve/default` | Keywords, meaning or both, following the search's `mode`. 500 ms, no paid call. |
+| `core.retrieve/default` | Keywords, meaning or both, following the search's `mode`. 1.5 s, no paid call. |
 | `core.retrieve/deep` | Ranks like `default` today and makes no paid call; it only declares a larger allowance. 3 s, 1 cent. |
 | `jev.rerank/deep` | Re-ranks `core.retrieve/default` with Jev, a paid model. 3 s, 1 cent. |
 
@@ -95,7 +95,7 @@ curl -s "$QUIVR_API_URL/v0/search/profiles" -H "Authorization: Bearer $QUIVR_API
 
 {/* output */}
 ```text
-{"full_name":"core.retrieve/default","aliases":["default"],"max_latency_ms":500,"max_cost_cents":0}
+{"full_name":"core.retrieve/default","aliases":["default"],"max_latency_ms":1500,"max_cost_cents":0}
 {"full_name":"core.retrieve/deep","aliases":["deep"],"max_latency_ms":3000,"max_cost_cents":1}
 ```
 

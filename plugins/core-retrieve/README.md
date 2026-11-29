@@ -42,7 +42,7 @@ for a deployment example, trial mapping and Jev shortlist settings.
 
 | Profile | Budget | Strategy |
 | --- | --- | --- |
-| `default` | 500 ms, no paid call | the one above |
+| `default` | 1.5 s, no paid call | the one above |
 | `deep` | 3 s, 1 cent | the same, until re-ranking and query rewriting are measured (Spec 15) |
 
 ## Parity with the engine

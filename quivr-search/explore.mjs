@@ -53,6 +53,22 @@ const FACET_TIMEOUT_MS = 30000;
 const FACET_CONCURRENCY = 3;
 // The engine counts at most this many fields per request.
 const FACET_FIELDS = 16;
+// A search's upstream bound, its keyword retry's too: as long as the browser
+// waits (src/lib/search.ts), above the engine's own hard search deadline.
+export const SEARCH_TIMEOUT_MS = 20000;
+// The upstream bound of one listing page, Record, Version or corpus read.
+export const READ_TIMEOUT_MS = 15000;
+// Refusals that concern one corpus of several: the others still answer.
+const LIST_ISOLATED = new Set(["filter_too_broad"]);
+const SEARCH_ISOLATED = new Set(["modality_filter_unavailable", "filter_too_broad"]);
+// A listing cursor of the facade's own, for corpora listed one by one.
+const SPLIT_CURSOR = "split1.";
+// Rows of one engine page a split cursor may say were shown, at most.
+const MAX_PAGE_SKIP = 1000;
+// Why a corpus of several was left out, beyond the fields it lacks.
+const EXCLUSION_REASONS = new Set(["filter_too_broad", "modality_filter_unavailable", "metadata_filter_unavailable", "unavailable"]);
+const exclusionReason = (response) =>
+  response?.status === 422 && EXCLUSION_REASONS.has(response.data?.code) ? response.data.code : "unavailable";
 // Unpicked dates: months, or days when they span at most this many months,
 // or years when they span more than this many.
 const DAYS_UP_TO_MONTHS = 2;
@@ -377,7 +393,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   async function corpus(id, signal) {
     const known = corpora.get(id);
     if (known && Date.now() - known.at < CORPUS_TTL_MS) return known.value;
-    const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, 8000, signal);
+    const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, READ_TIMEOUT_MS, signal);
     if (response.status >= 500) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
     // A corpus the key cannot read, or that is gone, is not offered; any
     // other answer is passing, and the corpus is described again later.
@@ -414,7 +430,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       `/v0/records/${encodeURIComponent(record)}/versions/${encodeURIComponent(id)}`,
       "GET",
       undefined,
-      8000,
+      READ_TIMEOUT_MS,
       signal,
     );
     if (response.status === 404) return null;
@@ -425,8 +441,23 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     return response.data;
   }
 
-  // One listing page of the corpora under the predicates, newest first.
-  async function list(ids, predicates, limit, cursor, signal) {
+  // The engine's refusal of a listing page, as the Explorer says it.
+  function listRefusal(response) {
+    const code = response?.data?.code;
+    if (response?.status === 422 && code === "metadata_filter_unavailable")
+      return failure(
+        422,
+        "Un corpus choisi ne peut pas encore être filtré par métadonnées : il doit être reconstruit.",
+        "metadata_filter_unavailable",
+      );
+    if (response?.status === 422 && code === "filter_too_broad")
+      return failure(422, "Ce filtre couvre trop de documents : précisez-le, par exemple avec une période.", "filter_too_broad");
+    if (response?.status === 409) return failure(409, "La liste a changé. Rechargez-la.");
+    if (response?.status === 422) return failure(422, "Ce filtre n’est pas valide.");
+    return failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+  }
+
+  function recordsPath(ids, predicates, limit, cursor) {
     const query = new URLSearchParams({
       corpus_ids: ids.join(","),
       order: "accepted_at_desc",
@@ -434,17 +465,187 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     });
     if (predicates.length) query.set("metadata", JSON.stringify(predicates));
     if (cursor) query.set("page_cursor", cursor);
-    const response = await upstream(`/v0/records?${query}`, "GET", undefined, 8000, signal);
-    if (response.status === 422 && response.data?.code === "metadata_filter_unavailable")
-      throw failure(
-        422,
-        "Un corpus choisi ne peut pas encore être filtré par métadonnées : il doit être reconstruit.",
-        "metadata_filter_unavailable",
+    return `/v0/records?${query}`;
+  }
+
+  // One listing page of the corpora under the predicates, newest first.
+  // A filter too broad for one corpus of several (a large corpus next to
+  // small ones) leaves that corpus out instead of the whole list: the
+  // corpora are then listed one by one and merged, newest first, under a
+  // cursor of the facade's own.
+  async function list(ids, predicates, limit, cursor, signal) {
+    if (cursor?.startsWith(SPLIT_CURSOR))
+      return listApart(ids, predicates, limit, readSplit(cursor, ids, predicates), signal);
+    const response = await upstream(recordsPath(ids, predicates, limit, cursor), "GET", undefined, READ_TIMEOUT_MS, signal);
+    if (response.status === 200) return response.data;
+    if (ids.length > 1 && predicates.length && !cursor && response.status === 422 && LIST_ISOLATED.has(response.data?.code)) {
+      const lanes = new Map(ids.map((id) => [id, { cursor: null, skip: 0, last: null }]));
+      return listApart(ids, predicates, limit, { lanes, excluded: [] }, signal);
+    }
+    throw listRefusal(response);
+  }
+
+  // Where a split listing is: for each corpus still listed, the engine
+  // cursor of the page it reads (null for the first), how many of that
+  // page's rows were shown and the last one shown; and the corpora left out.
+  function writeSplit(lanes, excluded) {
+    if (!lanes.size) return undefined;
+    const state = {
+      l: [...lanes].map(([id, lane]) => [id, lane.cursor, lane.skip, lane.last]),
+      x: excluded.map((e) => [e.corpus_id, e.reason ?? null, e.fields]),
+    };
+    return SPLIT_CURSOR + Buffer.from(JSON.stringify(state)).toString("base64url");
+  }
+
+  // A split cursor read back; one for other corpora or filters, or not one
+  // of ours, is a list that changed, as the engine says of its own cursors.
+  function readSplit(cursor, ids, predicates) {
+    const changed = () => failure(409, "La liste a changé. Rechargez-la.");
+    let state;
+    try {
+      state = JSON.parse(Buffer.from(cursor.slice(SPLIT_CURSOR.length), "base64url").toString("utf8"));
+    } catch {
+      throw changed();
+    }
+    const known = new Set(ids);
+    const fields = new Set(predicates.map((p) => p.field));
+    const text = (v) => v === null || (typeof v === "string" && v.length > 0);
+    const lane = (l) =>
+      Array.isArray(l) && l.length === 4 && known.has(l[0]) && text(l[1]) && Number.isInteger(l[2]) && l[2] >= 0 && l[2] <= MAX_PAGE_SKIP && text(l[3]);
+    const left = (x) =>
+      Array.isArray(x) && x.length === 3 && known.has(x[0]) && (x[1] === null || EXCLUSION_REASONS.has(x[1])) &&
+      Array.isArray(x[2]) && x[2].every((f) => fields.has(f));
+    if (!state || !Array.isArray(state.l) || !state.l.length || !state.l.every(lane) || !Array.isArray(state.x) || !state.x.every(left))
+      throw changed();
+    return {
+      lanes: new Map(state.l.map(([id, at, skip, last]) => [id, { cursor: at, skip, last }])),
+      excluded: state.x.map(([corpus_id, reason, f]) => ({ corpus_id, fields: f, ...(reason ? { reason } : {}) })),
+    };
+  }
+
+  // One corpus's next rows of a split listing. A page read again may have
+  // moved: its rows already shown end at the last one shown when it is still
+  // there. A corpus that fails, other than for a listing that changed, is
+  // left out; one the browser left stops all.
+  async function lanePage(id, lane, predicates, limit, signal) {
+    let { cursor, skip, last } = lane;
+    try {
+      for (let reads = 0; reads < 3; reads++) {
+        const response = await upstream(recordsPath([id], predicates, limit, cursor), "GET", undefined, READ_TIMEOUT_MS, signal);
+        if (response.status !== 200) return { id, response };
+        const items = response.data?.items || [];
+        const at = last ? items.findIndex((r) => r.record_id === last) : -1;
+        const from = at >= 0 ? at + 1 : Math.min(skip, items.length);
+        const next = response.data?.next_page_cursor;
+        if (from < items.length || !next)
+          return { id, ok: true, cursor, skip: from, last, items: items.slice(from), next, excluded: response.data?.excluded_corpora || [] };
+        [cursor, skip, last] = [next, 0, null];
+      }
+      return { id, response: null };
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      return { id, response: null };
+    }
+  }
+
+  // The corpora listed one by one, merged newest first by their current
+  // Version's acceptance time (read once, kept for the page's rows), then by
+  // Record id. A corpus whose read rows run out while it has more ends the
+  // page there, so no later page holds a newer row.
+  async function listApart(ids, predicates, limit, { lanes, excluded }, signal) {
+    const read = await Promise.all(ids.filter((id) => lanes.has(id)).map((id) => lanePage(id, lanes.get(id), predicates, limit, signal)));
+    const failed = read.filter((r) => !r.ok);
+    const changed = failed.find((r) => r.response?.status === 409);
+    if (changed) throw listRefusal(changed.response);
+    const ok = read.filter((r) => r.ok);
+    if (!ok.length) {
+      // None answers: a refusal other than the filter's breadth says why, else that one.
+      const other = failed.find((r) => !(r.response?.status === 422 && LIST_ISOLATED.has(r.response.data?.code)));
+      throw listRefusal(other ? other.response : failed[0].response);
+    }
+    const accepted = new Map();
+    if (ok.length > 1) {
+      const queue = ok.flatMap((r) => r.items).filter((r) => r.current_version_id);
+      await Promise.all(
+        Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
+          for (let next; !signal?.aborted && (next = queue.shift()); ) {
+            const data = await version(next.record_id, next.current_version_id, signal).catch((error) => {
+              if (signal?.aborted) throw error;
+              return null;
+            });
+            const at = Date.parse(data?.accepted_at);
+            if (Number.isFinite(at)) accepted.set(next.record_id, at);
+          }
+        }),
       );
-    if (response.status === 409) throw failure(409, "La liste a changé. Rechargez-la.");
-    if (response.status === 422) throw failure(422, "Ce filtre n’est pas valide.");
-    if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
-    return response.data;
+      signal?.throwIfAborted();
+    }
+    const time = (r) => accepted.get(r.record_id) ?? -Infinity;
+    const newer = (a, b) => time(a) > time(b) || (time(a) === time(b) && a.record_id > b.record_id);
+    const heads = ok.map((r) => ({ ...r, taken: 0 }));
+    const items = [];
+    while (items.length < limit) {
+      let best;
+      for (const h of heads)
+        if (h.taken < h.items.length && (!best || newer(h.items[h.taken], best.items[best.taken]))) best = h;
+      if (!best) break;
+      items.push(best.items[best.taken++]);
+      if (best.taken === best.items.length && best.next) break;
+    }
+    const after = new Map();
+    for (const h of heads) {
+      if (h.taken < h.items.length)
+        after.set(h.id, { cursor: h.cursor, skip: h.skip + h.taken, last: h.taken ? h.items[h.taken - 1].record_id : h.last });
+      else if (h.next) after.set(h.id, { cursor: h.next, skip: 0, last: null });
+    }
+    const left = new Map(excluded.map((e) => [e.corpus_id, e]));
+    for (const e of ok.flatMap((r) => r.excluded)) if (!left.has(e.corpus_id)) left.set(e.corpus_id, e);
+    for (const r of failed) left.set(r.id, { corpus_id: r.id, fields: [], reason: exclusionReason(r.response) });
+    const next_page_cursor = writeSplit(after, [...left.values()]);
+    return {
+      items,
+      ...(left.size ? { excluded_corpora: [...left.values()] } : {}),
+      ...(next_page_cursor ? { next_page_cursor } : {}),
+    };
+  }
+
+  // One search of the corpora; a corpus mid-rebuild may have no query
+  // encoder for its serving vectors: retry once by keywords and mark the
+  // answer degraded, as the engine would.
+  async function searchOnce(ids, body, signal) {
+    const sent = { ...body, corpus_ids: ids };
+    let response = await upstream("/v0/search", "POST", sent, SEARCH_TIMEOUT_MS, signal);
+    if (response.status === 503 && response.data?.code === "model_unavailable") {
+      response = await upstream("/v0/search", "POST", { ...sent, mode: "lexical" }, SEARCH_TIMEOUT_MS, signal);
+      if (response.status === 200) response = { ...response, data: vectorsUnavailable(response.data, ids) };
+    }
+    return response;
+  }
+
+  // A filter one corpus of several cannot apply (one built before modalities
+  // were projected, next to multimodal ones) leaves that corpus out: each is
+  // asked alone, and those that answer are searched together, ranked as one.
+  async function searchApart(ids, body, signal, refused) {
+    const alone = await Promise.all(
+      ids.map((id) =>
+        searchOnce([id], body, signal).then(
+          (response) => ({ id, response }),
+          (error) => {
+            if (signal?.aborted) throw error;
+            return { id, response: null };
+          },
+        ),
+      ),
+    );
+    const ok = alone.filter((a) => a.response?.status === 200);
+    const left = alone.filter((a) => a.response?.status !== 200).map((a) => ({ corpus_id: a.id, fields: [], reason: exclusionReason(a.response) }));
+    if (!ok.length) {
+      // None answers: a failure other than the isolated refusals says why, else the first refusal.
+      const other = alone.find((a) => !(a.response?.status === 422 && SEARCH_ISOLATED.has(a.response.data?.code)));
+      return { response: other ? (other.response ?? { status: 503, data: {} }) : refused, left: [] };
+    }
+    const response = ok.length === 1 ? ok[0].response : await searchOnce(ok.map((a) => a.id), body, signal);
+    return { response, left };
   }
 
   // The best documents for a text under the predicates, as listing rows
@@ -456,25 +657,31 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       limit: SEARCH_LIMIT,
       ...(predicates.length ? { filter: { metadata: predicates } } : {}),
     };
-    let response = await upstream("/v0/search", "POST", body, 8000, signal);
-    // A corpus mid-rebuild may have no query encoder for its serving vectors:
-    // retry once by keywords and mark the answer degraded, as the engine would.
-    if (response.status === 503 && response.data?.code === "model_unavailable") {
-      response = await upstream("/v0/search", "POST", { ...body, mode: "lexical" }, 10000, signal);
-      if (response.status === 200) response = { ...response, data: vectorsUnavailable(response.data, ids) };
-    }
+    let response = await searchOnce(ids, body, signal);
+    let left = [];
+    if (ids.length > 1 && response.status === 422 && SEARCH_ISOLATED.has(response.data?.code))
+      ({ response, left } = await searchApart(ids, body, signal, response));
     if (response.status === 422 && response.data?.code === "metadata_filter_unavailable")
       throw failure(
         422,
         "Un corpus choisi ne peut pas encore être filtré par métadonnées : il doit être reconstruit.",
         "metadata_filter_unavailable",
       );
+    if (response.status === 422 && response.data?.code === "modality_filter_unavailable")
+      throw failure(
+        422,
+        "Un corpus choisi ne peut pas encore être filtré par type de contenu : il doit être reconstruit.",
+        "modality_filter_unavailable",
+      );
+    if (response.status === 422 && response.data?.code === "filter_too_broad")
+      throw failure(422, "Ce filtre couvre trop de documents : précisez-le, par exemple avec une période.", "filter_too_broad");
     if (response.status === 422 && response.data?.code === "query_too_long")
       throw failure(422, "Cette recherche est trop longue.");
     if (response.status === 422 && response.data?.code === "unsupported_search")
       throw failure(422, "La recherche par sens est indisponible. Réessayez par mots-clés.", "unsupported_search");
     if (response.status === 422) throw failure(422, "Cette recherche n’est pas valide.");
     if (response.status !== 200) throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
+    const excluded = [...(response.data.excluded_corpora || []), ...left];
     const seen = new Set();
     const hits = [...(response.data.items || [])]
       .sort((a, b) => a.rank - b.rank)
@@ -494,7 +701,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     const timing = parseServerTiming(response.serverTiming);
     return {
       items: records.filter(Boolean),
-      excluded_corpora: response.data.excluded_corpora,
+      ...(excluded.length ? { excluded_corpora: excluded } : {}),
       retrieval_profile: response.data.retrieval_profile,
       // As many passages as asked: more documents may match.
       bounded: (response.data.items || []).length >= SEARCH_LIMIT,
@@ -525,7 +732,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   const sources = new Map();
   async function sourceOf(record, signal) {
     if (sources.has(record)) return sources.get(record);
-    const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, 8000, signal);
+    const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, READ_TIMEOUT_MS, signal);
     if (response.status === 404 || response.status === 403) return null;
     if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
     sources.set(record, response.data.source);

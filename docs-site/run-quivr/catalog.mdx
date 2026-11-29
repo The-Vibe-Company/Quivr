@@ -117,7 +117,7 @@ from the configuration before installing it. Each model, dimension, revision or 
 
 The default retrieval plugin follows the search mode: `bm25` on the title and body for `lexical`, `near_vector` in every served space for `semantic`, and `hybrid` in every served space for `hybrid`. It merges candidates by score, keeps each segment once and breaks score ties by segment id. Optional pin settings select `dense_weight`, `candidate_count` and `hybrid_fusion`; defaults remain alpha 0.5, the search limit and relative-score fusion. See [Core retrieval settings](/run-quivr/search-profiles#core-retrieval-settings) for bounds and an example.
 
-It declares `default` (500 ms, no paid call) and `deep` (3 s, 1 cent). Its `deep` ranks like `default`; to re-rank, install `jev.rerank` and map the short name `deep` to `jev.rerank/deep` in `retrieval.profiles`. See [Re-rank deep searches with Jev](/run-quivr/rerank-with-jev) for that configuration. The api refuses to start without a retrieval plugin.
+It declares `default` (1.5 s, no paid call) and `deep` (3 s, 1 cent). Its `deep` ranks like `default`; to re-rank, install `jev.rerank` and map the short name `deep` to `jev.rerank/deep` in `retrieval.profiles`. See [Re-rank deep searches with Jev](/run-quivr/rerank-with-jev) for that configuration. The api refuses to start without a retrieval plugin.
 
 ## jev-rerank
 
