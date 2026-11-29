@@ -12,8 +12,8 @@ func TestRebuildConcurrencyConfiguration(t *testing.T) {
 		want  int
 		valid bool
 	}{
-		{`{}`, 48, true},
-		{`{"rebuild":{"concurrency":0}}`, 48, true},
+		{`{}`, 16, true},
+		{`{"rebuild":{"concurrency":0}}`, 16, true},
 		{`{"rebuild":{"concurrency":1}}`, 1, true},
 		{`{"rebuild":{"concurrency":256}}`, 256, true},
 		{`{"rebuild":{"concurrency":-1}}`, 0, false},

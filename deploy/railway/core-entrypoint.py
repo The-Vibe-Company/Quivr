@@ -511,7 +511,7 @@ def build_config(env):
         if not interval:
             raise ValueError('QUIVR_CONNECTOR_MIN_INTERVAL must be a positive duration')
         config['connector_min_interval'] = interval  # The engine validates Go durations.
-    # Optional: Versions a rebuild step covers in parallel (1-256, engine default 8).
+    # Optional: Versions a rebuild step covers in parallel (1-256, engine default 16).
     concurrency = env.get('QUIVR_REBUILD_CONCURRENCY', '').strip()
     if concurrency:
         if not concurrency.isdigit() or not 1 <= int(concurrency) <= 256:

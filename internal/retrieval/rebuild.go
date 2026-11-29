@@ -148,7 +148,7 @@ const DefaultRebuildStepBudget = time.Minute
 // Rebuild concurrency bounds Version work inside one activity. Plugin/provider
 // limits remain authoritative; activity slots are configured independently.
 const (
-	DefaultRebuildConcurrency = 48
+	DefaultRebuildConcurrency = 16
 	MaxRebuildConcurrency     = 256
 )
 
@@ -161,7 +161,7 @@ type Cancellation interface {
 // vectors, then activates it through canonical PostgreSQL routing.
 type Rebuilder struct {
 	// Concurrency bounds Versions deriving at once per Step; zero selects
-	// DefaultRebuildConcurrency (48). The supported range is 1–256; 1 derives
+	// DefaultRebuildConcurrency (16). The supported range is 1–256; 1 derives
 	// one Version at a time. Up to rebuildPipelineDepth batches more are read
 	// ahead of derivation or published behind it.
 	Concurrency int
