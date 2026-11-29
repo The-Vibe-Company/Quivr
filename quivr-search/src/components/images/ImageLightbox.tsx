@@ -167,7 +167,7 @@ export function ImageLightbox({
     item.media.blob_id || imagePartOf(detail?.version)?.content.blob_id || "";
   const scoreText = formatScore(item.score);
   const dateText = formatImageDate(item.created_at);
-  const explorerHref = `/?${
+  const explorerHref = `/?view=explorer&${
     item.corpus_id ? `corpora=${encodeURIComponent(item.corpus_id)}&` : ""
   }record=${encodeURIComponent(item.record_id)}`;
 

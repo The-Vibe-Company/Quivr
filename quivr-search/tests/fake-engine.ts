@@ -632,6 +632,7 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
           ),
           total: ordered.length,
           corpora: scopes,
+          ...(explorer.excluded?.length ? { excluded_corpora: explorer.excluded } : {}),
           timing: { total_ms: 98, core_ms: 74, phases: { encode: 52, index: 22 } },
         });
       }

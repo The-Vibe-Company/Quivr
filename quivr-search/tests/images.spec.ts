@@ -99,6 +99,27 @@ test("sur Tous, la galerie dit sans alerte quels corpus n’ont pas d’images",
   await expect(page.getByRole("note")).toHaveText("Sans image ici : « Espace démo ».");
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.locator(".notice")).toHaveCount(0);
+
+  // Visual search exclusions from images.mjs carry fields: ["modality"] and stay quiet too.
+  engine.explorer.excluded = [{ corpus_id: "demo", fields: ["modality"] }];
+  const harbor = cards(page).filter({ hasText: "Harbor at dawn" });
+  await harbor.hover();
+  await harbor.getByRole("button", { name: "Trouver des images similaires à Harbor at dawn" }).click();
+  await expect(visualPill(page)).toContainText("Images similaires à Harbor at dawn");
+  await expect(page.getByRole("note")).toHaveText("Sans image ici : « Espace démo ».");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+
+  // Operational exclusions (filter_too_broad, unavailable) keep their explicit reason instead of "Sans image ici".
+  engine.explorer.excluded = [{ corpus_id: "demo", fields: [], reason: "filter_too_broad" }];
+  await page.getByRole("button", { name: "Effacer la recherche par image" }).click();
+  await expect(page.getByRole("note")).toHaveText(
+    "Le corpus « Espace démo » est exclu : ce filtre y couvre trop de documents, précisez-le.",
+  );
+  engine.explorer.excluded = [{ corpus_id: "demo", fields: [], reason: "unavailable" }];
+  await page.goto("/?view=explorer&modality=image");
+  await expect(page.getByRole("note")).toHaveText(
+    "Le corpus « Espace démo » est exclu : il ne répond pas pour l’instant.",
+  );
   expect(await csp(page)).toEqual([]);
 });
 
@@ -160,7 +181,9 @@ test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvr
   await expect(visualPill(page)).toContainText("Images similaires à Harbor at dawn");
   expect(engine.imageSearches.at(-1)?.query_blob_id).toBe("blob_rec_photo");
   await cards(page).first().getByRole("button", { name: /^Ouvrir l’image/ }).click();
-  await lightbox.getByRole("link", { name: "Ouvrir la fiche" }).click();
+  const recordLink = lightbox.getByRole("link", { name: "Ouvrir la fiche" });
+  await expect(recordLink).toHaveAttribute("href", /^\/\?view=explorer&.*record=rec_photo$/);
+  await recordLink.click();
   await expect(page).toHaveURL(/record=rec_photo/);
   await expect(page.getByRole("article").getByRole("heading", { level: 2 })).toHaveText("Harbor at dawn");
   expect(await csp(page)).toEqual([]);
@@ -229,9 +252,39 @@ test("la recherche par image part du sélecteur ou d’un dépôt, s’affiche e
 test("« Importer une image » ouvre le formulaire d’import", async ({ page }) => {
   await page.goto("/?view=explorer");
   await page.getByRole("button", { name: "Importer une image" }).click();
-  await expect(page.getByRole("dialog", { name: "Importer une image" })).toBeVisible();
+  const dialog = page.getByRole("dialog", { name: "Importer une image" });
+  await expect(dialog).toBeVisible();
+  // Dropping an image into the import dialog selects it for import without triggering Explorer's visual search.
+  await page.evaluate((b64) => {
+    const bin = atob(b64);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], "import-drop.png", { type: "image/png" }));
+    const dropzone = document.querySelector(".upload-dropzone")!;
+    dropzone.dispatchEvent(new DragEvent("dragenter", { bubbles: true, cancelable: true, dataTransfer: dt }));
+    dropzone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
+  }, TINY_PNG.toString("base64"));
+  await expect(dialog).toContainText("import-drop.png");
+  await expect(visualPill(page)).toHaveCount(0);
+  // An accidental file drop outside the dropzone while a modal is open still prevents browser navigation
+  // without starting a background visual search.
+  const prevented = await page.evaluate((b64) => {
+    const bin = atob(b64);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], "outside-drop.png", { type: "image/png" }));
+    const main = document.querySelector("main")!;
+    const over = new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt });
+    const drop = new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt });
+    main.dispatchEvent(over);
+    main.dispatchEvent(drop);
+    return { over: over.defaultPrevented, drop: drop.defaultPrevented };
+  }, TINY_PNG.toString("base64"));
+  expect(prevented).toEqual({ over: true, drop: true });
+  await expect(visualPill(page)).toHaveCount(0);
+  expect(engine.imageSearches).toEqual([]);
   await page.getByRole("button", { name: "Fermer l’import d’image" }).click();
-  await expect(page.getByRole("dialog", { name: "Importer une image" })).toHaveCount(0);
+  await expect(dialog).toHaveCount(0);
 });
 
 test("la galerie tient sans débordement horizontal à 1440, 900 et 390 px, en clair et en sombre", async ({ page }) => {
@@ -243,18 +296,29 @@ test("la galerie tient sans débordement horizontal à 1440, 900 et 390 px, en c
     await page.setViewportSize(viewport);
     await page.goto("/?view=explorer&modality=image");
     await expect(cards(page)).toHaveCount(3);
+    // The import button keeps its accessible name even when collapsed to an icon on mobile.
+    await expect(page.getByRole("button", { name: "Importer une image" })).toBeVisible();
     for (const scheme of ["light", "dark"] as const) {
       await page.emulateMedia({ colorScheme: scheme });
       const fits = await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth);
       expect(fits, `${viewport.width}x${viewport.height} ${scheme}`).toBe(true);
     }
   }
-  // On a short desktop window the gallery scrolls inside the board, never the page.
+  // On a short desktop window the gallery scrolls inside the board, never the page,
+  // and resets its scroll position when switching corpora.
   await page.setViewportSize({ width: 1440, height: 480 });
   await page.goto("/?view=explorer&modality=image");
   await expect(cards(page)).toHaveCount(3);
   const gallery = page.getByRole("region", { name: "Images trouvées" });
   expect(await gallery.evaluate((el) => el.scrollHeight > el.clientHeight)).toBe(true);
   expect(await page.evaluate(() => document.documentElement.scrollHeight <= window.innerHeight)).toBe(true);
+  await gallery.evaluate((el) => {
+    el.scrollTop = 120;
+  });
+  expect(await gallery.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+  const switched = listed(page);
+  await page.getByRole("group", { name: "Corpus" }).getByRole("button", { name: /^Dépêches d’agence/ }).click();
+  await switched;
+  await expect.poll(() => gallery.evaluate((el) => el.scrollTop)).toBe(0);
   expect(await csp(page)).toEqual([]);
 });

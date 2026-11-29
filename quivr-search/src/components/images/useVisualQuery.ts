@@ -41,11 +41,14 @@ function readAsDataUrl(file: File, readerRef: { current: FileReader | null }): P
  */
 export function useVisualQuery({
   corpus,
+  disabled = false,
   onStart,
   onUnauthorized,
 }: {
   /** Where the query image is sent. */
   corpus: string;
+  /** Suppress page-level drag-and-drop while a modal dialog owns the screen. */
+  disabled?: boolean;
   /** A search by image starts: the text search gives way. */
   onStart: () => void;
   onUnauthorized: () => void;
@@ -127,23 +130,33 @@ export function useVisualQuery({
     setError("");
   }, []);
 
-  // A file dragged over the page can be dropped anywhere on it.
+  useEffect(() => {
+    if (!disabled) return;
+    dragDepth.current = 0;
+    setDragging(false);
+  }, [disabled]);
+
+  // A file dragged over the page can be dropped anywhere on it; when a modal
+  // owns the screen we still preventDefault() so an accidental outside drop
+  // never navigates the browser away from Explorer.
   const hasFiles = (event: DragEvent) => event.dataTransfer.types.includes("Files");
   const drop = {
     onDragEnter: (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
+      if (disabled) return;
       dragDepth.current += 1;
       setDragging(true);
     },
     onDragOver: (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
-      event.dataTransfer.dropEffect = "copy";
+      event.dataTransfer.dropEffect = disabled ? "none" : "copy";
     },
     onDragLeave: (event: DragEvent) => {
       if (!hasFiles(event)) return;
       event.preventDefault();
+      if (disabled) return;
       dragDepth.current = Math.max(0, dragDepth.current - 1);
       if (dragDepth.current === 0) setDragging(false);
     },
@@ -152,6 +165,7 @@ export function useVisualQuery({
       event.preventDefault();
       dragDepth.current = 0;
       setDragging(false);
+      if (disabled) return;
       void searchFile(event.dataTransfer.files?.[0]);
     },
   };
