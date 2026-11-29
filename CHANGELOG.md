@@ -1,5 +1,13 @@
 # Changelog
 
+## [2.6.1](https://github.com/The-Vibe-Company/quivr/compare/v2.6.0...v2.6.1) (2026-11-29)
+
+
+### Bug Fixes
+
+* **web:** polish Explorer after Challenger audit: a11y targets, gallery semantics, dead code ([#4112](https://github.com/The-Vibe-Company/quivr/issues/4112)) ([72e9aec](https://github.com/The-Vibe-Company/quivr/commit/72e9aecb55dedb7f7afda34040f3dd5404354e7a))
+* **web:** prevent stale-cursor loadMore on Explorer mode switch and harden cold image browse ([#4111](https://github.com/The-Vibe-Company/quivr/issues/4111)) ([5932b08](https://github.com/The-Vibe-Company/quivr/commit/5932b0896de456b3be0009d1aabc3abebb8f9f65))
+
 ## [2.6.0](https://github.com/The-Vibe-Company/quivr/compare/v2.5.2...v2.6.0) (2026-11-29)
 
 
