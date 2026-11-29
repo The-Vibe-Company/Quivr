@@ -3,15 +3,19 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
 // Observe the admission select after preflight validation, before canceling a
@@ -236,4 +240,78 @@ for line in sys.stdin:
 	finish(recovered, true)
 	release(g, "r")
 	finish(occupy, true)
+}
+
+// Owns omitting offsets for Special=true rows in the real Python tokenizer
+// helper and exact zero-alloc JSON sizing in encodeBatch.
+func TestTokenizerSpecialOmitsOffsetsAndJSONSizeExact(t *testing.T) {
+	tok := newFakeLocalTokenizer(t)
+	inputs := []tokenInput{
+		{Text: "hello world body passage", Special: false},
+		{Text: "title: Doc | text: hello world body passage", Special: true},
+	}
+	out, err := encodeBatch(t.Context(), tok, inputs)
+	if err != nil {
+		t.Fatalf("encodeBatch: %v", err)
+	}
+	if len(out) != 2 {
+		t.Fatalf("len(out) = %d, want 2", len(out))
+	}
+	if out[0].Tokens <= 0 || len(out[0].Offsets) != out[0].Tokens {
+		t.Fatalf("non-special row must return full offsets: %+v", out[0])
+	}
+	if out[1].Tokens <= 0 || len(out[1].Offsets) != 0 {
+		t.Fatalf("special row must omit offsets: %+v", out[1])
+	}
+
+	// Verify byteCounter also omits offsets on Special=true rows.
+	bcOut, err := (byteCounter{}).Encode(t.Context(), inputs)
+	if err != nil {
+		t.Fatalf("byteCounter.Encode: %v", err)
+	}
+	if bcOut[1].Tokens != len(inputs[1].Text)+specialTokens || len(bcOut[1].Offsets) != 0 {
+		t.Fatalf("byteCounter special row: %+v", bcOut[1])
+	}
+
+	// Verify tokenInputJSONSize matches json.Marshal across every ASCII byte,
+	// HTML-escaped characters, Unicode line/paragraph separators, multi-byte
+	// UTF-8, and invalid UTF-8 bytes.
+	samples := []string{
+		"",
+		"plain ascii 12345",
+		`quotes " and \ backslashes`,
+		"html <tag> & > <",
+		"lines\n\r\t\b\f\x00\x1f",
+		"unicode café 日本語 🚀 \u2028 \u2029",
+		string([]byte{0xff, 0xfe, 'a', 0x80}),
+	}
+	var allASCII []byte
+	for b := 0; b < 128; b++ {
+		allASCII = append(allASCII, byte(b))
+	}
+	samples = append(samples, string(allASCII))
+	for _, s := range samples {
+		for _, special := range []bool{false, true} {
+			in := tokenInput{Text: s, Special: special}
+			raw, err := json.Marshal(in)
+			if err != nil {
+				t.Fatalf("json.Marshal: %v", err)
+			}
+			if got := tokenInputJSONSize(in); got != len(raw) {
+				t.Fatalf("tokenInputJSONSize(%q, %v) = %d, want %d (raw=%q)", s, special, got, len(raw), raw)
+			}
+		}
+	}
+
+	// Oversized first row (> 4 MiB JSON line cap) is rejected before Encode is called.
+	counter := &countingWordCounter{}
+	oversized := []tokenInput{{Text: strings.Repeat("a", maxTokenizerLineBytes), Special: true}}
+	_, err = encodeBatch(t.Context(), counter, oversized)
+	var ingestErr *quivrplugin.IngestError
+	if !errors.As(err, &ingestErr) || ingestErr.Code != "tokenizer_unavailable" || !ingestErr.Retryable {
+		t.Fatalf("oversized first row err = %v, want retryable tokenizer_unavailable IngestError", err)
+	}
+	if got := counter.calls.Load(); got != 0 {
+		t.Fatalf("Encode called %d times for oversized first row, want 0", got)
+	}
 }

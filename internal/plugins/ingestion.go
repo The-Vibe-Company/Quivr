@@ -175,7 +175,7 @@ type IngestionSegment struct {
 	End             int                  `json:"end"`
 	SourceRanges    []SourceRange        `json:"source_ranges,omitempty"`
 	SourceSeparator string               `json:"source_separator,omitempty"`
-	Vectors         map[string][]float64 `json:"vectors"`
+	Vectors         map[string][]float32 `json:"vectors"`
 	LexicalText     string               `json:"lexical_text,omitempty"`
 	Region          *ImageRegion         `json:"region,omitempty"`
 	Modality        string               `json:"modality,omitempty"`
@@ -200,27 +200,52 @@ func CheckSegmentAndEmbedOutput(raw []byte, request IngestionRequestView, m *Man
 	if limit := IngestionMaxResponseBytes(m); len(raw) > limit {
 		return []Issue{{Code: CodeResponseTooLarge, Message: fmt.Sprintf("the response is %d bytes; the limit is %d (declared max_response_bytes, capped by the engine at %d)", len(raw), limit, EngineMaxResponseBytes)}}
 	}
-	if issues := ValidateDocument("ingestion-segment-and-embed-response.schema.json", raw); len(issues) > 0 {
-		return issues
-	}
-	var answer IngestionAnswer
-	if err := json.Unmarshal(raw, &answer); err != nil {
-		return []Issue{{Code: CodeSchema, Path: "/segments", Message: err.Error()}}
-	}
-	var wire struct {
-		Segments []map[string]json.RawMessage `json:"segments"`
-	}
-	if err := json.Unmarshal(raw, &wire); err != nil {
-		return []Issue{{Code: CodeSchema, Path: "/segments", Message: err.Error()}}
+	answer, masks, ok := decodeSegmentAndEmbedStrict(raw, m)
+	if !ok {
+		if issues := ValidateDocument("ingestion-segment-and-embed-response.schema.json", raw); len(issues) > 0 {
+			return issues
+		}
+		if err := json.Unmarshal(raw, &answer); err != nil {
+			return []Issue{{Code: CodeSchema, Path: "/segments", Message: err.Error()}}
+		}
+		var wire struct {
+			Segments []map[string]json.RawMessage `json:"segments"`
+		}
+		if err := json.Unmarshal(raw, &wire); err != nil {
+			return []Issue{{Code: CodeSchema, Path: "/segments", Message: err.Error()}}
+		}
+		masks = make([]segmentFieldMask, len(answer.Segments))
+		for i := range answer.Segments {
+			if i < len(wire.Segments) {
+				if _, ok := wire.Segments[i]["source_ranges"]; ok {
+					masks[i] |= fieldSourceRanges
+				}
+				if _, ok := wire.Segments[i]["source_separator"]; ok {
+					masks[i] |= fieldSourceSeparator
+				}
+				if _, ok := wire.Segments[i]["region"]; ok {
+					masks[i] |= fieldRegion
+				}
+				if _, ok := wire.Segments[i]["modality"]; ok {
+					masks[i] |= fieldModality
+				}
+				if _, ok := wire.Segments[i]["temporal"]; ok {
+					masks[i] |= fieldTemporal
+				}
+			}
+		}
 	}
 	var issues []Issue
-	partOrder := map[string]int{}
+	partOrder := make(map[string]int, len(request.Parts))
 	if limit := IngestionMaxSegments(m); len(answer.Segments) > limit {
 		issues = append(issues, Issue{Code: CodeTooManySegments, Path: "/segments",
 			Message: fmt.Sprintf("%d segments; the manifest declares at most %d (limits.max_segments)", len(answer.Segments), limit)})
 	}
-	parts := map[string]int{}
-	blobParts := map[string]bool{}
+	parts := make(map[string]int, len(request.Parts))
+	var blobParts map[string]bool
+	if len(request.BlobParts) > 0 {
+		blobParts = make(map[string]bool, len(request.BlobParts))
+	}
 	hasTitle := false
 	keys := make([]string, 0, len(request.Parts)+len(request.BlobParts))
 	for i, p := range request.Parts {
@@ -235,17 +260,25 @@ func CheckSegmentAndEmbedOutput(raw []byte, request IngestionRequestView, m *Man
 		blobParts[bp.Key] = true
 		keys = append(keys, bp.Key)
 	}
-	seen := map[string]int{}
+	seen := make(map[string]int, len(answer.Segments))
+	speaksMultimodalQuery := manifestSpeaks(m, FeatureMultimodalQuery)
+	speaksMultiPart := manifestSpeaks(m, FeatureMultiPartSegments)
+	speaksMultimodalIngest := manifestSpeaks(m, FeatureMultimodalIngestion)
 	for i, s := range answer.Segments {
-		path := fmt.Sprintf("/segments/%d", i)
-		rangesPresent, separatorPresent, regionPresent := sourceFieldsPresent(wire.Segments, i)
-		for _, field := range []string{"modality", "temporal"} {
-			if _, present := wire.Segments[i][field]; present && !manifestSpeaks(m, FeatureMultimodalQuery) {
-				issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/" + field,
-					Message: fmt.Sprintf("%s requires Plugin API %s or later", field, FeatureSince(FeatureMultimodalQuery))})
-			}
+		path := "/segments/" + strconv.Itoa(i)
+		mask := masks[i]
+		rangesPresent := mask&fieldSourceRanges != 0
+		separatorPresent := mask&fieldSourceSeparator != 0
+		regionPresent := mask&fieldRegion != 0
+		if mask&fieldModality != 0 && !speaksMultimodalQuery {
+			issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/modality",
+				Message: fmt.Sprintf("modality requires Plugin API %s or later", FeatureSince(FeatureMultimodalQuery))})
 		}
-		if (rangesPresent || separatorPresent) && !manifestSpeaks(m, FeatureMultiPartSegments) {
+		if mask&fieldTemporal != 0 && !speaksMultimodalQuery {
+			issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/temporal",
+				Message: fmt.Sprintf("temporal requires Plugin API %s or later", FeatureSince(FeatureMultimodalQuery))})
+		}
+		if (rangesPresent || separatorPresent) && !speaksMultiPart {
 			field := "source_ranges"
 			if !rangesPresent {
 				field = "source_separator"
@@ -253,7 +286,7 @@ func CheckSegmentAndEmbedOutput(raw []byte, request IngestionRequestView, m *Man
 			issues = append(issues, Issue{Code: CodeMultiPartUnsupported, Path: path + "/" + field,
 				Message: fmt.Sprintf("%s requires Plugin API %s or later", field, FeatureSince(FeatureMultiPartSegments))})
 		}
-		if regionPresent && !manifestSpeaks(m, FeatureMultimodalIngestion) {
+		if regionPresent && !speaksMultimodalIngest {
 			issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/region",
 				Message: fmt.Sprintf("region requires Plugin API %s or later", FeatureSince(FeatureMultimodalIngestion))})
 		}
@@ -264,7 +297,7 @@ func CheckSegmentAndEmbedOutput(raw []byte, request IngestionRequestView, m *Man
 			issues = append(issues, Issue{Code: CodeUnknownPartKey, Path: path + "/part_key",
 				Message: fmt.Sprintf("Part key %q is not a Part of the request (Parts: %v)", s.PartKey, keys)})
 		case isBlob:
-			if !manifestSpeaks(m, FeatureMultimodalIngestion) {
+			if !speaksMultimodalIngest {
 				issues = append(issues, Issue{Code: CodeMultimodalUnsupported, Path: path + "/part_key",
 					Message: fmt.Sprintf("Blob Part segments require Plugin API %s or later", FeatureSince(FeatureMultimodalIngestion))})
 			}
@@ -385,20 +418,6 @@ func ingestionPageIssues(answer IngestionAnswer, request IngestionRequestView, m
 		return bad("a final page must cover the entire remaining source")
 	}
 	return nil
-}
-
-// sourceFieldsPresent reports whether an answer explicitly carries additive
-// multi-Part or multimodal region fields. The decoded string cannot distinguish
-// an omitted separator from an explicitly empty separator, so inspect the wire
-// object for API admission checks.
-func sourceFieldsPresent(segments []map[string]json.RawMessage, index int) (rangesPresent, separatorPresent, regionPresent bool) {
-	if index < 0 || index >= len(segments) {
-		return false, false, false
-	}
-	_, rangesPresent = segments[index]["source_ranges"]
-	_, separatorPresent = segments[index]["source_separator"]
-	_, regionPresent = segments[index]["region"]
-	return rangesPresent, separatorPresent, regionPresent
 }
 
 // blobAnchorIssues checks the anchors of a Blob Part segment as the engine
@@ -571,9 +590,19 @@ func sourceRangeIssues(path string, segment IngestionSegment, parts map[string]i
 
 // vectorIssues checks one vector per requested space, with the declared
 // dimensions and values a 32-bit float index can hold.
-func vectorIssues(path string, vectors map[string][]float64, requested []string, m *Manifest) []Issue {
+func vectorIssues(path string, vectors map[string][]float32, requested []string, m *Manifest) []Issue {
+	// Fast path for the common single-space request.
+	if len(requested) == 1 && len(vectors) == 1 {
+		id := requested[0]
+		if vec, ok := vectors[id]; ok {
+			if issue := checkVector(path+"/"+pointerToken(id), id, vec, m); issue != nil {
+				return []Issue{*issue}
+			}
+			return nil
+		}
+	}
 	var issues []Issue
-	wanted := map[string]bool{}
+	wanted := make(map[string]bool, len(requested))
 	for _, id := range requested {
 		wanted[id] = true
 		if _, ok := vectors[id]; !ok {
@@ -600,7 +629,7 @@ func vectorIssues(path string, vectors map[string][]float64, requested []string,
 }
 
 // checkVector judges one vector against the declared space.
-func checkVector(path, space string, vector []float64, m *Manifest) *Issue {
+func checkVector[T float32 | float64](path, space string, vector []T, m *Manifest) *Issue {
 	declared, ok := DeclaredSpace(m, space)
 	if !ok {
 		return &Issue{Code: CodeUnrequestedSpace, Path: path, Message: fmt.Sprintf("space %q is not declared by the manifest", space)}
@@ -611,7 +640,8 @@ func checkVector(path, space string, vector []float64, m *Manifest) *Issue {
 	}
 	zero := true
 	for i, x := range vector {
-		if math.IsNaN(x) || math.IsInf(float64(float32(x)), 0) {
+		f64 := float64(x)
+		if math.IsNaN(f64) || math.IsInf(float64(float32(x)), 0) {
 			return &Issue{Code: CodeInvalidVector, Path: fmt.Sprintf("%s/%d", path, i), Message: fmt.Sprintf("%v does not fit a finite 32-bit float", x)}
 		}
 		if x != 0 {
@@ -635,6 +665,9 @@ func DeclaredSpace(m *Manifest, id string) (VectorSpace, bool) {
 
 // DecodeSegmentAndEmbed decodes an answer CheckSegmentAndEmbedOutput accepted.
 func DecodeSegmentAndEmbed(raw []byte) (IngestionAnswer, error) {
+	if answer, _, ok := decodeSegmentAndEmbedStrict(raw, nil); ok {
+		return answer, nil
+	}
 	var answer IngestionAnswer
 	err := json.Unmarshal(raw, &answer)
 	return answer, err
@@ -662,7 +695,10 @@ func CheckEmbedQueryOutput(raw []byte, space string, m *Manifest) []Issue {
 }
 
 // Float32s converts a checked vector to the 32-bit floats the index stores.
-func Float32s(vector []float64) []float32 {
+func Float32s[T float32 | float64](vector []T) []float32 {
+	if v, ok := any(vector).([]float32); ok {
+		return v
+	}
 	out := make([]float32, len(vector))
 	for i, x := range vector {
 		out[i] = float32(x)

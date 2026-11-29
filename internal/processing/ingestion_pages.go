@@ -10,21 +10,22 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 )
 
-func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string, v content.Version, spaces []string) ([]PluginSegment, error) {
+func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string, v content.Version, spaces []string) ([]PluginSegment, bool, error) {
 	if !d.descriptor.Paged {
-		return d.Plugin.SegmentAndEmbed(ctx, org, corpusID, v, spaces)
+		segments, err := d.Plugin.SegmentAndEmbed(ctx, org, corpusID, v, spaces)
+		return segments, false, err
 	}
 	plugin, ok := d.Plugin.(PagedIngestionPlugin)
 	if !ok {
-		return nil, content.Refused("the ingestion owner declared pages without implementing them")
+		return nil, false, content.Refused("the ingestion owner declared pages without implementing them")
 	}
 	store, ok := d.Content.Baseline.(content.IngestionPageStore)
 	if !ok {
-		return nil, errors.New("durable ingestion page storage unavailable")
+		return nil, false, errors.New("durable ingestion page storage unavailable")
 	}
 	inputKey, err := content.IngestionPageInputKey(v, spaces)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Keep consecutive Parts together for the owner's normal packing recipe.
 	// A single text Part retains its existing paged segmentation. Size limits
@@ -32,15 +33,15 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 	if d.wholeImageItem(v) || wholeItemFits(v, false) {
 		_, committed, err := store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, inputKey, 0)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !committed {
 			segments, err := d.Plugin.SegmentAndEmbed(ctx, org, corpusID, v, spaces)
 			if err == nil {
-				return segments, nil
+				return segments, false, nil
 			}
 			if !wholeItemRefused(err) {
-				return nil, err
+				return nil, false, err
 			}
 		}
 	}
@@ -49,36 +50,36 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 	seen := map[string]bool{}
 	for number := 0; ; number++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if seen[string(cursor)] {
-			return nil, content.Refused("ingestion continuation did not advance")
+			return nil, false, content.Refused("ingestion continuation did not advance")
 		}
 		seen[string(cursor)] = true
 		page, found, err := store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, inputKey, number)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if !found {
 			result, err := plugin.SegmentAndEmbedPage(ctx, org, corpusID, v, spaces, cursor)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if result.Segments == nil {
 				result.Segments = []PluginSegment{}
 			}
 			encoded, err := json.Marshal(result.Segments)
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			page, err = store.SaveIngestionPage(ctx, org, v.ID, d.descriptor.Recipe, inputKey, number, content.IngestionPage{Segments: encoded, Next: result.Next})
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 		}
 		var segments []PluginSegment
 		if err = json.Unmarshal(page.Segments, &segments); err != nil {
-			return nil, content.ErrArtifactCorrupt
+			return nil, false, content.ErrArtifactCorrupt
 		}
 		out = append(out, segments...)
 		cursor = page.Next
@@ -86,7 +87,7 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 			break
 		}
 	}
-	return out, nil
+	return out, true, nil
 }
 
 // wholeItemRefused reports a terminal refusal of a whole-item call that
@@ -147,7 +148,7 @@ func hasImageBlob(v content.Version) bool {
 }
 
 // completePages runs only after canonical segmentation and every requested
-// vector are durable, including retries that reuse already saved artifacts.
+// vector are durable, when pages were read or written during derivation.
 func (d PluginDeriver) completePages(ctx context.Context, org string, v content.Version, spaces []string) error {
 	if !d.descriptor.Paged {
 		return nil
@@ -158,6 +159,28 @@ func (d PluginDeriver) completePages(ctx context.Context, org string, v content.
 	}
 	key, err := content.IngestionPageInputKey(v, spaces)
 	if err != nil {
+		return err
+	}
+	return store.DeleteIngestionPages(ctx, org, v.ID, d.descriptor.Recipe, key)
+}
+
+// completeStoredPages retires any committed pages left by a crash after
+// canonical artifacts were saved, avoiding a DeleteIngestionPages write
+// transaction when no pages exist for this input.
+func (d PluginDeriver) completeStoredPages(ctx context.Context, org string, v content.Version, spaces []string) error {
+	if !d.descriptor.Paged {
+		return nil
+	}
+	store, ok := d.Content.Baseline.(content.IngestionPageStore)
+	if !ok {
+		return errors.New("durable ingestion page storage unavailable")
+	}
+	key, err := content.IngestionPageInputKey(v, spaces)
+	if err != nil {
+		return err
+	}
+	_, found, err := store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, key, 0)
+	if err != nil || !found {
 		return err
 	}
 	return store.DeleteIngestionPages(ctx, org, v.ID, d.descriptor.Recipe, key)

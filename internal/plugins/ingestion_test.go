@@ -199,3 +199,117 @@ func TestIngestionSpacesFitTheSearchProtocol(t *testing.T) {
 		t.Fatal("evaluation space did not count toward the protocol boundary")
 	}
 }
+
+// Owns single-pass float32 segment_and_embed response decoding and strict
+// schema/field validation parity (source_ranges, source_separator, region,
+// unknown fields, float32 overflow, zero cosine vectors, and Float32s).
+func TestSegmentAndEmbedSinglePassFloat32Validation(t *testing.T) {
+	manifest := &plugins.Manifest{
+		ID:      "acme.embedder",
+		Version: "1.0.0",
+		Compatibility: plugins.Compatibility{
+			Engine:    ">=0.1.0 <0.3.0",
+			PluginAPI: ">=0.6.0 <0.7.0",
+		},
+		Contributions: plugins.Contributions{
+			Ingestion: &plugins.Ingestion{
+				Spaces: map[string]plugins.VectorSpace{
+					"acme.embedder.small": {
+						Version:         "1",
+						Model:           "google/embeddinggemma-2",
+						Dimensions:      4,
+						Metric:          "cosine",
+						Indexes:         []string{"text"},
+						QueryModalities: []string{"text"},
+					},
+				},
+			},
+		},
+	}
+	view := plugins.IngestionRequestView{
+		Parts:  []plugins.IngestionPart{{Key: "body", Role: "body", Text: "hello world"}},
+		Spaces: []string{"acme.embedder.small"},
+	}
+
+	valid := []byte(`{"segments":[{"part_key":"body","start":0,"end":11,"vectors":{"acme.embedder.small":[0.25,-0.5,0.75,0.125]}}]}`)
+	if issues := plugins.CheckSegmentAndEmbedOutput(valid, view, manifest); len(issues) != 0 {
+		t.Fatalf("valid response rejected: %+v", issues)
+	}
+	ans, err := plugins.DecodeSegmentAndEmbed(valid)
+	if err != nil {
+		t.Fatalf("DecodeSegmentAndEmbed: %v", err)
+	}
+	gotVec := ans.Segments[0].Vectors["acme.embedder.small"]
+	wantVec := []float32{0.25, -0.5, 0.75, 0.125}
+	for i := range wantVec {
+		if gotVec[i] != wantVec[i] {
+			t.Fatalf("vector[%d] = %v, want %v", i, gotVec[i], wantVec[i])
+		}
+	}
+	// Float32s accepts both []float32 (zero-copy) and []float64.
+	if f32 := plugins.Float32s(gotVec); len(f32) != 4 || f32[0] != 0.25 {
+		t.Fatalf("Float32s([]float32) = %v", f32)
+	}
+	if f32 := plugins.Float32s([]float64{0.5, -0.25}); len(f32) != 2 || f32[0] != 0.5 || f32[1] != -0.25 {
+		t.Fatalf("Float32s([]float64) = %v", f32)
+	}
+
+	for _, tc := range []struct {
+		name string
+		raw  string
+		code string
+	}{
+		{
+			name: "unknown segment field rejected",
+			raw:  `{"segments":[{"part_key":"body","start":0,"end":11,"extra":1,"vectors":{"acme.embedder.small":[1,0,0,0]}}]}`,
+			code: plugins.CodeSchema,
+		},
+		{
+			name: "explicit empty source_separator rejected on old API",
+			raw:  `{"segments":[{"part_key":"body","start":0,"end":11,"source_separator":"","vectors":{"acme.embedder.small":[1,0,0,0]}}]}`,
+			code: plugins.CodeMultiPartUnsupported,
+		},
+		{
+			name: "region rejected on old API",
+			raw:  `{"segments":[{"part_key":"body","start":0,"end":11,"region":{"coordinate_system":"normalized_bbox","x":0,"y":0,"width":1,"height":1},"vectors":{"acme.embedder.small":[1,0,0,0]}}]}`,
+			code: plugins.CodeMultimodalUnsupported,
+		},
+		{
+			name: "float32 overflow yields invalid_vector",
+			raw:  `{"segments":[{"part_key":"body","start":0,"end":11,"vectors":{"acme.embedder.small":[1e+39,0,0,0]}}]}`,
+			code: plugins.CodeInvalidVector,
+		},
+		{
+			name: "all-zero cosine vector yields invalid_vector",
+			raw:  `{"segments":[{"part_key":"body","start":0,"end":11,"vectors":{"acme.embedder.small":[0,0,0,0]}}]}`,
+			code: plugins.CodeInvalidVector,
+		},
+		{
+			name: "non-object provenance rejected by schema",
+			raw:  `{"segments":[{"part_key":"body","start":0,"end":11,"provenance":[1,2],"vectors":{"acme.embedder.small":[1,0,0,0]}}]}`,
+			code: plugins.CodeSchema,
+		},
+		{
+			name: "non-integer start rejected by schema",
+			raw:  `{"segments":[{"part_key":"body","start":0.5,"end":11,"vectors":{"acme.embedder.small":[1,0,0,0]}}]}`,
+			code: plugins.CodeSchema,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issues := plugins.CheckSegmentAndEmbedOutput([]byte(tc.raw), view, manifest)
+			if len(issues) == 0 {
+				t.Fatalf("expected issue %s, got none", tc.code)
+			}
+			found := false
+			for _, iss := range issues {
+				if iss.Code == tc.code {
+					found = true
+					break
+				}
+			}
+			if !found {
+				t.Fatalf("issues = %+v, want code %s", issues, tc.code)
+			}
+		})
+	}
+}

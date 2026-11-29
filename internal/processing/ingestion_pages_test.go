@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 )
@@ -33,10 +34,16 @@ func (p *boundedItemOwner) SegmentAndEmbed(_ context.Context, _, _ string, v con
 	if p.wholeError != nil {
 		return nil, p.wholeError
 	}
+	var bodyParts []content.Part
+	for _, part := range v.Manifest.Parts {
+		if part.Role == "body" {
+			bodyParts = append(bodyParts, part)
+		}
+	}
 	var out []processing.PluginSegment
-	for first := 2; first < len(v.Manifest.Parts); first += 5 {
+	for first := 0; first < len(bodyParts); first += 5 {
 		var ranges []content.SourceRange
-		for _, part := range v.Manifest.Parts[first:min(first+5, len(v.Manifest.Parts))] {
+		for _, part := range bodyParts[first:min(first+5, len(bodyParts))] {
 			ranges = append(ranges, content.SourceRange{PartKey: part.Key, End: len([]rune(part.Content.Text))})
 		}
 		out = append(out, processing.PluginSegment{SegmentInput: content.SegmentInput{PartKey: ranges[0].PartKey, End: ranges[0].End, SourceRanges: ranges, SourceSeparator: "\n\n"}, Vectors: map[string][]float32{spaces[0]: {1, 0}}})
@@ -65,24 +72,42 @@ func (p *boundedItemOwner) SegmentAndEmbedPage(_ context.Context, _, _ string, v
 
 type itemDerivationStore struct {
 	content.BaselineRepository
-	seg   content.Segmentation
-	pages map[int]content.IngestionPage
+	seg           content.Segmentation
+	hasSeg        bool
+	pages         map[int]content.IngestionPage
+	savePageCalls int
+	deleteCalls   int
 }
 
 func (s *itemDerivationStore) SaveSegmentation(_ context.Context, _ string, seg content.Segmentation) error {
 	s.seg = seg
+	s.hasSeg = true
 	return nil
+}
+func (s *itemDerivationStore) StoredSegmentation(_ context.Context, _, _, _ string) (content.StoredSegmentation, error) {
+	if !s.hasSeg {
+		return content.StoredSegmentation{}, corpus.ErrNotFound
+	}
+	out := content.StoredSegmentation{ID: s.seg.ID, Digest: content.SegmentationDigest(s.seg), Provenance: s.seg.Provenance}
+	for _, p := range s.seg.Segments {
+		out.Segments = append(out.Segments, content.StoredSegment{
+			ID: p.ID, PartKey: p.PartKey, Start: p.Start, End: p.End, Derivation: p.Derivation,
+		})
+	}
+	return out, nil
 }
 func (s *itemDerivationStore) IngestionPage(_ context.Context, _, _, _, _ string, n int) (content.IngestionPage, bool, error) {
 	p, ok := s.pages[n]
 	return p, ok, nil
 }
 func (s *itemDerivationStore) SaveIngestionPage(_ context.Context, _, _, _, _ string, n int, p content.IngestionPage) (content.IngestionPage, error) {
+	s.savePageCalls++
 	s.pages[n] = p
 	return p, nil
 }
 
 func (s *itemDerivationStore) DeleteIngestionPages(context.Context, string, string, string, string) error {
+	s.deleteCalls++
 	clear(s.pages)
 	return nil
 }
@@ -164,14 +189,17 @@ func TestDerivePacksBoundedItemsAndPagesSizeRefusals(t *testing.T) {
 				t.Fatalf("segments=%d vectors=%d", len(seg.Segments), len(data))
 			}
 			if tc.pages == 0 {
+				if baseline.savePageCalls != 0 || baseline.deleteCalls != 0 {
+					t.Fatalf("whole-item fast path touched pages: saves=%d deletes=%d", baseline.savePageCalls, baseline.deleteCalls)
+				}
 				passages := 4
+				source := 2
 				if tc.parts == 64 {
 					passages = 13
 				}
 				if len(seg.Segments) != passages {
 					t.Fatalf("got %d passages; want %d", len(seg.Segments), passages)
 				}
-				source := 2
 				for _, s := range seg.Segments {
 					if len(s.Derivation.SourceRanges) < 2 {
 						t.Fatalf("passage does not span Parts: %+v", s)
@@ -188,6 +216,9 @@ func TestDerivePacksBoundedItemsAndPagesSizeRefusals(t *testing.T) {
 					t.Fatalf("covered %d of %d Parts", source, len(item.Manifest.Parts))
 				}
 			} else {
+				if baseline.deleteCalls != 1 {
+					t.Fatalf("paged derivation deleteCalls=%d; want 1", baseline.deleteCalls)
+				}
 				if len(seg.Segments) != len(item.Manifest.Parts) {
 					t.Fatalf("incomplete paged item: %d passages for %d Parts", len(seg.Segments), len(item.Manifest.Parts))
 				}
@@ -197,6 +228,25 @@ func TestDerivePacksBoundedItemsAndPagesSizeRefusals(t *testing.T) {
 						t.Fatalf("lost source: %+v", s)
 					}
 				}
+			}
+			// Re-running Derive when stored segmentation and artifacts are
+			// already complete must skip DeleteIngestionPages when no orphan
+			// pages remain, and still heal committed orphan pages if present.
+			prevWhole, prevPages, prevDeletes := owner.wholeCalls, owner.pageCalls, baseline.deleteCalls
+			if _, _, err := d.Derive(t.Context(), "org", "corpus", item, content.Generation{SpaceID: "example.paged.text@1"}); err != nil {
+				t.Fatalf("cached Derive: %v", err)
+			}
+			if owner.wholeCalls != prevWhole || owner.pageCalls != prevPages || baseline.deleteCalls != prevDeletes {
+				t.Fatalf("cached Derive triggered extra work: whole %d->%d pages %d->%d deletes %d->%d",
+					prevWhole, owner.wholeCalls, prevPages, owner.pageCalls, prevDeletes, baseline.deleteCalls)
+			}
+			baseline.pages[0] = content.IngestionPage{Segments: json.RawMessage(`[]`)}
+			if _, _, err := d.Derive(t.Context(), "org", "corpus", item, content.Generation{SpaceID: "example.paged.text@1"}); err != nil {
+				t.Fatalf("cached Derive healing orphan page: %v", err)
+			}
+			if owner.wholeCalls != prevWhole || owner.pageCalls != prevPages || baseline.deleteCalls != prevDeletes+1 || len(baseline.pages) != 0 {
+				t.Fatalf("cached Derive did not heal orphan page cleanly: deletes %d->%d remaining=%d",
+					prevDeletes, baseline.deleteCalls, len(baseline.pages))
 			}
 		})
 	}

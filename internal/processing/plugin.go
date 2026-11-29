@@ -246,7 +246,7 @@ func (d PluginDeriver) Segment(ctx context.Context, org, corpusID string, v cont
 			return withVectors()
 		}
 	} else {
-		segments, err = d.segmentAndEmbed(ctx, org, corpusID, v, nil)
+		segments, _, err = d.segmentAndEmbed(ctx, org, corpusID, v, nil)
 	}
 	if err != nil {
 		return seg, err
@@ -302,7 +302,7 @@ func (d PluginDeriver) PrepareSegments(ctx context.Context, org, corpusID string
 	if err = d.bind(ctx); err != nil {
 		return seg, true, d.failure(err)
 	}
-	segments, err := d.segmentAndEmbed(ctx, org, corpusID, v, nil)
+	segments, _, err := d.segmentAndEmbed(ctx, org, corpusID, v, nil)
 	if err != nil {
 		return seg, true, d.failure(err)
 	}
@@ -358,12 +358,12 @@ func (d PluginDeriver) derive(ctx context.Context, org, corpusID string, v conte
 			return seg, data, err
 		}
 		if complete {
-			return seg, data, d.completePages(ctx, org, v, spaces)
+			return seg, data, d.completeStoredPages(ctx, org, v, spaces)
 		}
 	case !errors.Is(err, corpus.ErrNotFound):
 		return seg, nil, err
 	}
-	segments, err := d.segmentAndEmbed(ctx, org, corpusID, v, spaces)
+	segments, usedPages, err := d.segmentAndEmbed(ctx, org, corpusID, v, spaces)
 	if err != nil {
 		return seg, nil, err
 	}
@@ -375,7 +375,7 @@ func (d PluginDeriver) derive(ctx context.Context, org, corpusID string, v conte
 	if errors.Is(err, content.ErrConflict) || errors.Is(err, content.ErrInvalid) {
 		return seg, nil, content.Refused("the ingestion plugin answered a vector that differs from the stored artifact")
 	}
-	if err == nil {
+	if err == nil && usedPages {
 		err = d.completePages(ctx, org, v, spaces)
 	}
 	return seg, data, err
@@ -427,9 +427,9 @@ func (d PluginDeriver) Fill(ctx context.Context, org, corpusID string, v content
 		return data, err
 	}
 	if complete {
-		return data, d.completePages(ctx, org, v, spaces)
+		return data, d.completeStoredPages(ctx, org, v, spaces)
 	}
-	segments, err := d.segmentAndEmbed(ctx, org, corpusID, v, spaces)
+	segments, usedPages, err := d.segmentAndEmbed(ctx, org, corpusID, v, spaces)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +445,7 @@ func (d PluginDeriver) Fill(ctx context.Context, org, corpusID string, v content
 	if errors.Is(err, content.ErrConflict) || errors.Is(err, content.ErrInvalid) {
 		return nil, fmt.Errorf("%w: a vector differs from the stored artifact", content.ErrIngestionRefused)
 	}
-	if err == nil {
+	if err == nil && usedPages {
 		err = d.completePages(ctx, org, v, spaces)
 	}
 	return data, err

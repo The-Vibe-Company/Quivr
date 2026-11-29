@@ -10,12 +10,14 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
@@ -35,7 +37,7 @@ func newProviderHTTPClient(timeout time.Duration, maxConcurrent int) *http.Clien
 	transport := http.DefaultTransport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := base.Clone()
-		cloned.MaxIdleConns = 128
+		cloned.MaxIdleConns = max(128, maxConcurrent*2)
 		cloned.MaxIdleConnsPerHost = max(32, maxConcurrent*2)
 		cloned.IdleConnTimeout = 90 * time.Second
 		transport = cloned
@@ -235,6 +237,22 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 			}
 			p.gate.release()
 			p.usage(invocations, count, mode, attempt, 0, estimate, true)
+			// Bounded in-process retry on transient transport/timeout errors
+			// prioritizes ingestion resilience over avoiding rare duplicate
+			// billing when a timed-out request was already processed upstream.
+			if attempt < c.MaxRetries && ctx.Err() == nil && isRetryableTransportError(err) {
+				delay := jitteredBackoff(attempt)
+				if deadline, ok := ctx.Deadline(); !ok || delay < time.Until(deadline) {
+					timer := time.NewTimer(delay)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider retry cancelled")
+					case <-timer.C:
+						continue
+					}
+				}
+			}
 			return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider request failed or timed out")
 		}
 		data, readErr := io.ReadAll(io.LimitReader(res.Body, 16<<20+1))
@@ -246,7 +264,7 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
 			p.gate.throttle(delay)
 		}
-		if res.StatusCode == http.StatusTooManyRequests || (res.StatusCode >= 500 && res.StatusCode <= 599) {
+		if res.StatusCode == http.StatusTooManyRequests || (res.StatusCode >= 500 && res.StatusCode <= 599) || (res.StatusCode == 200 && readErr != nil && isTimeoutError(readErr)) {
 			p.gate.onBackoff()
 		}
 		p.gate.release()
@@ -263,6 +281,19 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 		}
 		p.usage(invocations, count, mode, attempt, res.StatusCode, estimate, true)
 		if res.StatusCode == 200 {
+			if readErr != nil && attempt < c.MaxRetries && ctx.Err() == nil && isRetryableTransportError(readErr) {
+				retryDelay := jitteredBackoff(attempt)
+				if deadline, ok := ctx.Deadline(); !ok || retryDelay < time.Until(deadline) {
+					timer := time.NewTimer(retryDelay)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider retry cancelled")
+					case <-timer.C:
+						continue
+					}
+				}
+			}
 			return nil, quivrplugin.RetryableIngestError("invalid_provider_response", "provider response is unreadable or too large")
 		}
 		retry := res.StatusCode == 429 || (res.StatusCode >= 500 && res.StatusCode <= 599)
@@ -493,4 +524,49 @@ func isTimeoutError(err error) bool {
 	}
 	var netErr net.Error
 	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
+// isRetryableTransportError reports transient HTTP client transport failures
+// (timeouts, EOFs, resets, net.Error) that are safe to retry when the caller
+// context has not been cancelled or expired.
+func isRetryableTransportError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	// http.Client.Do wraps every transport error in *url.Error, which itself
+	// implements net.Error. Unwrap it so only genuine network/transport errors
+	// match net.Error.
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		err = urlErr.Err
+		if errors.Is(err, context.Canceled) {
+			return false
+		}
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNREFUSED) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsTimeout || dnsErr.IsTemporary
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return netErr.Timeout() || netErr.Temporary()
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection reset") || strings.Contains(msg, "broken pipe") || strings.Contains(msg, "unexpected eof")
+}
+
+// jitteredBackoff returns an equal-jitter exponential backoff duration in
+// [base/2, base] for retry attempt 0, 1, 2, ...
+func jitteredBackoff(attempt int) time.Duration {
+	base := time.Duration(100*(1<<attempt)) * time.Millisecond
+	half := base / 2
+	if half <= 0 {
+		return base
+	}
+	return half + time.Duration(rand.Int64N(int64(half)+1))
 }

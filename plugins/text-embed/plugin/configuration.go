@@ -173,7 +173,11 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if c.Dimensions < 1 || c.Dimensions > 4096 || (c.Metric != "cosine" && c.Metric != "dot" && c.Metric != "l2") {
 		return c, fmt.Errorf("invalid dimensions or metric")
 	}
-	if c.MaxTokens < 8 || c.MaxTokens > 32768 || c.BatchSize < 1 || c.BatchSize > 32 || c.BatchTokens < c.MaxTokens || c.BatchTokens > 1048576 {
+	maxBatchSize := 128
+	if c.Format == "cohere" {
+		maxBatchSize = 96
+	}
+	if c.MaxTokens < 8 || c.MaxTokens > 32768 || c.BatchSize < 1 || c.BatchSize > maxBatchSize || c.BatchTokens < c.MaxTokens || c.BatchTokens > 1048576 {
 		return c, fmt.Errorf("invalid segment or batch limits")
 	}
 	// Without a tokenizer, UTF-8 bytes conservatively count as tokens. The
@@ -181,7 +185,7 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if c.Tokenizer == nil && (len(c.documentInput("", ""))+specialTokens >= c.MaxTokens || len(c.queryInput(""))+specialTokens >= c.MaxTokens) {
 		return c, fmt.Errorf("templates and prefixes leave no text budget")
 	}
-	if c.RequestTimeoutMS < 100 || c.RequestTimeoutMS > 10000 || c.CallBudgetMS < 100 || c.CallBudgetMS > 90000 || c.MaxRetries < 0 || c.MaxRetries > 5 {
+	if c.RequestTimeoutMS < 100 || c.RequestTimeoutMS > 30000 || c.CallBudgetMS < 100 || c.CallBudgetMS > 90000 || c.MaxRetries < 0 || c.MaxRetries > 5 {
 		return c, fmt.Errorf("invalid timeout or retry bounds")
 	}
 	if c.BatchWaitMS < 0 || c.BatchWaitMS > 100 {
@@ -190,8 +194,8 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if c.BatchWaitMS >= c.CallBudgetMS {
 		return c, fmt.Errorf("batch_wait_ms must be less than call_budget_ms")
 	}
-	if c.MaxConcurrentRequests < 1 || c.MaxConcurrentRequests > 32 {
-		return c, fmt.Errorf("max_concurrent_requests must be between 1 and 32")
+	if c.MaxConcurrentRequests < 1 || c.MaxConcurrentRequests > 64 {
+		return c, fmt.Errorf("max_concurrent_requests must be between 1 and 64")
 	}
 	if c.InputPrice != nil && (*c.InputPrice < 0 || *c.InputPrice > 1000000) {
 		return c, fmt.Errorf("invalid input price")

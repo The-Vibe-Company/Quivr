@@ -223,12 +223,12 @@ until its pinned work drains; Quivr cannot substitute a different output identit
 | `query_template` | `{prefix}{query}` | Literal prompt with required `{query}` and optional `{prefix}` |
 | `tokenizer` | absent | Local `python`, `model` path and `sha256` for pinned tokenizers 0.23.2 |
 | `tokenizer_processes` | `0` (auto) | Persistent local tokenizer helpers per plugin process, 0–32; auto uses `min(GOMAXPROCS, 4)` |
-| `batch_size` | `16` | Most document inputs per provider request, across Versions, 1–32 |
+| `batch_size` | `16` | Most document inputs per provider request, across Versions, 1–128 (1–96 for `cohere`) |
 | `batch_wait_ms` | `25` | Document collection window, 0–100 ms and less than `call_budget_ms`; 0 disables cross-Version batching |
 | `max_batch_tokens` | `8192` | Maximum summed input estimate per request; at least the segment limit |
-| `request_timeout_ms` | `4000` | Per-request timeout, 100–10000 ms |
+| `request_timeout_ms` | `4000` | Per-request timeout, 100–30000 ms |
 | `call_budget_ms` | `30000` | Document invocation budget, 100–90000 ms |
-| `max_concurrent_requests` | `4` | Provider requests in flight per plugin process, shared by document and query calls, 1–32 |
+| `max_concurrent_requests` | `4` | Provider requests in flight per plugin process, shared by document and query calls, 1–64 |
 | `max_retries` | `2` | Retries after the first attempt on 429 or 5xx, 0–5 |
 | `usd_per_million_tokens` | absent | Optional operator-supplied price for backfill estimates |
 
