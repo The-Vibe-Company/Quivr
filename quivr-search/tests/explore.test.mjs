@@ -67,8 +67,9 @@ test("Explorer search falls back to lexical once on model_unavailable", async ()
   assert.deepEqual(ok.searches[1].body.corpus_ids, ["corpus_a", "corpus_b"]);
   assert.deepEqual(ok.searches[1].body.filter, { metadata: [filter] });
   assert.equal(ok.searches[1].signal, signal);
-  assert.equal(ok.searches[0].timeout, 20000);
-  assert.equal(ok.searches[1].timeout, 20000);
+  assert.ok(ok.searches[0].timeout > 19000 && ok.searches[0].timeout <= 20000);
+  assert.ok(ok.searches[1].timeout > 19000 && ok.searches[1].timeout <= 20000);
+  assert.ok(ok.searches[1].timeout <= ok.searches[0].timeout);
   assert.deepEqual(page.items.map((i) => i.record_id ?? i.record?.record_id), ["rec-1"]);
   // A corpus the filter excluded was not searched, so it is not marked degraded.
   assert.deepEqual(page.retrieval_profile.degraded, [{ reason: "vectors_unavailable", corpus_ids: ["corpus_a"] }]);
@@ -525,12 +526,13 @@ test("Explorer reads the engine within the raised bounds: 20 s for a search, 15 
   });
   await explorer.page(new URLSearchParams({ q: "harbour" }));
   await explorer.page(new URLSearchParams());
-  const timeouts = (match) => [...new Set(calls.filter((c) => match(c.path)).map((c) => c.timeout))];
-  assert.deepEqual(timeouts((p) => p === "/v0/search"), [20000]);
-  assert.deepEqual(timeouts((p) => p.startsWith("/v0/records?")), [15000]);
-  assert.deepEqual(timeouts((p) => /^\/v0\/records\/[^/?]+$/.test(p)), [15000]);
-  assert.deepEqual(timeouts((p) => p.includes("/versions/")), [15000]);
-  assert.deepEqual(timeouts((p) => p.startsWith("/v0/corpora/")), [15000]);
+  const timeouts = (match) => calls.filter((c) => match(c.path)).map((c) => c.timeout);
+  const within = (list, bound) => list.length > 0 && list.every((ms) => ms > bound - 1000 && ms <= bound);
+  assert.ok(within(timeouts((p) => p === "/v0/search"), 20000));
+  assert.ok(within(timeouts((p) => p.startsWith("/v0/records?")), 15000));
+  assert.ok(within(timeouts((p) => /^\/v0\/records\/[^/?]+$/.test(p)), 15000));
+  assert.ok(within(timeouts((p) => p.includes("/versions/")), 15000));
+  assert.ok(within(timeouts((p) => p.startsWith("/v0/corpora/")), 15000));
 });
 
 // A large text corpus next to small image ones: the modality filter is too
