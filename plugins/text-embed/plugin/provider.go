@@ -237,6 +237,9 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 			}
 			p.gate.release()
 			p.usage(invocations, count, mode, attempt, 0, estimate, true)
+			// Bounded in-process retry on transient transport/timeout errors
+			// prioritizes ingestion resilience over avoiding rare duplicate
+			// billing when a timed-out request was already processed upstream.
 			if attempt < c.MaxRetries && ctx.Err() == nil && isRetryableTransportError(err) {
 				delay := jitteredBackoff(attempt)
 				if deadline, ok := ctx.Deadline(); !ok || delay < time.Until(deadline) {
@@ -261,7 +264,7 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
 			p.gate.throttle(delay)
 		}
-		if res.StatusCode == http.StatusTooManyRequests || (res.StatusCode >= 500 && res.StatusCode <= 599) {
+		if res.StatusCode == http.StatusTooManyRequests || (res.StatusCode >= 500 && res.StatusCode <= 599) || (res.StatusCode == 200 && readErr != nil && isTimeoutError(readErr)) {
 			p.gate.onBackoff()
 		}
 		p.gate.release()
@@ -278,6 +281,19 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 		}
 		p.usage(invocations, count, mode, attempt, res.StatusCode, estimate, true)
 		if res.StatusCode == 200 {
+			if readErr != nil && attempt < c.MaxRetries && ctx.Err() == nil && isRetryableTransportError(readErr) {
+				retryDelay := jitteredBackoff(attempt)
+				if deadline, ok := ctx.Deadline(); !ok || retryDelay < time.Until(deadline) {
+					timer := time.NewTimer(retryDelay)
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider retry cancelled")
+					case <-timer.C:
+						continue
+					}
+				}
+			}
 			return nil, quivrplugin.RetryableIngestError("invalid_provider_response", "provider response is unreadable or too large")
 		}
 		retry := res.StatusCode == 429 || (res.StatusCode >= 500 && res.StatusCode <= 599)
@@ -529,12 +545,16 @@ func isRetryableTransportError(err error) bool {
 	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
 		errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNREFUSED) {
 		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsTimeout || dnsErr.IsTemporary
 	}
 	var netErr net.Error
 	if errors.As(err, &netErr) {
-		return true
+		return netErr.Timeout() || netErr.Temporary()
 	}
 	msg := strings.ToLower(err.Error())
 	return strings.Contains(msg, "connection reset") || strings.Contains(msg, "broken pipe") || strings.Contains(msg, "unexpected eof")

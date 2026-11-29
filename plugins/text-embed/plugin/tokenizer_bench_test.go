@@ -74,7 +74,7 @@ func newFakeLocalTokenizer(tb testing.TB) *localTokenizer {
 	tb.Helper()
 	python, err := exec.LookPath("python3")
 	if err != nil {
-		tb.Skip("python3 not available")
+		tb.Fatal(err)
 	}
 	dir := tb.TempDir()
 	modelPath := filepath.Join(dir, "tokenizer.json")

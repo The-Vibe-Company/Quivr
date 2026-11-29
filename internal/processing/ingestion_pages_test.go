@@ -144,7 +144,7 @@ func TestDerivePacksBoundedItemsAndPagesSizeRefusals(t *testing.T) {
 		{name: "other refusal", refusal: sizeRefusal("invalid_text", false), whole: 1, want: content.ErrIngestionRefused},
 		{name: "retryable size error", refusal: sizeRefusal("input_size", true), whole: 1, want: content.ErrIngestionRefused},
 		{name: "outage", refusal: errors.New("provider unavailable"), whole: 1},
-		{name: "single Part fast path", parts: 1, whole: 1},
+		{name: "single Part unchanged", parts: 1, pages: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			item := v
@@ -196,15 +196,12 @@ func TestDerivePacksBoundedItemsAndPagesSizeRefusals(t *testing.T) {
 				source := 2
 				if tc.parts == 64 {
 					passages = 13
-				} else if tc.parts == 1 {
-					passages = 1
-					source = 0
 				}
 				if len(seg.Segments) != passages {
 					t.Fatalf("got %d passages; want %d", len(seg.Segments), passages)
 				}
 				for _, s := range seg.Segments {
-					if tc.parts != 1 && len(s.Derivation.SourceRanges) < 2 {
+					if len(s.Derivation.SourceRanges) < 2 {
 						t.Fatalf("passage does not span Parts: %+v", s)
 					}
 					for _, r := range s.Derivation.SourceRanges {
@@ -233,7 +230,8 @@ func TestDerivePacksBoundedItemsAndPagesSizeRefusals(t *testing.T) {
 				}
 			}
 			// Re-running Derive when stored segmentation and artifacts are
-			// already complete must skip DeleteIngestionPages as well as plugin calls.
+			// already complete must skip DeleteIngestionPages when no orphan
+			// pages remain, and still heal committed orphan pages if present.
 			prevWhole, prevPages, prevDeletes := owner.wholeCalls, owner.pageCalls, baseline.deleteCalls
 			if _, _, err := d.Derive(t.Context(), "org", "corpus", item, content.Generation{SpaceID: "example.paged.text@1"}); err != nil {
 				t.Fatalf("cached Derive: %v", err)
@@ -241,6 +239,14 @@ func TestDerivePacksBoundedItemsAndPagesSizeRefusals(t *testing.T) {
 			if owner.wholeCalls != prevWhole || owner.pageCalls != prevPages || baseline.deleteCalls != prevDeletes {
 				t.Fatalf("cached Derive triggered extra work: whole %d->%d pages %d->%d deletes %d->%d",
 					prevWhole, owner.wholeCalls, prevPages, owner.pageCalls, prevDeletes, baseline.deleteCalls)
+			}
+			baseline.pages[0] = content.IngestionPage{Segments: json.RawMessage(`[]`)}
+			if _, _, err := d.Derive(t.Context(), "org", "corpus", item, content.Generation{SpaceID: "example.paged.text@1"}); err != nil {
+				t.Fatalf("cached Derive healing orphan page: %v", err)
+			}
+			if owner.wholeCalls != prevWhole || owner.pageCalls != prevPages || baseline.deleteCalls != prevDeletes+1 || len(baseline.pages) != 0 {
+				t.Fatalf("cached Derive did not heal orphan page cleanly: deletes %d->%d remaining=%d",
+					prevDeletes, baseline.deleteCalls, len(baseline.pages))
 			}
 		})
 	}

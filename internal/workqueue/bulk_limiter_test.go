@@ -539,4 +539,53 @@ func TestBulkLimiterPreventsStarvationUnderContinuousLiveTraffic(t *testing.T) {
 			}
 		})
 	})
+
+	t.Run("waiter queued before live starts still activates bulk floor after grace", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			lim := NewBulkLimiter(AIMDConfig{Min: 1, Initial: 1, Max: 2, RecoveryWindow: 4})
+			bulkCtx := WithClass(context.Background(), Bulk)
+
+			// Saturate bulk capacity with no live work active yet.
+			held, err := lim.Acquire(bulkCtx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			acquired := make(chan func(error), 1)
+			go func() {
+				rel, err := lim.Acquire(bulkCtx)
+				if err != nil {
+					t.Errorf("queued bulk Acquire: %v", err)
+					return
+				}
+				acquired <- rel
+			}()
+			synctest.Wait()
+			// Let more than defaultLiveYieldGrace elapse while no live traffic is active.
+			time.Sleep(2 * defaultLiveYieldGrace)
+			synctest.Wait()
+
+			// Now a long-lived live request starts, and the previously held bulk completes.
+			lim.EnterLive()
+			held(nil)
+			synctest.Wait()
+			if st := lim.Stats(); st.BulkWaiting != 1 || st.BulkInUse != 0 {
+				t.Fatalf("expected queued waiter to yield initially to live, got %+v", st)
+			}
+
+			// After defaultLiveYieldGrace under live load, the shared floor timer
+			// must wake the pre-existing waiter so it does not starve indefinitely.
+			time.Sleep(defaultLiveYieldGrace)
+			synctest.Wait()
+			select {
+			case rel := <-acquired:
+				rel(nil)
+			default:
+				t.Fatal("waiter queued before live started starved indefinitely")
+			}
+			lim.LeaveLive()
+			if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
+				t.Fatalf("leaked accounting: %+v", st)
+			}
+		})
+	})
 }

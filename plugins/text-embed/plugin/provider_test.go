@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync/atomic"
@@ -18,6 +19,10 @@ type fakeNetTimeoutErr struct{}
 func (fakeNetTimeoutErr) Error() string   { return "i/o timeout" }
 func (fakeNetTimeoutErr) Timeout() bool   { return true }
 func (fakeNetTimeoutErr) Temporary() bool { return true }
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
 // Owns transient transport retries inside provider.send() and the lifted
 // batch_size / max_concurrent_requests / request_timeout_ms validation bounds.
@@ -114,6 +119,59 @@ func TestProviderRetriesTransientTransportErrorsAndConfigCaps(t *testing.T) {
 				t.Fatalf("attempts = %d, want 3 (1 initial + 2 retries)", got)
 			}
 		})
+	})
+
+	t.Run("retries transient body read errors on HTTP 200", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var attempts atomic.Int32
+			c := testConfig("openai", "http://fake.local")
+			c.Model = "google/embeddinggemma-2"
+			c.MaxRetries = 2
+			ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+			ing.provider.client = &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if attempts.Add(1) == 1 {
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Header:     make(http.Header),
+							Body:       io.NopCloser(errReader{err: io.ErrUnexpectedEOF}),
+						}, nil
+					}
+					body := `{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}]}`
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body:       io.NopCloser(strings.NewReader(body)),
+					}, nil
+				}),
+			}
+			if _, err := ing.EmbedQuery(t.Context(), queryRequest(c, "body eof")); err != nil {
+				t.Fatalf("EmbedQuery failed after transient 200 body EOF: %v", err)
+			}
+			if got := attempts.Load(); got != 2 {
+				t.Fatalf("attempts = %d, want 2", got)
+			}
+		})
+	})
+
+	t.Run("does not retry permanent DNS errors", func(t *testing.T) {
+		var attempts atomic.Int32
+		c := testConfig("openai", "http://fake.local")
+		c.Model = "google/embeddinggemma-2"
+		c.MaxRetries = 2
+		ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+		ing.provider.client = &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				attempts.Add(1)
+				return nil, &net.DNSError{Err: "no such host", Name: "bad.invalid", IsNotFound: true}
+			}),
+		}
+		if _, err := ing.EmbedQuery(t.Context(), queryRequest(c, "nxdomain")); err == nil {
+			t.Fatal("expected error on permanent DNS failure")
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1 for permanent DNS error", got)
+		}
 	})
 
 	t.Run("does not retry non-transient client errors", func(t *testing.T) {

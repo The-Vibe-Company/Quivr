@@ -38,7 +38,9 @@ type BulkLimiter struct {
 	aimd           aimdController
 	bulkInUse      int
 	liveActive     int
+	liveGen        uint64
 	floorActive    bool
+	floorTimer     *time.Timer
 	liveYieldGrace time.Duration
 	waiters        []*bulkWaiter
 }
@@ -82,9 +84,14 @@ func BulkLimiterFrom(ctx context.Context) *BulkLimiter {
 func (l *BulkLimiter) EnterLive() {
 	l.mu.Lock()
 	if l.liveActive == 0 {
+		l.liveGen++
 		l.floorActive = false
+		l.stopFloorTimerLocked()
 	}
 	l.liveActive++
+	if len(l.waiters) > 0 {
+		l.armFloorTimerLocked()
+	}
 	l.mu.Unlock()
 }
 
@@ -98,12 +105,15 @@ func (l *BulkLimiter) LeaveLive() {
 		l.liveActive--
 	}
 	if l.liveActive == 0 {
+		l.liveGen++
 		l.floorActive = false
+		l.stopFloorTimerLocked()
 	} else if len(l.waiters) > 0 {
 		// Live traffic is overlapping continuously (a live request finished
 		// while another live request is already active); preserve the minimum
 		// bulk floor so backfill/bulk workloads cannot starve.
 		l.floorActive = true
+		l.stopFloorTimerLocked()
 	}
 	l.wakeLocked()
 	l.mu.Unlock()
@@ -115,13 +125,16 @@ func (l *BulkLimiter) LeaveLive() {
 // ctx.Err()), calls EnterLive, and returns an idempotent release function that
 // calls LeaveLive.
 //
-// For workqueue.Bulk contexts, Acquire waits until no live work is active and
-// an AIMD bulk slot is available, or until ctx is done. The returned release
-// function is idempotent and feeds its err argument into the AIMD controller
-// gated by the congestion epoch captured at admission: outcomes from
-// admissions made before the most recent backoff are ignored, so nil ramps up
-// additively and IsSaturationError(err) halves the limit down to the floor at
-// most once per congestion epoch (other errors leave the limit unchanged).
+// For workqueue.Bulk contexts, Acquire yields to short bursts of live work and
+// waits until an AIMD bulk slot is available (up to AIMDConfig.Limit when no
+// live work is active, or up to the minimum bulk floor AIMDConfig.Min once
+// sustained or continuously overlapping live load activates floor protection),
+// or until ctx is done. The returned release function is idempotent and feeds
+// its err argument into the AIMD controller gated by the congestion epoch
+// captured at admission: outcomes from admissions made before the most recent
+// backoff are ignored, so nil ramps up additively and IsSaturationError(err)
+// halves the limit down to the floor at most once per congestion epoch (other
+// errors leave the limit unchanged).
 func (l *BulkLimiter) Acquire(ctx context.Context) (func(error), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -147,43 +160,28 @@ func (l *BulkLimiter) Acquire(ctx context.Context) (func(error), error) {
 	}
 	w := &bulkWaiter{ch: make(chan uint64, 1)}
 	l.waiters = append(l.waiters, w)
-	grace := l.liveYieldGrace
+	if l.liveActive > 0 && !l.floorActive {
+		l.armFloorTimerLocked()
+	}
 	l.mu.Unlock()
 
-	var timer *time.Timer
-	var timerCh <-chan time.Time
-	if grace > 0 {
-		timer = time.NewTimer(grace)
-		defer timer.Stop()
-		timerCh = timer.C
-	}
-	for {
-		select {
-		case epoch := <-w.ch:
-			if err := ctx.Err(); err != nil {
-				l.releaseBulk(epoch, nil, false)
-				return nil, err
-			}
-			return l.bulkReleaser(epoch), nil
-		case <-timerCh:
-			timerCh = nil
-			l.mu.Lock()
-			if l.liveActive > 0 && l.containsWaiterLocked(w) {
-				l.floorActive = true
-				l.wakeLocked()
-			}
-			l.mu.Unlock()
-		case <-ctx.Done():
-			l.mu.Lock()
-			if !l.removeWaiterLocked(w) {
-				// A concurrent releaser, LeaveLive, or floor activation already
-				// popped w and transferred a slot into w.ch; return that slot
-				// immediately.
-				l.releaseBulkLocked()
-			}
-			l.mu.Unlock()
-			return nil, ctx.Err()
+	select {
+	case epoch := <-w.ch:
+		if err := ctx.Err(); err != nil {
+			l.releaseBulk(epoch, nil, false)
+			return nil, err
 		}
+		return l.bulkReleaser(epoch), nil
+	case <-ctx.Done():
+		l.mu.Lock()
+		if !l.removeWaiterLocked(w) {
+			// A concurrent releaser, LeaveLive, or floor activation already
+			// popped w and transferred a slot into w.ch; return that slot
+			// immediately.
+			l.releaseBulkLocked()
+		}
+		l.mu.Unlock()
+		return nil, ctx.Err()
 	}
 }
 
@@ -259,6 +257,7 @@ func (l *BulkLimiter) removeWaiterLocked(target *bulkWaiter) bool {
 			l.waiters = l.waiters[:len(l.waiters)-1]
 			if len(l.waiters) == 0 {
 				l.waiters = nil
+				l.stopFloorTimerLocked()
 			}
 			return true
 		}
@@ -266,13 +265,29 @@ func (l *BulkLimiter) removeWaiterLocked(target *bulkWaiter) bool {
 	return false
 }
 
-func (l *BulkLimiter) containsWaiterLocked(target *bulkWaiter) bool {
-	for _, w := range l.waiters {
-		if w == target {
-			return true
-		}
+func (l *BulkLimiter) stopFloorTimerLocked() {
+	if l.floorTimer != nil {
+		l.floorTimer.Stop()
+		l.floorTimer = nil
 	}
-	return false
+}
+
+func (l *BulkLimiter) armFloorTimerLocked() {
+	if l.floorTimer != nil || l.floorActive || l.liveActive == 0 || l.liveYieldGrace <= 0 {
+		return
+	}
+	gen := l.liveGen
+	l.floorTimer = time.AfterFunc(l.liveYieldGrace, func() {
+		l.mu.Lock()
+		if l.liveActive > 0 && l.liveGen == gen {
+			l.floorTimer = nil
+			if len(l.waiters) > 0 {
+				l.floorActive = true
+				l.wakeLocked()
+			}
+		}
+		l.mu.Unlock()
+	})
 }
 
 func (l *BulkLimiter) effectiveLimitLocked() int {
@@ -293,6 +308,7 @@ func (l *BulkLimiter) wakeLocked() {
 		l.waiters = l.waiters[1:]
 		if len(l.waiters) == 0 {
 			l.waiters = nil
+			l.stopFloorTimerLocked()
 		}
 		l.bulkInUse++
 		w.ch <- l.aimd.epoch

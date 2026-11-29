@@ -27,10 +27,9 @@ func (d PluginDeriver) segmentAndEmbed(ctx context.Context, org, corpusID string
 	if err != nil {
 		return nil, false, err
 	}
-	// Keep single-part and multi-part text documents <= 256 KiB on the
-	// whole-item fast path so they avoid ingestion_pages TOAST writes. Size
-	// limits partition work only: oversized items and size refusals still page
-	// in full.
+	// Keep consecutive Parts together for the owner's normal packing recipe.
+	// A single text Part retains its existing paged segmentation. Size limits
+	// partition work only: oversized items and size refusals still page in full.
 	if d.wholeImageItem(v) || wholeItemFits(v, false) {
 		_, committed, err := store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, inputKey, 0)
 		if err != nil {
@@ -129,7 +128,7 @@ func wholeItemFits(v content.Version, images bool) bool {
 			}
 		}
 	}
-	return textParts >= 1 || images
+	return textParts > 1 || images
 }
 
 // wholeImageItem reports whether a paged owner reads v's image Blob Parts and
@@ -149,7 +148,7 @@ func hasImageBlob(v content.Version) bool {
 }
 
 // completePages runs only after canonical segmentation and every requested
-// vector are durable, including retries that reuse already saved artifacts.
+// vector are durable, when pages were read or written during derivation.
 func (d PluginDeriver) completePages(ctx context.Context, org string, v content.Version, spaces []string) error {
 	if !d.descriptor.Paged {
 		return nil
@@ -160,6 +159,28 @@ func (d PluginDeriver) completePages(ctx context.Context, org string, v content.
 	}
 	key, err := content.IngestionPageInputKey(v, spaces)
 	if err != nil {
+		return err
+	}
+	return store.DeleteIngestionPages(ctx, org, v.ID, d.descriptor.Recipe, key)
+}
+
+// completeStoredPages retires any committed pages left by a crash after
+// canonical artifacts were saved, avoiding a DeleteIngestionPages write
+// transaction when no pages exist for this input.
+func (d PluginDeriver) completeStoredPages(ctx context.Context, org string, v content.Version, spaces []string) error {
+	if !d.descriptor.Paged {
+		return nil
+	}
+	store, ok := d.Content.Baseline.(content.IngestionPageStore)
+	if !ok {
+		return errors.New("durable ingestion page storage unavailable")
+	}
+	key, err := content.IngestionPageInputKey(v, spaces)
+	if err != nil {
+		return err
+	}
+	_, found, err := store.IngestionPage(ctx, org, v.ID, d.descriptor.Recipe, key, 0)
+	if err != nil || !found {
 		return err
 	}
 	return store.DeleteIngestionPages(ctx, org, v.ID, d.descriptor.Recipe, key)

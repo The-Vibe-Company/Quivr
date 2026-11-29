@@ -358,7 +358,7 @@ func (d PluginDeriver) derive(ctx context.Context, org, corpusID string, v conte
 			return seg, data, err
 		}
 		if complete {
-			return seg, data, nil
+			return seg, data, d.completeStoredPages(ctx, org, v, spaces)
 		}
 	case !errors.Is(err, corpus.ErrNotFound):
 		return seg, nil, err
@@ -427,7 +427,7 @@ func (d PluginDeriver) Fill(ctx context.Context, org, corpusID string, v content
 		return data, err
 	}
 	if complete {
-		return data, nil
+		return data, d.completeStoredPages(ctx, org, v, spaces)
 	}
 	segments, usedPages, err := d.segmentAndEmbed(ctx, org, corpusID, v, spaces)
 	if err != nil {
