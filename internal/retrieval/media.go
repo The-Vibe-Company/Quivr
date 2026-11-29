@@ -173,7 +173,11 @@ func (s Service) encodeImageQuery(ctx context.Context, org, space, blobID string
 		if encoder == nil {
 			return nil, ErrUnsupported
 		}
-		return s.QueryVectors.encode(ctx, imageQueryKey("plugin", org, space, pin, blobID), func(ctx context.Context) ([]float32, error) {
+		key := imageQueryKey("plugin", org, space, pin, blobID)
+		if vector, ok := s.QueryVectors.lookup(key); ok {
+			return vector, nil
+		}
+		return s.QueryVectors.encode(ctx, key, func(ctx context.Context) ([]float32, error) {
 			return encodePluginImageQuery(ctx, encoder, org, space, blobID)
 		})
 	}

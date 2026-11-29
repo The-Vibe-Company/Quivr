@@ -676,3 +676,51 @@ func TestQueryVectorCacheKeysImageQueriesApart(t *testing.T) {
 		t.Fatalf("encodes text=%v image=%v, want each once, then cached", enc.text, enc.image)
 	}
 }
+
+// Surrounding whitespace and canonically equivalent Unicode forms (NFC vs NFD)
+// share a single query-vector cache entry while distinct queries and
+// whitespace-only queries retain exact semantics.
+func TestQueryVectorCacheNormalizesWhitespaceAndUnicodeNFC(t *testing.T) {
+	if got, want := queryVectorKey4("engine", "org", "space", "q"), queryVectorKey("engine", "org", "space", "q"); got != want {
+		t.Fatalf("queryVectorKey4 = %q, want %q", got, want)
+	}
+	if got, want := queryVectorKey5("plugin", "org", "space", "pin", "q"), queryVectorKey("plugin", "org", "space", "pin", "q"); got != want {
+		t.Fatalf("queryVectorKey5 = %q, want %q", got, want)
+	}
+
+	var calls atomic.Int32
+	var seen []string
+	var mu sync.Mutex
+	service := Service{QueryVectors: NewQueryVectorCache(), Embedder: testQueryEmbedder{
+		run: func(_ context.Context, text string) ([]float32, error) {
+			calls.Add(1)
+			mu.Lock()
+			seen = append(seen, text)
+			mu.Unlock()
+			return []float32{0.5, 0.5}, nil
+		},
+	}}
+	ctx := t.Context()
+	// NFD "cafe\u0301" with surrounding spaces vs NFC "caf\u00e9".
+	for _, variant := range []string{"  cafe\u0301 \t", "caf\u00e9", "\ncaf\u00e9\r\n"} {
+		vec, err := service.EncodeQuery(ctx, "org", "test-space", variant)
+		if err != nil || len(vec) != 2 || vec[0] != 0.5 {
+			t.Fatalf("EncodeQuery(%q) = %v, %v", variant, vec, err)
+		}
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("equivalent queries invoked embedder %d times, want 1 (seen=%q)", got, seen)
+	}
+	if len(seen) != 1 || seen[0] != "query: caf\u00e9" {
+		t.Fatalf("encoded text = %q, want [\"query: café\"]", seen)
+	}
+
+	// Default cache capacity is raised to 32768 entries / 96 MiB and bounded.
+	if service.QueryVectors.maxEntries != 32768 || service.QueryVectors.maxBytes != 96<<20 {
+		t.Fatalf("defaults = (%d entries, %d bytes), want (32768, %d)", service.QueryVectors.maxEntries, service.QueryVectors.maxBytes, 96<<20)
+	}
+	// Whitespace-only text is not silently collapsed to empty.
+	if got := normalizeQueryCacheText("   "); got != "   " {
+		t.Fatalf("normalizeQueryCacheText(spaces) = %q, want unchanged", got)
+	}
+}

@@ -88,6 +88,11 @@ func Run(args []string, runCommand []string) error {
 	if err := ingester.localQueries(context.Background(), os.Getenv("QUIVR_HOSTED_QUERY_URL")); err != nil {
 		return err
 	}
+	if ingester.queries != nil {
+		if tokenizer, ok := ingester.tokenizer.(*localTokenizer); ok {
+			tokenizer.warmQuery(context.Background())
+		}
+	}
 	if err := p.Ingestion(ingester); err != nil {
 		return err
 	}

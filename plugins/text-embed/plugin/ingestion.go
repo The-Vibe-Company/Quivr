@@ -208,7 +208,7 @@ func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest
 		}
 		admitted = true
 	}
-	cost, err := encoder.inputCost(ctx, input)
+	cost, err := encoder.queryInputCost(ctx, input)
 	if err != nil {
 		if admitted {
 			encoder.gate.release()

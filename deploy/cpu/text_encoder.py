@@ -47,6 +47,7 @@ BACKEND_PYTORCH = 'pytorch'
 SUPPORTED_BACKENDS = (BACKEND_AUTO, BACKEND_ONNX, BACKEND_PYTORCH)
 DEFAULT_ONNX_MODEL_FILE = 'onnx/model_quantized.onnx'
 MAX_SEQUENCE_LENGTH = 2048
+DEFAULT_QUERY_MAX_TOKENS = 256
 MULTIMODAL_FEATURE_DIM = 512
 ONNX_MATMUL_NBITS_ACCURACY_LEVEL = 4
 _MULTIMODAL_INPUTS = ('image_features', 'video_features', 'audio_features')
@@ -111,7 +112,24 @@ def _bounded_threads(threads):
     return threads
 
 
-def _resolve_max_running(*, threads=DEFAULT_THREADS, max_running=None):
+def _available_cpus():
+    return max(1, os.cpu_count() or DEFAULT_THREADS)
+
+
+def _resolve_threads(threads=None):
+    """Select total CPU thread budget from explicit config, env override, or host CPUs."""
+    if threads is not None:
+        return _bounded_threads(threads)
+    raw = os.environ.get('QUIVR_QUERY_ENCODER_THREADS')
+    if raw is not None and raw.strip():
+        stripped = raw.strip()
+        if not stripped.isascii() or not stripped.isdecimal():
+            raise ValueError('QUIVR_QUERY_ENCODER_THREADS must be an integer')
+        return _bounded_threads(int(stripped))
+    return min(DEFAULT_THREADS, _available_cpus())
+
+
+def _resolve_max_running(*, threads=None, max_running=None):
     """Select concurrent inference slots from explicit config, env override, or threads."""
     if max_running is not None:
         if type(max_running) is not int or not 1 <= max_running <= MAX_RUNNING_CAP:
@@ -128,8 +146,35 @@ def _resolve_max_running(*, threads=DEFAULT_THREADS, max_running=None):
                 f'QUIVR_QUERY_ENCODER_MAX_RUNNING must be from 1 to {MAX_RUNNING_CAP}'
             )
         return value
-    effective_threads = threads if type(threads) is int and threads >= 1 else DEFAULT_THREADS
+    effective_threads = (
+        threads if type(threads) is int and threads >= 1 else _resolve_threads()
+    )
     return min(MAX_RUNNING, effective_threads)
+
+
+def _resolve_intra_op_threads(*, threads, max_running):
+    """Split the total thread budget across concurrent slots without oversubscribing CPUs."""
+    return max(1, _bounded_threads(threads) // max_running)
+
+
+def _resolve_max_tokens(max_tokens=None):
+    """Select query truncation length from explicit config, env override, or query default."""
+    if max_tokens is not None:
+        if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_SEQUENCE_LENGTH:
+            raise ValueError(f'max_tokens must be an integer from 1 to {MAX_SEQUENCE_LENGTH}')
+        return max_tokens
+    raw = os.environ.get('QUIVR_QUERY_ENCODER_MAX_TOKENS')
+    if raw is not None and raw.strip():
+        stripped = raw.strip()
+        if not stripped.isascii() or not stripped.isdecimal():
+            raise ValueError('QUIVR_QUERY_ENCODER_MAX_TOKENS must be an integer')
+        value = int(stripped)
+        if not 1 <= value <= MAX_SEQUENCE_LENGTH:
+            raise ValueError(
+                f'QUIVR_QUERY_ENCODER_MAX_TOKENS must be from 1 to {MAX_SEQUENCE_LENGTH}'
+            )
+        return value
+    return DEFAULT_QUERY_MAX_TOKENS
 
 
 def _resolve_backend(lock, backend=None):
@@ -337,7 +382,7 @@ class OnnxTextEncoder:
         return result if convert_to_numpy else result.tolist()
 
 
-def _load_onnx_model(model_dir, lock, threads):
+def _load_onnx_model(model_dir, lock, threads, *, intra_op_threads=None, max_tokens=DEFAULT_QUERY_MAX_TOKENS):
     import numpy as np
     import onnxruntime as ort
     from tokenizers import Tokenizer
@@ -345,11 +390,14 @@ def _load_onnx_model(model_dir, lock, threads):
     model_root = pathlib.Path(model_dir)
     model_path = model_root / pathlib.PurePosixPath(_onnx_model_file(lock))
     tokenizer_path = model_root / 'tokenizer.json'
+    effective_intra_op = threads if intra_op_threads is None else intra_op_threads
 
     options = ort.SessionOptions()
-    options.intra_op_num_threads = threads
+    options.intra_op_num_threads = effective_intra_op
     options.inter_op_num_threads = 1
     options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    # Passive worker wakeup prevents ORT threadpool spin contention with co-located Go API workers.
+    options.add_session_config_entry('session.intra_op.allow_spinning', '0')
     options.add_session_config_entry(
         'session.model_external_initializers_file_folder_path',
         str(model_path.parent),
@@ -364,9 +412,11 @@ def _load_onnx_model(model_dir, lock, threads):
         providers=['CPUExecutionProvider'],
     )
     tokenizer = Tokenizer.from_file(str(tokenizer_path))
-    model = OnnxTextEncoder(session, tokenizer, np)
+    model = OnnxTextEncoder(session, tokenizer, np, max_length=max_tokens)
     return model, {
         'threads': threads,
+        'intra_op_threads': effective_intra_op,
+        'max_tokens': max_tokens,
         'backend': BACKEND_ONNX,
         'precision': lock.get('precision', 'int8'),
         'onnxruntime_version': str(ort.__version__),
@@ -375,11 +425,12 @@ def _load_onnx_model(model_dir, lock, threads):
     }
 
 
-def _load_pytorch_model(model_dir, lock, threads):
+def _load_pytorch_model(model_dir, lock, threads, *, intra_op_threads=None, max_tokens=DEFAULT_QUERY_MAX_TOKENS):
     import torch
     from sentence_transformers import SentenceTransformer
 
-    torch.set_num_threads(threads)
+    effective_intra_op = threads if intra_op_threads is None else intra_op_threads
+    torch.set_num_threads(effective_intra_op)
     torch.set_num_interop_threads(1)
     model = SentenceTransformer(
         str(model_dir),
@@ -388,8 +439,12 @@ def _load_pytorch_model(model_dir, lock, threads):
         config_kwargs={'vision_config': None, 'audio_config': None},
         model_kwargs={'torch_dtype': torch.float32},
     )
+    if hasattr(model, 'max_seq_length'):
+        model.max_seq_length = max_tokens
     return model, {
         'threads': threads,
+        'intra_op_threads': effective_intra_op,
+        'max_tokens': max_tokens,
         'backend': BACKEND_PYTORCH,
         'precision': lock.get('precision', 'float32'),
         'torch_version': str(torch.__version__),
@@ -399,20 +454,32 @@ def _load_pytorch_model(model_dir, lock, threads):
     }
 
 
-def load_model(model_dir=DEFAULT_MODEL_DIR, *, threads=DEFAULT_THREADS, lock_path=None, backend=None):
+def load_model(model_dir=DEFAULT_MODEL_DIR, *, threads=None, lock_path=None, backend=None,
+               max_running=None, max_tokens=None):
     """Verify assets, load the CPU text model, and warm it before readiness."""
-    threads = _bounded_threads(threads)
+    threads = _resolve_threads(threads)
+    effective_max_running = _resolve_max_running(threads=threads, max_running=max_running)
+    intra_op_threads = _resolve_intra_op_threads(threads=threads, max_running=effective_max_running)
+    effective_max_tokens = _resolve_max_tokens(max_tokens)
     os.environ['HF_HUB_OFFLINE'] = '1'
     os.environ['TRANSFORMERS_OFFLINE'] = '1'
+    os.environ.setdefault('OMP_WAIT_POLICY', 'PASSIVE')
     lock = verify_model(model_dir, lock_path=lock_path or _default_lock_path())
     identity = _metadata(lock)
     selected_backend = _resolve_backend(lock, backend=backend)
 
     # Runtime imports happen only after the complete asset tree has passed its lock.
     if selected_backend == BACKEND_ONNX:
-        model, runtime_metadata = _load_onnx_model(model_dir, lock, threads)
+        model, runtime_metadata = _load_onnx_model(
+            model_dir, lock, threads,
+            intra_op_threads=intra_op_threads, max_tokens=effective_max_tokens,
+        )
     else:
-        model, runtime_metadata = _load_pytorch_model(model_dir, lock, threads)
+        model, runtime_metadata = _load_pytorch_model(
+            model_dir, lock, threads,
+            intra_op_threads=intra_op_threads, max_tokens=effective_max_tokens,
+        )
+    runtime_metadata['max_running'] = effective_max_running
     warm_vectors = encode_batch(model, [WARMUP_TEXT])
     response_vectors(warm_vectors, 1)
     identity.update(runtime_metadata)
@@ -708,8 +775,12 @@ class BoundedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
                  max_handlers=MAX_HANDLERS, max_running=None, max_waiting=MAX_WAITING):
         if type(max_handlers) is not int or max_handlers < 1:
             raise ValueError('max_handlers must be positive')
-        threads = metadata.get('threads', DEFAULT_THREADS) if isinstance(metadata, dict) else DEFAULT_THREADS
-        resolved_running = _resolve_max_running(threads=threads, max_running=max_running)
+        threads = metadata.get('threads') if isinstance(metadata, dict) else None
+        metadata_running = metadata.get('max_running') if isinstance(metadata, dict) else None
+        resolved_running = _resolve_max_running(
+            threads=threads,
+            max_running=max_running if max_running is not None else metadata_running,
+        )
         if type(max_waiting) is not int or max_waiting < 0:
             raise ValueError('max_waiting must be non-negative')
         self.max_running = resolved_running
@@ -788,7 +859,7 @@ def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--model-dir', type=pathlib.Path, default=DEFAULT_MODEL_DIR)
     parser.add_argument('--port', type=int, default=DEFAULT_PORT)
-    parser.add_argument('--threads', type=int, default=DEFAULT_THREADS)
+    parser.add_argument('--threads', type=int, default=None)
     parser.add_argument('--backend', choices=SUPPORTED_BACKENDS,
                         default=os.environ.get('QUIVR_QUERY_ENCODER_BACKEND', BACKEND_AUTO))
     parser.add_argument('--lock-path', type=pathlib.Path, default=None)
@@ -802,7 +873,8 @@ def main(argv=None):
     try:
         model, metadata = load_model(args.model_dir, threads=args.threads,
                                      lock_path=args.lock_path, backend=args.backend)
-        server = create_server(model, port=args.port, metadata=metadata)
+        server = create_server(model, port=args.port, metadata=metadata,
+                               max_running=metadata.get('max_running'))
     except Exception:
         # Startup diagnostics stay generic: asset and dependency details belong
         # in the supervisor's private health record, never in the HTTP API/log.

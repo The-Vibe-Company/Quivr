@@ -378,9 +378,37 @@ class QueryEncoderHTTPTest(unittest.TestCase):
     def test_max_running_configuration_from_threads_and_env(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop('QUIVR_QUERY_ENCODER_MAX_RUNNING', None)
+            os.environ.pop('QUIVR_QUERY_ENCODER_THREADS', None)
+            os.environ.pop('QUIVR_QUERY_ENCODER_MAX_TOKENS', None)
             self.assertEqual(text_encoder._resolve_max_running(threads=1), 1)
             self.assertEqual(text_encoder._resolve_max_running(threads=2), 2)
             self.assertEqual(text_encoder._resolve_max_running(threads=4), 2)
+            with patch.object(text_encoder.os, 'cpu_count', return_value=2):
+                self.assertEqual(text_encoder._resolve_threads(), 2)
+                self.assertEqual(text_encoder._resolve_max_running(), 2)
+                self.assertEqual(text_encoder._resolve_intra_op_threads(threads=2, max_running=2), 1)
+            with patch.object(text_encoder.os, 'cpu_count', return_value=4):
+                self.assertEqual(text_encoder._resolve_threads(), 4)
+                self.assertEqual(text_encoder._resolve_max_running(), 2)
+                self.assertEqual(text_encoder._resolve_intra_op_threads(threads=4, max_running=2), 2)
+            with patch.object(text_encoder.os, 'cpu_count', return_value=16):
+                self.assertEqual(text_encoder._resolve_threads(), 4)
+            # Non-oversubscription invariant: max_running * intra_op <= threads.
+            for total_threads in (1, 2, 4, 8):
+                for running in (1, 2, 4):
+                    if running <= total_threads:
+                        intra = text_encoder._resolve_intra_op_threads(
+                            threads=total_threads, max_running=running,
+                        )
+                        self.assertGreaterEqual(intra, 1)
+                        self.assertLessEqual(running * intra, total_threads)
+            self.assertEqual(text_encoder._resolve_max_tokens(), 256)
+        with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_THREADS': '6'}, clear=False):
+            self.assertEqual(text_encoder._resolve_threads(), 6)
+        for bad_threads in ('0', '33', 'bad'):
+            with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_THREADS': bad_threads}, clear=False):
+                with self.assertRaises(ValueError):
+                    text_encoder._resolve_threads()
         with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_RUNNING': '3'}, clear=False):
             self.assertEqual(text_encoder._resolve_max_running(threads=4), 3)
         with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_RUNNING': '0'}, clear=False):
@@ -389,6 +417,12 @@ class QueryEncoderHTTPTest(unittest.TestCase):
         with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_RUNNING': 'bad'}, clear=False):
             with self.assertRaises(ValueError):
                 text_encoder._resolve_max_running(threads=4)
+        with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_TOKENS': '512'}, clear=False):
+            self.assertEqual(text_encoder._resolve_max_tokens(), 512)
+        for bad_tokens in ('0', '2049', 'bad'):
+            with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_TOKENS': bad_tokens}, clear=False):
+                with self.assertRaises(ValueError):
+                    text_encoder._resolve_max_tokens()
 
 
 def _pb_varint(value):
@@ -616,7 +650,11 @@ class OnnxEncoderBackendTest(unittest.TestCase):
                 'tokenizers': fake_tokenizers,
                 'torch': None,  # Ensures PyTorch is never imported by the ONNX path.
             }):
+                os.environ.pop('QUIVR_QUERY_ENCODER_MAX_RUNNING', None)
+                os.environ.pop('QUIVR_QUERY_ENCODER_MAX_TOKENS', None)
+                os.environ.pop('OMP_WAIT_POLICY', None)
                 model, metadata = text_encoder.load_model(model_dir, threads=4, lock_path=lock_path)
+                self.assertEqual(os.environ.get('OMP_WAIT_POLICY'), 'PASSIVE')
 
                 # Explicit backend mismatch fails fast before loading any runtime.
                 with self.assertRaisesRegex(RuntimeError, 'pytorch backend requires'):
@@ -627,15 +665,24 @@ class OnnxEncoderBackendTest(unittest.TestCase):
             self.assertEqual(metadata['backend'], 'onnx')
             self.assertEqual(metadata['precision'], 'int8')
             self.assertEqual(metadata['threads'], 4)
+            self.assertEqual(metadata['max_running'], 2)
+            self.assertEqual(metadata['intra_op_threads'], 2)
+            self.assertEqual(metadata['max_tokens'], 256)
             self.assertEqual(metadata['onnxruntime_version'], '1.32.0')
             self.assertNotIn('torch_version', metadata)
-            self.assertEqual(recorded['options'].intra_op_num_threads, 4)
+            # Default 4-thread budget splits cleanly across 2 concurrent slots (2 * 2 <= 4).
+            self.assertEqual(recorded['options'].intra_op_num_threads, 2)
             self.assertEqual(recorded['options'].inter_op_num_threads, 1)
             self.assertEqual(recorded['options'].graph_optimization_level, 'all')
+            self.assertEqual(
+                recorded['options'].config_entries['session.intra_op.allow_spinning'],
+                '0',
+            )
             self.assertEqual(
                 recorded['options'].config_entries['session.model_external_initializers_file_folder_path'],
                 str(onnx_dir),
             )
+            self.assertEqual(model._tokenizer.truncation, {'max_length': 256})
             self.assertEqual(recorded['providers'], ['CPUExecutionProvider'])
             self.assertIn(b'accuracy_level', recorded['payload'])
             # Original on-disk file stays untouched for read-only containers.

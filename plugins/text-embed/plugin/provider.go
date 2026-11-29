@@ -93,11 +93,15 @@ func (i *ingester) localQueries(ctx context.Context, endpoint string) error {
 	c := i.config
 	c.BaseURL, c.Auth = strings.TrimRight(endpoint, "/"), "none"
 	c.RequestTimeoutMS, c.MaxRetries = 1000, 0
+	counter := i.provider.counter
+	if local, ok := counter.(*localTokenizer); ok {
+		counter = local.queryCounter()
+	}
 	i.queries = &provider{
 		config:  c,
 		log:     i.provider.log,
 		local:   true,
-		counter: i.provider.counter,
+		counter: counter,
 		gate:    newProviderGate(4),
 		client:  newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, 4),
 	}
@@ -495,6 +499,21 @@ func (p provider) inputCost(ctx context.Context, input string) (int, error) {
 		return len(input) + specialTokens, nil
 	}
 	e, err := encodeOne(ctx, p.counter, input, true)
+	return e.Tokens, err
+}
+
+// queryInputCost counts tokens for a live search query using the dedicated
+// query tokenizer lane whenever a local tokenizer pool is configured, so bulk
+// document ingestion or rebuilds never block query encoding.
+func (p provider) queryInputCost(ctx context.Context, input string) (int, error) {
+	if p.counter == nil {
+		return len(input) + specialTokens, nil
+	}
+	counter := p.counter
+	if local, ok := counter.(*localTokenizer); ok {
+		counter = local.queryCounter()
+	}
+	e, err := encodeOne(ctx, counter, input, true)
 	return e.Tokens, err
 }
 

@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -313,5 +315,206 @@ func TestTokenizerSpecialOmitsOffsetsAndJSONSizeExact(t *testing.T) {
 	}
 	if got := counter.calls.Load(); got != 0 {
 		t.Fatalf("Encode called %d times for oversized first row, want 0", got)
+	}
+}
+
+// Owns query-vs-ingestion tokenizer isolation: saturating every ingestion
+// tokenizer slot with blocked exchanges must never block live EmbedQuery calls
+// (on either the local CPU query encoder or the remote provider path), while
+// preserving the EmbeddingGemma 2 query prefix and max-token validation.
+func TestEmbedQueryNotBlockedBySaturatedIngestionTokenizer(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	controlAddr := listener.Addr().String()
+	script := filepath.Join(dir, "python")
+	// Fake helper distinguishes document batches (Special=false) from query
+	// counting (Special=true) via a loopback control socket so the test can
+	// hold every ingestion slot open deterministically without sleeps.
+	source := fmt.Sprintf(`#!%s
+import json,os,socket,sys
+print('ready',flush=True)
+host,port=sys.argv[4].rsplit(':',1)
+for line in sys.stdin:
+    rows=json.loads(line)
+    if not rows[0].get('special', False):
+        s=socket.create_connection((host,int(port)))
+        s.sendall((json.dumps({'pid':os.getpid(),'text':rows[0]['text']})+'\n').encode())
+        s.recv(1)
+        s.close()
+        print(json.dumps([{'tokens':3,'offsets':[[0,1],[1,2],[2,3]]} for row in rows]),flush=True)
+    else:
+        print(json.dumps([{'tokens':len(row['text'].split())+2} for row in rows]),flush=True)
+`, python)
+	if err := os.WriteFile(script, []byte(source), 0700); err != nil {
+		t.Fatal(err)
+	}
+
+	const revision = "914f7f89142e33e7"
+	const sourceRevision = revision + "7833254d9c9b90c3cef7303b"
+	var gotMu sync.Mutex
+	var gotInputs []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status":          "ok",
+				"model":           "google/embeddinggemma-2",
+				"model_revision":  revision,
+				"source_revision": sourceRevision,
+				"dimensions":      8,
+			})
+			return
+		}
+		var body struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Errorf("decode body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		gotMu.Lock()
+		gotInputs = append(gotInputs, body.Input...)
+		gotMu.Unlock()
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}]}`))
+	}))
+	defer server.Close()
+
+	c := testConfig("openai", server.URL)
+	c.Model = "google/embeddinggemma-2"
+	c.Revision = revision
+	c.QueryPrefix = "task: search result | query: "
+	c.MaxTokens = 16
+	c.Tokenizer = &tokenizerConfiguration{
+		Python: script,
+		Model:  controlAddr,
+		SHA256: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	}
+	c.TokenizerProcesses = 2
+
+	i := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+	tok, ok := i.tokenizer.(*localTokenizer)
+	if !ok {
+		t.Fatalf("tokenizer = %T, want *localTokenizer", i.tokenizer)
+	}
+	t.Cleanup(tok.Close)
+	<-tok.ready
+
+	type heldConn struct {
+		net.Conn
+		PID  int
+		Text string
+	}
+	entered := make(chan heldConn, 4)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			var payload struct {
+				PID  int    `json:"pid"`
+				Text string `json:"text"`
+			}
+			if json.NewDecoder(conn).Decode(&payload) != nil {
+				_ = conn.Close()
+				continue
+			}
+			entered <- heldConn{Conn: conn, PID: payload.PID, Text: payload.Text}
+		}
+	}()
+
+	// Saturate all ingestion tokenizer slots and hold them blocked at the barrier.
+	ingestDone := make(chan error, c.TokenizerProcesses)
+	for n := range c.TokenizerProcesses {
+		go func(n int) {
+			_, err := i.tokenizer.Encode(t.Context(), []tokenInput{{Text: fmt.Sprintf("bulk-doc-%d", n), Special: false}})
+			ingestDone <- err
+		}(n)
+	}
+	held := make([]heldConn, 0, c.TokenizerProcesses)
+	for range c.TokenizerProcesses {
+		select {
+		case h := <-entered:
+			held = append(held, h)
+		case <-time.After(3 * time.Second):
+			t.Fatal("ingestion tokenizer slots did not saturate")
+		}
+	}
+	defer func() {
+		for _, h := range held {
+			_, _ = h.Write([]byte("r"))
+			_ = h.Close()
+		}
+	}()
+
+	// 1. Remote-provider EmbedQuery must complete immediately while all
+	//    ingestion tokenizer slots remain blocked.
+	vec, err := i.EmbedQuery(t.Context(), queryRequest(c, "renewable energy"))
+	if err != nil || len(vec) != 8 {
+		t.Fatalf("remote EmbedQuery while ingestion saturated: vec=%v err=%v", vec, err)
+	}
+
+	// 2. Local ONNX query encoder path must also complete immediately while all
+	//    ingestion tokenizer slots remain blocked.
+	if err := i.localQueries(t.Context(), server.URL+"/v1"); err != nil {
+		t.Fatalf("localQueries: %v", err)
+	}
+	vec, err = i.EmbedQuery(t.Context(), queryRequest(c, "battery storage"))
+	if err != nil || len(vec) != 8 {
+		t.Fatalf("local EmbedQuery while ingestion saturated: vec=%v err=%v", vec, err)
+	}
+
+	// 3. Oversized query must still be refused with terminal query_limit via
+	//    the dedicated query tokenizer lane.
+	_, err = i.EmbedQuery(t.Context(), queryRequest(c, strings.Repeat("word ", 20)))
+	var refusal *quivrplugin.IngestError
+	if !errors.As(err, &refusal) || refusal.Code != "query_limit" || refusal.Retryable {
+		t.Fatalf("oversized query err = %v, want terminal query_limit", err)
+	}
+
+	// Verify exact EmbeddingGemma 2 query prefix on both completed queries.
+	gotMu.Lock()
+	inputs := append([]string(nil), gotInputs...)
+	gotMu.Unlock()
+	wantInputs := []string{
+		"task: search result | query: renewable energy",
+		"task: search result | query: battery storage",
+	}
+	if len(inputs) != len(wantInputs) || inputs[0] != wantInputs[0] || inputs[1] != wantInputs[1] {
+		t.Fatalf("query inputs = %q, want %q", inputs, wantInputs)
+	}
+
+	// Confirm the ingestion tokenizer slots are still held (neither finished early).
+	select {
+	case err := <-ingestDone:
+		t.Fatalf("ingestion slot unexpectedly completed before release: %v", err)
+	default:
+	}
+
+	// Release held ingestion slots and verify they complete cleanly.
+	for _, h := range held {
+		if _, err := h.Write([]byte("r")); err != nil {
+			t.Fatal(err)
+		}
+		_ = h.Close()
+	}
+	held = nil
+	for range c.TokenizerProcesses {
+		select {
+		case err := <-ingestDone:
+			if err != nil {
+				t.Fatalf("released ingestion encode failed: %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("released ingestion encode did not complete")
+		}
 	}
 }

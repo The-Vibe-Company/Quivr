@@ -96,6 +96,7 @@ class CoreEntrypointTest(unittest.TestCase):
                     self.assertEqual(cwd, '/app')
                     self.assertEqual(child['HF_HUB_OFFLINE'], '1')
                     self.assertEqual(child['TRANSFORMERS_OFFLINE'], '1')
+                    self.assertEqual(child['OMP_WAIT_POLICY'], 'PASSIVE')
                     self.assertNotIn('EMBED_API_KEY', child)
                     self.assertNotIn('AZURE_FOUNDRY_KEY', child)
         with patch.dict(os.environ, {**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1', 'QUIVR_ROLE': 'api'}, clear=True), \
@@ -131,6 +132,15 @@ class CoreEntrypointTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'QUIVR_QUERY_ENCODER_MAX_RUNNING'):
                 core_entrypoint.sidecar_commands({**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1',
                                                   'QUIVR_QUERY_ENCODER_MAX_RUNNING': bad_running}, 'api')
+        for max_tokens in ('128', '256', '2048'):
+            commands = core_entrypoint.sidecar_commands({**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1',
+                                                         'QUIVR_QUERY_ENCODER_MAX_TOKENS': max_tokens}, 'api')
+            encoder_env = next(child for name, _, _, child in commands if name == 'text-encoder')
+            self.assertEqual(encoder_env['QUIVR_QUERY_ENCODER_MAX_TOKENS'], max_tokens)
+        for bad_tokens in ('0', '2049', 'many'):
+            with self.assertRaisesRegex(ValueError, 'QUIVR_QUERY_ENCODER_MAX_TOKENS'):
+                core_entrypoint.sidecar_commands({**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1',
+                                                  'QUIVR_QUERY_ENCODER_MAX_TOKENS': bad_tokens}, 'api')
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
             python_bin = root / 'python'

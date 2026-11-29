@@ -15,13 +15,15 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
-	queryVectorEntries = 4096
-	queryVectorBytes   = 12 << 20
+	queryVectorEntries = 32768
+	queryVectorBytes   = 96 << 20
 	// Account for the list node, entry, and its share of the map in addition
 	// to the variable-size key and vector payload. TestQueryVectorCacheMemoryBound
 	// checks the estimate against the live heap.
@@ -46,7 +48,7 @@ const (
 	// family serializes its writers, which would otherwise bound concurrent
 	// hits.
 	queryVectorCountStripes = 16
-	queryVectorCountBatch   = 64
+	queryVectorCountBatch   = 256
 	queryVectorCountFlush   = time.Second
 )
 
@@ -110,6 +112,12 @@ func NewQueryVectorCache() *QueryVectorCache {
 }
 
 func newQueryVectorCache(maxEntries, maxBytes int) *QueryVectorCache {
+	if maxEntries <= 0 {
+		maxEntries = queryVectorEntries
+	}
+	if maxBytes <= 0 {
+		maxBytes = queryVectorBytes
+	}
 	c := &QueryVectorCache{
 		maxEntries: maxEntries,
 		maxBytes:   maxBytes,
@@ -155,19 +163,85 @@ func (c *QueryVectorCache) WriteMetrics(w io.Writer) {
 	c.evictions.Write(w)
 }
 
+// normalizeQueryCacheText canonicalizes text query cache keys by trimming
+// surrounding whitespace and normalizing non-ASCII text to Unicode NFC.
+// Pure ASCII queries without leading/trailing whitespace take a zero-allocation
+// fast path; whitespace-only queries are left unchanged so caller validation
+// keeps exact semantics.
+func normalizeQueryCacheText(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return text
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if trimmed[i] >= utf8.RuneSelf {
+			if !norm.NFC.IsNormalString(trimmed) {
+				return norm.NFC.String(trimmed)
+			}
+			return trimmed
+		}
+	}
+	return trimmed
+}
+
+func uvarintLen(v uint64) int {
+	n := 1
+	for v >= 0x80 {
+		v >>= 7
+		n++
+	}
+	return n
+}
+
+func appendKeyPart(b *strings.Builder, size *[binary.MaxVarintLen64]byte, part string) {
+	m := binary.PutUvarint(size[:], uint64(len(part)))
+	b.Write(size[:m])
+	b.WriteString(part)
+}
+
 func queryVectorKey(parts ...string) string {
-	var size [binary.MaxVarintLen64]byte
 	n := 0
 	for _, part := range parts {
-		n += binary.PutUvarint(size[:], uint64(len(part))) + len(part)
+		n += uvarintLen(uint64(len(part))) + len(part)
 	}
+	var size [binary.MaxVarintLen64]byte
 	var key strings.Builder
 	key.Grow(n)
 	for _, part := range parts {
-		m := binary.PutUvarint(size[:], uint64(len(part)))
-		key.Write(size[:m])
-		key.WriteString(part)
+		appendKeyPart(&key, &size, part)
 	}
+	return key.String()
+}
+
+func queryVectorKey4(p0, p1, p2, p3 string) string {
+	n := uvarintLen(uint64(len(p0))) + len(p0) +
+		uvarintLen(uint64(len(p1))) + len(p1) +
+		uvarintLen(uint64(len(p2))) + len(p2) +
+		uvarintLen(uint64(len(p3))) + len(p3)
+	var size [binary.MaxVarintLen64]byte
+	var key strings.Builder
+	key.Grow(n)
+	appendKeyPart(&key, &size, p0)
+	appendKeyPart(&key, &size, p1)
+	appendKeyPart(&key, &size, p2)
+	appendKeyPart(&key, &size, p3)
+	return key.String()
+}
+
+func queryVectorKey5(p0, p1, p2, p3, p4 string) string {
+	n := uvarintLen(uint64(len(p0))) + len(p0) +
+		uvarintLen(uint64(len(p1))) + len(p1) +
+		uvarintLen(uint64(len(p2))) + len(p2) +
+		uvarintLen(uint64(len(p3))) + len(p3) +
+		uvarintLen(uint64(len(p4))) + len(p4)
+	var size [binary.MaxVarintLen64]byte
+	var key strings.Builder
+	key.Grow(n)
+	appendKeyPart(&key, &size, p0)
+	appendKeyPart(&key, &size, p1)
+	appendKeyPart(&key, &size, p2)
+	appendKeyPart(&key, &size, p3)
+	appendKeyPart(&key, &size, p4)
 	return key.String()
 }
 
@@ -270,6 +344,18 @@ func (c *QueryVectorCache) hit(value any) []float32 {
 	}
 	c.count(&c.hits)
 	return slices.Clone(entry.vector)
+}
+
+// lookup serves a lock-free cache hit without requiring the caller to allocate
+// an encoding closure.
+func (c *QueryVectorCache) lookup(key string) ([]float32, bool) {
+	if c == nil {
+		return nil, false
+	}
+	if value, ok := c.entries.Load(key); ok {
+		return c.hit(value), true
+	}
+	return nil, false
 }
 
 func (c *QueryVectorCache) encode(ctx context.Context, key string, run func(context.Context) ([]float32, error)) ([]float32, error) {
