@@ -164,7 +164,8 @@ class EmbeddingAPITest(unittest.IsolatedAsyncioTestCase):
                                   ({'input': ['\x00']}, 'input'), ({'input': ['\ud800']}, 'input'),
                                   ({'input': [{'type': 'text', 'text': 'dict'}]}, 'input'),
                                   ({'input': [_image_item()]}, 'input'),
-                                  ({'encoding_format': 'base64'}, 'encoding_format')]:
+                                  ({'encoding_format': 'int8'}, 'encoding_format'),
+                                  ({'encoding_format': None}, 'encoding_format')]:
             with self.subTest(patch=patch_body):
                 status, body, inference, _ = await self.request({**valid, **patch_body})
                 self.assertEqual(status, 400)
@@ -198,6 +199,31 @@ class EmbeddingAPITest(unittest.IsolatedAsyncioTestCase):
         status, _, inference, _ = await self.request(raw=raw, vectors=[vectors[0]] * 32)
         self.assertEqual(status, 200)
         inference.assert_awaited_once_with(texts)
+
+    async def test_base64_encoding_is_opt_in_little_endian_float32(self):
+        valid = {'model': 'google/embeddinggemma-2', 'input': ['first', 'second'], 'dimensions': 768}
+        vectors = [[struct.unpack('<f', struct.pack('<f', math.sin(i + j)))[0] for j in range(768)]
+                   for i in range(2)]
+        # `float` stays the default; a base64 request only changes the wire encoding.
+        _, default, _, _ = await self.request(valid, vectors=vectors)
+        _, as_float, _, _ = await self.request({**valid, 'encoding_format': 'float'}, vectors=vectors)
+        status, as_base64, inference, _ = await self.request({**valid, 'encoding_format': 'base64'}, vectors=vectors)
+        self.assertEqual((status, default), (200, as_float))
+        inference.assert_awaited_once_with(['first', 'second'])
+        for index, row in enumerate(as_base64['data']):
+            raw = base64.b64decode(row['embedding'], validate=True)
+            self.assertEqual(raw, struct.pack('<768f', *vectors[index]))
+            self.assertEqual(list(struct.unpack('<768f', raw)), as_float['data'][index]['embedding'])
+            self.assertEqual(api.unpack_float32_base64(row['embedding']), vectors[index])
+            self.assertEqual((row['object'], row['index']), ('embedding', index))
+        self.assertEqual(as_base64['model'], 'google/embeddinggemma-2')
+        self.assertEqual(api.pack_float32_base64([1.0]), base64.b64encode(b'\x00\x00\x80\x3f').decode())
+        # Multimodal requests honour it too.
+        status, body, _, _, _ = await self.request(
+            {**valid, 'input': [_image_item()], 'encoding_format': 'base64'}, multimodal=True,
+            multimodal_vectors=[vectors[0]])
+        self.assertEqual(status, 200)
+        self.assertEqual(api.unpack_float32_base64(body['data'][0]['embedding']), vectors[0])
 
     async def test_multimodal_requests_validate_and_dispatch_by_modality(self):
         valid = {'model': api.MODEL, 'dimensions': 768, 'encoding_format': 'float'}

@@ -1,0 +1,790 @@
+"""Deterministic, GPU-free contract tests for the unified single-H100 inference server."""
+import asyncio
+import base64
+import importlib.util
+import json
+import math
+import os
+import pathlib
+import re
+import struct
+import sys
+import types
+import unittest
+from unittest.mock import patch
+
+HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import embedding_api as emb  # noqa: E402
+import inference_h100_core as core  # noqa: E402
+import reranker_api as rr  # noqa: E402
+from inference_h100_core import Lane  # noqa: E402
+
+TOKEN = 'placeholder-token'
+RERANKER = 'Qwen/Qwen3-Reranker-4B'
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance_ms(self, ms):
+        self.now += ms / 1000.0
+
+
+def f32(value):
+    return struct.unpack('<f', struct.pack('<f', value))[0]
+
+
+def unit_vector(seed):
+    """A deterministic 768-d vector whose values are exactly representable as float32."""
+    raw = [f32(math.sin(seed * 31 + i)) for i in range(emb.DIMENSIONS)]
+    norm = math.sqrt(sum(v * v for v in raw))
+    return [f32(v / norm) for v in raw]
+
+
+def cosine(a, b):
+    dot = math.fsum(x * y for x, y in zip(a, b))
+    return dot / (math.sqrt(math.fsum(x * x for x in a)) * math.sqrt(math.fsum(y * y for y in b)))
+
+
+def embed_entries(count, tokens):
+    return [('text', f'text-{index}', tokens) for index in range(count)]
+
+
+def load_entrypoint(env=None):
+    """Import inference_h100.py with an in-memory Modal recorder; never launches compute."""
+    recorded = {'cls': [], 'function': [], 'concurrent': [], 'method': []}
+
+    class FakeImage:
+        def __getattr__(self, _name):
+            return lambda *args, **kwargs: self
+
+    class FakeApp:
+        def __init__(self, name):
+            self.name = name
+
+        def cls(self, **kwargs):
+            recorded['cls'].append(kwargs)
+            return lambda target: target
+
+        def function(self, **kwargs):
+            recorded['function'].append(kwargs)
+            return lambda target: target
+
+    def method(**kwargs):
+        return lambda fn: (recorded['method'].append(fn.__name__) or fn)
+
+    fake_modal = types.ModuleType('modal')
+    fake_modal.App = FakeApp
+    fake_modal.Image = types.SimpleNamespace(debian_slim=lambda **kwargs: FakeImage())
+    fake_modal.Secret = types.SimpleNamespace(from_name=lambda name, **kwargs: (name, kwargs))
+    fake_modal.enter = lambda **kwargs: (lambda fn: fn)
+    fake_modal.method = method
+    fake_modal.concurrent = lambda **kwargs: (recorded['concurrent'].append(kwargs) or (lambda fn: fn))
+    fake_modal.asgi_app = lambda **kwargs: (lambda fn: fn)
+    spec = importlib.util.spec_from_file_location('inference_h100_under_test', HERE / 'inference_h100.py')
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(os.environ, env or {}, clear=False), patch.dict(sys.modules, {'modal': fake_modal}):
+        spec.loader.exec_module(module)
+    return module, recorded
+
+
+class OneGpuGuardTest(unittest.TestCase):
+    def test_more_than_one_container_is_refused(self):
+        for low, high in ((1, 2), (2, 2), (0, 8)):
+            with self.subTest(low=low, high=high), self.assertRaisesRegex(ValueError, 'ceiling'):
+                core.validate_container_limits(low, high)
+        for low, high in ((0, 0), (1, 0), (-1, 1), (2, 1)):
+            with self.subTest(low=low, high=high), self.assertRaises(ValueError):
+                core.validate_container_limits(low, high)
+        self.assertEqual(core.validate_container_limits(1, 1), (1, 1))
+        self.assertEqual(core.validate_container_limits(0, 1), (0, 1))
+        with self.assertRaises(ValueError):
+            core.validate_container_limits('1', 1)
+
+    def test_only_one_h100_is_accepted(self):
+        self.assertEqual(core.validate_gpu_spec('H100'), 'H100')
+        for spec in ('H100:2', 'H100:8', 'L4', ['H100', 'A100'], None):
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                core.validate_gpu_spec(spec)
+
+    def test_entrypoint_pins_one_h100_and_refuses_a_larger_ceiling(self):
+        module, recorded = load_entrypoint()
+        (cls,) = recorded['cls']
+        self.assertEqual((cls['gpu'], cls['min_containers'], cls['max_containers']), ('H100', 1, 1))
+        self.assertEqual(module.RERANKER_MODEL, RERANKER)
+        self.assertEqual(module.RERANKER_QUANT, 'bf16')
+        self.assertEqual(sorted(recorded['method']), ['classify', 'embed', 'metrics', 'rerank'])
+        (gateway,) = recorded['function']
+        self.assertEqual(gateway['secrets'][0][1], {'required_keys': ['INFERENCE_API_KEY']})
+        for ceiling in ('2', '4'):
+            with self.subTest(ceiling=ceiling), self.assertRaisesRegex(ValueError, 'ceiling'):
+                load_entrypoint({'INFERENCE_MAX_CONTAINERS': ceiling})
+        with self.assertRaises(ValueError):
+            load_entrypoint({'RERANKER_MODEL': 'BAAI/bge-reranker-v2-m3'})
+        with self.assertRaises(ValueError):
+            load_entrypoint({'RERANKER_QUANT': 'fp16'})
+        module, _ = load_entrypoint({'RERANKER_MODEL': 'Qwen/Qwen3-Reranker-0.6B', 'RERANKER_QUANT': 'fp8'})
+        self.assertEqual(module.RERANKER_QUANT, 'fp8')
+
+
+class BucketingTest(unittest.TestCase):
+    def test_bucket_lengths(self):
+        self.assertEqual([core.bucket_length(n) for n in (1, 64, 65, 128, 129, 256, 300, 384, 400, 512, 513, 640)],
+                         [64, 64, 128, 128, 256, 256, 384, 384, 512, 512, 640, 640])
+        self.assertEqual((core.bucket_length(641), core.bucket_length(1024), core.bucket_length(1025)),
+                         (768, 1024, 1152))
+
+    def test_microbatches_group_by_bucket_sorted_and_split_by_budget(self):
+        lengths = [500, 60, 130, 62, 100, 120, 510, 61]
+        batches = core.plan_microbatches(lengths, 512)
+        self.assertEqual(sorted(i for batch in batches for i in batch), list(range(len(lengths))))
+        for batch in batches:
+            bucket = core.bucket_length(max(lengths[i] for i in batch))
+            self.assertEqual({core.bucket_length(lengths[i]) for i in batch}, {bucket})
+            self.assertTrue(len(batch) == 1 or len(batch) * bucket <= 512)
+            self.assertEqual([lengths[i] for i in batch], sorted(lengths[i] for i in batch))
+        self.assertEqual(batches, [[1, 7, 3], [4, 5], [2], [0], [6]])
+        self.assertEqual(core.plan_microbatches([100] * 10, 512), [[0, 1, 2, 3], [4, 5, 6, 7], [8, 9]])
+        self.assertEqual(core.plan_microbatches([2000], 64), [[0]])
+        with self.assertRaises(ValueError):
+            core.plan_microbatches([1], 0)
+
+class SchedulerTest(unittest.IsolatedAsyncioTestCase):
+    def make(self, **overrides):
+        self.clock = FakeClock()
+        values = dict(bulk_token_budget_initial=512, bulk_token_budget_min=128, bulk_token_budget_cap=512)
+        values.update(overrides)
+        return core.PriorityScheduler(clock=self.clock, config=core.SchedulerConfig(**values))
+
+    async def test_strict_priority_lets_l0_jump_ahead_of_queued_bulk(self):
+        scheduler = self.make()
+        for _ in range(3):
+            scheduler.submit_embed(Lane.L2, embed_entries(2, 100))
+        scheduler.submit_embed(Lane.L1, embed_entries(1, 100))
+        scheduler.submit_score(Lane.L1, ['classify'])
+        scheduler.submit_score(Lane.L0, ['rerank'])
+        scheduler.submit_embed(Lane.L0, embed_entries(1, 20))
+        order = []
+        while (piece := scheduler.next_slice()) is not None:
+            order.append((piece.lane, piece.kind))
+            scheduler.finish_slice(piece, [None] * len(piece.units), 0.001)
+        self.assertEqual([lane for lane, _ in order],
+                         [Lane.L0, Lane.L0, Lane.L1, Lane.L1, Lane.L2, Lane.L2])
+        self.assertEqual(order[0], (Lane.L0, 'score'))  # first-come within the lane
+        # Six bulk texts of one bucket pool across the three requests: four rows fit 512 tokens.
+        self.assertEqual(order[-1], (Lane.L2, 'embed'))
+
+    async def test_bulk_slices_pool_across_requests_by_bucket_and_obey_the_budget(self):
+        scheduler = self.make()
+        scheduler.submit_embed(Lane.L2, [('text', 'a', 100), ('text', 'b', 300)])
+        scheduler.submit_embed(Lane.L2, [('text', 'c', 120), ('text', 'd', 310)])
+        scheduler.submit_embed(Lane.L2, embed_entries(8, 90))
+        slices = []
+        while (piece := scheduler.next_slice()) is not None:
+            slices.append(piece)
+            scheduler.finish_slice(piece, [None] * len(piece.units), 0.001)
+        sizes = [(piece.key[1], len(piece.units)) for piece in slices]
+        # The oldest unit picks the bucket. Bucket 128 pools a, c and the 90-token texts from three
+        # requests, four 128-padded rows per 512-token slice; two 384-padded rows would need 768.
+        self.assertEqual(sizes, [(128, 4), (384, 1), (384, 1), (128, 4), (128, 2)])
+        self.assertEqual({'a', 'c'} <= set(slices[0].payloads), True)
+        for piece in slices:
+            self.assertLessEqual(piece.padded_tokens, 512)
+            tokens = [unit.tokens for unit in piece.units]
+            self.assertEqual(tokens, sorted(tokens))
+        payloads = [p for piece in slices for p in piece.payloads]
+        self.assertEqual(sorted(payloads), sorted(['a', 'b', 'c', 'd'] + [f'text-{i}' for i in range(8)]))
+
+    async def test_modalities_never_share_a_micro_batch(self):
+        scheduler = self.make()
+        scheduler.submit_embed(Lane.L2, [('text', 't', 100), ('image', 'i', 100), ('joint', 'j', 100)])
+        keys = []
+        while (piece := scheduler.next_slice()) is not None:
+            keys.append(piece.key[0])
+            scheduler.finish_slice(piece, [None], 0.001)
+        self.assertEqual(keys, ['text', 'image', 'joint'])
+
+    async def test_results_return_in_input_order_across_slices(self):
+        scheduler = self.make()
+        future = scheduler.submit_embed(Lane.L2, [('text', 'long', 500), ('text', 'short', 10), ('text', 'mid', 200)])
+        while (piece := scheduler.next_slice()) is not None:
+            scheduler.finish_slice(piece, [f'v:{p}' for p in piece.payloads], 0.001)
+        self.assertEqual(await future, ['v:long', 'v:short', 'v:mid'])
+
+    async def test_l2_overflow_raises_overloaded_with_retry_after(self):
+        scheduler = self.make(l2_queue_cap_units=4)
+        scheduler.submit_embed(Lane.L2, embed_entries(3, 100))
+        scheduler.submit_embed(Lane.L2, embed_entries(1, 100))
+        with self.assertRaises(core.Overloaded) as raised:
+            scheduler.submit_embed(Lane.L2, embed_entries(1, 100))
+        self.assertIsInstance(raised.exception.retry_after, int)
+        self.assertTrue(1 <= raised.exception.retry_after <= 30)
+        self.assertEqual(scheduler.backpressure_429_total, 1)
+        self.assertEqual(scheduler.queue_depth(Lane.L2), 4)  # the refused request queued nothing
+        scheduler.submit_embed(Lane.L0, embed_entries(8, 100))  # live work is never refused
+        scheduler.submit_embed(Lane.L1, embed_entries(8, 100))
+        self.assertEqual(scheduler.backpressure_429_total, 1)
+
+    async def test_cancelled_requests_free_queue_capacity(self):
+        scheduler = self.make(l2_queue_cap_units=2)
+        future = scheduler.submit_embed(Lane.L2, embed_entries(2, 100))
+        future.cancel()
+        scheduler.submit_embed(Lane.L2, embed_entries(2, 100))
+        self.assertEqual(scheduler.backpressure_429_total, 0)
+
+    async def test_aimd_halves_the_bulk_budget_when_l0_waits_over_10ms_then_recovers(self):
+        scheduler = self.make(bulk_token_budget_initial=8192, bulk_token_budget_min=640,
+                              bulk_token_budget_cap=8192)
+        scheduler.submit_embed(Lane.L0, embed_entries(1, 20))
+        self.clock.advance_ms(25)  # the live request waited behind an in-flight bulk slice
+        piece = scheduler.next_slice()
+        self.assertEqual(piece.lane, Lane.L0)
+        self.assertAlmostEqual(scheduler.wait_p95_ms(Lane.L0), 25.0)
+        scheduler.finish_slice(piece, [None], 0.001)
+        scheduler.submit_embed(Lane.L2, embed_entries(1, 100))
+        bulk = scheduler.next_slice()
+        self.assertEqual(scheduler.aimd.budget, 4096)  # halved
+        self.assertEqual(bulk.budget, 4096)
+        scheduler.finish_slice(bulk, [None], 0.001)
+        # Fast live traffic afterwards only lets the loop recover.
+        for _ in range(3):
+            scheduler.submit_embed(Lane.L0, embed_entries(1, 20))
+            scheduler.finish_slice(scheduler.next_slice(), [None], 0.001)
+            scheduler.submit_embed(Lane.L2, embed_entries(1, 100))
+            scheduler.finish_slice(scheduler.next_slice(), [None], 0.001)
+        self.assertEqual(scheduler.aimd.budget, int(int(int(4096 * 1.1) * 1.1) * 1.1))
+        self.assertLessEqual(scheduler.aimd.budget, 8192)
+
+    async def test_budget_is_trimmed_to_the_micro_batch_time_target(self):
+        scheduler = self.make(bulk_token_budget_initial=8192, bulk_token_budget_min=640,
+                              bulk_token_budget_cap=8192, slice_target_ms=15.0)
+        scheduler.submit_embed(Lane.L2, embed_entries(64, 128))  # 8192 padded tokens
+        piece = scheduler.next_slice()
+        self.assertEqual(piece.padded_tokens, 8192)
+        scheduler.finish_slice(piece, [None] * len(piece.units), 0.100)  # 81.92 tokens per ms
+        self.assertEqual(scheduler.bulk_budget(), int(8192 / 100.0 * 15.0))
+
+    async def test_run_loop_serves_l0_before_queued_bulk_and_returns_results(self):
+        calls = []
+
+        async def execute(piece):
+            calls.append((piece.lane, len(piece.units)))
+            return [[float(unit.index)] for unit in piece.units]
+
+        frontend = core.InferenceFrontend(execute, config=core.SchedulerConfig(
+            bulk_token_budget_initial=512, bulk_token_budget_min=128, bulk_token_budget_cap=512))
+        items = lambda n: [{'type': 'text', 'text': 'x' * 30} for _ in range(n)]  # noqa: E731
+        bulk_a = asyncio.create_task(frontend.embed(items(6), Lane.L2))
+        bulk_b = asyncio.create_task(frontend.embed(items(6), Lane.L2))
+        live = asyncio.create_task(frontend.embed(items(1), Lane.L0))
+        vectors = await asyncio.gather(live, bulk_a, bulk_b)
+        frontend.close()
+        self.assertEqual(calls[0][0], Lane.L0)
+        self.assertTrue(all(lane is Lane.L2 for lane, _ in calls[1:]))
+        self.assertEqual([len(v) for v in vectors], [1, 6, 6])
+        self.assertEqual(vectors[1], [[float(i)] for i in range(6)])
+
+    async def test_a_failed_slice_fails_only_its_requests(self):
+        scheduler = self.make()
+        bad = scheduler.submit_score(Lane.L1, ['a'])
+        good = scheduler.submit_score(Lane.L1, ['b'])
+        scheduler.fail_slice(scheduler.next_slice(), RuntimeError('boom'))
+        with self.assertRaises(RuntimeError):
+            await bad
+        scheduler.finish_slice(scheduler.next_slice(), ['ok'], 0.001)
+        self.assertEqual(await good, ['ok'])
+
+
+class AimdThrottleTest(unittest.TestCase):
+    def make(self, **overrides):
+        values = dict(initial=8192, floor=640, cap=16384)
+        values.update(overrides)
+        return core.AimdThrottle(**values)
+
+    def test_halves_when_p95_exceeds_target_and_respects_the_floor(self):
+        aimd = self.make()
+        for wait in [1.0] * 19 + [30.0]:
+            aimd.observe(wait)
+        self.assertEqual(aimd.update(), 8192 + 819)  # p95 of 20 samples is the 19th: still healthy
+        aimd = self.make()
+        for wait in [1.0] * 10 + [30.0] * 10:
+            aimd.observe(wait)
+        self.assertEqual(aimd.update(), 4096)
+        for _ in range(10):
+            aimd.observe(50.0)
+            aimd.update()
+        self.assertEqual(aimd.budget, 640)
+
+    def test_exactly_the_target_is_healthy(self):
+        aimd = self.make()
+        aimd.observe(10.0)
+        self.assertGreater(aimd.update(), 8192)
+
+    def test_recovery_is_ten_percent_with_an_additive_floor_up_to_the_cap(self):
+        aimd = self.make(initial=640, floor=640)
+        self.assertEqual(aimd.update(), 704)  # +64 beats 10% at the floor
+        aimd = self.make(initial=4096)
+        self.assertEqual(aimd.update(), 4505)
+        aimd = self.make(initial=16000)
+        self.assertEqual(aimd.update(), 16384)
+        self.assertEqual(aimd.update(), 16384)
+
+    def test_a_decrease_clears_stale_samples_before_judging_the_new_budget(self):
+        aimd = self.make()
+        aimd.observe(40.0)
+        self.assertEqual(aimd.update(), 4096)
+        self.assertEqual(aimd.update(), 4505)  # the old 40 ms sample no longer counts
+
+    def test_invalid_parameters(self):
+        for kwargs in (dict(floor=0), dict(initial=100000), dict(decrease_factor=1.0), dict(window=0)):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.make(**kwargs)
+
+    def test_percentile(self):
+        self.assertEqual(core.percentile95([]), 0.0)
+        self.assertEqual(core.percentile95(list(range(1, 101))), 95)
+
+
+class PriorityResolutionTest(unittest.TestCase):
+    def test_default_lane_follows_batch_size(self):
+        self.assertEqual(core.resolve_embed_lane({}, None, 1), Lane.L0)
+        self.assertEqual(core.resolve_embed_lane({}, None, 4), Lane.L0)
+        self.assertEqual(core.resolve_embed_lane({}, None, 5), Lane.L2)
+
+    def test_explicit_field_or_header_selects_the_lane(self):
+        self.assertEqual(core.resolve_embed_lane({'priority': 'bulk'}, None, 1), Lane.L2)
+        self.assertEqual(core.resolve_embed_lane({}, 'live', 32), Lane.L0)
+        self.assertEqual(core.resolve_embed_lane({'priority': 'async'}, 'async', 32), Lane.L1)
+
+    def test_conflicts_and_unknown_values_are_invalid(self):
+        for body, header in (({'priority': 'bulk'}, 'live'), ({'priority': 'urgent'}, None),
+                             ({'priority': ['bulk']}, None), ({'priority': None}, None), ({}, 'L0')):
+            with self.subTest(body=body, header=header), self.assertRaises(core.InvalidRequest) as raised:
+                core.resolve_embed_lane(body, header, 1)
+            self.assertEqual(raised.exception.param, 'priority')
+
+
+class FakeBackend:
+    def __init__(self, **overrides):
+        self.calls = []
+        self.vectors = overrides.get('vectors')
+        self.margins = overrides.get('margins', [1.5, -2.0])
+        self.error = overrides.get('error')
+
+    async def embed(self, items, lane):
+        self.calls.append(('embed', items, lane))
+        if self.error:
+            raise self.error
+        return self.vectors if self.vectors is not None else [unit_vector(i) for i in range(len(items))]
+
+    async def rerank(self, request):
+        self.calls.append(('rerank', request))
+        if self.error:
+            raise self.error
+        return self.margins
+
+    async def classify(self, request):
+        self.calls.append(('classify', request))
+        if self.error:
+            raise self.error
+        return self.margins
+
+    async def metrics(self):
+        self.calls.append(('metrics',))
+        return core.render_metrics(waits={lane: 0.0 for lane in Lane}, busy={lane: 0.0 for lane in Lane},
+                                   depth={lane: 0 for lane in Lane}, bulk_token_budget=8192,
+                                   bulk_effective_budget=8192, backpressure_429_total=0)
+
+
+class AppTestCase(unittest.IsolatedAsyncioTestCase):
+    async def call(self, path, body=None, *, method='POST', backend=None, token=f'Bearer {TOKEN}', raw=None,
+                   headers=()):
+        backend = backend or FakeBackend()
+        app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev')
+        messages = []
+        payload = json.dumps(body).encode() if raw is None else raw
+
+        async def receive():
+            return {'type': 'http.request', 'body': payload, 'more_body': False}
+
+        async def send(message):
+            messages.append(message)
+
+        request_headers = ([] if token is None else [(b'authorization', token.encode())]) + list(headers)
+        await app({'type': 'http', 'method': method, 'path': path, 'headers': request_headers}, receive, send)
+        start, response = messages
+        return start['status'], dict(start['headers']), response['body'], backend
+
+    async def json_call(self, *args, **kwargs):
+        status, headers, raw, backend = await self.call(*args, **kwargs)
+        return status, json.loads(raw), headers, backend
+
+
+class EmbeddingsRouteTest(AppTestCase):
+    body = {'model': emb.MODEL, 'dimensions': 768, 'input': ['alpha', 'beta']}
+
+    async def test_base64_is_little_endian_float32_and_matches_float_exactly(self):
+        vectors = [unit_vector(1), unit_vector(2)]
+        backend = FakeBackend(vectors=vectors)
+        _, as_float, _, _ = await self.json_call('/v1/embeddings', {**self.body, 'encoding_format': 'float'},
+                                                 backend=backend)
+        status, as_base64, _, _ = await self.json_call('/v1/embeddings', {**self.body, 'encoding_format': 'base64'},
+                                                       backend=backend)
+        self.assertEqual(status, 200)
+        _, default, _, _ = await self.json_call('/v1/embeddings', self.body, backend=backend)
+        self.assertEqual(default, as_float)  # float stays the default
+        for index, row in enumerate(as_base64['data']):
+            raw = base64.b64decode(row['embedding'], validate=True)
+            self.assertEqual(len(raw), 4 * 768)
+            self.assertEqual(raw, struct.pack('<768f', *vectors[index]))  # explicit little-endian
+            decoded = list(struct.unpack('<768f', raw))
+            self.assertEqual(decoded, as_float['data'][index]['embedding'])
+            self.assertEqual(emb.unpack_float32_base64(row['embedding']), decoded)
+            self.assertAlmostEqual(cosine(decoded, as_float['data'][index]['embedding']), 1.0, places=12)
+            self.assertEqual((row['object'], row['index']), ('embedding', index))
+        self.assertEqual(struct.pack('<f', 1.0), b'\x00\x00\x80\x3f')
+        self.assertEqual(emb.pack_float32_base64([1.0]), base64.b64encode(b'\x00\x00\x80\x3f').decode())
+
+    async def test_unknown_encoding_format_is_rejected(self):
+        for value in ('int8', 'binary', 1, None, ['float']):
+            with self.subTest(value=value):
+                status, body, _, backend = await self.json_call('/v1/embeddings',
+                                                                {**self.body, 'encoding_format': value})
+                self.assertEqual((status, body['error']['param']), (400, 'encoding_format'))
+                self.assertEqual(backend.calls, [])
+
+    async def test_whole_batch_is_one_backend_call_with_the_resolved_lane(self):
+        body = {**self.body, 'input': [f'text {i}' for i in range(32)]}
+        status, _, _, backend = await self.json_call('/v1/embeddings', body)
+        self.assertEqual(status, 200)
+        (call,) = backend.calls  # no per-text fan-out
+        self.assertEqual((call[0], len(call[1]), call[2]), ('embed', 32, int(Lane.L2)))
+        _, _, _, backend = await self.json_call('/v1/embeddings', {**body, 'priority': 'live'})
+        self.assertEqual(backend.calls[0][2], int(Lane.L0))
+        _, _, _, backend = await self.json_call('/v1/embeddings', self.body,
+                                                headers=[(b'x-quivr-priority', b'Bulk')])
+        self.assertEqual(backend.calls[0][2], int(Lane.L2))
+        _, _, _, backend = await self.json_call('/v1/embeddings', self.body)
+        self.assertEqual(backend.calls[0][2], int(Lane.L0))
+
+    async def test_priority_conflicts_are_invalid_before_any_gpu_work(self):
+        status, body, _, backend = await self.json_call(
+            '/v1/embeddings', {**self.body, 'priority': 'bulk'}, headers=[(b'x-quivr-priority', b'live')])
+        self.assertEqual((status, body['error']['param']), (400, 'priority'))
+        self.assertEqual(backend.calls, [])
+
+    async def test_joint_items_keep_their_order_and_bulk_overflow_is_a_429(self):
+        status, body, headers, _ = await self.json_call(
+            '/v1/embeddings', self.body, backend=FakeBackend(error=core.Overloaded(7)))
+        self.assertEqual(status, 429)
+        self.assertEqual(headers[b'retry-after'], b'7')
+        self.assertEqual(body['error']['code'], 'rate_limited')
+        status, body, _, _ = await self.json_call('/v1/embeddings', self.body,
+                                                  backend=FakeBackend(error=RuntimeError('secret input')))
+        self.assertEqual((status, body['error']['code']), (503, 'encoding_failed'))
+        self.assertNotIn('secret', json.dumps(body))
+        status, body, _, _ = await self.json_call('/v1/embeddings', self.body,
+                                                  backend=FakeBackend(error=emb.InvalidRequest('input')))
+        self.assertEqual((status, body['error']['param']), (400, 'input'))
+
+
+class RerankRouteTest(AppTestCase):
+    async def test_tei_contract_runs_on_the_live_lane(self):
+        status, body, _, backend = await self.json_call(
+            '/rerank', {'query': 'q', 'texts': ['a', 'b'], 'raw_score': True},
+            backend=FakeBackend(margins=[-1.0, 3.0]))
+        self.assertEqual(status, 200)
+        self.assertEqual([(r['index'], r['score']) for r in body], [(1, 3.0), (0, -1.0)])
+        self.assertEqual(backend.calls[0][0], 'rerank')
+
+    async def test_overflow_and_invalid_input(self):
+        status, body, _, _ = await self.json_call('/rerank', {'query': 'q', 'texts': ['a']},
+                                                  backend=FakeBackend(margins=None))
+        self.assertEqual((status, body['error']['code']), (400, 'input_too_long'))
+        status, body, _, backend = await self.json_call('/rerank', {'query': '', 'texts': ['a']})
+        self.assertEqual((status, body['error']['param']), (400, 'query'))
+        self.assertEqual(backend.calls, [])
+
+
+class ClassifyTest(AppTestCase):
+    valid = {'article': 'The council approved the new harbour budget.',
+             'alerts': ['harbour funding', 'airline strike', 'school openings']}
+
+    def test_validation(self):
+        parsed = core.parse_classify_request(self.valid)
+        self.assertEqual((parsed.role_order, parsed.calibration_a, parsed.calibration_b, parsed.instruction),
+                         ('canonical', 1.0, 0.0, None))
+        parsed = core.parse_classify_request({**self.valid, 'role_order': 'article_first', 'instruction': 'Judge.',
+                                              'calibration_a': 2, 'calibration_b': -0.5})
+        self.assertEqual((parsed.role_order, parsed.calibration_a, parsed.calibration_b, parsed.instruction),
+                         ('article_first', 2.0, -0.5, 'Judge.'))
+        cases = [
+            ('not_object', [], None), ('empty', {}, 'article'),
+            ('blank_article', {**self.valid, 'article': '  '}, 'article'),
+            ('nul_article', {**self.valid, 'article': 'a\x00b'}, 'article'),
+            ('long_article', {**self.valid, 'article': 'a' * (core.MAX_ARTICLE_BYTES + 1)}, 'article'),
+            ('no_alerts', {**self.valid, 'alerts': []}, 'alerts'),
+            ('alerts_not_list', {**self.valid, 'alerts': 'x'}, 'alerts'),
+            ('too_many_alerts', {**self.valid, 'alerts': ['a'] * (core.MAX_ALERTS + 1)}, 'alerts'),
+            ('blank_alert', {**self.valid, 'alerts': ['ok', ' ']}, 'alerts'),
+            ('long_alert', {**self.valid, 'alerts': ['a' * (core.MAX_ALERT_BYTES + 1)]}, 'alerts'),
+            ('instruction_type', {**self.valid, 'instruction': 3}, 'instruction'),
+            ('role_order', {**self.valid, 'role_order': 'alert_first'}, 'role_order'),
+            ('only_a', {**self.valid, 'calibration_a': 1.0}, 'calibration_b'),
+            ('only_b', {**self.valid, 'calibration_b': 1.0}, 'calibration_a'),
+            ('a_zero', {**self.valid, 'calibration_a': 0, 'calibration_b': 0}, 'calibration_a'),
+            ('a_negative', {**self.valid, 'calibration_a': -1, 'calibration_b': 0}, 'calibration_a'),
+            ('a_bool', {**self.valid, 'calibration_a': True, 'calibration_b': 0}, 'calibration_a'),
+            ('b_string', {**self.valid, 'calibration_a': 1, 'calibration_b': '0'}, 'calibration_b'),
+            ('b_huge', {**self.valid, 'calibration_a': 1, 'calibration_b': 1e9}, 'calibration_b'),
+            ('unknown_key', {**self.valid, 'model': 'x'}, None),
+        ]
+        for name, body, param in cases:
+            with self.subTest(name), self.assertRaises(core.InvalidRequest) as raised:
+                core.parse_classify_request(body)
+            self.assertEqual(raised.exception.param, param)
+
+    def test_article_first_shares_a_longer_token_prefix_than_canonical(self):
+        article = 'The council approved the new harbour budget after a long debate.'
+        alerts = ['harbour funding', 'airline strike', 'school openings']
+        lengths = {}
+        for order in core.ROLE_ORDERS:
+            request = core.parse_classify_request({'article': article, 'alerts': alerts, 'role_order': order})
+            prompts = [rr.qwen_pair(q, d, core.CLASSIFY_INSTRUCTION) for q, d in core.classify_pairs(request)]
+            lengths[order] = rr.shared_token_prefix_len([list(p) for p in prompts])  # one char per token
+        shared = len(f'<Instruct>: {core.CLASSIFY_INSTRUCTION}\n<Query>: ' + article + '\n<Document>: ')
+        self.assertGreaterEqual(lengths['article_first'], shared)
+        self.assertLess(lengths['canonical'], len(f'<Instruct>: {core.CLASSIFY_INSTRUCTION}\n<Query>: ') + 1)
+        pairs = core.classify_pairs(core.parse_classify_request({**self.valid, 'role_order': 'canonical'}))
+        self.assertEqual(pairs[1], ('airline strike', self.valid['article']))
+
+    def test_platt_calibration_math(self):
+        self.assertEqual(core.platt(0.0, 1.0, 0.0), 0.5)
+        for margin, a, b in ((2.0, 1.0, 0.0), (-3.5, 0.7, 0.4), (1.25, 2.0, -1.5), (50.0, 1.0, 0.0)):
+            self.assertAlmostEqual(core.platt(margin, a, b), 1 / (1 + math.exp(-(a * margin + b))), places=12)
+        self.assertEqual(core.platt(-1e4, 1.0, 0.0), 0.0)
+        self.assertEqual(core.platt(1e4, 1.0, 0.0), 1.0)
+        self.assertTrue(all(0.0 <= core.platt(m, 3.0, 2.0) <= 1.0 for m in (-745.0, -1.0, 0.0, 1.0, 745.0)))
+        self.assertLess(core.platt(1.0, 2.0, -3.0), core.platt(1.0, 2.0, 0.0))  # b shifts the operating point
+
+    async def test_route_returns_calibrated_scores_in_input_order(self):
+        margins = [2.0, -1.0, 0.5]
+        status, body, _, backend = await self.json_call(
+            '/v1/classify', {**self.valid, 'calibration_a': 2.0, 'calibration_b': -0.5},
+            backend=FakeBackend(margins=margins))
+        self.assertEqual(status, 200)
+        self.assertEqual((body['object'], body['model'], body['role_order']), ('list', RERANKER, 'canonical'))
+        self.assertEqual([row['index'] for row in body['data']], [0, 1, 2])
+        self.assertEqual([row['raw_margin'] for row in body['data']], margins)
+        for row, margin in zip(body['data'], margins):
+            self.assertAlmostEqual(row['score'], 1 / (1 + math.exp(-(2.0 * margin - 0.5))), places=12)
+            self.assertTrue(0.0 <= row['score'] <= 1.0)
+        (call,) = backend.calls
+        self.assertEqual(call[1].alerts, self.valid['alerts'])
+        status, body, _, _ = await self.json_call('/v1/classify', self.valid, backend=FakeBackend(margins=margins))
+        self.assertAlmostEqual(body['data'][0]['score'], 1 / (1 + math.exp(-2.0)), places=12)
+
+    async def test_error_codes(self):
+        status, body, _, backend = await self.json_call('/v1/classify', {**self.valid, 'alerts': []})
+        self.assertEqual((status, body['error']['code'], body['error']['param']), (400, 'invalid_request', 'alerts'))
+        self.assertEqual(backend.calls, [])
+        status, body, _, _ = await self.json_call('/v1/classify', raw=b'{"article":')
+        self.assertEqual((status, body['error']['code']), (400, 'invalid_request'))
+        status, body, _, _ = await self.json_call('/v1/classify', raw=b'{"article":"a","article":"b"}')
+        self.assertEqual(status, 400)
+        status, body, _, _ = await self.json_call('/v1/classify', raw=b'x' * (core.MAX_CLASSIFY_BODY + 1))
+        self.assertEqual(status, 400)
+        status, body, _, _ = await self.json_call('/v1/classify', self.valid, backend=FakeBackend(margins=None))
+        self.assertEqual((status, body['error']['code'], body['error']['param']), (400, 'input_too_long', 'article'))
+        status, body, _, _ = await self.json_call('/v1/classify', self.valid, backend=FakeBackend(margins=[1.0]))
+        self.assertEqual((status, body['error']['code']), (503, 'classification_failed'))
+        status, body, _, _ = await self.json_call('/v1/classify', self.valid,
+                                                  backend=FakeBackend(error=RuntimeError('article text')))
+        self.assertEqual((status, body['error']['code']), (503, 'classification_failed'))
+        self.assertNotIn('article text', json.dumps(body))
+        status, body, headers, _ = await self.json_call('/v1/classify', self.valid,
+                                                        backend=FakeBackend(error=core.Overloaded(2)))
+        self.assertEqual((status, headers[b'retry-after']), (429, b'2'))
+        status, body, _, _ = await self.json_call('/v1/classify', method='GET')
+        self.assertEqual((status, body['error']['code']), (405, 'method_not_allowed'))
+
+    async def test_frontend_chunks_alerts_scores_them_on_l1_and_keeps_order(self):
+        seen = []
+
+        async def execute(piece):
+            seen.append((piece.lane, piece.kind, [len(u.payload.pairs) for u in piece.units]))
+            return [[float(len(query)) for query, _ in unit.payload.pairs] for unit in piece.units]
+
+        frontend = core.InferenceFrontend(execute)
+        alerts = ['a' * (index + 1) for index in range(40)]
+        request = core.parse_classify_request({'article': 'body', 'alerts': alerts, 'role_order': 'canonical'})
+        margins = await frontend.classify(request)
+        frontend.close()
+        self.assertEqual(margins, [float(i + 1) for i in range(40)])
+        self.assertEqual(seen, [(Lane.L1, 'score', [16]), (Lane.L1, 'score', [16]), (Lane.L1, 'score', [8])])
+
+    async def test_frontend_returns_none_when_any_pair_overflows_the_window(self):
+        async def execute(piece):
+            return [None for _ in piece.units]
+
+        frontend = core.InferenceFrontend(execute)
+        request = core.parse_classify_request(self.valid)
+        self.assertIsNone(await frontend.classify(request))
+        frontend.close()
+
+
+class MetricsTest(AppTestCase):
+    LINE = re.compile(r'^(# (HELP|TYPE) [a-z_0-9]+ .+|[a-z_0-9]+(\{[a-z]+="[A-Za-z0-9]+"\})? -?[0-9]+(\.[0-9]+)?)$')
+
+    async def test_exposition_format_and_required_series(self):
+        status, headers, raw, backend = await self.call('/metrics', method='GET')
+        self.assertEqual(status, 200)
+        self.assertEqual(headers[b'content-type'], b'text/plain; version=0.0.4; charset=utf-8')
+        text = raw.decode()
+        self.assertTrue(text.endswith('\n'))
+        for line in text.splitlines():
+            self.assertRegex(line, self.LINE)
+        for series in ('lane_queue_wait_ms{lane="L0"}', 'lane_queue_wait_ms{lane="L1"}',
+                       'lane_queue_wait_ms{lane="L2"}', 'gpu_busy_ratio{lane="L0"}', 'gpu_busy_ratio{lane="L2"}',
+                       'bulk_token_budget ', 'l2_backpressure_429_total '):
+            self.assertIn(series, text)
+        for name, kind in (('lane_queue_wait_ms', 'gauge'), ('bulk_token_budget', 'gauge'),
+                           ('gpu_busy_ratio', 'gauge'), ('l2_backpressure_429_total', 'counter')):
+            self.assertIn(f'# TYPE {name} {kind}\n', text)
+        self.assertEqual(backend.calls, [('metrics',)])
+
+    async def test_scheduler_metrics_reflect_waits_budget_busy_time_and_429s(self):
+        clock = FakeClock()
+        scheduler = core.PriorityScheduler(clock=clock, config=core.SchedulerConfig(l2_queue_cap_units=1))
+
+        async def run():
+            scheduler.submit_embed(Lane.L0, embed_entries(1, 10))
+            clock.advance_ms(25)
+            piece = scheduler.next_slice()
+            clock.advance_ms(600)
+            scheduler.finish_slice(piece, [None], 0.6)
+            scheduler.submit_embed(Lane.L2, embed_entries(1, 10))
+            with self.assertRaises(core.Overloaded):
+                scheduler.submit_embed(Lane.L2, embed_entries(1, 10))
+        await run()
+        text = scheduler.metrics_text()
+        self.assertIn('lane_queue_wait_ms{lane="L0"} 25', text)
+        self.assertIn('l2_backpressure_429_total 1\n', text)
+        self.assertIn('lane_queue_depth{lane="L2"} 1\n', text)
+        self.assertIn(f'bulk_token_budget {scheduler.aimd.budget}\n', text)
+        busy = float(re.search(r'gpu_busy_ratio\{lane="L0"\} ([0-9.]+)', text).group(1))
+        self.assertAlmostEqual(busy, 0.6 / 0.625, places=3)
+        for line in text.splitlines():
+            self.assertRegex(line, MetricsTest.LINE)
+
+    async def test_metrics_require_authentication_and_get(self):
+        status, _, _, backend = await self.call('/metrics', method='GET', token=None)
+        self.assertEqual(status, 401)
+        self.assertEqual(backend.calls, [])
+        status, body, _, _ = await self.json_call('/metrics', method='POST')
+        self.assertEqual(status, 405)
+
+
+class GatewayTest(AppTestCase):
+    async def test_authentication_precedes_everything(self):
+        for path in ('/health', '/metrics', '/v1/embeddings', '/rerank', '/v1/classify', '/nope'):
+            for token in (None, '', 'Bearer wrong', 'Basic placeholder-token'):
+                with self.subTest(path=path, token=token):
+                    status, headers, _, backend = await self.call(path, {}, token=token)
+                    self.assertEqual(status, 401)
+                    self.assertEqual(headers[b'www-authenticate'], b'Bearer')
+                    self.assertEqual(backend.calls, [])
+
+    async def test_health_never_calls_the_gpu_and_unknown_routes_404(self):
+        status, body, _, backend = await self.json_call('/health', method='GET')
+        self.assertEqual(status, 200)
+        self.assertEqual((body['embedder']['model'], body['reranker']['model']), ('google/embeddinggemma-2', RERANKER))
+        self.assertEqual(body['lanes'], ['L0', 'L1', 'L2'])
+        self.assertEqual(backend.calls, [])
+        status, _, _, _ = await self.json_call('/missing', {})
+        self.assertEqual(status, 404)
+
+    def test_token_must_be_printable_ascii(self):
+        for token in ('', 'has space', 'tab\t'):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                core.create_app(token, FakeBackend(), reranker_model=RERANKER, reranker_revision='r')
+
+    async def test_modal_backend_makes_exactly_one_remote_call_per_request(self):
+        calls = []
+
+        def remote(name, result):
+            async def aio(*args):
+                calls.append((name, args))
+                return result
+            return types.SimpleNamespace(remote=types.SimpleNamespace(aio=aio))
+
+        inference = types.SimpleNamespace(
+            embed=remote('embed', [unit_vector(0)] * 32), rerank=remote('rerank', {'overloaded': 3}),
+            classify=remote('classify', {'invalid': 'article'}), metrics=remote('metrics', 'text'))
+        backend = core.ModalBackend(inference)
+        items = [{'type': 'text', 'text': str(i)} for i in range(32)]
+        self.assertEqual(len(await backend.embed(items, 2)), 32)
+        self.assertEqual([(name, len(args[0])) for name, args in calls], [('embed', 32)])
+        with self.assertRaises(core.Overloaded) as raised:
+            await backend.rerank(object())
+        self.assertEqual(raised.exception.retry_after, 3)
+        with self.assertRaises(emb.InvalidRequest) as invalid:
+            await backend.classify(object())
+        self.assertEqual(invalid.exception.param, 'article')
+        self.assertEqual(await backend.metrics(), 'text')
+
+    async def test_to_wire_converts_only_expected_failures(self):
+        async def overloaded():
+            raise core.Overloaded(4)
+
+        async def invalid():
+            raise emb.InvalidRequest('input')
+
+        async def broken():
+            raise RuntimeError('x')
+
+        self.assertEqual(await core.to_wire(overloaded()), {'overloaded': 4})
+        self.assertEqual(await core.to_wire(invalid()), {'invalid': 'input'})
+        with self.assertRaises(RuntimeError):
+            await core.to_wire(broken())
+
+    async def test_frontend_embeds_images_and_texts_in_joint_order_and_closes_images(self):
+        class Image:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        images = []
+
+        def prepare(data, max_edge):
+            images.append(Image())
+            return images[-1]
+
+        batches = []
+
+        async def execute(piece):
+            batches.append((piece.key[0], piece.payloads))
+            return [[0.0] for _ in piece.units]
+
+        frontend = core.InferenceFrontend(execute, prepare=prepare)
+        items = [{'type': 'text', 'text': 'plain'},
+                 {'type': 'image_base64', 'bytes': b'x', 'max_edge': 512},
+                 {'type': 'image_base64', 'bytes': b'y', 'max_edge': 512, 'text': 'caption'}]
+        vectors = await frontend.embed(items, Lane.L2)
+        frontend.close()
+        self.assertEqual(len(vectors), 3)
+        joint = [payloads for modality, payloads in batches if modality == 'joint'][0][0]
+        self.assertEqual(list(joint), ['text', 'image'])  # text first, as the legacy contract requires
+        self.assertTrue(all(image.closed for image in images))
+
+
+if __name__ == '__main__':
+    unittest.main()

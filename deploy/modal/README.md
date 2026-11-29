@@ -156,3 +156,5 @@ the raw margins and first-stage scores per query before combining them.
 Set the score space to `prob` for sigmoid probabilities. Ranking modes also
 include `linear`, `rrf`, and `rerank_only`. The combined and API images include
 `quivr-newsroom-retrieve` for opt-in registration.
+For one shared H100 hosting both models, with priority lanes and `/v1/classify`,
+deploy [`inference_h100.py`](inference_h100.py); its docstring is the operator guide.
