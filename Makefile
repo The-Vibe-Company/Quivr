@@ -23,7 +23,7 @@ demo-journeys:
 	GO=$(GO) python3 scripts/demo.py journeys
 # Everything that needs no Docker stack; run it before pushing (about two minutes on a laptop).
 # Groups, and the read-only guards, run side by side with each log printed when it finishes;
-# jobs=1 streams them in order and stops at the first failure, as CI's single-target groups do.
+# jobs=1 streams them in order and stops at the first failure, as before.
 check:
 	GO=$(GO) python3 scripts/check.py $(if $(check-group),--group $(check-group)) $(if $(jobs),--jobs $(jobs))
 # Only the check groups CI selects for this branch's changes since base (default origin/main),
