@@ -182,7 +182,7 @@ Existing Corpora must carry the new space before you serve it.
 
 Keep `plugin_id` and `plugin_version` unchanged when changing only
 `max_concurrent_requests`, `batch_size`, `max_batch_tokens`, `request_timeout_ms`,
-`call_budget_ms`, `batch_wait_ms`, `max_retries` or `tokenizer_processes`. Regenerate the manifest from
+`call_budget_ms`, `batch_wait_ms`, `max_retries`, `encoding_format` or `tokenizer_processes`. Regenerate the manifest from
 the new configuration, certify it and install the new registration. These keys
 are declared in `configuration.execution_keys`; Quivr keeps the active plan's
 exact ingestion recipe and derivation provenance. Existing documents keep serving,
@@ -212,6 +212,7 @@ until its pinned work drains; Quivr cannot substitute a different output identit
 | `model_revision` | `"1"` | Space version, 1–32 letters, numbers, dots, underscores or hyphens |
 | `query_prefix`, `document_prefix` | empty | Text prepended before embedding |
 | `send_dimensions` | `true` | Send dimensions to the provider; always validate returned size |
+| `encoding_format` | `float` | OpenAI format only. `base64` asks for little-endian float32 vectors as base64 (about 75% fewer response bytes, identical values); keep `float` for servers that ignore it. Both answers decode and are length-checked; it never changes the vector space |
 | `max_tokens_per_segment` | `512` | Full input window including title/template and special tokens, 8–32768 |
 | `body_tokens` | `512` | Body budget excluding the title prefix |
 | `max_chunks` | `4` | Maximum passages returned per bounded work page, 1–256; all remaining text continues in later pages |

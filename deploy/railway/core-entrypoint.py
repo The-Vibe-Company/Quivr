@@ -26,8 +26,9 @@ PLUGINS = [
                 {'media_type': 'application/vnd.iptc.g2.newsmessage+xml', 'mode': 'required'}]},
     {'id': 'pdf-text', 'module': 'pdf_text', 'port': 9900,
      'routes': [{'media_type': 'application/pdf', 'mode': 'required'}]},
-    # TYPESAFE_API_KEY lets alerts decide described alerts (https://docs.quivr.thevibecompany.co/guides/described-alerts).
-    # Its pin offers "described" only when the key is set.
+    # TYPESAFE_API_KEY, or ALERTS_CLASSIFY_URL with its ALERTS_CLASSIFY_* settings (CLASSIFY_VARIABLES), lets
+    # alerts decide described alerts (https://docs.quivr.thevibecompany.co/guides/described-alerts).
+    # Its pin offers "described" only when one of them is set.
     {'id': 'alerts', 'module': 'alerts', 'port': 9910, 'secrets': ['TYPESAFE_API_KEY'], 'preview': True},
 ]
 # First-party Go connector plugins: core.Dockerfile builds every plugins/<id> with a
@@ -152,8 +153,26 @@ def plugins_enabled(env):
     return env.get('QUIVR_DEMO_PLUGINS') == '1'
 
 
+# An open /v1/classify server for alerts (plugins/alerts/README.md). The URL switches it on and
+# the rest tune it, so nothing is forwarded without the URL. The key is a plugin secret.
+CLASSIFY_VARIABLES = ('ALERTS_CLASSIFY_URL', 'ALERTS_CLASSIFY_API_KEY', 'ALERTS_CLASSIFY_MODEL',
+                      'ALERTS_CLASSIFY_ROLE_ORDER', 'ALERTS_CLASSIFY_CAL_A', 'ALERTS_CLASSIFY_CAL_B',
+                      'ALERTS_CLASSIFY_INSTRUCTION')
+
+
+def classify_enabled(env):
+    return bool(env.get('ALERTS_CLASSIFY_URL', '').strip())
+
+
+def classify_environment(env):
+    """The ALERTS_CLASSIFY_* settings the alerts plugin needs; empty unless the URL is set."""
+    if not classify_enabled(env):
+        return {}
+    return {name: env[name] for name in CLASSIFY_VARIABLES if env.get(name, '').strip()}
+
+
 def described_enabled(env):
-    return bool(env.get('TYPESAFE_API_KEY', '').strip())
+    return bool(env.get('TYPESAFE_API_KEY', '').strip()) or classify_enabled(env)
 
 
 def runtime_connectors(env):
@@ -271,7 +290,7 @@ def plugin_pins(env):
         if 'routes' in plugin:
             pin['routes'] = plugin['routes']
         if plugin['id'] == 'alerts':
-            # api and worker must agree: both read the same TYPESAFE_API_KEY.
+            # api and worker must agree: both read the same TYPESAFE_API_KEY / ALERTS_CLASSIFY_URL.
             pin['kinds'] = ['keywords', 'described'] if described_enabled(env) else ['keywords']
         pins.append(pin)
     return pins
@@ -325,7 +344,7 @@ OPTIONAL_CORE_SECRETS = ('QUIVR_CREDENTIAL_KEY', 'WEAVIATE_API_KEY', 'QUIVR_ENGI
                          'QUIVR_API_KEYS', 'QUIVR_ADMIN_KEYS', 'QUIVR_TELEMETRY_HEADERS')
 SCOPED_KEY_SECRETS = ('QUIVR_API_KEY', 'QUIVR_OPERATOR_KEY', 'QUIVR_QUEUE_KEY',
                       'QUIVR_ADMIN_KEY', 'QUIVR_DEMO_ADMIN_KEY')
-PLUGIN_SECRETS = ('TYPESAFE_API_KEY', 'AZURE_FOUNDRY_KEY', 'EMBED_API_KEY')
+PLUGIN_SECRETS = ('TYPESAFE_API_KEY', 'AZURE_FOUNDRY_KEY', 'EMBED_API_KEY', 'ALERTS_CLASSIFY_API_KEY')
 
 
 def runtime_environment(environ):
@@ -563,7 +582,7 @@ def sidecar_commands(env, role='worker', *, signing=None):
     deliveries to, the ingestion plugin it encodes queries with, the retrieval plugin
     that ranks its searches, and the subscription plugins it calls for previews. Its
     environment carries only the secrets that plugin declares (alerts and Jev:
-    TYPESAFE_API_KEY, text.embed: EMBED_API_KEY), never the core's.
+    TYPESAFE_API_KEY, alerts also ALERTS_CLASSIFY_*, text.embed: EMBED_API_KEY), never the core's.
 
     The plugins are first-party code under the same user as the worker, not an isolation boundary.
     """
@@ -619,6 +638,8 @@ def sidecar_commands(env, role='worker', *, signing=None):
                  'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(plugin['port']),
                  'QUIVR_PLUGIN_MANIFEST': str(directory / 'quivr-plugin.yaml')}
         child.update({name: env[name] for name in plugin.get('secrets', []) if env.get(name, '').strip()})
+        if plugin['id'] == 'alerts':
+            child.update(classify_environment(env))
         commands.append((plugin['id'], [PLUGIN_PYTHON, '-m', plugin['module']], str(directory), child))
     return commands
 

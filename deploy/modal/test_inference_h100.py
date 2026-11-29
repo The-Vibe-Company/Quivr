@@ -300,6 +300,51 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(v) for v in vectors], [1, 6, 6])
         self.assertEqual(vectors[1], [[float(i)] for i in range(6)])
 
+    async def test_aged_l1_and_l2_heads_are_promoted_once_ahead_of_an_l0_burst(self):
+        scheduler = self.make()
+        scheduler.submit_embed(Lane.L2, embed_entries(1, 100))
+        scheduler.submit_score(Lane.L1, ['alert-a'])
+        scheduler.submit_score(Lane.L1, ['alert-b'])
+        self.clock.advance_ms(437.5)
+        for _ in range(6):
+            scheduler.submit_score(Lane.L0, ['search'])
+        self.assertEqual(scheduler.next_slice().lane, Lane.L0)  # 437.5 ms is still inside the bound
+        self.clock.advance_ms(62.5)
+        promoted = scheduler.next_slice()
+        self.assertEqual((promoted.lane, promoted.payloads), (Lane.L1, ['alert-a']))
+        self.assertAlmostEqual(scheduler.wait_p95_ms(Lane.L1), 500.0)
+        # One promotion is never followed by another: L0 runs although alert-b is just as old.
+        self.assertEqual(scheduler.next_slice().lane, Lane.L0)
+        self.assertEqual(scheduler.next_slice().payloads, ['alert-b'])
+        self.assertEqual(scheduler.next_slice().lane, Lane.L0)
+        self.clock.advance_ms(1500)  # the rebuild head has now waited 2,000 ms
+        self.assertEqual(scheduler.next_slice().lane, Lane.L2)
+        self.assertEqual([scheduler.next_slice().lane for _ in range(3)], [Lane.L0] * 3)
+        self.assertIsNone(scheduler.next_slice())
+
+    async def test_fresh_lower_lanes_stay_behind_l0_and_aging_thresholds_are_configurable(self):
+        scheduler = self.make(l1_starvation_ms=62.5, l2_starvation_ms=125.0)
+        scheduler.submit_score(Lane.L1, ['alert'])
+        scheduler.submit_embed(Lane.L2, embed_entries(1, 100))
+        scheduler.submit_score(Lane.L0, ['search-1'])
+        scheduler.submit_score(Lane.L0, ['search-2'])
+        self.clock.advance_ms(31.25)
+        self.assertEqual(scheduler.next_slice().lane, Lane.L0)
+        self.clock.advance_ms(31.25)
+        self.assertEqual(scheduler.next_slice().lane, Lane.L1)
+        self.assertEqual(scheduler.next_slice().lane, Lane.L0)
+        self.assertEqual(scheduler.next_slice().lane, Lane.L2)
+        defaults = core.SchedulerConfig()
+        self.assertEqual((defaults.l1_starvation_ms, defaults.l2_starvation_ms), (500.0, 2000.0))
+
+    async def test_a_cancelled_aged_head_does_not_promote_its_lane(self):
+        scheduler = self.make()
+        future = scheduler.submit_score(Lane.L1, ['gone'])
+        self.clock.advance_ms(600)
+        future.cancel()
+        scheduler.submit_score(Lane.L0, ['search'])
+        self.assertEqual(scheduler.next_slice().lane, Lane.L0)
+
     async def test_a_failed_slice_fails_only_its_requests(self):
         scheduler = self.make()
         bad = scheduler.submit_score(Lane.L1, ['a'])
@@ -624,6 +669,101 @@ class ClassifyTest(AppTestCase):
         status, body, _, _ = await self.json_call('/v1/classify', method='GET')
         self.assertEqual((status, body['error']['code']), (405, 'method_not_allowed'))
 
+    def test_fit_elastic_text_shortens_only_the_elastic_side_and_never_the_alert(self):
+        # One character is one token; the "seam" costs two extra tokens once the text was cut.
+        article = 'abcdefghij' * 30
+        alerts = ['short alert', 'a much longer alert description']
+
+        def build(text):
+            return [f'<I>judge\n<Q>: {text}\n<D>: {alert}' for alert in alerts]
+
+        def count(prompts):
+            return [len(prompt) + (2 if article not in prompt else 0) for prompt in prompts]
+
+        encode, decode = (lambda text: [ord(c) for c in text]), (lambda ids: ''.join(map(chr, ids)))
+        self.assertEqual(core.fit_elastic_text(article, build, count, encode, decode, 400), article)
+        fitted = core.fit_elastic_text(article, build, count, encode, decode, 200)
+        self.assertTrue(article.startswith(fitted))
+        self.assertEqual(max(count(build(fitted))), 200)  # tight: the longest alert fills the window
+        self.assertTrue(all(prompt.endswith(alert) for prompt, alert in zip(build(fitted), alerts)))
+        self.assertEqual(core.fit_elastic_text(article, build, count, encode, decode, 53), '')
+        self.assertIsNone(core.fit_elastic_text(article, build, count, encode, decode, 52))
+
+    def prepare(self, request, window=4096):
+        """Run the GPU `_prepare` with a one-character-per-token tokenizer (no GPU, no model)."""
+        module, _ = load_entrypoint()
+
+        class Tokenizer:
+            def __call__(self, texts, add_special_tokens=False, truncation=False, max_length=None, verbose=False):
+                ids = [[ord(c) for c in text] for text in texts]
+                return {'input_ids': [i[:max_length] if truncation else i for i in ids]}
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) for c in text]
+
+            def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+                return ''.join(map(chr, ids))
+
+        worker = types.SimpleNamespace(tokenizer=Tokenizer(), prefix=[1] * 10, suffix=[2] * 5)
+        with patch.object(module, 'RERANKER_MAX_TOKENS', window):
+            return module.Inference._prepare(worker, request)
+
+    async def classify_scores(self, role_order, article, alerts):
+        """The ScoreRequests `InferenceFrontend.classify` submits for one request."""
+        seen = []
+
+        async def execute(piece):
+            seen.extend(unit.payload for unit in piece.units)
+            return [[0.0] * len(unit.payload.pairs) for unit in piece.units]
+
+        frontend = core.InferenceFrontend(execute)
+        request = core.parse_classify_request({'article': article, 'alerts': alerts, 'role_order': role_order})
+        await frontend.classify(request)
+        frontend.close()
+        return seen
+
+    async def test_a_token_dense_article_is_cut_on_the_right_and_the_alert_is_kept(self):
+        article = 'x' * (core.MAX_ARTICLE_BYTES - 1)  # under 16 KiB yet over 4,096 tokens
+        for order in core.ROLE_ORDERS:
+            alerts = ['harbour funding', 'airline strike', 'school openings ' * 20]
+            (score,) = await self.classify_scores(order, article, alerts)
+            self.assertTrue(score.truncate)
+            inputs = self.prepare(score)
+            self.assertEqual(len(inputs), 3)
+            for pair, alert in zip(inputs, alerts):
+                text = ''.join(map(chr, pair['input_ids'][10:-5]))
+                self.assertLessEqual(len(pair['input_ids']), 4096)
+                self.assertIn(core.CLASSIFY_INSTRUCTION, text)
+                self.assertIn(alert, text)
+                if order == 'canonical':  # the alert leads, so the cut falls on the article's tail
+                    self.assertIn('<Query>: ' + alert + '\n<Document>: x', text)
+                else:  # the article leads, so the alert is the suffix after the cut article
+                    self.assertTrue(text.endswith('\n<Document>: ' + alert))
+            self.assertLess(sum(1 for c in ''.join(map(chr, inputs[0]['input_ids'])) if c == 'x'), len(article))
+        # An article that fits is not touched, byte for byte.
+        short = core.parse_classify_request(self.valid)
+        (score,) = await self.classify_scores('canonical', self.valid['article'], self.valid['alerts'])
+        text = ''.join(map(chr, self.prepare(score)[0]['input_ids'][10:-5]))
+        self.assertEqual(text, rr.qwen_pair(short.alerts[0], short.article, core.CLASSIFY_INSTRUCTION))
+
+    async def test_article_first_keeps_one_shared_prefix_for_64_alerts_after_truncation(self):
+        article = 'y' * 9000
+        alerts = [f'alert-{i}' + 'z' * (i % 7) for i in range(core.MAX_ALERTS)]
+        scores = await self.classify_scores('article_first', article, alerts)
+        self.assertEqual([len(score.pairs) for score in scores], [64])  # one slice, one prefix KV
+        inputs = self.prepare(scores[0])
+        shared = rr.shared_token_prefix_len([pair['input_ids'] for pair in inputs])
+        fitted = len(inputs[0]['input_ids']) - len(alerts[0]) - 5 - len('\n<Document>: ')
+        self.assertGreater(fitted, 3000)
+        self.assertLess(fitted, 4096)  # cut: the article alone is 9,000 tokens
+        self.assertGreaterEqual(shared, fitted)  # instruction + whole fitted article are shared
+        for pair, alert in zip(inputs, alerts):
+            self.assertEqual(''.join(map(chr, pair['input_ids'][-5 - len(alert):-5])), alert)
+
+    async def test_a_request_that_cannot_fit_even_without_the_article_is_input_too_long(self):
+        (score,) = await self.classify_scores('canonical', 'article', ['alert'])
+        self.assertIsNone(self.prepare(score, window=40))
+
     async def test_frontend_chunks_alerts_scores_them_on_l1_and_keeps_order(self):
         seen = []
 
@@ -638,6 +778,9 @@ class ClassifyTest(AppTestCase):
         frontend.close()
         self.assertEqual(margins, [float(i + 1) for i in range(40)])
         self.assertEqual(seen, [(Lane.L1, 'score', [16]), (Lane.L1, 'score', [16]), (Lane.L1, 'score', [8])])
+        scores = await self.classify_scores('canonical', 'body', alerts)
+        self.assertEqual({(score.truncate, score.direction, score.elastic) for score in scores},
+                         {(True, 'right', 'document')})
 
     async def test_frontend_returns_none_when_any_pair_overflows_the_window(self):
         async def execute(piece):

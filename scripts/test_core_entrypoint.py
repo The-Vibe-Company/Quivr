@@ -688,6 +688,53 @@ class CoreEntrypointTest(unittest.TestCase):
             children = {name: child for name, _, _, child in core_entrypoint.sidecar_commands({**env, 'TYPESAFE_API_KEY': value})}
             self.assertNotIn('TYPESAFE_API_KEY', children['alerts'])
 
+    def test_alerts_receives_classify_settings_only_with_the_url_beside_typesafe(self):
+        # Literal external variable names protect deployment compatibility.
+        classify = {'ALERTS_CLASSIFY_URL': 'https://classify.example/v1/classify',
+                    'ALERTS_CLASSIFY_API_KEY': 'placeholder-classify-key',
+                    'ALERTS_CLASSIFY_MODEL': 'example/reranker', 'ALERTS_CLASSIFY_ROLE_ORDER': 'article_first',
+                    'ALERTS_CLASSIFY_CAL_A': '1.5', 'ALERTS_CLASSIFY_CAL_B': '-0.25',
+                    'ALERTS_CLASSIFY_INSTRUCTION': 'Judge whether the article matches.'}
+        env = {**ENV, 'QUIVR_DEMO_PLUGINS': '1', 'PATH': '/usr/bin', 'TYPESAFE_API_KEY': 'placeholder-typesafe-key'}
+
+        def children(extra, role='worker'):
+            return {name: child for name, _, _, child in core_entrypoint.sidecar_commands({**env, **extra}, role=role)}
+
+        for role in ('worker', 'api'):
+            alerts = children(classify, role)['alerts']
+            self.assertEqual({k: v for k, v in alerts.items() if k.startswith('ALERTS_CLASSIFY_')}, classify)
+            self.assertEqual(alerts['TYPESAFE_API_KEY'], 'placeholder-typesafe-key')
+        others = children(classify)
+        for name, child in others.items():
+            if name != 'alerts':
+                self.assertFalse([k for k in child if k.startswith('ALERTS_CLASSIFY_')], name)
+        # Tuning without the URL, or a blank URL, forwards nothing; the key alone is unchanged.
+        for extra in ({k: v for k, v in classify.items() if k != 'ALERTS_CLASSIFY_URL'},
+                      {**classify, 'ALERTS_CLASSIFY_URL': '  '}):
+            alerts = children(extra)['alerts']
+            self.assertFalse([k for k in alerts if k.startswith('ALERTS_CLASSIFY_')])
+            self.assertEqual(alerts['TYPESAFE_API_KEY'], 'placeholder-typesafe-key')
+        # Blank optional settings are left unset so the plugin keeps its defaults.
+        alerts = children({'ALERTS_CLASSIFY_URL': classify['ALERTS_CLASSIFY_URL'], 'ALERTS_CLASSIFY_MODEL': ' ',
+                           'ALERTS_CLASSIFY_API_KEY': ''})['alerts']
+        self.assertEqual({k for k in alerts if k.startswith('ALERTS_CLASSIFY_')}, {'ALERTS_CLASSIFY_URL'})
+        self.assertEqual(children({})['alerts']['TYPESAFE_API_KEY'], 'placeholder-typesafe-key')
+
+    def test_classify_url_offers_described_alerts_and_keeps_the_key_out_of_the_core(self):
+        def kinds(extra):
+            pins = core_entrypoint.build_config({**ENV, 'QUIVR_DEMO_PLUGINS': '1', **extra})['plugins']
+            return next(p['kinds'] for p in pins if pathlib.PurePosixPath(p['manifest']).parent.name == 'alerts')
+        self.assertEqual(kinds({'ALERTS_CLASSIFY_URL': 'https://classify.example/v1/classify'}), ['keywords', 'described'])
+        self.assertEqual(kinds({'ALERTS_CLASSIFY_URL': ' '}), ['keywords'])
+        self.assertEqual(kinds({'ALERTS_CLASSIFY_API_KEY': 'placeholder-classify-key'}), ['keywords'])
+        with tempfile.TemporaryDirectory() as directory:
+            secret = pathlib.Path(directory) / 'classify-key'
+            secret.write_text('file-classify-key\n')
+            resolved = core_entrypoint.runtime_environment({**ENV, 'ALERTS_CLASSIFY_API_KEY_FILE': str(secret)})
+        self.assertEqual(resolved['ALERTS_CLASSIFY_API_KEY'], 'file-classify-key')
+        self.assertNotIn('ALERTS_CLASSIFY_API_KEY_FILE', resolved)
+        self.assertIn('ALERTS_CLASSIFY_API_KEY', core_entrypoint.PLUGIN_SECRETS)  # kept out of the engine's environment
+
     def test_core_retrieve_receives_the_engine_ring_on_the_api(self):
         # core.retrieve speaks Plugin API 0.23, so the engine signs every search round.
         engine = json.loads(core_entrypoint.engine_signing_environment(ENV)['QUIVR_ENGINE_PLUGIN_KEYS'])

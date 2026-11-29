@@ -23,13 +23,17 @@ var (
 )
 
 type configuration struct {
-	PluginID           string                  `json:"plugin_id"`
-	Format             string                  `json:"format"`
-	BaseURL            string                  `json:"base_url"`
-	Auth               string                  `json:"auth"`
-	Model              string                  `json:"model"`
-	Dimensions         int                     `json:"dimensions"`
-	SendDimensions     bool                    `json:"send_dimensions"`
+	PluginID       string `json:"plugin_id"`
+	Format         string `json:"format"`
+	BaseURL        string `json:"base_url"`
+	Auth           string `json:"auth"`
+	Model          string `json:"model"`
+	Dimensions     int    `json:"dimensions"`
+	SendDimensions bool   `json:"send_dimensions"`
+	// EncodingFormat is the OpenAI wire encoding of returned vectors: "" or
+	// "float" (JSON numbers) or "base64" (little-endian float32, about 75%
+	// fewer bytes, the same values). It is transport only, not vector meaning.
+	EncodingFormat     string                  `json:"encoding_format,omitempty"`
 	Metric             string                  `json:"metric"`
 	Revision           string                  `json:"model_revision"`
 	PluginVersion      string                  `json:"plugin_version"`
@@ -172,6 +176,12 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	}
 	if c.Format != "openai" && c.Format != "cohere" {
 		return c, fmt.Errorf("format must be openai or cohere")
+	}
+	switch {
+	case c.EncodingFormat == "" || c.EncodingFormat == "float":
+	case c.EncodingFormat == "base64" && c.Format == "openai":
+	default:
+		return c, fmt.Errorf("encoding_format must be float, or base64 with format openai")
 	}
 	if c.Auth != "bearer" && c.Auth != "api-key" && c.Auth != "none" {
 		return c, fmt.Errorf("auth must be bearer, api-key or none")
@@ -320,6 +330,10 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	if c.InputPrice == nil {
 		props["usd_per_million_tokens"] = map[string]any{"const": nil}
 	}
+	// An omitted encoding_format is the "float" default; both spellings stay valid.
+	if c.EncodingFormat == "" || c.EncodingFormat == "float" {
+		props["encoding_format"] = map[string]any{"enum": []string{"float", ""}}
+	}
 	// Keep optional packing fields valid in schema even when serialized with
 	// omitempty zero values so explicit default keys pass additionalProperties: false.
 	for k, def := range map[string]any{
@@ -345,7 +359,7 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	if c.InputPrice != nil {
 		space["input_price"] = map[string]any{"usd_per_million_tokens": *c.InputPrice}
 	}
-	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": "Text passages embedded with a configured hosted or OpenAI-compatible model.", "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
+	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": "Text passages embedded with a configured hosted or OpenAI-compatible model.", "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
 	return json.MarshalIndent(m, "", "  ")
 }
 

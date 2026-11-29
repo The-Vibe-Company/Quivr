@@ -20,7 +20,9 @@ Routes (all need `Authorization: Bearer $INFERENCE_API_KEY`, held only by the CP
                        `calibration_b`; returns `score` = sigmoid(a * raw_margin + b) and
                        `raw_margin` per alert, in input order, from the already-loaded reranker
                        weights (no extra VRAM). Lane L1. `article_first` shares one instruction +
-                       article token prefix across alerts, so its KV cache is computed once.
+                       article token prefix across alerts, so all alerts are one slice and its KV
+                       cache is computed once. An article too long for the window is cut on the
+                       right (never the instruction or an alert) instead of failing.
   GET  /metrics        Prometheus text: lane_queue_wait_ms{lane}, bulk_token_budget,
                        gpu_busy_ratio{lane}, l2_backpressure_429_total (+ queue depth).
   GET  /health         readiness; never wakes the GPU.
@@ -28,7 +30,8 @@ Routes (all need `Authorization: Bearer $INFERENCE_API_KEY`, held only by the CP
 One GPU thread runs bounded slices in strict L0 > L1 > L2 order. Bulk embeds from different
 requests pool into length buckets (64/128/256/384/512/640) under `bulk_token_budget`, which a
 closed loop halves when L0's p95 queue wait passes 10 ms and regrows by 10%. A full bulk queue
-returns HTTP 429 with Retry-After. Slice timing targets (15-20 ms) and the VRAM footprint are
+returns HTTP 429 with Retry-After. Aging keeps L0 bursts from starving the others: an L1 head
+queued for 500 ms (L2: 2 s) runs ahead of L0, one slice at a time, never two in a row. Slice timing targets (15-20 ms) and the VRAM footprint are
 design targets that have NOT been measured on a live H100; confirm them at rollout.
 
 Settings (environment at deploy time): INFERENCE_MIN_CONTAINERS (default 1),
@@ -201,11 +204,37 @@ class Inference:
         return vectors.tolist()
 
     def _prepare(self, request):
+        """Token ids per pair, or None when even the instruction and an alert overflow the window."""
         from reranker_api import qwen_pair
-        self.tokenizer.truncation_side = request.direction
-        pairs = [qwen_pair(query, text, request.instruction) for query, text in request.pairs]
         budget = RERANKER_MAX_TOKENS - len(self.prefix) - len(self.suffix)
-        bodies = self.tokenizer(pairs, add_special_tokens=False, truncation=request.truncate,
+        pairs = request.pairs
+        if request.elastic is not None:
+            side = 0 if request.elastic == 'query' else 1
+            elastic = pairs[0][side]
+            if any(pair[side] != elastic for pair in pairs):
+                raise ValueError('elastic side must be shared by every pair')
+
+            def build(text):
+                return [qwen_pair(*((text, pair[1]) if side == 0 else (pair[0], text)), request.instruction)
+                        for pair in pairs]
+
+            def count(prompts):
+                return [len(ids) for ids in self.tokenizer(prompts, add_special_tokens=False,
+                                                           verbose=False)['input_ids']]
+
+            fitted = core.fit_elastic_text(
+                elastic, build, count,
+                lambda text: self.tokenizer.encode(text, add_special_tokens=False),
+                lambda ids: self.tokenizer.decode(ids, skip_special_tokens=False,
+                                                  clean_up_tokenization_spaces=False),
+                budget)
+            if fitted is None:
+                return None
+            prompts, truncate = build(fitted), False
+        else:
+            self.tokenizer.truncation_side = request.direction
+            prompts, truncate = [qwen_pair(query, text, request.instruction) for query, text in pairs], request.truncate
+        bodies = self.tokenizer(prompts, add_special_tokens=False, truncation=truncate,
                                 max_length=budget, verbose=False)['input_ids']
         return [{'input_ids': self.prefix + body + self.suffix} for body in bodies]
 
@@ -250,7 +279,7 @@ class Inference:
         """Yes-minus-no margins for the pairs, or None when a pair exceeds the model window."""
         from reranker_api import logit_margin, score_dynamic_batches
         inputs = self._prepare(request)
-        if any(len(pair['input_ids']) > RERANKER_MAX_TOKENS for pair in inputs):
+        if inputs is None or any(len(pair['input_ids']) > RERANKER_MAX_TOKENS for pair in inputs):
             return None
         prefix_len, base_cache = self._build_prefix_cache(inputs)
 

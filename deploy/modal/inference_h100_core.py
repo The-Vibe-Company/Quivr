@@ -186,7 +186,9 @@ class SchedulerConfig:
     l0_wait_target_ms: float = 10.0
     l2_queue_cap_units: int = 4096
     slice_target_ms: float = 50.0  # bulk micro-batch wall time the budget is trimmed to
-    classify_chunk_alerts: int = 16
+    classify_chunk_alerts: int = 16  # canonical pairs are all full length: bound one slice
+    l1_starvation_ms: float = 500.0  # an L1 head this old goes ahead of L0 (once)
+    l2_starvation_ms: float = 2000.0  # an L2 head this old goes ahead of L0 (once)
     metrics_window: int = 256
     busy_window_s: float = 60.0
     retry_after_min_s: int = 1
@@ -250,6 +252,7 @@ class PriorityScheduler:
         self._busy = collections.deque()
         self._started = clock()
         self._tokens_per_ms = None
+        self._just_promoted = False
         self._slice_s = 0.02
         self.backpressure_429_total = 0
         self._wake = asyncio.Event()
@@ -307,8 +310,26 @@ class PriorityScheduler:
             return self.config.l1_token_budget
         return self.bulk_budget()
 
+    def _aged_lane(self):
+        """The lane whose head has waited past its starvation bound, L1 before L2; else None."""
+        now = self._clock()
+        for lane, limit_ms in ((Lane.L1, self.config.l1_starvation_ms), (Lane.L2, self.config.l2_starvation_ms)):
+            self._purge(lane)
+            queue = self._queues[lane]
+            if queue and (now - queue[0].enqueued) * 1000.0 >= limit_ms:
+                return lane
+        return None
+
     def next_slice(self):
-        for lane in Lane:
+        """Strict L0 > L1 > L2, except one aged L1 or L2 slice may go first.
+
+        Without aging, continuous live search traffic would starve live alerting and rebuilds
+        forever. Aging promotes exactly one slice per call, so L0 still gets every other slice and
+        waits behind at most one extra bounded slice: a promotion is never followed by another.
+        """
+        aged = None if self._just_promoted else self._aged_lane()
+        self._just_promoted = aged is not None
+        for lane in ((aged, *(ln for ln in Lane if ln is not aged)) if aged is not None else Lane):
             self._purge(lane)
             queue = self._queues[lane]
             if not queue:
@@ -524,6 +545,28 @@ def classify_pairs(request):
     return [(alert, request.article) for alert in request.alerts]
 
 
+def fit_elastic_text(text, build_prompts, count_tokens, encode, decode, max_tokens):
+    """Longest right-truncated prefix of `text` whose every prompt fits `max_tokens`, else None.
+
+    `build_prompts(candidate)` returns the full prompts (one per alert) with `candidate` in the
+    elastic slot, `count_tokens(prompts)` their token counts, `encode`/`decode` map the text to
+    token ids and back. Text that already fits is returned unchanged, so a short article scores
+    exactly as before. None means the instruction and an alert alone overflow the window.
+    """
+    over = max(count_tokens(build_prompts(text))) - max_tokens
+    if over <= 0:
+        return text
+    ids = encode(text)
+    keep = len(ids) - over
+    while keep > 0:
+        candidate = decode(ids[:keep])
+        over = max(count_tokens(build_prompts(candidate))) - max_tokens
+        if over <= 0:
+            return candidate
+        keep -= over  # re-tokenizing the cut text can differ by a token or two at the seam
+    return '' if max(count_tokens(build_prompts(''))) <= max_tokens else None
+
+
 def chunk_alerts(count, size):
     return [list(range(start, min(start + size, count))) for start in range(0, count, size)]
 
@@ -596,6 +639,9 @@ class ScoreRequest:
     instruction: str | None
     truncate: bool
     direction: str
+    # 'query' or 'document': the pair side that is shortened (on the right, to fit the window) while
+    # the instruction and the other side stay whole. None truncates the whole prompt as `direction`.
+    elastic: str | None = None
 
 
 def estimate_tokens_by_bytes(texts):
@@ -663,9 +709,16 @@ class InferenceFrontend:
     async def classify(self, request):
         self._ensure_worker()
         pairs = classify_pairs(request)
-        chunks = chunk_alerts(len(pairs), self._scheduler.config.classify_chunk_alerts)
+        # `article_first` pairs share one instruction + article prefix, so all alerts go in ONE
+        # scoring slice: the scorer builds that prefix's KV cache once instead of once per chunk,
+        # and the suffixes (one alert each) are short. Canonical pairs are all full length, so
+        # they stay in bounded chunks. The article is shortened on the right to fit the window,
+        # never the instruction or the alert; a request that cannot fit still returns None.
+        article_first = request.role_order == 'article_first'
+        size = len(pairs) if article_first else self._scheduler.config.classify_chunk_alerts
+        elastic = 'query' if article_first else 'document'
         scores = [ScoreRequest(tuple(pairs[i] for i in chunk), request.instruction or CLASSIFY_INSTRUCTION,
-                               False, 'right') for chunk in chunks]
+                               True, 'right', elastic) for chunk in chunk_alerts(len(pairs), size)]
         results = await self._scheduler.submit_score(Lane.L1, scores)
         if any(margins is None for margins in results):
             return None
