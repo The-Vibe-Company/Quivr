@@ -625,3 +625,54 @@ func TestQueryVectorCacheCountsBatchedLookups(t *testing.T) {
 		}
 	}
 }
+
+func (f *failingPinnedSpaceEncoder) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
+	return nil, content.ErrInvalid
+}
+
+// countingModalEncoder counts encodes by modality and keys its vectors by
+// what it encoded, so a cache collision would return the wrong vector.
+type countingModalEncoder struct {
+	mu          sync.Mutex
+	text, image map[string]int
+}
+
+func (e *countingModalEncoder) Owns(string) bool { return true }
+func (e *countingModalEncoder) EncodeQuery(_ context.Context, org, space, q string) ([]float32, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.text[org+"/"+space+"/"+q]++
+	return []float32{1, 0}, nil
+}
+func (e *countingModalEncoder) EncodeImageQuery(_ context.Context, org, space, blobID string) ([]float32, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.image[org+"/"+space+"/"+blobID]++
+	return []float32{0, 1}, nil
+}
+func (e *countingModalEncoder) ResolveQueryEncoder(context.Context, string) (QueryEncoder, string, error) {
+	return e, "pin-1", nil
+}
+
+// An image query vector is cached per Organization, space, pin and Blob, and
+// never answers a text query whose text equals the Blob ID, nor another
+// Organization's query of the same Blob ID.
+func TestQueryVectorCacheKeysImageQueriesApart(t *testing.T) {
+	enc := &countingModalEncoder{text: map[string]int{}, image: map[string]int{}}
+	s := Service{QueryVectors: NewQueryVectorCache(), Spaces: enc}
+	ctx := t.Context()
+	for range 2 {
+		if v, err := s.encodeImageQuery(ctx, "org", "space@1", "blob-1"); err != nil || v[1] != 1 {
+			t.Fatalf("image vector = %v, %v", v, err)
+		}
+		if v, err := s.encodeQuery(ctx, "org", "space@1", "blob-1"); err != nil || v[0] != 1 {
+			t.Fatalf("text vector = %v, %v; an image vector answered a text query", v, err)
+		}
+		if v, err := s.encodeImageQuery(ctx, "other-org", "space@1", "blob-1"); err != nil || v[1] != 1 {
+			t.Fatalf("other organization's image vector = %v, %v", v, err)
+		}
+	}
+	if enc.image["org/space@1/blob-1"] != 1 || enc.image["other-org/space@1/blob-1"] != 1 || enc.text["org/space@1/blob-1"] != 1 {
+		t.Fatalf("encodes text=%v image=%v, want each once, then cached", enc.text, enc.image)
+	}
+}

@@ -594,6 +594,30 @@ func (e ManifestContentKind) Valid() bool {
 	}
 }
 
+// Defines values for Modality.
+const (
+	ModalityAudio Modality = "audio"
+	ModalityImage Modality = "image"
+	ModalityText  Modality = "text"
+	ModalityVideo Modality = "video"
+)
+
+// Valid indicates whether the value is a known member of the Modality enum.
+func (e Modality) Valid() bool {
+	switch e {
+	case ModalityAudio:
+		return true
+	case ModalityImage:
+		return true
+	case ModalityText:
+		return true
+	case ModalityVideo:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for NormalizationProvenanceContribution.
 const (
 	Normalizer NormalizationProvenanceContribution = "normalizer"
@@ -2606,6 +2630,9 @@ type MetadataFilter_AnyOf_Item struct {
 	union json.RawMessage
 }
 
+// Modality What a passage addresses. A passage of an image region is image; one recorded before modalities existed is text unless it has a region.
+type Modality string
+
 // MonitoringReferences owner is the Subscription Owner, so a client routes the notice to its user; absent for a global Subscription and in notices committed before owners existed. match_id is the new Match for created/corrected, prior positive Match for no_longer_matches/withdrawn. record_version_id is the causal correction version for corrected/no_longer_matches, otherwise the matched version. delivery_id is present only when a destination created a Delivery. References alone confer no access.
 type MonitoringReferences struct {
 	DeliveryId *string `json:"delivery_id,omitempty"`
@@ -3265,6 +3292,9 @@ type SearchFilter struct {
 	// Metadata ANDed typed filters. Common fields use metadata.language, metadata.published_at, metadata.source_type, metadata.source, metadata.author, metadata.subjects, metadata.tags, metadata.country and metadata.place. Other names require the filter role in the Corpus's effective retrieval mapping. Corpora missing a requested filter field are excluded and reported. A metadata-capable generation is required; rebuild older Corpora first (422 metadata_filter_unavailable).
 	Metadata *[]MetadataFilter `json:"metadata,omitempty"`
 
+	// Modalities Keep only passages of these modalities, before ranking and the limit. A requested Corpus served by a Projection Generation built before modalities were projected returns 422 modality_filter_unavailable; rebuild that Corpus once (rebuildCorpusProjection) to enable it.
+	Modalities *[]Modality `json:"modalities,omitempty"`
+
 	// RecordIds Exact canonical Record identities. Requires an item-keyword generation; rebuild older Corpora first (422 metadata_filter_unavailable).
 	RecordIds *[]string `json:"record_ids,omitempty"`
 
@@ -3285,7 +3315,13 @@ type SearchHit struct {
 
 	// Explanation Why the retrieval plugin ranked this hit here, when it says so.
 	Explanation *string `json:"explanation,omitempty"`
-	PartKey     string  `json:"part_key"`
+
+	// Media The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+	Media *SearchHitMedia `json:"media,omitempty"`
+
+	// Modality What a passage addresses. A passage of an image region is image; one recorded before modalities existed is text unless it has a region.
+	Modality *Modality `json:"modality,omitempty"`
+	PartKey  string    `json:"part_key"`
 
 	// PassageText Exact packed passage text used for the hit, when source-range metadata is available.
 	PassageText            *string `json:"passage_text,omitempty"`
@@ -3310,6 +3346,27 @@ type SearchHit struct {
 
 // SearchHitSourceExcerptsCoordinateSystem defines model for SearchHit.SourceExcerpts.CoordinateSystem.
 type SearchHitSourceExcerptsCoordinateSystem string
+
+// SearchHitMedia The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped part content route under the Record's access checks, or through the opt-in thumbnail_url.
+type SearchHitMedia struct {
+	BlobId string `json:"blob_id"`
+
+	// Height Pixel height the normalizer reported, when known.
+	Height    *int   `json:"height,omitempty"`
+	MediaType string `json:"media_type"`
+
+	// PartKey The image Blob Part of the hit's Version, the hit's own Part when it is one.
+	PartKey string `json:"part_key"`
+
+	// ThumbnailExpiresAt When thumbnail_url stops working. Present exactly when thumbnail_url is.
+	ThumbnailExpiresAt *time.Time `json:"thumbnail_expires_at,omitempty"`
+
+	// ThumbnailUrl Short-lived signed GET of the Part's thumbnail. Present only when the search set include_media and the Version has a thumbnail; minted after the hit's final access recheck.
+	ThumbnailUrl *string `json:"thumbnail_url,omitempty"`
+
+	// Width Pixel width the normalizer reported, when known.
+	Width *int `json:"width,omitempty"`
+}
 
 // SearchPhases Milliseconds a search spent in each phase. routing_ms authorizes the request and routes it to projection generations; coverage_ms reads the vector spaces and their coverage; plugin_rounds_ms waits for the retrieval plugin's rounds; query_encoding_ms encodes the query with the plugin that owns each vector space, 0 when no candidate request needs a vector; index_query_ms queries the index; hydration_ms rechecks and reads candidates from canonical storage. The phases do not add up to elapsed_ms, which also counts the engine's own work between them.
 type SearchPhases struct {
@@ -3371,7 +3428,7 @@ type SearchProfileUsage struct {
 	Rounds  int    `json:"rounds"`
 }
 
-// SearchRequest Text-only top-k query. Resolve all Corpora in the authenticated Organization and require read/search permission for every requested Corpus before querying. Never silently drop an unauthorized Corpus. Unknown/unsupported profile or mode returns 422; a dependency outage is an error, not an empty successful result. Query token limits are checked against the resolved profile; no silent truncation. An optional filter narrows candidates inside the engine query, before ranking and the limit, in every mode. The first-party retrieval plugin returns each Record once, with its best matching passage; custom plugins can request individual passages. Pagination is outside this surface.
+// SearchRequest Top-k query by text (query) or by image (query_blob_id). Resolve all Corpora in the authenticated Organization and require read/search permission for every requested Corpus before querying. Never silently drop an unauthorized Corpus. Unknown/unsupported profile or mode returns 422; a dependency outage is an error, not an empty successful result. Query token limits are checked against the resolved profile; no silent truncation. An optional filter narrows candidates inside the engine query, before ranking and the limit, in every mode. The first-party retrieval plugin returns each Record once, with its best matching passage; custom plugins can request individual passages. Pagination is outside this surface.
 type SearchRequest struct {
 	CorpusIds []string `json:"corpus_ids"`
 
@@ -3382,15 +3439,21 @@ type SearchRequest struct {
 	EvaluationSpace *string `json:"evaluation_space,omitempty"`
 
 	// Filter Candidate filter applied before ranking. Every present condition must hold. A requested Corpus served by a Projection Generation built before source filtering existed returns 422 source_filter_unavailable; rebuild that Corpus once (rebuildCorpusProjection) to enable it. Unfiltered search is unaffected.
-	Filter *SearchFilter      `json:"filter,omitempty"`
-	Limit  *int               `json:"limit,omitempty"`
-	Mode   *SearchRequestMode `json:"mode,omitempty"`
+	Filter *SearchFilter `json:"filter,omitempty"`
+
+	// IncludeMedia Omitted is false. Opts into a short-lived signed media.thumbnail_url on hits whose Record Version has a thumbnail. The URL is minted only after the final access and currentness recheck of the hit and is never cached; it stays valid for media.thumbnail_expires_at even if the Record is withdrawn meanwhile. Callers needing immediate revocation omit it and read the Record-scoped part content route instead.
+	IncludeMedia *bool              `json:"include_media,omitempty"`
+	Limit        *int               `json:"limit,omitempty"`
+	Mode         *SearchRequestMode `json:"mode,omitempty"`
 
 	// Profile A configured short name or a full plugin/profile name this deployment answers (listSearchProfiles). retrieval.profiles maps short names, including default, to full names. An unknown profile returns 422 unsupported_profile.
 	Profile *string `json:"profile,omitempty"`
 
-	// Query At most 8192 code points on the wire. A semantic or hybrid query is also limited by the owner of the searched vector space (the first-party core.ingest plugin accepts at most 256 tokens of its model's tokenizer); a longer query is refused with 422 query_too_long, whose message names the limit, never truncated.
-	Query string `json:"query"`
+	// Query At most 8192 code points on the wire. A semantic or hybrid query is also limited by the owner of the searched vector space (the first-party core.ingest plugin accepts at most 256 tokens of its model's tokenizer); a longer query is refused with 422 query_too_long, whose message names the limit, never truncated. Required unless query_blob_id is given; a request never carries both.
+	Query *string `json:"query,omitempty"`
+
+	// QueryBlobId Search by an image instead of text. A verified Blob of the authenticated Organization (createUpload, then confirmUpload) with an image/* media type, encoded as an image query by the owner of each served vector space that declares the image query modality. Replaces query; a request never carries both. An unknown or unverified Blob returns 422 unverified_blob, a Blob that is not an image 422 invalid_query, and a search whose Corpora serve no image-capable vector space or whose retrieval plugin cannot rank an image query 422 unsupported_search. Lexical mode is refused (422 unsupported_search).
+	QueryBlobId *string `json:"query_blob_id,omitempty"`
 }
 
 // SearchRequestMode defines model for SearchRequest.Mode.

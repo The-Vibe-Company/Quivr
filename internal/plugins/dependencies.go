@@ -109,6 +109,12 @@ func (m *Manifest) SupportsMultimodalRetrieval() bool {
 	return m.strictlySpeaks(FeatureMultimodalRetrieval)
 }
 
+// SupportsMultimodalQuery requires the declared range to exclude older
+// embed_query request schemas that reject an image query.
+func (m *Manifest) SupportsMultimodalQuery() bool {
+	return m.strictlySpeaks(FeatureMultimodalQuery)
+}
+
 func dependencyIssues(pins []*Pin) []Issue {
 	byID := map[string]*Pin{}
 	for _, p := range pins {

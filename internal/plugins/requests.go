@@ -110,6 +110,12 @@ type EmbedQuery struct {
 	Blob     *NormalizerInput `json:"blob,omitempty"`
 }
 
+// NewImageQuery is the embed_query query of an image search: the verified
+// query Blob passed by reference (Plugin API 0.23, multimodal_query).
+func NewImageQuery(blob NormalizerInput) EmbedQuery {
+	return EmbedQuery{Modality: QueryModalityImage, Blob: &blob}
+}
+
 // EmbedQueryRequest is the ingestion embed_query wire request.
 type EmbedQueryRequest struct {
 	InvocationID   string          `json:"invocation_id"`

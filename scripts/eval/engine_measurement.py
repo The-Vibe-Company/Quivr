@@ -201,7 +201,7 @@ def stack(mapping, budget, runtime, stacks):
         pins = json.loads((owned.directory / 'config.json').read_text())['plugins']
         pin = next(p for p in pins if pathlib.Path(p['manifest']).parent.name == 'core-retrieve')
         if (len(retrieval) != 1 or retrieval[0]['endpoint'] != pin['endpoint']
-                or retrieval[0]['version'] != '1.2.0' or pin['configuration'] != mapping['retrieve']):
+                or retrieval[0]['version'] != '1.3.0' or pin['configuration'] != mapping['retrieve']):
             raise RuntimeError('active retrieval registration differs')
         if configuration:
             hosted = [r for r in rows if r['plugin_id'] == 'text.embed' and r['state'] == 'active']

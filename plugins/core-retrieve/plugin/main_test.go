@@ -2,6 +2,10 @@ package plugin
 
 import (
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -44,6 +49,7 @@ func TestConfiguredCandidateRequests(t *testing.T) {
 // The manifest owns installer validation, which the SDK also enforces on
 // each HTTP invocation. These failures must be configuration refusals.
 func TestConfigurationAtHTTPBoundary(t *testing.T) {
+	sign := engineSigner(t)
 	p, err := quivrplugin.New("../quivr-plugin.yaml")
 	if err != nil {
 		t.Fatal(err)
@@ -92,7 +98,9 @@ func TestConfigurationAtHTTPBoundary(t *testing.T) {
 		body["configuration"] = json.RawMessage(tc.config)
 		raw, _ := json.Marshal(body)
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v0/contributions/retrieval/search", bytes.NewReader(raw)))
+		req := httptest.NewRequest(http.MethodPost, "/v0/contributions/retrieval/search", bytes.NewReader(raw))
+		req.Header.Set("Authorization", sign(http.MethodPost, "/v0/contributions/retrieval/search", raw))
+		handler.ServeHTTP(rec, req)
 		want := http.StatusBadRequest
 		if tc.valid {
 			want = http.StatusOK
@@ -244,5 +252,60 @@ func TestCrossModalImageSpaceUsesNearVectorWhileTextKeepsHybrid(t *testing.T) {
 	}
 	if answer.Requests[2].Space != "crossmodal.image.vision@1" || answer.Requests[2].Primitive != quivrplugin.PrimitiveNearVector || answer.Requests[2].Field != "" || answer.Requests[2].Alpha != nil {
 		t.Fatalf("image space request = %+v, want pure near_vector", answer.Requests[2])
+	}
+}
+
+// engineSigner installs a verification ring for core.retrieve and signs
+// requests as the engine does since Plugin API 0.14, independently of the
+// SDK's verifier.
+func engineSigner(t *testing.T) func(method, target string, body []byte) string {
+	t.Helper()
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	t.Setenv(quivrplugin.EnvSigningKeys, fmt.Sprintf(`{"active":"k1","keys":[{"id":"k1","secret":%q,"not_before":0,"not_after":0}]}`, base64.RawURLEncoding.EncodeToString(secret)))
+	return func(method, target string, body []byte) string {
+		now := time.Now().Unix()
+		sum := sha256.Sum256(body)
+		header, _ := json.Marshal(map[string]string{"alg": "HS256", "typ": "quivr-engine+jwt", "kid": "k1"})
+		claims, _ := json.Marshal(map[string]any{"aud": "core.retrieve", "plugin_id": "core.retrieve", "contribution": "retrieval",
+			"method": method, "target": target, "iat": now, "exp": now + 30, "body_sha256": hex.EncodeToString(sum[:])})
+		unsigned := base64.RawURLEncoding.EncodeToString(header) + "." + base64.RawURLEncoding.EncodeToString(claims)
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(unsigned))
+		return "Bearer " + unsigned + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	}
+}
+
+// An image query ranks by near_vector with the query Blob in each served
+// space whose owner encodes images, never by keywords, whatever the mode; a
+// search without such a space is refused. Text queries are unchanged.
+func TestImageQueryAsksNearVectorInImageSpaces(t *testing.T) {
+	spaces := []quivrplugin.SearchSpace{
+		{ID: "text@1", Role: "served", QueryModalities: []string{"text"}},
+		{ID: "image@1", Role: "served", QueryModalities: []string{"text", "image"}},
+		{ID: "image-eval@1", Role: "evaluation", QueryModalities: []string{"image"}},
+	}
+	for _, mode := range []string{"hybrid", "semantic"} {
+		req := &quivrplugin.SearchRequest{Round: 1, Limit: 7, Configuration: json.RawMessage(`{"candidate_count":20}`), Spaces: spaces}
+		req.Query.Mode, req.Query.Modality, req.Query.BlobID = mode, "image", "blob-query"
+		answer, err := (retriever{}).Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, _ := json.Marshal(answer.Requests)
+		if want := `[{"primitive":"near_vector","query_blob_id":"blob-query","space":"image@1","k":20,"group_by":"record"}]`; string(got) != want {
+			t.Errorf("%s image query asks %s, want %s", mode, got, want)
+		}
+		// Once every image space has served, the next round ranks.
+		req.Round = 2
+		req.Served = []quivrplugin.ServedRequest{{Request: answer.Requests[0], Candidates: []quivrplugin.Candidate{{SegmentID: "s1", RecordID: "r1", Score: 0.9}}}}
+		if answer, err = (retriever{}).Search(t.Context(), req); err != nil || len(answer.Ranking) != 1 || answer.Ranking[0].SegmentID != "s1" {
+			t.Errorf("%s image query ranking = %+v, %v", mode, answer, err)
+		}
+	}
+	req := &quivrplugin.SearchRequest{Round: 1, Limit: 7, Spaces: spaces[:1]}
+	req.Query.Mode, req.Query.Modality, req.Query.BlobID = "hybrid", "image", "blob-query"
+	var refusal *quivrplugin.SearchError
+	if _, err := (retriever{}).Search(t.Context(), req); !errors.As(err, &refusal) || refusal.Code != "no_image_space" || refusal.Retryable {
+		t.Fatalf("an image query without an image space = %v, want the terminal no_image_space refusal", err)
 	}
 }

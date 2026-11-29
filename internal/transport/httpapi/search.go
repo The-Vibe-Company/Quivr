@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
@@ -29,6 +30,8 @@ const (
 	maxSearchFilterStringLen = 200
 	maxSearchMetadataFilters = corpus.MaxMetadataFilters
 	maxSearchMetadataValues  = corpus.MaxFilterValues
+	maxSearchQueryBlobID     = retrieval.MaxQueryBlobIDLength
+	maxSearchModalities      = 4
 	// Cap whole-payload string aliasing so large whitespace-padded payloads
 	// never stay pinned by decoded strings.
 	searchDecodeAliasMaxBytes = 4096
@@ -166,6 +169,11 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 			}
 			hit.Region = &region
 		}
+		modality := transport.Modality(h.Segment.Derivation.InferredModality())
+		hit.Modality = &modality
+		if m := h.Media; m != nil {
+			hit.Media = mediaToTransport(*m)
+		}
 		if len(h.Segment.SourceExcerpts) > 0 {
 			hit.PassageText = optionalString(h.Segment.Text)
 			excerpts := []struct {
@@ -194,6 +202,25 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 	}
 	wroteResponse = true
 	send(w, 200, response)
+}
+
+// mediaToTransport returns a hit's media without its storage locator; the
+// thumbnail URL is present only once retrieval minted it.
+func mediaToTransport(m content.HitMedia) *transport.SearchHitMedia {
+	out := &transport.SearchHitMedia{PartKey: m.PartKey, MediaType: m.MediaType, BlobId: m.BlobID}
+	if m.Width > 0 {
+		w := m.Width
+		out.Width = &w
+	}
+	if m.Height > 0 {
+		h := m.Height
+		out.Height = &h
+	}
+	if m.ThumbnailURL != "" {
+		url, expires := m.ThumbnailURL, m.ThumbnailExpiresAt.UTC()
+		out.ThumbnailUrl, out.ThumbnailExpiresAt = &url, &expires
+	}
+	return out
 }
 
 // searchDecoder performs single-pass RFC 8259 decoding and OpenAPI
@@ -306,6 +333,8 @@ func (d *searchDecoder) parseSearchRequest() (retrieval.Request, error) {
 		reqEvalPlugin
 		reqEvalSpace
 		reqFilter
+		reqQueryBlobID
+		reqIncludeMedia
 	)
 	q := retrieval.Request{Mode: "hybrid", Limit: 10}
 	var (
@@ -330,6 +359,20 @@ func (d *searchDecoder) parseSearchRequest() (retrieval.Request, error) {
 			v, err = d.decodeBoundedString(maxSearchQueryCodepoints)
 			if err == nil {
 				q.Query = v
+			}
+		case "query_blob_id":
+			bit = reqQueryBlobID
+			var v string
+			v, err = d.decodeBoundedString(maxSearchQueryBlobID)
+			if err == nil {
+				q.QueryBlobID = v
+			}
+		case "include_media":
+			bit = reqIncludeMedia
+			var v bool
+			v, err = d.parseBool()
+			if err == nil {
+				q.IncludeMedia = v
 			}
 		case "corpus_ids":
 			bit = reqCorpusIDs
@@ -381,6 +424,7 @@ func (d *searchDecoder) parseSearchRequest() (retrieval.Request, error) {
 				q.SourceNamespaces = f.sourceNamespaces
 				q.RecordIDs = f.recordIDs
 				q.VersionIDs = f.versionIDs
+				q.Modalities = f.modalities
 				q.Metadata = f.metadata
 			}
 		default:
@@ -419,11 +463,44 @@ func (d *searchDecoder) parseSearchRequest() (retrieval.Request, error) {
 		return retrieval.Request{}, errMalformedJSON
 	}
 
-	const required = reqQuery | reqCorpusIDs
-	if invalid != 0 || seen&required != required {
+	// corpus_ids and exactly one of query and query_blob_id.
+	if invalid != 0 || seen&reqCorpusIDs == 0 || (seen&reqQuery == 0) == (seen&reqQueryBlobID == 0) {
 		return retrieval.Request{}, publicerr.InvalidSchema
 	}
 	return q, nil
+}
+
+func (d *searchDecoder) parseBool() (bool, error) {
+	if d.pos >= len(d.data) {
+		return false, errMalformedJSON
+	}
+	switch rest := d.data[d.pos:]; {
+	case len(rest) >= 4 && string(rest[:4]) == "true":
+		d.pos += 4
+		return true, nil
+	case len(rest) >= 5 && string(rest[:5]) == "false":
+		d.pos += 5
+		return false, nil
+	case rest[0] == 't' || rest[0] == 'f':
+		return false, errMalformedJSON
+	}
+	return false, publicerr.InvalidSchema
+}
+
+// parseModalities reads SearchFilter.modalities: distinct known modalities.
+func (d *searchDecoder) parseModalities() ([]string, error) {
+	out, err := d.parseUniqueStrings(maxSearchModalities, 0)
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range out {
+		switch m {
+		case "text", "image", "audio", "video":
+		default:
+			return nil, publicerr.InvalidSchema
+		}
+	}
+	return out, nil
 }
 
 func (d *searchDecoder) parseSearchMode() (string, error) {
@@ -550,6 +627,7 @@ type parsedSearchFilter struct {
 	sourceNamespaces []string
 	recordIDs        []string
 	versionIDs       []string
+	modalities       []string
 	metadata         []corpus.MetadataFilter
 }
 
@@ -576,6 +654,7 @@ func (d *searchDecoder) parseSearchFilter() (parsedSearchFilter, error) {
 		fltRecordIDs
 		fltVersionIDs
 		fltMetadata
+		fltModalities
 	)
 	var (
 		out     parsedSearchFilter
@@ -613,6 +692,13 @@ func (d *searchDecoder) parseSearchFilter() (parsedSearchFilter, error) {
 			ids, err = d.parseUniqueStrings(maxSearchFilterStrings, maxSearchFilterStringLen)
 			if err == nil {
 				out.versionIDs = ids
+			}
+		case "modalities":
+			bit = fltModalities
+			var ms []string
+			ms, err = d.parseModalities()
+			if err == nil {
+				out.modalities = ms
 			}
 		case "metadata":
 			bit = fltMetadata

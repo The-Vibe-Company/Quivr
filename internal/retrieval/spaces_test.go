@@ -279,3 +279,7 @@ func TestServingResolvesQueryEncoderInEachCandidateRound(t *testing.T) {
 		t.Fatalf("encoder calls = %d, want one per serving pin", got)
 	}
 }
+
+func (e *pluginEncoder) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
+	return nil, content.ErrInvalid
+}

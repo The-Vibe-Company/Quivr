@@ -494,3 +494,7 @@ func TestSearchFaultInjectionMatrixAndDegradedHeaderAccuracy(t *testing.T) {
 		})
 	})
 }
+
+func (e *matrixEncoder) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
+	return nil, content.ErrInvalid
+}

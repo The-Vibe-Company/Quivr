@@ -185,17 +185,18 @@ func usageError(msg string) *Failure { return &Failure{Exit: ExitUsage, Message:
 
 // hints explain the public codes an operator most often meets.
 var hints = map[string]string{
-	"invalid_api_key":           "the server rejected the API key; check " + EnvAPIKey + " or --api-key",
-	"forbidden":                 "the API key lacks a permission or Corpus scope this request needs",
-	"invalid_schema":            "the request does not match the API contract; check the arguments",
-	"unsupported_search":        "the server does not support this search mode or query",
-	"unsupported_profile":       "the deployment does not answer this profile; GET /v0/search/profiles lists the ones it does",
-	"query_too_long":            "the query is longer than the profile accepts; the message names the limit: shorten the query",
-	"retrieval_plugin_invalid":  "the deployment's retrieval plugin answered something the engine refuses; an operator checks the plugin",
-	"search_deadline_exceeded":  "the search outran its profile's hard time limit; retry, or use a faster profile",
-	"search_unavailable":        "the search backend is unavailable; retry later",
-	"model_unavailable":         "the query model is unavailable; retry later, or use lexical search if the profile supports it",
-	"source_filter_unavailable": "a requested Corpus predates source filtering; an operator rebuilds it once (POST /v0/corpora/{id}/rebuilds)",
+	"invalid_api_key":             "the server rejected the API key; check " + EnvAPIKey + " or --api-key",
+	"forbidden":                   "the API key lacks a permission or Corpus scope this request needs",
+	"invalid_schema":              "the request does not match the API contract; check the arguments",
+	"unsupported_search":          "the server does not support this search mode or query",
+	"unsupported_profile":         "the deployment does not answer this profile; GET /v0/search/profiles lists the ones it does",
+	"query_too_long":              "the query is longer than the profile accepts; the message names the limit: shorten the query",
+	"retrieval_plugin_invalid":    "the deployment's retrieval plugin answered something the engine refuses; an operator checks the plugin",
+	"search_deadline_exceeded":    "the search outran its profile's hard time limit; retry, or use a faster profile",
+	"search_unavailable":          "the search backend is unavailable; retry later",
+	"model_unavailable":           "the query model is unavailable; retry later, or use lexical search if the profile supports it",
+	"source_filter_unavailable":   "a requested Corpus predates source filtering; an operator rebuilds it once (POST /v0/corpora/{id}/rebuilds)",
+	"modality_filter_unavailable": "a requested Corpus predates modality filtering; an operator rebuilds it once (POST /v0/corpora/{id}/rebuilds)",
 }
 
 // unreachable classifies a transport error: nothing usable answered.

@@ -327,6 +327,10 @@ x-public-errors:
     status_class: 422
     retryable: false
     operations: [listRecords]
+  modality_filter_unavailable:
+    status_class: 422
+    retryable: false
+    operations: [searchRecords]
   source_filter_unavailable:
     status_class: 422
     retryable: false
@@ -396,7 +400,7 @@ x-public-errors:
   unverified_blob:
     status_class: 422
     retryable: false
-    operations: [ingestBatch, ingestRecord, withdrawRecord]
+    operations: [ingestBatch, ingestRecord, searchRecords, withdrawRecord]
 # Existing HTTP aliases are routing metadata, not additional operations.
 x-quivr-route-aliases:
   /v0/admin/plugins/: /v0/admin/plugins
@@ -4191,7 +4195,9 @@ paths:
           description: Structured error; 400 malformed, 401 unauthenticated, 403 unauthorized scope/action,
             404 absent/inaccessible, 409 idempotency conflict, 422 unsupported_profile, query_too_long
             (the query is over the profile's or the vector space owner's length limit; the message names
-            it), unsupported_search or source_filter_unavailable, 502 retrieval_plugin_invalid (the retrieval plugin broke its
+            it), unsupported_search, source_filter_unavailable, modality_filter_unavailable,
+            unverified_blob (query_blob_id is not a verified Blob of the Organization), invalid_query (among others, a
+            query_blob_id Blob that is not an image), 502 retrieval_plugin_invalid (the retrieval plugin broke its
             contract, for example ranked a segment the engine never served it), 503 model_unavailable
             (the query encoding model could not answer) or search_unavailable (another search dependency is unavailable),
             504 search_deadline_exceeded (the retrieval plugin's rounds outran the profile's hard bound, four times max_latency_ms;
@@ -8277,7 +8283,26 @@ components:
           description: At most 8192 code points on the wire. A semantic or hybrid query is also limited
             by the owner of the searched vector space (the first-party core.ingest plugin accepts at
             most 256 tokens of its model's tokenizer); a longer query is refused with 422
-            query_too_long, whose message names the limit, never truncated.
+            query_too_long, whose message names the limit, never truncated. Required unless
+            query_blob_id is given; a request never carries both.
+        query_blob_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+          description: Search by an image instead of text. A verified Blob of the authenticated
+            Organization (createUpload, then confirmUpload) with an image/* media type, encoded as an
+            image query by the owner of each served vector space that declares the image query
+            modality. Replaces query; a request never carries both. An unknown or unverified Blob
+            returns 422 unverified_blob, a Blob that is not an image 422 invalid_query, and a search
+            whose Corpora serve no image-capable vector space or whose retrieval plugin cannot rank an
+            image query 422 unsupported_search. Lexical mode is refused (422 unsupported_search).
+        include_media:
+          type: boolean
+          description: Omitted is false. Opts into a short-lived signed media.thumbnail_url on hits whose Record Version
+            has a thumbnail. The URL is minted only after the final access and currentness recheck of
+            the hit and is never cached; it stays valid for media.thumbnail_expires_at even if the Record
+            is withdrawn meanwhile. Callers needing immediate revocation omit it and read the
+            Record-scoped part content route instead.
         corpus_ids:
           type: array
           items:
@@ -8316,9 +8341,18 @@ components:
         filter:
           $ref: '#/components/schemas/SearchFilter'
       required:
-      - query
       - corpus_ids
-      description: Text-only top-k query. Resolve all Corpora in the authenticated Organization and require
+      if:
+        required:
+        - query_blob_id
+      then:
+        not:
+          required:
+          - query
+      else:
+        required:
+        - query
+      description: Top-k query by text (query) or by image (query_blob_id). Resolve all Corpora in the authenticated Organization and require
         read/search permission for every requested Corpus before querying. Never silently drop an unauthorized
         Corpus. Unknown/unsupported profile or mode returns 422; a dependency outage is an error, not
         an empty successful result. Query token limits are checked against the resolved profile; no silent
@@ -8383,6 +8417,17 @@ components:
           uniqueItems: true
           items: {type: string, minLength: 1, maxLength: 200}
           description: Exact canonical Version identities; currentness and authorization still apply.
+        modalities:
+          type: array
+          minItems: 1
+          maxItems: 4
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Modality'
+          description: Keep only passages of these modalities, before ranking and the limit. A
+            requested Corpus served by a Projection Generation built before modalities were projected
+            returns 422 modality_filter_unavailable; rebuild that Corpus once (rebuildCorpusProjection)
+            to enable it.
         metadata:
           type: array
           minItems: 1
@@ -8731,6 +8776,10 @@ components:
           $ref: '#/components/schemas/Availability'
         region:
           $ref: '#/components/schemas/ImageRegion'
+        modality:
+          $ref: '#/components/schemas/Modality'
+        media:
+          $ref: '#/components/schemas/SearchHitMedia'
         explanation:
           type: string
           minLength: 1
@@ -8763,6 +8812,67 @@ components:
         not:
           required:
           - vector_space_id
+    Modality:
+      type: string
+      enum:
+      - text
+      - image
+      - audio
+      - video
+      x-enum-varnames:
+      - ModalityText
+      - ModalityImage
+      - ModalityAudio
+      - ModalityVideo
+      description: What a passage addresses. A passage of an image region is image; one recorded
+        before modalities existed is text unless it has a region.
+    SearchHitMedia:
+      type: object
+      additionalProperties: false
+      properties:
+        part_key:
+          type: string
+          minLength: 1
+          description: The image Blob Part of the hit's Version, the hit's own Part when it is one.
+        media_type:
+          type: string
+          minLength: 1
+        blob_id:
+          type: string
+          minLength: 1
+        width:
+          type: integer
+          minimum: 1
+          description: Pixel width the normalizer reported, when known.
+        height:
+          type: integer
+          minimum: 1
+          description: Pixel height the normalizer reported, when known.
+        thumbnail_url:
+          type: string
+          format: uri
+          description: Short-lived signed GET of the Part's thumbnail. Present only when the search set
+            include_media and the Version has a thumbnail; minted after the hit's final access recheck.
+        thumbnail_expires_at:
+          type: string
+          format: date-time
+          description: When thumbnail_url stops working. Present exactly when thumbnail_url is.
+      required:
+      - part_key
+      - media_type
+      - blob_id
+      if:
+        required:
+        - thumbnail_url
+      then:
+        required:
+        - thumbnail_expires_at
+      else:
+        not:
+          required:
+          - thumbnail_expires_at
+      description: The image Blob Part a hit's Version carries. Bytes are read through the Record-scoped
+        part content route under the Record's access checks, or through the opt-in thumbnail_url.
     ImageRegion:
       type: object
       additionalProperties: false

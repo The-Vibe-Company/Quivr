@@ -360,6 +360,10 @@ type Hydrated struct {
 	TotalPassages                       int
 	Segment                             Segment
 	Availability                        Availability
+	// Media is the image Blob Part of the hit's Version, when it has one; the
+	// hit's own Part is preferred. Hydration fills only stored facts: a signed
+	// thumbnail URL is minted by retrieval after its final recheck, never here.
+	Media *HitMedia
 	// Lead is set when the candidate asked for its lead (Candidate.IncludeLead),
 	// its passage ordinal is positive and the repository is a LeadHydrator.
 	// A Lead with an empty SegmentID means the segmentation has no other lead.

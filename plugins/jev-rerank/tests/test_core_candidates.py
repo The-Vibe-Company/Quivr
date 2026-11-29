@@ -1,5 +1,8 @@
 """Offline correspondence with the real core.retrieve process; no provider call."""
+import base64
 import copy
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -18,6 +21,27 @@ from quivr_plugin.server import RETRIEVAL_PATH
 from jev_rerank.retriever import Retriever
 
 ROOT = Path(__file__).resolve().parents[3]
+# core.retrieve negotiates signed engine calls (Plugin API 0.14 and later).
+SIGNING_SECRET = b'0123456789abcdef0123456789abcdef'
+
+
+def b64url(raw):
+    return base64.urlsafe_b64encode(raw).decode().rstrip('=')
+
+
+def signing_ring():
+    return json.dumps({'active': 'k1', 'keys': [{'id': 'k1', 'secret': b64url(SIGNING_SECRET)}]})
+
+
+def engine_token(method, target, body):
+    """An engine request token, built independently of either SDK."""
+    now = int(time.time())
+    header = {'alg': 'HS256', 'typ': 'quivr-engine+jwt', 'kid': 'k1'}
+    claims = {'aud': 'core.retrieve', 'plugin_id': 'core.retrieve', 'contribution': 'retrieval', 'method': method,
+              'target': target, 'iat': now, 'exp': now + 30, 'body_sha256': hashlib.sha256(body).hexdigest()}
+    unsigned = b64url(json.dumps(header).encode()) + '.' + b64url(json.dumps(claims).encode())
+    signature = hmac.new(SIGNING_SECRET, unsigned.encode(), hashlib.sha256).digest()
+    return 'Bearer ' + unsigned + '.' + b64url(signature)
 
 
 class CoreCandidateCorrespondence(unittest.TestCase):
@@ -34,7 +58,8 @@ class CoreCandidateCorrespondence(unittest.TestCase):
                 port = available.getsockname()[1]
             env = {'PATH': os.environ['PATH'], 'QUIVR_PLUGIN_HOST': '127.0.0.1',
                    'QUIVR_PLUGIN_PORT': str(port),
-                   'QUIVR_PLUGIN_MANIFEST': str(ROOT / 'plugins/core-retrieve/quivr-plugin.yaml')}
+                   'QUIVR_PLUGIN_MANIFEST': str(ROOT / 'plugins/core-retrieve/quivr-plugin.yaml'),
+                   'QUIVR_PLUGIN_SIGNING_KEYS': signing_ring()}
             with subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as process:
                 try:
                     deadline = time.monotonic() + 5
@@ -54,7 +79,9 @@ class CoreCandidateCorrespondence(unittest.TestCase):
                     def core(document):
                         connection = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
                         try:
-                            connection.request('POST', RETRIEVAL_PATH, json.dumps(document), {'Content-Type': 'application/json'})
+                            body = json.dumps(document).encode()
+                            connection.request('POST', RETRIEVAL_PATH, body, {'Content-Type': 'application/json',
+                                               'Authorization': engine_token('POST', RETRIEVAL_PATH, body)})
                             reply = connection.getresponse()
                             body = json.loads(reply.read())
                             self.assertEqual(reply.status, 200, body)

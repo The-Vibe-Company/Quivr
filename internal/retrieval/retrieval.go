@@ -66,9 +66,8 @@ var ErrModelUnavailable = publicerr.ModelUnavailable
 var ErrMetadataFilterUnavailable = publicerr.MetadataFilterUnavailable
 
 // ErrModalityFilterUnavailable reports a modality filter on a Corpus whose
-// routed generation predates projected modalities; a rebuild enables it. It
-// shares the public metadata filter code.
-var ErrModalityFilterUnavailable = publicerr.MetadataFilterUnavailable
+// routed generation predates projected modalities; a rebuild enables it.
+var ErrModalityFilterUnavailable = publicerr.ModalityFilterUnavailable
 
 // validModalities reports whether every modality of a filter is a known one,
 // named once.
@@ -104,8 +103,15 @@ var ErrProjectionMissing = errors.New("projection missing")
 
 // Request is a search, and each candidate request's projection query.
 type Request struct {
-	Query     string
-	CorpusIDs []string
+	Query string
+	// QueryBlobID, instead of Query, searches by an image: a verified Blob of
+	// the Organization with an image media type, encoded as an image query by
+	// the owner of each served space that declares the image query modality.
+	QueryBlobID string
+	// IncludeMedia asks for a short-lived signed thumbnail URL on hits whose
+	// Version has a thumbnail, minted only after the hits' final recheck.
+	IncludeMedia bool
+	CorpusIDs    []string
 	// EvaluationPlugin selects one ingestion plugin's projected vectors and
 	// anchors for an evaluation query. An empty value follows the generation's
 	// normal served routing.
@@ -223,6 +229,11 @@ type QueryEmbedder interface {
 type QueryEncoder interface {
 	Owns(space string) bool
 	EncodeQuery(ctx context.Context, org, space, query string) ([]float32, error)
+	// EncodeImageQuery encodes a verified image Blob of the Organization as
+	// an image query. An unknown or unverified Blob is
+	// content.ErrUnverifiedBlob; a space or Blob that cannot make an image
+	// query is content.ErrInvalid.
+	EncodeImageQuery(ctx context.Context, org, space, blobID string) ([]float32, error)
 }
 type Service struct {
 	// Embedder encodes queries into the legacy E5 space that generations
@@ -253,6 +264,9 @@ type Service struct {
 	Routing                Routing
 	Projection             Projection
 	Content                content.Service
+	// Thumbnails signs the thumbnail URLs a search with IncludeMedia returns;
+	// nil returns none.
+	Thumbnails ThumbnailSigner
 }
 
 func (s Service) minRerankBudget() time.Duration {
@@ -351,6 +365,10 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 	if !validModalities(q.Modalities) {
 		return out, ErrUnsupported
 	}
+	// An image query replaces the text query and needs vectors.
+	if q.QueryBlobID != "" && (q.Query != "" || q.Mode == "lexical" || utf8.RuneCountInString(q.QueryBlobID) > MaxQueryBlobIDLength) {
+		return out, ErrUnsupported
+	}
 	for _, ids := range [][]string{q.RecordIDs, q.VersionIDs} {
 		if ids != nil && len(ids) == 0 || len(ids) > 50 {
 			return out, publicerr.InvalidQuery
@@ -371,6 +389,11 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		elapsed := time.Since(started)
 		out.Usage = &Usage{Elapsed: elapsed, Phases: Phases{Routing: elapsed}}
 		return out, err
+	}
+	if q.QueryBlobID != "" {
+		if err := s.verifyQueryBlob(ctx, scope.Organization, q.QueryBlobID); err != nil {
+			return out, err
+		}
 	}
 	// Each Corpus's routing is read independently; the routes are then judged
 	// in request order, so the lowest failing Corpus decides the error.
@@ -428,7 +451,7 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		q.CorpusIDs = append(q.CorpusIDs, route.CorpusID)
 	}
 	if len(routes) == 0 {
-		if _, err := normalizeQuery(q.Query); err != nil {
+		if _, err := normalizeQuery(q.Query); err != nil && q.QueryBlobID == "" {
 			return out, ErrUnsupported
 		}
 		m := s.Ranker.Manifest()
@@ -449,6 +472,16 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		defer stop()
 		scope.Corpora = q.CorpusIDs
 		if err = s.recheckResult(check, scope, chain.visibleCandidates, &out); err != nil {
+			return Result{}, ErrUnavailable
+		}
+	}
+	if err == nil && q.IncludeMedia && len(out.Hits) > 0 {
+		// Signed URLs are minted last, after every recheck above, and only
+		// for hits that pass one more recheck of their own.
+		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
+		defer stop()
+		scope.Corpora = q.CorpusIDs
+		if err = s.mintThumbnails(check, scope, q, &out); err != nil {
 			return Result{}, ErrUnavailable
 		}
 	}

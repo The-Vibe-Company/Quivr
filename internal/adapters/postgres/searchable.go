@@ -685,7 +685,8 @@ var hydrateTailSQL = `
 SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.segmentation_id,c.segment_id,c.part_key,c.start_offset,c.end_offset,c.text_sha256,coalesce(b.object_key,''),coalesce(b.sha256,''),coalesce(b.byte_length,0),p.pack_offset,p.pack_length,coalesce(mb.object_key,''),coalesce(mb.sha256,''),coalesce(mb.byte_length,0),coalesce(e.id,''),coalesce(e.space_id,''),
  jsonb_build_object('source_ranges',c.derivation->'source_ranges','source_separator',c.derivation->'source_separator','region',c.derivation->'region','ordinal',coalesce((c.derivation->>'ordinal')::integer,0)),
  ` + hydrateSourcesSQL + `,
- coalesce(c.title,''),c.common_metadata,coalesce(s.segment_count,0)
+ coalesce(c.title,''),c.common_metadata,coalesce(s.segment_count,0),
+ coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,'')
 FROM rows c
 LEFT JOIN LATERAL (SELECT s.organization,s.id,s.segment_count FROM segmentations s
  WHERE NOT c.lead AND (s.organization,s.id)>=(c.organization,c.segmentation_id)
@@ -700,7 +701,13 @@ LEFT JOIN LATERAL (SELECT b.organization,b.blob_id,b.object_key,b.sha256,b.byte_
  WHERE c.derivation->'region' IS NULL AND mb.blob_id IS NULL AND p.blob_id IS NOT NULL AND (b.organization,b.blob_id)>=(c.organization,p.blob_id)
  ORDER BY b.organization,b.blob_id LIMIT 1) b ON (b.organization,b.blob_id)=(c.organization,p.blob_id)
 LEFT JOIN LATERAL (SELECT ec.artifact_id AS id,ec.space_id FROM ` + embeddingCoverageForSegmentSQL("c.organization", "c.segment_id") + ` ec WHERE NOT c.lead AND ec.generation_id=c.generation_id AND ec.space_id=c.embedding_space
-  AND ec.organization=c.organization AND ec.segment_id=c.segment_id ORDER BY ec.artifact_id LIMIT 1) e ON true`
+  AND ec.organization=c.organization AND ec.segment_id=c.segment_id ORDER BY ec.artifact_id LIMIT 1) e ON true
+LEFT JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height FROM version_blob_parts bp
+ WHERE NOT c.lead AND bp.organization=c.organization AND bp.version_id=c.version_id AND lower(bp.media_type) LIKE 'image/%'
+ ORDER BY bp.part_key<>c.part_key,bp.part_key LIMIT 1) bp ON true
+LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
+ WHERE bp.part_key IS NOT NULL AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
+ ORDER BY td.organization,td.version_id,td.part_key,td.kind,td.variant LIMIT 1) td ON (td.organization,td.version_id,td.part_key,td.kind,td.variant)=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')`
 
 // prefixed qualifies each column of a comma-separated list with prefix.
 func prefixed(prefix, columns string) string {
@@ -926,10 +933,17 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, scope corpus.Scope, c
 		var l content.Located
 		var corpusID string
 		var derivation, sourcesRaw, commonMetadata []byte
+		var media content.HitMedia
+		var mediaWidth, mediaHeight int32
 		h := &l.Hydrated
 		if err = rows.Scan(&n, &lead, &h.RecordID, &h.VersionID, &corpusID, &h.SegmentationID, &h.Segment.ID, &h.Segment.PartKey, &h.Segment.Start, &h.Segment.End, &h.TextSHA256,
-			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &h.TotalPassages); err != nil {
+			&l.Blob.Key, &l.Blob.SHA256, &l.Blob.Size, &l.Pack.Offset, &l.Pack.Length, &l.ManifestBlob.Key, &l.ManifestBlob.SHA256, &l.ManifestBlob.Size, &h.EmbeddingID, &h.SpaceID, &derivation, &sourcesRaw, &h.Title, &commonMetadata, &h.TotalPassages,
+			&media.PartKey, &media.MediaType, &media.BlobID, &mediaWidth, &mediaHeight, &media.ThumbnailObjectKey); err != nil {
 			return nil, err
+		}
+		if media.PartKey != "" {
+			media.Width, media.Height = int(mediaWidth), int(mediaHeight)
+			h.Media = &media
 		}
 		if err = json.Unmarshal(derivation, &h.Segment.Derivation); err != nil {
 			return nil, err

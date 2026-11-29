@@ -391,3 +391,7 @@ func BenchmarkOrchestration(b *testing.B) {
 		}
 	}
 }
+
+func (slowRefusal) EncodeImageQuery(context.Context, string, string, string) ([]float32, error) {
+	return nil, content.ErrInvalid
+}
