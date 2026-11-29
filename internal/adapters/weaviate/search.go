@@ -50,6 +50,11 @@ func (s *Store) UsesRouteRankFusion(routes []retrieval.Route) bool {
 	})
 }
 
+// AcceptsPendingVector reports that Search reads a Request's vector through
+// QueryVector, only where it queries a vector index: the keyword leg and the
+// visibility reads start without it.
+func (s *Store) AcceptsPendingVector() bool { return true }
+
 func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
 	if len(routes) == 0 || len(routes) > 16 {
 		return nil, errors.New("invalid projection route count")

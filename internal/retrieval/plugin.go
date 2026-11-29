@@ -1074,31 +1074,46 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 			}
 		}
 	}
+	// enc is the query encoding running beside the search, when the
+	// projection accepts a pending vector; searchCtx ends if it fails.
+	var enc *pendingEncode
+	searchCtx := ctx
 	if pq.Mode != "lexical" && len(routes) > 0 {
 		if c.Vector != nil {
 			pq.Vector = plugins.Float32s(c.Vector)
-		} else if c.QueryBlobID != "" {
-			// The session admits only the search's own query Blob, which
-			// Search verified before the first round.
-			vector, elapsed, err := sv.encodeImage(ctx, c.Space, c.QueryBlobID)
-			fc.phases.QueryEncoding += elapsed
-			if err != nil {
-				return fc, err
-			}
-			pq.Vector = vector
 		} else {
-			vector, elapsed, err := sv.encode(ctx, c.Space, text)
-			fc.phases.QueryEncoding += elapsed
-			if err != nil {
-				return fc, err
+			encode := func(ctx context.Context) ([]float32, time.Duration, error) {
+				if c.QueryBlobID != "" {
+					// The session admits only the search's own query Blob, which
+					// Search verified before the first round.
+					return sv.encodeImage(ctx, c.Space, c.QueryBlobID)
+				}
+				return sv.encode(ctx, c.Space, text)
 			}
-			pq.Vector = vector
+			if pending, ok := sv.s.Projection.(PendingVectorProjection); ok && pending.AcceptsPendingVector() {
+				// The projection starts its keyword leg and its visibility
+				// reads while the encoder runs, and waits for the vector only
+				// where it queries the vector index.
+				var cancelSearch context.CancelFunc
+				searchCtx, cancelSearch = context.WithCancel(ctx)
+				defer cancelSearch()
+				enc = startEncode(ctx, encode, cancelSearch)
+				defer enc.cancel()
+				pq.Pending = enc.vector
+			} else {
+				vector, elapsed, err := encode(ctx)
+				fc.phases.QueryEncoding += elapsed
+				if err != nil {
+					return fc, err
+				}
+				pq.Vector = vector
+			}
 		}
 	}
 	if fusion, ok := sv.s.Projection.(RouteRankFusion); ok && len(fallback) > 0 {
 		pq.RankAcrossRoutes = fusion.UsesRouteRankFusion(sv.routes)
 	}
-	search := func(routes []Route, request Request) (found []content.Candidate, err error) {
+	searchIn := func(ctx context.Context, routes []Route, request Request) (found []content.Candidate, err error) {
 		phase := time.Now()
 		defer func() { fc.phases.IndexQuery += time.Since(phase) }()
 		err = guard(ctx, "projection.search", func() (err error) {
@@ -1107,10 +1122,25 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 		})
 		return found, err
 	}
+	search := func(routes []Route, request Request) ([]content.Candidate, error) {
+		return searchIn(ctx, routes, request)
+	}
 	found := []content.Candidate{}
 	if len(routes) > 0 {
 		var err error
-		found, err = search(routes, pq)
+		found, err = searchIn(searchCtx, routes, pq)
+		if enc != nil {
+			// The encoder's own failure is the error, as when it ran first;
+			// a search that failed first stops the encoder and waits for it.
+			if err != nil {
+				enc.cancel()
+			}
+			<-enc.finished
+			fc.phases.QueryEncoding += enc.elapsed
+			if enc.err != nil {
+				return fc, enc.err
+			}
+		}
 		if err != nil {
 			return fc, unavailable(err)
 		}
@@ -1169,6 +1199,38 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 		fc.unique = append(fc.unique, f)
 	}
 	return fc, nil
+}
+
+// pendingEncode is a query encoding running on its own goroutine.
+type pendingEncode struct {
+	vector   *PendingVector
+	cancel   context.CancelFunc
+	finished chan struct{}
+	// elapsed and err are the encoder's own, valid once finished is closed.
+	elapsed time.Duration
+	err     error
+}
+
+// startEncode runs encode on a new goroutine. A panic is ErrPanicked, as it is
+// for the encoder of a serial search. When the encoder fails, onFailure stops
+// the search that waits for its vector.
+func startEncode(ctx context.Context, encode func(context.Context) ([]float32, time.Duration, error), onFailure func()) *pendingEncode {
+	ctx, cancel := context.WithCancel(ctx)
+	vector, resolve := NewPendingVector()
+	enc := &pendingEncode{vector: vector, cancel: cancel, finished: make(chan struct{})}
+	go func() {
+		defer close(enc.finished)
+		var v []float32
+		enc.err = guard(ctx, "query.encode", func() (err error) {
+			v, enc.elapsed, err = encode(ctx)
+			return err
+		})
+		resolve(v, enc.err)
+		if enc.err != nil {
+			onFailure()
+		}
+	}()
+	return enc
 }
 
 // hydrateRound hydrates fetched candidates across all non-profile requests in

@@ -2309,7 +2309,11 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 			return nil, err
 		}
 	}
-	branch := searchBranch{mode: "semantic", vector: q.Vector, target: target}
+	vector, err := q.QueryVector(ctx)
+	if err != nil {
+		return nil, err
+	}
+	branch := searchBranch{mode: "semantic", vector: vector, target: target}
 	dense := make(map[candidateID]content.Candidate, limit)
 	maxDepth := limit
 	startDepth := limit
@@ -2317,16 +2321,31 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		maxDepth = min(maxItemPassages, max(limit, min(maxDensePassageScan, max(minDensePassageScan, limit*4))))
 		startDepth = min(maxDepth, limit*2)
 	}
+	// The passages of a depth are the best first of a deeper request, so one
+	// request of firstDepth answers the first depths of the doubling ladder
+	// from its prefix: the same candidates as a request per depth, in one
+	// round trip. A deeper request is made only when the ladder passes a
+	// full answer.
+	fetched := max(startDepth, min(maxDepth, minDensePassageScan))
+	rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, fetched, true, false)
+	if err != nil {
+		return nil, err
+	}
+	next := 0
 	for depth := startDepth; ; depth = min(maxDepth, depth*2) {
-		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false)
-		if err != nil {
-			return nil, err
+		if depth > fetched && len(rows) == fetched {
+			if rows, err = s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false); err != nil {
+				return nil, err
+			}
+			fetched = depth
 		}
-		for _, r := range rows {
+		end := min(depth, len(rows))
+		for _, r := range rows[next:end] {
 			if r.SegmentID != "" {
 				keepBest(dense, r.candidate(true), grouped)
 			}
 		}
+		next = end
 		if !grouped || len(dense) >= limit || len(rows) < depth || depth >= maxDepth {
 			return dense, nil
 		}

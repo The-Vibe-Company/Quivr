@@ -70,3 +70,8 @@ func (p MetadataProjection) UsesRouteRankFusion(routes []Route) bool {
 	fusion, ok := p.Projection.(RouteRankFusion)
 	return ok && fusion.UsesRouteRankFusion(routes)
 }
+
+func (p MetadataProjection) AcceptsPendingVector() bool {
+	pending, ok := p.Projection.(PendingVectorProjection)
+	return ok && pending.AcceptsPendingVector()
+}

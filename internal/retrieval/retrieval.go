@@ -130,6 +130,9 @@ type Request struct {
 	Mode, Profile         string
 	Limit                 int
 	Vector                []float32
+	// Pending replaces Vector for a projection that accepts one: the vector
+	// resolves while the search starts. It is never serialized.
+	Pending *PendingVector `json:"-"`
 	// Space names the vector space a projection query ranks in; empty is the
 	// routed generations' served space.
 	Space string

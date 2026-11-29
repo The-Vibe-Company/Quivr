@@ -1379,7 +1379,13 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 	if q.Field == retrieval.FieldLexical {
 		properties = []string{lexicalProperty}
 	}
-	branch := searchBranch{mode: q.Mode, query: q.Query, properties: properties, vector: q.Vector, target: target, alpha: 0.5}
+	var vector []float32
+	if q.Mode != "lexical" {
+		if vector, err = q.QueryVector(ctx); err != nil {
+			return nil, err
+		}
+	}
+	branch := searchBranch{mode: q.Mode, query: q.Query, properties: properties, vector: vector, target: target, alpha: 0.5}
 	if q.Hybrid != nil {
 		branch.alpha = q.Hybrid.Alpha
 		branch.ranked = q.Hybrid.Fusion == retrieval.FusionRanked
