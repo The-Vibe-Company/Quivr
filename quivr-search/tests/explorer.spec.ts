@@ -553,6 +553,13 @@ test("un document de l’Explorer montre son texte, ses métadonnées, ce qui a 
 
   await article.getByRole("button", { name: "Tous les documents" }).click();
   await expect(rows(page)).toHaveCount(4);
+
+  // Clicking the Explorer rail tab while viewing a document also returns to the list.
+  await preview(page).getByRole("button", { name: "Ouvrir" }).click();
+  await expect(page).toHaveURL(/record=rec_wport/);
+  await page.getByRole("navigation", { name: "Sections" }).getByRole("link", { name: "Explorer" }).click();
+  await expect(rows(page)).toHaveCount(4);
+  await expect(page).not.toHaveURL(/record=/);
 });
 
 test("le fil et la recherche couvrent les corpus choisis, et une dépêche arrive en direct", async ({ page }) => {

@@ -540,6 +540,7 @@ function Dashboard({
               onClick={(event) => {
                 event.preventDefault();
                 if (target === "alerts") setAlert(null);
+                if (target === "explorer") setRecord(null);
                 if (target !== view) setDoc(null);
                 setView(target);
               }}

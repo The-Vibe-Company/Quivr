@@ -161,17 +161,20 @@ export function UploadImage({
 
   function onDragOver(event: DragEvent) {
     event.preventDefault();
+    event.stopPropagation();
     if (!sending) setDragging(true);
   }
 
   function onDragLeave(event: DragEvent) {
     event.preventDefault();
+    event.stopPropagation();
     if (!event.currentTarget.contains(event.relatedTarget as Node | null))
       setDragging(false);
   }
 
   function onDrop(event: DragEvent) {
     event.preventDefault();
+    event.stopPropagation();
     setDragging(false);
     if (sending) return;
     const dropped = event.dataTransfer.files?.[0];

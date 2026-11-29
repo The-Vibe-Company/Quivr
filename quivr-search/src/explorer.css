@@ -153,6 +153,7 @@
   background: var(--panel);
 }
 .explorer-visual-label {
+  position: relative;
   min-width: 0;
   max-width: 260px;
   overflow: hidden;
@@ -1714,12 +1715,18 @@
     display: none;
   }
   .explorer-import {
+    position: relative;
     min-height: 44px;
     padding-inline: 12px;
   }
   .explorer-import span,
   .explorer-visual-kind {
-    display: none;
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
   .explorer-visual-label {
     max-width: 96px;

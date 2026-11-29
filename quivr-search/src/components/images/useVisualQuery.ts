@@ -41,11 +41,14 @@ function readAsDataUrl(file: File, readerRef: { current: FileReader | null }): P
  */
 export function useVisualQuery({
   corpus,
+  disabled = false,
   onStart,
   onUnauthorized,
 }: {
   /** Where the query image is sent. */
   corpus: string;
+  /** Suppress page-level drag-and-drop while a modal dialog owns the screen. */
+  disabled?: boolean;
   /** A search by image starts: the text search gives way. */
   onStart: () => void;
   onUnauthorized: () => void;
@@ -127,8 +130,14 @@ export function useVisualQuery({
     setError("");
   }, []);
 
+  useEffect(() => {
+    if (!disabled) return;
+    dragDepth.current = 0;
+    setDragging(false);
+  }, [disabled]);
+
   // A file dragged over the page can be dropped anywhere on it.
-  const hasFiles = (event: DragEvent) => event.dataTransfer.types.includes("Files");
+  const hasFiles = (event: DragEvent) => !disabled && event.dataTransfer.types.includes("Files");
   const drop = {
     onDragEnter: (event: DragEvent) => {
       if (!hasFiles(event)) return;

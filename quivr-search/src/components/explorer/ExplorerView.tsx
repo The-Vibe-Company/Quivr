@@ -165,6 +165,7 @@ export function ExplorerView({
   const single = picked.length === 1 ? corpora.find((c) => c.corpus_id === picked[0]) : undefined;
   const image = useVisualQuery({
     corpus: single?.corpus_id || corpus,
+    disabled: importing || viewer !== null,
     onStart: dropText,
     onUnauthorized,
   });
@@ -276,6 +277,7 @@ export function ExplorerView({
       .then((data) => {
         setFound(data);
         setFoundStatus("ready");
+        listBox.current?.scrollTo({ top: 0 });
       })
       .catch((e) => {
         if (controller.signal.aborted) return;
@@ -300,9 +302,9 @@ export function ExplorerView({
         setPage(data);
         setLead({ key: listKey, byDate: byDate(data.items)[0]?.record_id, byRank: data.items[0]?.record_id });
         setStatus("ready");
-        // Another list starts from its top: the list's own scroll on a
-        // desktop, else the page brought back to the list when past it.
-        scroller.current?.scrollTo({ top: 0 });
+        // Another list starts from its top: the list or gallery's own scroll
+        // on a desktop, else the page brought back to the list when past it.
+        (gallery ? listBox.current : scroller.current)?.scrollTo({ top: 0 });
         if (listBox.current && listBox.current.getBoundingClientRect().top < 0)
           listBox.current.scrollIntoView({ block: "start" });
       })
@@ -375,8 +377,8 @@ export function ExplorerView({
         if (now && !near.current) loadNext.current();
         near.current = now;
       },
-      // On a narrow screen the page scrolls, not the list.
-      { root: narrow || gallery ? null : scroller.current, rootMargin: "0px 0px 600px 0px" },
+      // On a narrow screen the page scrolls; on desktop the list or gallery scrolls itself.
+      { root: narrow ? null : gallery ? listBox.current : scroller.current, rootMargin: "0px 0px 600px 0px" },
     );
     observer.observe(target);
     return () => observer.disconnect();
@@ -481,9 +483,10 @@ export function ExplorerView({
               `${countLabel(shown)}${page.next_cursor ? "+" : ""} ${noun(shown, gallery ? "image" : "document")}`
             : "";
   // Corpora the gallery leaves out, said quietly: a corpus of texts alone has no image to show.
+  // Both explore.mjs (fields: [], reason) and images.mjs (fields: ["modality"]) signal modality-only exclusions.
   const galleryExcluded = gallery ? (visual ? found?.excluded_corpora || [] : page?.excluded_corpora || []) : [];
   const galleryNote = galleryExcluded.length
-    ? galleryExcluded.every((e) => !e.fields.length)
+    ? galleryExcluded.every((e) => e.fields.every((f) => f === "modality"))
       ? `${galleryExcluded.length > 1 ? "Sans images ici" : "Sans image ici"} : ${corpusNames(galleryExcluded.map((e) => e.corpus_id), corpora)}.`
       : exclusionNotice(galleryExcluded, corpora)
     : "";
@@ -587,7 +590,14 @@ export function ExplorerView({
         }}
       />
       {input ? (
-        <button type="button" className="explorer-search-clear" onClick={() => setInput("")}>
+        <button
+          type="button"
+          className="explorer-search-clear"
+          onClick={() => {
+            setInput("");
+            searchField.current?.focus();
+          }}
+        >
           Effacer
         </button>
       ) : (
