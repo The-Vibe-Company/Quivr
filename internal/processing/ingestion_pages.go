@@ -171,6 +171,9 @@ func (d PluginDeriver) completeStoredPages(ctx context.Context, org string, v co
 	if !d.descriptor.Paged {
 		return nil
 	}
+	if content.PrefetchedNoIngestionPages(ctx, org, v.ID, d.descriptor.Recipe) {
+		return nil
+	}
 	store, ok := d.Content.Baseline.(content.IngestionPageStore)
 	if !ok {
 		return errors.New("durable ingestion page storage unavailable")

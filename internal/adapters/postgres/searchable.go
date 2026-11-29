@@ -354,7 +354,55 @@ func (s ProjectionStore) StoredSegmentation(ctx context.Context, org, versionID,
 	return out, rows.Err()
 }
 
-var _ content.SegmentationStore = ProjectionStore{}
+// StoredSegmentations reads stored segmentations and their ordered segments
+// for many Versions of one recipe in one statement, keyed by Version ID.
+func (s ProjectionStore) StoredSegmentations(ctx context.Context, org string, versionIDs []string, recipe string) (map[string]content.StoredSegmentation, error) {
+	out := map[string]content.StoredSegmentation{}
+	if len(versionIDs) == 0 {
+		return out, nil
+	}
+	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT s.version_id,s.id,s.digest,s.provenance,
+ sg.id,sg.part_key,sg.start_offset,sg.end_offset,sg.derivation
+ FROM segmentations s
+ LEFT JOIN segments sg ON sg.organization=s.organization AND sg.version_id=s.version_id AND sg.segmentation_id=s.id
+ WHERE s.organization=$1 AND s.version_id=ANY($2::text[]) AND s.recipe=$3
+ ORDER BY s.version_id,coalesce((sg.derivation->>'ordinal')::integer,0)`, org, versionIDs, recipe)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var versionID, id, digest string
+		var provenance, derivation []byte
+		var segID, partKey *string
+		var start, end *int
+		if err = rows.Scan(&versionID, &id, &digest, &provenance, &segID, &partKey, &start, &end, &derivation); err != nil {
+			return nil, err
+		}
+		entry, ok := out[versionID]
+		if !ok {
+			if string(provenance) == "{}" {
+				provenance = nil
+			}
+			entry = content.StoredSegmentation{ID: id, Digest: digest, Provenance: provenance}
+		}
+		if segID != nil && partKey != nil && start != nil && end != nil {
+			var p content.StoredSegment
+			p.ID, p.PartKey, p.Start, p.End = *segID, *partKey, *start, *end
+			if err = json.Unmarshal(derivation, &p.Derivation); err != nil {
+				return nil, err
+			}
+			entry.Segments = append(entry.Segments, p)
+		}
+		out[versionID] = entry
+	}
+	return out, rows.Err()
+}
+
+var (
+	_ content.SegmentationStore      = ProjectionStore{}
+	_ content.BatchSegmentationStore = ProjectionStore{}
+)
 
 func (s ProjectionStore) BaselineProgress(ctx context.Context, org, id, state, code string, quarantined bool) error {
 	if !quarantined {

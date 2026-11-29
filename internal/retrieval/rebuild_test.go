@@ -1205,3 +1205,271 @@ func TestRebuildDoesNotStartAVersionLeasedAfterTheTurn(t *testing.T) {
 		}
 	})
 }
+
+type countedRouting struct {
+	gen   content.Generation
+	calls atomic.Int32
+}
+
+func (r *countedRouting) Generation(context.Context, string, string) (content.Generation, error) {
+	r.calls.Add(1)
+	return r.gen, nil
+}
+
+type prefetchContextKey struct{}
+
+type prefetchingDeriver struct {
+	fakeDeriver
+	prefetchCalls atomic.Int32
+	sawPrefetch   atomic.Int32
+	gateFirst     string
+	allowRest     <-chan struct{}
+}
+
+func (d *prefetchingDeriver) PrefetchDerivation(_ context.Context, _ string, versions []content.Version, _ content.Generation) func(context.Context) context.Context {
+	d.prefetchCalls.Add(1)
+	return func(ctx context.Context) context.Context {
+		return context.WithValue(ctx, prefetchContextKey{}, len(versions))
+	}
+}
+
+func (d *prefetchingDeriver) Segment(ctx context.Context, org, corpusID string, v content.Version, g content.Generation) (content.Segmentation, error) {
+	if ctx.Value(prefetchContextKey{}) != nil {
+		d.sawPrefetch.Add(1)
+	}
+	if d.gateFirst != "" && v.ID != d.gateFirst {
+		select {
+		case <-d.allowRest:
+		case <-ctx.Done():
+			return content.Segmentation{}, ctx.Err()
+		}
+	}
+	return d.fakeDeriver.Segment(ctx, org, corpusID, v, g)
+}
+
+func (d *prefetchingDeriver) Derive(ctx context.Context, org, corpusID string, v content.Version, g content.Generation) (content.Segmentation, []content.EmbeddingData, error) {
+	if ctx.Value(prefetchContextKey{}) != nil {
+		d.sawPrefetch.Add(1)
+	}
+	if d.gateFirst != "" && v.ID != d.gateFirst {
+		select {
+		case <-d.allowRest:
+		case <-ctx.Done():
+			return content.Segmentation{}, nil, ctx.Err()
+		}
+	}
+	return d.fakeDeriver.Derive(ctx, org, corpusID, v, g)
+}
+
+type gatedCoverBatchStore struct {
+	*fakeRebuildStore
+	coverStarted  chan struct{}
+	releaseCover  chan struct{}
+	coverInFlight atomic.Int32
+	batchCount    atomic.Int32
+	cancelBatch1  bool
+}
+
+func (s *gatedCoverBatchStore) CoverRebuildBatch(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) []retrieval.RebuildCovered {
+	n := s.batchCount.Add(1)
+	s.coverInFlight.Add(1)
+	defer s.coverInFlight.Add(-1)
+	if n == 1 {
+		close(s.coverStarted)
+		<-s.releaseCover
+		if s.cancelBatch1 {
+			s.mu.Lock()
+			s.state = operations.StateCancelRequested
+			s.mu.Unlock()
+			out := make([]retrieval.RebuildCovered, len(items))
+			for i := range out {
+				out[i].Err = operations.ErrNotRunning
+			}
+			return out
+		}
+	}
+	out := make([]retrieval.RebuildCovered, len(items))
+	for i, item := range items {
+		out[i].Covered, out[i].Err = s.CoverRebuild(ctx, org, id, item.Segmentation, item.Artifacts)
+	}
+	return out
+}
+
+type overlapObservingProjection struct {
+	fakeRebuildProjection
+	coverInFlight *atomic.Int32
+	overlapped    atomic.Bool
+	batchCount    atomic.Int32
+	secondEntered chan struct{}
+}
+
+func (p *overlapObservingProjection) PublishDocuments(_ context.Context, _ content.Generation, _, _ string, _ []retrieval.DocumentProjection) error {
+	n := p.batchCount.Add(1)
+	if n >= 2 && p.coverInFlight.Load() > 0 {
+		p.overlapped.Store(true)
+	}
+	if n == 2 && p.secondEntered != nil {
+		close(p.secondEntered)
+	}
+	return nil
+}
+
+// Owns pipelined publishing, per-Step routing caching, derivation prefetch
+// propagation, and cancellation parity: projection of batch N+1 overlaps
+// canonical coverage commit of batch N without advancing the durable cursor
+// past uncommitted work, Routing.Generation runs once per Step across many
+// !VectorsRequired candidates, and cancellation during batch N prevents batch
+// N+1 from committing coverage.
+func TestRebuildPipelinedPublisherOverlapsProjectionAndCoverageAndCachesRouting(t *testing.T) {
+	t.Run("overlap routing cache and prefetch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const versions = 12
+			base := &fakeRebuildStore{covered: map[string][]content.Embedding{}}
+			for i := range versions {
+				id := fmt.Sprintf("v%03d", i)
+				base.candidates = append(base.candidates, retrieval.RebuildCandidate{RecordID: "r" + id, VersionID: id, VectorsRequired: false})
+			}
+			store := &gatedCoverBatchStore{
+				fakeRebuildStore: base,
+				coverStarted:     make(chan struct{}),
+				releaseCover:     make(chan struct{}),
+			}
+			proj := &overlapObservingProjection{
+				coverInFlight: &store.coverInFlight,
+				secondEntered: make(chan struct{}),
+			}
+			plugin := &prefetchingDeriver{gateFirst: "v000", allowRest: store.coverStarted}
+			routing := &countedRouting{gen: content.Generation{ID: "routed", SpaceID: "space"}}
+			canonical := &batchedRebuildContent{}
+			r := retrieval.Rebuilder{
+				Concurrency:  4,
+				Store:        store,
+				Cancellation: base,
+				Content:      canonical,
+				Projection:   proj,
+				Plugin:       plugin,
+				Routing:      routing,
+			}
+			finished := make(chan error, 1)
+			go func() {
+				_, err := r.Step(t.Context(), "org", "op")
+				finished <- err
+			}()
+			<-proj.secondEntered
+			// Batch 2 projected while Batch 1 is still inside CoverRebuildBatch.
+			// Cursor must still not have advanced past uncommitted v000.
+			base.mu.Lock()
+			cursorWhileHeld := base.cursor
+			base.mu.Unlock()
+			if cursorWhileHeld != "" {
+				t.Fatalf("cursor advanced to %q while batch 1 coverage was still in flight", cursorWhileHeld)
+			}
+			close(store.releaseCover)
+			if err := <-finished; err != nil {
+				t.Fatal(err)
+			}
+			if !proj.overlapped.Load() {
+				t.Fatal("expected PublishDocuments of batch 2 to overlap CoverRebuildBatch of batch 1")
+			}
+			if got := routing.calls.Load(); got != 1 {
+				t.Fatalf("Routing.Generation calls=%d, want 1 cached call per Step", got)
+			}
+			if plugin.prefetchCalls.Load() < 1 || plugin.sawPrefetch.Load() != versions {
+				t.Fatalf("prefetchCalls=%d sawPrefetch=%d, want >=1 and %d", plugin.prefetchCalls.Load(), plugin.sawPrefetch.Load(), versions)
+			}
+			if len(base.covered) != versions || base.cursor != fmt.Sprintf("v%03d", versions-1) {
+				t.Fatalf("covered=%d cursor=%q, want %d and v%03d", len(base.covered), base.cursor, versions, versions-1)
+			}
+		})
+	})
+
+	t.Run("cancellation during batch 1 blocks batch 2 coverage", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const versions = 8
+			base := &fakeRebuildStore{covered: map[string][]content.Embedding{}}
+			for i := range versions {
+				id := fmt.Sprintf("v%03d", i)
+				base.candidates = append(base.candidates, retrieval.RebuildCandidate{RecordID: "r" + id, VersionID: id, VectorsRequired: true})
+			}
+			store := &gatedCoverBatchStore{
+				fakeRebuildStore: base,
+				coverStarted:     make(chan struct{}),
+				releaseCover:     make(chan struct{}),
+				cancelBatch1:     true,
+			}
+			proj := &overlapObservingProjection{
+				coverInFlight: &store.coverInFlight,
+				secondEntered: make(chan struct{}),
+			}
+			plugin := &prefetchingDeriver{gateFirst: "v000", allowRest: store.coverStarted}
+			r := retrieval.Rebuilder{
+				Concurrency:  4,
+				Store:        store,
+				Cancellation: base,
+				Content:      &batchedRebuildContent{},
+				Projection:   proj,
+				Plugin:       plugin,
+				Routing:      routedTo("space"),
+			}
+			type outcome struct {
+				done bool
+				err  error
+			}
+			finished := make(chan outcome, 1)
+			go func() {
+				done, err := r.Step(t.Context(), "org", "op")
+				finished <- outcome{done, err}
+			}()
+			<-proj.secondEntered
+			close(store.releaseCover)
+			out := <-finished
+			if !out.done || out.err != nil {
+				t.Fatalf("canceled pipelined step: done=%v err=%v, want done=true err=nil", out.done, out.err)
+			}
+			if base.state != operations.StateCanceled || base.confirms != 1 || len(base.covered) != 0 {
+				t.Fatalf("state=%s confirms=%d covered=%d, want canceled, 1 confirm, 0 covered", base.state, base.confirms, len(base.covered))
+			}
+		})
+	})
+}
+
+func BenchmarkRebuildThroughput(b *testing.B) {
+	const versions = 400
+	candidates := make([]retrieval.RebuildCandidate, versions)
+	for i := range versions {
+		id := fmt.Sprintf("v%04d", i)
+		candidates[i] = retrieval.RebuildCandidate{RecordID: "r" + id, VersionID: id, VectorsRequired: false}
+	}
+	b.ReportAllocs()
+	start := time.Now()
+	totalDocs := 0
+	for b.Loop() {
+		base := &fakeRebuildStore{candidates: candidates, covered: map[string][]content.Embedding{}}
+		store := &batchedRebuildStore{fakeRebuildStore: base}
+		r := retrieval.Rebuilder{
+			Store:        store,
+			Cancellation: base,
+			Content:      &batchedRebuildContent{},
+			Projection:   &batchedRebuildProjection{held: make(chan struct{}), hold: closedCh()},
+			Plugin:       &prefetchingDeriver{},
+			Routing:      &countedRouting{gen: content.Generation{ID: "routed", SpaceID: "space"}},
+		}
+		if _, err := r.Step(context.Background(), "org", "op"); err != nil {
+			b.Fatal(err)
+		}
+		if len(base.covered) != versions {
+			b.Fatalf("covered=%d, want %d", len(base.covered), versions)
+		}
+		totalDocs += versions
+	}
+	elapsed := time.Since(start)
+	if elapsed > 0 {
+		b.ReportMetric(float64(totalDocs)/elapsed.Seconds(), "docs/sec")
+	}
+}
+
+func closedCh() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}

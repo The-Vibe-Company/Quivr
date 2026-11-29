@@ -12,7 +12,7 @@ import (
 
 // trustedVersionsReadConcurrency bounds the Manifest objects one batch reads
 // at once; each is at most maxCanonicalBlobBytes.
-const trustedVersionsReadConcurrency = 8
+const trustedVersionsReadConcurrency = 32
 
 // TrustedRecord reads within an Organization established by durable worker
 // input. HTTP callers must use Record with their authenticated Scope instead.

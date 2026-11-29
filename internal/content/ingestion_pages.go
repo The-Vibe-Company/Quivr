@@ -22,6 +22,12 @@ type IngestionPageStore interface {
 	DeleteIngestionPages(context.Context, string, string, string, string) error
 }
 
+// BatchIngestionPageStore is an optional IngestionPageStore capability that
+// reports which Versions of a batch still have a stored page 0 for a recipe.
+type BatchIngestionPageStore interface {
+	HasIngestionPages(ctx context.Context, org string, versionIDs []string, recipe string) (map[string]bool, error)
+}
+
 // IngestionPageNamespace identifies durable work discovered by the page sweep.
 // ManifestID fences source changes while canonical artifacts are read outside
 // the database transaction. Settled is a hint; retirement rechecks it.
