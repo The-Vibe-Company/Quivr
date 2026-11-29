@@ -308,6 +308,33 @@ test("one field is counted alone, once, fast when asked, and says how its counts
     await assert.rejects(ask(params), (error) => error.status === 422, JSON.stringify(params));
 });
 
+// Textes counts texts only (?modality=text), as its list shows them; a source
+// type picked stays as picked, and without a mode nothing is scoped.
+test("facets scope Textes counts to text source types, keeping a source type picked", async () => {
+  const sent = [];
+  const explorer = createExplorer({
+    upstream: async (path, method, body) => {
+      if (path !== "/v0/facets") return { status: 200, data: { name: "Example corpus", effective_retrieval: { fields: [] } } };
+      sent.push(body.filter?.metadata || []);
+      return { status: 200, data: { items: body.fields.map((f) => ({ field: f.field, buckets: [at("fr", 2)] })) } };
+    },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+  });
+  const ask = (params) => explorer.facets(new URLSearchParams({ field: language.name, accuracy: "fast", ...params }));
+  const texts = { field: "metadata.source_type", any_of: ["news_item", "rss", "document", "mail", "social", "text", "article", "web"] };
+  const picked = { field: "metadata.source_type", any_of: ["rss"] };
+  const desk = { field: "desk", any_of: ["economy"] };
+
+  await ask({ modality: "text" });
+  await ask({ modality: "text", metadata: JSON.stringify([desk]) });
+  await ask({ modality: "text", metadata: JSON.stringify([picked]) });
+  await ask({});
+  await ask({ modality: "all", metadata: JSON.stringify([desk]) });
+  assert.deepEqual(sent, [[texts], [desk, texts], [picked], [], [desk]]);
+  await assert.rejects(ask({ modality: "audio" }), (error) => error.status === 422);
+});
+
 test("Explorer page forwards abort signal and stops follow-up hydration when client leaves", async () => {
   const controller = new AbortController();
   const seen = [];

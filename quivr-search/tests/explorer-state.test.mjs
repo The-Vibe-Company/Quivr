@@ -34,7 +34,7 @@ test("l’adresse de l’Explorer se relit à l’identique, et une date impossi
   assert.equal(rangeLabel({ from: "2026-10-03", to: "2026-10-05" }), "3 – 5 oct. 2026");
 });
 
-test("modality round-trips in URL state (omitted for all/invalid) and adds source_type predicate for image", () => {
+test("modality round-trips in URL state (omitted for all/invalid) and adds no predicate", () => {
   const imgState = readState(new URLSearchParams("modality=image&q=harbor"));
   assert.equal(imgState.modality, "image");
   assert.equal(writeState(imgState).toString(), "q=harbor&modality=image");

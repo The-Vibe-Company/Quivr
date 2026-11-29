@@ -700,18 +700,23 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   // Textes: the reading room again, texts alone.
   answer(["rec_wport"], { ...WIRE_FACETS, total: 1 });
   next = listed(page);
+  // Its counts are of texts alone too: the facets ask with the mode.
+  const textCounts = page.waitForRequest((r) => new URL(r.url()).pathname === "/demo/explore/facets");
   await modality.getByRole("button", { name: "Textes" }).click();
   asked = await next;
   expect([asked.get("modality"), asked.has("metadata")]).toEqual(["text", false]);
+  expect(new URL((await textCounts).url()).searchParams.get("modality")).toBe("text");
   await expect(page).toHaveURL(/modality=text/);
   await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
 
   // Tout: texts and images together, the mode left out of the address.
   answer(["rec_photo", "rec_wport"]);
   next = listed(page);
+  const allCounts = page.waitForRequest((r) => new URL(r.url()).pathname === "/demo/explore/facets");
   await modality.getByRole("button", { name: "Tout" }).click();
   asked = await next;
   expect([asked.has("modality"), asked.has("metadata")]).toEqual([false, false]);
+  expect(new URL((await allCounts).url()).searchParams.has("modality")).toBe(false);
   await expect(page).not.toHaveURL(/modality=/);
   await expect(headlines(page)).toHaveText(["Harbor at dawn", "Port reopens after three-day closure"]);
 

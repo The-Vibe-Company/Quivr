@@ -254,6 +254,7 @@ export function ExplorerView({
     corpora: picked,
     predicates,
     window: state.window,
+    modality,
     fields: countedFields,
     enabled: !record && typed && !visual,
     onUnauthorized,

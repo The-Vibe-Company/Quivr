@@ -179,8 +179,10 @@ export type Modality = "all" | "text" | "image";
 /**
  * The engine's predicates for what is picked: a value list per field, one
  * period for another date field, and the timeline's range. The mode is not
- * a predicate: it goes to the facade as `?modality=` (`fetchExplore`), which
- * searches texts and images natively.
+ * a predicate here: it goes to the facade as `?modality=` (`fetchExplore`,
+ * `fetchFacets`), which searches images with the engine's native
+ * `filter.modalities` and scopes texts, browsing and counts by
+ * `metadata.source_type`, keeping a source type picked as is.
  */
 export function predicatesOf(selection: Selection, types: Map<string, Field["type"]>, range?: Range) {
   const out = Object.entries(selection)
@@ -306,12 +308,18 @@ export const fetchFacets = (
   corpora: string[],
   predicates: MetadataFilter[],
   window: Range | undefined,
-  { field, accuracy }: { field: string; accuracy: Accuracy },
+  { field, accuracy, modality }: { field: string; accuracy: Accuracy; modality?: Modality },
   signal?: AbortSignal,
 ) => {
   const bounds = window && rangeBounds(window);
   return request<Facets>(
-    `/demo/explore/facets?${query(corpora, predicates, { field, accuracy, ...(bounds ? { window: `${bounds.gte},${bounds.lte}` } : {}) })}`,
+    `/demo/explore/facets?${query(corpora, predicates, {
+      field,
+      accuracy,
+      ...(bounds ? { window: `${bounds.gte},${bounds.lte}` } : {}),
+      // Textes counts texts only; the gallery counts no text field.
+      ...(modality === "text" ? { modality } : {}),
+    })}`,
     undefined,
     signal,
     "GET",
