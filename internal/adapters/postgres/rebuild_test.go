@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -894,10 +895,21 @@ func TestRebuildCoverBatchAvoidsSelfPoisoningAndBatchesCompactCoverage(t *testin
 		t.Fatalf("opA dirty ledger = %+v, want only pre-existing %s with checked=false", opADirty, recordIDs[0])
 	}
 
-	// opB (another running rebuild on the same corpus) must still observe all 4.
-	var opBCount int
-	if err = pool.QueryRow(ctx, `SELECT count(*) FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND NOT checked`, f.org, opB.ID).Scan(&opBCount); err != nil || opBCount != count {
-		t.Fatalf("opB unchecked dirty count = %d err=%v, want %d", opBCount, err, count)
+	// opB (another running rebuild on the same corpus) must still observe every
+	// covered record as unchecked.
+	opBRows, err := pool.Query(ctx, `SELECT record_id FROM projection_rebuild_dirty_records WHERE organization=$1 AND operation_id=$2 AND NOT checked ORDER BY record_id`, f.org, opB.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer opBRows.Close()
+	opBDirty, err := pgx.CollectRows(opBRows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOpB := slices.Clone(recordIDs)
+	sort.Strings(wantOpB)
+	if !slices.Equal(opBDirty, wantOpB) {
+		t.Fatalf("opB unchecked dirty records = %v, want %v", opBDirty, wantOpB)
 	}
 	read, err := f.store.Operation(ctx, f.org, opA.ID)
 	if err != nil || read.Counters["versions_covered"] != count || read.Counters["passages_covered"] != count {

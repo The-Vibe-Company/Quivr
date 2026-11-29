@@ -52,7 +52,10 @@ func markRoutingVersion(ctx context.Context, tx pgx.Tx, org, id string) error {
 // any other running rebuild Operations for a batch of Versions covered by
 // excludeOpID. For excludeOpID itself, only pre-existing dirty ledger rows are
 // returned to unchecked so validation can clear covered gaps without inserting
-// fresh self-poisoning dirty rows for unscanned Records.
+// fresh self-poisoning dirty rows for unscanned Records. All affected dirty
+// rows across self and other Operations are processed in one consistent
+// (organization, operation_id, record_id) order to prevent concurrent rebuild
+// deadlocks.
 func markRoutingVersionsExcludingRebuild(ctx context.Context, tx pgx.Tx, org string, versionIDs []string, excludeOpID string) error {
 	if len(versionIDs) == 0 {
 		return nil
@@ -64,30 +67,19 @@ func markRoutingVersionsExcludingRebuild(ctx context.Context, tx pgx.Tx, org str
  WHERE v.organization=$1 AND v.id=ANY($2::text[])
  ORDER BY v.record_id
 ),
-self_dirty AS (
- UPDATE projection_rebuild_dirty_records d
- SET version_id=locked.current_version_id,
-     revision=d.revision+1,
-     checked=false
- FROM (
-  SELECT d2.ctid,t.current_version_id
-  FROM target_records t
-  JOIN projection_rebuild_dirty_records d2
-    ON d2.organization=t.organization
-   AND d2.operation_id=$3
-   AND d2.record_id=t.record_id
-  ORDER BY d2.record_id
-  FOR UPDATE OF d2
- ) locked
- WHERE d.ctid=locked.ctid
-),
-other_rebuild_dirty AS (
+rebuild_dirty AS (
  INSERT INTO projection_rebuild_dirty_records(organization,operation_id,record_id,version_id)
  SELECT t.organization,s.operation_id,t.record_id,t.current_version_id
  FROM target_records t
  JOIN projection_rebuild_validation s ON (s.organization,s.corpus_id)=(t.organization,t.corpus_id)
  JOIN operations o ON (o.organization,o.id)=(s.organization,s.operation_id) AND o.state='running'
  WHERE s.operation_id<>$3
+    OR EXISTS(
+     SELECT 1 FROM projection_rebuild_dirty_records existing
+     WHERE existing.organization=t.organization
+       AND existing.operation_id=s.operation_id
+       AND existing.record_id=t.record_id
+    )
  ORDER BY t.organization,s.operation_id,t.record_id
  ON CONFLICT(organization,operation_id,record_id) DO UPDATE SET
   version_id=EXCLUDED.version_id,
