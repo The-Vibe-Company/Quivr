@@ -668,14 +668,11 @@ class OnnxEncoderBackendTest(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'auto, onnx or pytorch'):
                     text_encoder.load_model(model_dir, threads=4, lock_path=lock_path, backend='invalid')
 
-            # Readiness ran exactly one synthetic encode per bucket, each masked past its 3 real tokens.
-            self.assertEqual(
-                [feeds['input_ids'].shape for _, feeds in recorded['feeds']],
-                [(1, bucket) for bucket in text_encoder.TOKEN_BUCKETS],
-            )
-            for _, warm_feeds in recorded['feeds']:
-                width = warm_feeds['input_ids'].shape[1]
-                self.assertEqual(warm_feeds['attention_mask'].tolist(), [[1, 1, 1] + [0] * (width - 3)])
+            # Readiness ran exactly one synthetic 32-token encode, masked past its 3 real tokens.
+            self.assertEqual(len(recorded['feeds']), 1)
+            _, warm_feeds = recorded['feeds'][0]
+            self.assertEqual(warm_feeds['input_ids'].shape, (1, text_encoder.WARMUP_TOKENS))
+            self.assertEqual(warm_feeds['attention_mask'].tolist(), [[1, 1, 1] + [0] * (text_encoder.WARMUP_TOKENS - 3)])
 
             self.assertEqual(metadata['backend'], 'onnx')
             self.assertEqual(metadata['precision'], 'int8')
@@ -769,47 +766,36 @@ class _MaskedMeanSession:
         return [_FakeNumpyArray(rows, dtype='float32')]
 
 
-class QueryTokenBucketTest(unittest.TestCase):
+class QueryCapAndWarmupTest(unittest.TestCase):
     def encoder(self, max_length=256):
         session = _MaskedMeanSession()
         return text_encoder.OnnxTextEncoder(session, _WordTokenizer(), _FakeNumpy, max_length=max_length), session
 
-    def test_query_pads_to_the_smallest_static_bucket_and_truncates_at_the_cap(self):
+    def test_queries_are_truncated_at_the_cap_and_never_padded_past_their_tokens(self):
         encoder, session = self.encoder()
-        cases = [
-            (1, 16), (16, 16), (17, 32), (32, 32), (33, 64), (64, 64),
-            (65, 128), (128, 128), (129, 256), (256, 256), (257, 256), (5000, 256),
-        ]
-        for words, bucket in cases:
+        # Padding costs more CPU than it saves, so a query runs at its own length.
+        for words, width in ((1, 1), (17, 17), (200, 200), (256, 256), (257, 256), (5000, 256)):
             with self.subTest(words=words):
                 encoder.encode(['w ' * words])
                 feeds = session.feeds[-1]
-                self.assertEqual(feeds['input_ids'].shape, (1, bucket))
-                self.assertEqual(feeds['attention_mask'].tolist()[0], [1] * min(words, 256) + [0] * (bucket - min(words, 256)))
-        # A batch pads to its longest row; shorter rows keep their own mask.
+                self.assertEqual(feeds['input_ids'].shape, (1, width))
+                self.assertEqual(feeds['attention_mask'].tolist(), [[1] * width])
+        # A batch pads only to its longest row, with attention_mask 0 on the shorter one.
         encoder.encode(['w w', 'w ' * 20])
-        self.assertEqual(session.feeds[-1]['input_ids'].shape, (2, 32))
-        self.assertEqual(sum(session.feeds[-1]['attention_mask'].tolist()[0]), 2)
-
-    def test_a_raised_cap_never_pads_past_itself(self):
-        encoder, session = self.encoder(max_length=300)
-        for words, bucket in ((257, 300), (900, 300)):
-            encoder.encode(['w ' * words])
-            self.assertEqual(session.feeds[-1]['input_ids'].shape, (1, bucket))
-        encoder, session = self.encoder(max_length=1024)
-        encoder.encode(['w ' * 300])
-        self.assertEqual(session.feeds[-1]['input_ids'].shape, (1, 512))
-
-    def test_warmup_covers_every_bucket_the_cap_allows_exactly_once(self):
+        self.assertEqual(session.feeds[-1]['attention_mask'].tolist()[0], [1, 1] + [0] * 18)
         encoder, session = self.encoder(max_length=64)
-        self.assertEqual(len(encoder.warmup()), 3)
-        self.assertEqual([feeds['input_ids'].shape for feeds in session.feeds], [(1, 16), (1, 32), (1, 64)])
+        encoder.encode(['w ' * 300])
+        self.assertEqual(session.feeds[-1]['input_ids'].shape, (1, 64))
 
-    def test_padding_is_masked_so_pooled_vectors_match_the_unpadded_encode(self):
+    def test_warmup_is_one_masked_32_token_encode(self):
         encoder, session = self.encoder()
-        padded = encoder.encode(['w ' * 5], normalize_embeddings=False)
-        feeds = session.feeds[-1]
-        self.assertEqual(feeds['input_ids'].tolist()[0][5:], [7] * 11)
-        self.assertEqual(feeds['attention_mask'].tolist()[0][5:], [0] * 11)
-        # Pooling the five real tokens alone: mean token id and mean position.
-        self.assertEqual(padded.tolist()[0][:2], [102.0, 2.0])
+        self.assertEqual(len(encoder.warmup()), 1)
+        self.assertEqual(len(session.feeds), 1)
+        feeds = session.feeds[0]
+        real = len(text_encoder.WARMUP_TEXT.split())
+        self.assertEqual(feeds['input_ids'].shape, (1, text_encoder.WARMUP_TOKENS))
+        self.assertEqual(feeds['input_ids'].tolist()[0][real:], [7] * (text_encoder.WARMUP_TOKENS - real))
+        self.assertEqual(
+            feeds['attention_mask'].tolist(),
+            [[1] * real + [0] * (text_encoder.WARMUP_TOKENS - real)],
+        )

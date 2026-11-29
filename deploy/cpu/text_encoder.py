@@ -49,9 +49,8 @@ DEFAULT_ONNX_MODEL_FILE = 'onnx/model_quantized.onnx'
 MAX_SEQUENCE_LENGTH = 2048
 DEFAULT_QUERY_MAX_TOKENS = 256
 MIN_QUERY_MAX_TOKENS = 32
-# Static sequence buckets keep ONNX Runtime on a handful of tensor shapes, so its
-# memory arena and kernel plans are reused instead of re-planned per query length.
-TOKEN_BUCKETS = (16, 32, 64, 128, 256)
+# Startup warmup length: a representative short query, so startup stays fast.
+WARMUP_TOKENS = 32
 MULTIMODAL_FEATURE_DIM = 512
 ONNX_MATMUL_NBITS_ACCURACY_LEVEL = 4
 _MULTIMODAL_INPUTS = ('image_features', 'video_features', 'audio_features')
@@ -181,18 +180,6 @@ def _resolve_max_tokens(max_tokens=None):
             )
         return value
     return DEFAULT_QUERY_MAX_TOKENS
-
-
-def _bucket_length(length, max_length):
-    """Smallest static bucket holding length tokens, never above the truncation cap."""
-    for bucket in TOKEN_BUCKETS:
-        if length <= bucket:
-            return min(bucket, max_length)
-    # Only an operator-raised cap reaches here: keep doubling so shapes stay few.
-    bucket = TOKEN_BUCKETS[-1]
-    while bucket < length:
-        bucket *= 2
-    return min(bucket, max_length)
 
 
 def _resolve_backend(lock, backend=None):
@@ -359,9 +346,6 @@ class OnnxTextEncoder:
             raise RuntimeError('ONNX graph must expose sentence_embedding or last_hidden_state')
         pad_id = tokenizer.token_to_id('<pad>')
         self._pad_id = 0 if pad_id is None else pad_id
-        self._max_length = max_length
-        # Every shape this encoder can produce, so warmup leaves no first-use cost.
-        self.warmup_buckets = tuple(sorted({min(bucket, max_length) for bucket in TOKEN_BUCKETS}))
         tokenizer.enable_padding(pad_id=self._pad_id, pad_token='<pad>')
         tokenizer.enable_truncation(max_length=max_length)
         self._empty_features = np_module.zeros((0, MULTIMODAL_FEATURE_DIM), dtype=np_module.float32)
@@ -380,31 +364,29 @@ class OnnxTextEncoder:
         chunks = []
         step = max(1, int(batch_size))
         for start in range(0, len(texts), step):
-            chunks.append(self._encode_chunk(texts[start:start + step], normalize_embeddings))
+            batch = texts[start:start + step]
+            encoded = self._tokenizer.encode_batch(batch)
+            input_ids = np.asarray([item.ids for item in encoded], dtype=np.int64)
+            attention_mask = np.asarray([item.attention_mask for item in encoded], dtype=np.int64)
+            chunks.append(self._embed(input_ids, attention_mask, normalize_embeddings))
         result = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
         return result if convert_to_numpy else result.tolist()
 
     def warmup(self):
-        """Run one encode per static bucket so no real query pays ORT arena or kernel cold start."""
-        rows = []
-        for bucket in self.warmup_buckets:
-            rows.extend(self._encode_chunk([WARMUP_TEXT], True, min_bucket=bucket).tolist())
-        return rows
+        """Run one synthetic WARMUP_TOKENS-token encode so the first real query skips ORT cold start.
 
-    def _encode_chunk(self, batch, normalize_embeddings, *, min_bucket=0):
+        Queries themselves are never padded (padding costs more compute than it saves on CPU);
+        only this synthetic input is padded, with attention_mask 0 past the real tokens.
+        """
         np = self._np
-        encoded = self._tokenizer.encode_batch(batch)
-        longest = max(len(item.ids) for item in encoded)
-        bucket = _bucket_length(max(longest, min_bucket), self._max_length)
-        # Pad on the right with attention_mask 0: mean pooling ignores those positions
-        # and real tokens keep their positions, so vectors match the unpadded encode.
-        ids_rows, mask_rows = [], []
-        for item in encoded:
-            pad = bucket - len(item.ids)
-            ids_rows.append(list(item.ids) + [self._pad_id] * pad)
-            mask_rows.append(list(item.attention_mask) + [0] * pad)
-        input_ids = np.asarray(ids_rows, dtype=np.int64)
-        attention_mask = np.asarray(mask_rows, dtype=np.int64)
+        item = self._tokenizer.encode_batch([WARMUP_TEXT])[0]
+        pad = max(0, WARMUP_TOKENS - len(item.ids))
+        input_ids = np.asarray([list(item.ids) + [self._pad_id] * pad], dtype=np.int64)
+        attention_mask = np.asarray([list(item.attention_mask) + [0] * pad], dtype=np.int64)
+        return self._embed(input_ids, attention_mask, True).tolist()
+
+    def _embed(self, input_ids, attention_mask, normalize_embeddings):
+        np = self._np
         feeds = {'input_ids': input_ids, 'attention_mask': attention_mask}
         for name in _MULTIMODAL_INPUTS:
             if name in self._input_names:
@@ -521,13 +503,10 @@ def load_model(model_dir=DEFAULT_MODEL_DIR, *, threads=None, lock_path=None, bac
             intra_op_threads=intra_op_threads, max_tokens=effective_max_tokens,
         )
     runtime_metadata['max_running'] = effective_max_running
-    # Warm before readiness. The ONNX encoder runs one synthetic encode per static
-    # bucket; the PyTorch path has no static shapes, so it warms with the plain text.
-    if selected_backend == BACKEND_ONNX:
-        warm_vectors = model.warmup()
-        response_vectors(warm_vectors, len(model.warmup_buckets))
-    else:
-        response_vectors(encode_batch(model, [WARMUP_TEXT]), 1)
+    # One synthetic warmup before readiness. The ONNX encoder pads it to WARMUP_TOKENS;
+    # the PyTorch path has no fixed shapes, so it warms with the plain text.
+    warm_vectors = model.warmup() if selected_backend == BACKEND_ONNX else encode_batch(model, [WARMUP_TEXT])
+    response_vectors(warm_vectors, 1)
     identity.update(runtime_metadata)
     return model, identity
 
