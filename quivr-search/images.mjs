@@ -461,6 +461,8 @@ export function createImages({ upstream, readable, history }) {
 
       let records = [];
       let excluded = [];
+      let broadIds = [];
+      let failedCount = 0;
       let hasMoreIds = [];
 
       if (response.status === 200) {
@@ -545,6 +547,9 @@ export function createImages({ upstream, readable, history }) {
             res.data?.code === "filter_too_broad"
           ) {
             handled++;
+            broadIds.push(id);
+          } else {
+            failedCount++;
           }
         }
         if (handled === 0)
@@ -572,11 +577,35 @@ export function createImages({ upstream, readable, history }) {
             stopOnEmpty: primaryItems.length > 0,
           }).catch(() => [])
         : [];
+      // A cold image corpus can briefly hit filter_too_broad on its first
+      // filtered listing; check page 1 bounded before concluding there are
+      // zero images across the selected corpora. When another corpus already
+      // returned indexed images, skip scanning large text-only broad corpora
+      // so a million-doc text archive does not add 60 version reads per load.
+      const broadItems =
+        !primaryItems.length && broadIds.length
+          ? (
+              await Promise.all(
+                broadIds.map((id) =>
+                  scanUnfilteredImages(timed.call, [id], limit, signal, {
+                    maxPages: 1,
+                    stopOnEmpty: true,
+                  }).catch((err) => {
+                    if (signal?.aborted) throw err;
+                    failedCount++;
+                    return [];
+                  }),
+                ),
+              )
+            ).flat()
+          : [];
+      if (!primaryItems.length && !excludedItems.length && !broadItems.length && failedCount > 0)
+        throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
 
       let merged = primaryItems;
-      if (excludedItems.length || records.length > primaryItems.length || ids.length > 1) {
+      if (excludedItems.length || broadItems.length || records.length > primaryItems.length || ids.length > 1) {
         const byId = new Map();
-        for (const item of [...primaryItems, ...excludedItems]) {
+        for (const item of [...primaryItems, ...excludedItems, ...broadItems]) {
           if (!byId.has(item.record_id)) byId.set(item.record_id, item);
         }
         merged = [...byId.values()].sort(newestFirst);

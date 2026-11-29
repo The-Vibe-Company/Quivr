@@ -966,7 +966,71 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       const other = alone.find((a) => !isolated(a.response));
       return { response: other ? (other.response ?? { status: 503, data: {} }) : refused, left: [] };
     }
-    const response = ok.length === 1 ? ok[0].response : await searchOnce(ok.map((a) => a.id), body, signal, budget);
+    if (ok.length === 1) return { response: ok[0].response, left };
+    const okIds = ok.map((a) => a.id);
+    // Re-combine only when at least one corpus was dropped; if every corpus
+    // answered alone despite the combined refusal (or if re-combining fails),
+    // merge the per-corpus hits directly instead of re-triggering the refusal.
+    let response =
+      okIds.length < ids.length
+        ? await searchOnce(okIds, body, signal, budget).catch((error) => {
+            if (signal?.aborted) throw error;
+            return null;
+          })
+        : null;
+    if (!response || response.status !== 200) {
+      const mergedItems = [];
+      const seenExcluded = new Set();
+      const mergedExcluded = [];
+      const degraded = [];
+      let retrievalProfile;
+      let serverTiming;
+      // Order cross-corpus hits by per-corpus rank (raw scores are not
+      // comparable across corpora), breaking ties deterministically.
+      for (const { response: res } of ok) {
+        if (!serverTiming && res.serverTiming) serverTiming = res.serverTiming;
+        if (!retrievalProfile && res.data?.retrieval_profile) retrievalProfile = { ...res.data.retrieval_profile };
+        for (const d of res.data?.retrieval_profile?.degraded || []) degraded.push(d);
+        for (const ex of res.data?.excluded_corpora || []) {
+          if (ex?.corpus_id && !seenExcluded.has(ex.corpus_id)) {
+            seenExcluded.add(ex.corpus_id);
+            mergedExcluded.push(ex);
+          }
+        }
+        const laneItems = res.data?.items || [];
+        for (let idx = 0; idx < laneItems.length; idx++) {
+          const hit = laneItems[idx];
+          if (!hit?.record_id) continue;
+          const rank = typeof hit.rank === "number" && Number.isFinite(hit.rank) ? hit.rank : idx + 1;
+          mergedItems.push({ hit, rank });
+        }
+      }
+      if (degraded.length) {
+        retrievalProfile = { ...(retrievalProfile || {}), degraded };
+      }
+      mergedItems.sort((a, b) => {
+        if (a.rank !== b.rank) return a.rank - b.rank;
+        return String(a.hit.record_id).localeCompare(String(b.hit.record_id));
+      });
+      const seen = new Set();
+      const items = [];
+      const cap = body.limit ?? SEARCH_LIMIT;
+      for (const { hit } of mergedItems) {
+        if (seen.has(hit.record_id)) continue;
+        seen.add(hit.record_id);
+        items.push({ ...hit, rank: items.length + 1 });
+        if (items.length >= cap) break;
+      }
+      response = {
+        status: 200,
+        ...(serverTiming ? { serverTiming } : {}),
+        data: {
+          items,
+          ...(mergedExcluded.length ? { excluded_corpora: mergedExcluded } : {}),
+          ...(retrievalProfile ? { retrieval_profile: retrievalProfile } : {}),
+        },
+      };
+    }
     return { response, left };
   }
 

@@ -1013,25 +1013,6 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 		text = normalized
 	}
 	pq := Request{EvaluationPlugin: q.EvaluationPlugin, Query: text, CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces, Modalities: q.Modalities, Metadata: q.Metadata, RecordIDs: q.RecordIDs, VersionIDs: q.VersionIDs, GroupBy: c.GroupBy, Space: c.Space, Field: c.EffectiveField(), Limit: c.K, K: fetch(c.K)}
-	if c.Filter != nil && len(c.Filter.SourceNamespaces) > 0 {
-		pq.SourceNamespaces = c.Filter.SourceNamespaces
-		for _, r := range sv.routes {
-			if !r.Generation.SourceNamespaceProjected {
-				return fc, ErrSourceFilterUnavailable
-			}
-		}
-	}
-	if c.Filter != nil && len(c.Filter.Modalities) > 0 {
-		if !validModalities(c.Filter.Modalities) {
-			return fc, fmt.Errorf("%w: invalid modality filter", ErrPluginInvalid)
-		}
-		pq.Modalities = c.Filter.Modalities
-		for _, r := range sv.routes {
-			if !r.Generation.ModalityProjected {
-				return fc, ErrModalityFilterUnavailable
-			}
-		}
-	}
 	switch c.Primitive {
 	case plugins.PrimitiveBM25:
 		pq.Mode, pq.Space = "lexical", ""
@@ -1056,6 +1037,39 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 				if !sv.plan.emptyCorpora[route.CorpusID] && !slices.ContainsFunc(routes, func(vectorRoute Route) bool { return vectorRoute.CorpusID == route.CorpusID }) {
 					fallback = append(fallback, route)
 				}
+			}
+		}
+	}
+	if c.Filter != nil && len(c.Filter.SourceNamespaces) > 0 {
+		pq.SourceNamespaces = c.Filter.SourceNamespaces
+		for _, r := range routes {
+			if !r.Generation.SourceNamespaceProjected {
+				return fc, ErrSourceFilterUnavailable
+			}
+		}
+		for _, r := range fallback {
+			if !r.Generation.SourceNamespaceProjected {
+				return fc, ErrSourceFilterUnavailable
+			}
+		}
+	}
+	if c.Filter != nil && len(c.Filter.Modalities) > 0 {
+		if !validModalities(c.Filter.Modalities) {
+			return fc, fmt.Errorf("%w: invalid modality filter", ErrPluginInvalid)
+		}
+		pq.Modalities = c.Filter.Modalities
+		// Validate modality projection only against routes this candidate leg
+		// will actually query: a space-scoped visual leg must not fail because
+		// a text-only Corpus in the same search lacks that space and predates
+		// modality projection.
+		for _, r := range routes {
+			if !r.Generation.ModalityProjected {
+				return fc, ErrModalityFilterUnavailable
+			}
+		}
+		for _, r := range fallback {
+			if !r.Generation.ModalityProjected {
+				return fc, ErrModalityFilterUnavailable
 			}
 		}
 	}
