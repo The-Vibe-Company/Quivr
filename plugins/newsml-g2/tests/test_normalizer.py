@@ -190,22 +190,47 @@ class Normalizer(unittest.TestCase):
             [
                 ('headline-1', 'title', 'Harbour lighthouse at sunrise'),
                 ('slugline-1', 'body', 'HARBOUR-LIGHTHOUSE'),
-                ('caption-1', 'body', 'Fishing boats pass the eastern breakwater beneath the harbour lighthouse at dawn.'),
+                ('caption-1', 'caption', 'Fishing boats pass the eastern breakwater beneath the harbour lighthouse at dawn.'),
+                ('context-1', 'caption', 'The eastern breakwater was restored earlier this winter.'),
+                (
+                    'metadata-1',
+                    'metadata',
+                    'Location: East Pier, France\n'
+                    'Country: FR\n'
+                    'Captured: 2026-02-14T06:30:00Z\n'
+                    'Topics: weather\n'
+                    'Keywords: lighthouse, harbour\n'
+                    'Creator: Example Photographer\n'
+                    'Slug: HARBOUR LIGHTHOUSE\n'
+                    'Orientation: horizontal',
+                ),
                 ('source', 'source', None),
             ],
         )
         self.assertEqual(response.manifest.parts[2].extensions['newsml-g2.text'].data, {'language': 'en'})
+        self.assertEqual(response.manifest.parts[3].extensions['newsml-g2.text'].data, {'language': 'en'})
+        self.assertEqual(response.manifest.parts[4].extensions['newsml-g2.text'].data, {'language': 'en'})
         self.assertEqual(response.extensions['quivr.metadata'].data, {
             'source_type': 'photo',
             'language': 'en',
-            'published_at': '2026-02-14T08:00:00Z',
+            'published_at': '2026-02-14T06:30:00Z',
             'source': 'https://example.com/photos',
             'author': ['urn:example:photographer:1'],
+            'subjects': ['weather'],
             'tags': ['lighthouse', 'harbour'],
-            'place': ['East Pier'],
+            'place': ['East Pier', 'France'],
             'country': ['FR'],
         })
-        self.assertEqual(response.extensions['newsml-g2.document'].data['remote_content'], [
+        document = response.extensions['newsml-g2.document'].data
+        self.assertEqual(document['content_created'], '2026-02-14T06:30:00Z')
+        self.assertEqual(document['first_created'], '2026-02-14T08:00:00Z')
+        self.assertEqual(document['version_created'], '2026-02-14T08:15:00Z')
+        self.assertEqual(document['subheadline'], 'Dawn departures along the breakwater')
+        self.assertEqual(document['by'], 'Example Photographer')
+        self.assertEqual(document['creditline'], 'Example Photo Desk')
+        self.assertEqual(document['info_source'], [{'qcode': 'source:harbour-desk', 'names': ['Harbour Desk']}])
+        self.assertEqual(document['editorial_notes'], ['ROUTING: Desk verification complete.'])
+        self.assertEqual(document['remote_content'], [
             {
                 'href': 'https://example.com/media/lighthouse-preview.jpg',
                 'rendition': 'rnd:preview',
@@ -249,13 +274,13 @@ class Normalizer(unittest.TestCase):
             [(p.key, p.role, p.content.text, p.extensions['newsml-g2.text'].data)
              for p in response.manifest.parts if p.content.kind == 'text'],
             [
-                ('caption-1', 'body', 'Bateaux amarrés au quai nord.', {'language': 'fr'}),
-                ('caption-2', 'body', 'Boats moored along the northern quay.', {'language': 'en'}),
+                ('caption-1', 'caption', 'Bateaux amarrés au quai nord.', {'language': 'fr'}),
+                ('caption-2', 'caption', 'Boats moored along the northern quay.', {'language': 'en'}),
             ],
         )
 
         # Fallback tiers: roleuri and QCode-list role are recognized as caption roles;
-        # unroled description wins next, otherwise any non-empty description.
+        # unroled description wins next, otherwise Tier 3 summary/abstract/short only.
         for desc_xml, expected_text in [
             ('<description>Unroled note.</description><description roleuri="http://cv.iptc.org/newscodes/descriptionrole/caption">URI caption.</description>', 'URI caption.'),
             ('<description>Unroled note.</description><description role="drol:main drol:caption">List role caption.</description>', 'List role caption.'),
@@ -287,7 +312,7 @@ class Normalizer(unittest.TestCase):
             [(p.key, p.role, p.content.text) for p in mixed_photo.manifest.parts if p.content.kind == 'text'],
             [
                 ('headline-1', 'title', 'Harbour beacon'),
-                ('caption-1', 'body', 'Beacon glowing at dusk.'),
+                ('caption-1', 'caption', 'Beacon glowing at dusk.'),
                 ('paragraph-1', 'body', 'Extended photo note.'),
                 ('paragraph-2', 'body', 'Second paragraph.'),
             ],
@@ -316,8 +341,178 @@ class Normalizer(unittest.TestCase):
         msg = expect_response(self.invoke(msg_xml))
         self.assertEqual(
             [(p.key, p.role, p.content.text) for p in msg.manifest.parts if p.content.kind == 'text'],
-            [('item-1-headline-1', 'title', 'Report'), ('item-1-paragraph-1', 'body', 'Body text.'), ('item-2-caption-1', 'body', 'Second item photo caption.')],
+            [('item-1-headline-1', 'title', 'Report'), ('item-1-paragraph-1', 'body', 'Body text.'), ('item-2-caption-1', 'caption', 'Second item photo caption.')],
         )
+
+    def test_local_name_caption_context_and_quarantine_editorial_notes(self):
+        xml = (
+            f'<newsItem xmlns="{NAR}" xml:lang="en">'
+            '<itemMeta><itemClass qcode="ninat:picture"/></itemMeta>'
+            '<contentMeta>'
+            '<description role="extrole:comment">WIRE COMMENT: verify embargo before syndication.</description>'
+            '<description role="extrole:edNote">EDNOTE: replaces earlier transmission.</description>'
+            '<description role="extrole:routingCode">ROUTING: desk-eu</description>'
+            '<description role="extrole:usageTerms">USAGE: editorial use only</description>'
+            '<description role="extrole:captionCredit">CREDIT: Archive Desk</description>'
+            '<description role="extrole:captionContentDescription">Cyclists cross the mountain pass during the morning stage.</description>'
+            '<description role="extrole:captionContext">The pass was closed for roadworks the previous week.</description>'
+            '<description role="extrole:contextDescription">Cyclists cross the mountain pass during the morning stage.</description>'
+            '<description role="drol:summary">Summary omitted when Tier 1 caption exists.</description>'
+            '</contentMeta></newsItem>'
+        )
+        response = expect_response(self.invoke(xml))
+        self.assertIsNone(response.warnings)
+        self.assertEqual(
+            [(p.key, p.role, p.content.text) for p in response.manifest.parts if p.content.kind == 'text'],
+            [
+                ('caption-1', 'caption', 'Cyclists cross the mountain pass during the morning stage.'),
+                ('context-1', 'caption', 'The pass was closed for roadworks the previous week.'),
+            ],
+        )
+        self.assertEqual(
+            response.extensions['newsml-g2.document'].data['editorial_notes'],
+            [
+                'WIRE COMMENT: verify embargo before syndication.',
+                'EDNOTE: replaces earlier transmission.',
+                'ROUTING: desk-eu',
+                'USAGE: editorial use only',
+                'CREDIT: Archive Desk',
+            ],
+        )
+        self._validate_document_and_common_schemas(response)
+
+        # Non-picture items emit context Parts with role "body" and never fall back to unknown roles.
+        non_pic_xml = (
+            f'<newsItem xmlns="{NAR}" xml:lang="en">'
+            '<contentMeta>'
+            '<description role="extrole:captionContext">Background context for dispatch.</description>'
+            '<description role="extrole:unknownWireTag">Opaque tag must not leak.</description>'
+            '</contentMeta></newsItem>'
+        )
+        non_pic = expect_response(self.invoke(non_pic_xml))
+        self.assertEqual(
+            [(p.key, p.role, p.content.text) for p in non_pic.manifest.parts if p.content.kind == 'text'],
+            [('context-1', 'body', 'Background context for dispatch.')],
+        )
+
+    def test_comment_only_description_never_leaks_into_caption_or_body(self):
+        for item_class in ('<itemMeta><itemClass qcode="ninat:picture"/></itemMeta>', ''):
+            with self.subTest(picture=bool(item_class)):
+                xml = (
+                    f'<newsItem xmlns="{NAR}" xml:lang="en">'
+                    f'{item_class}'
+                    '<contentMeta>'
+                    '<description role="extrole:comment">INTERNAL: hold for desk review.</description>'
+                    '<description role="extrole:transmissionNote">TX: wire-04</description>'
+                    '<description role="extrole:advisory">ADVISORY: no archive rights.</description>'
+                    '<description role="extrole:restriction">RESTRICTION: region-limited.</description>'
+                    '<description role="extrole:instruction">INSTRUCTION: crop left margin.</description>'
+                    '<description role="extrole:unrecognizedRole">Must not fall back to body.</description>'
+                    '</contentMeta></newsItem>'
+                )
+                response = expect_response(self.invoke(xml))
+                self.assertEqual([p.role for p in response.manifest.parts], ['source'])
+                self.assertEqual([w.code for w in response.warnings or []], ['no_text_parts'])
+                self.assertEqual(
+                    response.extensions['newsml-g2.document'].data['editorial_notes'],
+                    [
+                        'INTERNAL: hold for desk review.',
+                        'TX: wire-04',
+                        'ADVISORY: no archive rights.',
+                        'RESTRICTION: region-limited.',
+                        'INSTRUCTION: crop left margin.',
+                    ],
+                )
+                self._validate_document_and_common_schemas(response)
+
+    def test_nested_skos_broader_iso3166_1a3_capture_date_orientation_and_iptc_topics(self):
+        xml = (
+            f'<newsItem xmlns="{NAR}" xml:lang="en">'
+            '<itemMeta>'
+            '<itemClass qcode="ninat:picture"/>'
+            '<firstCreated>2026-04-10T18:00:00Z</firstCreated>'
+            '<versionCreated>2026-04-10T19:00:00Z</versionCreated>'
+            '</itemMeta>'
+            '<contentMeta>'
+            '<contentCreated>2026-04-09T14:25:00-05:00</contentCreated>'
+            '<headline>City hall press briefing</headline>'
+            '<slugline>CITY-HALL--BRIEFING-2026</slugline>'
+            '<description role="extrole:contentDescription">Officials speak outside city hall.</description>'
+            '<by>Alex Rivera</by>'
+            '<creditline>Regional Photo Pool</creditline>'
+            '<subject qcode="medtop:15000000"/>'
+            '<subject qcode="subj:11006000"/>'
+            '<subject qcode="medtop:20000902"><name>Public transit</name></subject>'
+            '<located type="cpnat:geoArea" qcode="city:austin">'
+            '<name>Austin</name>'
+            '<related rel="skos:broader" type="cpnat:geoArea" qcode="state:TX">'
+            '<name>Texas</name>'
+            '<related rel="skos:broader" type="cpnat:geoArea" qcode="iso3166-1a3:USA">'
+            '<name>United States</name>'
+            '</related>'
+            '</related>'
+            '</located>'
+            '<keyword>briefing</keyword>'
+            '</contentMeta>'
+            '<contentSet>'
+            '<remoteContent href="https://example.com/thumb.jpg" width="200" height="200"/>'
+            '<remoteContent href="https://example.com/highres.jpg" width="1600" height="2400"/>'
+            '</contentSet>'
+            '</newsItem>'
+        )
+        response = expect_response(self.invoke(xml))
+        self.assertIsNone(response.warnings)
+        common = response.extensions['quivr.metadata'].data
+        self.assertEqual(common, {
+            'source_type': 'photo',
+            'language': 'en',
+            'published_at': '2026-04-09T19:25:00Z',
+            'author': ['Alex Rivera'],
+            'subjects': ['sport', 'politics', 'Public transit'],
+            'tags': ['briefing'],
+            'place': ['Austin', 'Texas', 'United States'],
+            'country': ['USA'],
+        })
+        meta_part = next(p for p in response.manifest.parts if p.key == 'metadata-1')
+        self.assertEqual(meta_part.role, 'metadata')
+        self.assertEqual(
+            meta_part.content.text,
+            'Location: Austin, Texas, United States\n'
+            'Country: USA\n'
+            'Captured: 2026-04-09T14:25:00-05:00\n'
+            'Topics: sport, politics, Public transit\n'
+            'Keywords: briefing\n'
+            'Creator: Alex Rivera\n'
+            'Slug: CITY HALL BRIEFING 2026\n'
+            'Orientation: vertical',
+        )
+        self._validate_document_and_common_schemas(response)
+
+        # Verify square orientation and date-only contentCreated fallback for published_at.
+        square_xml = (
+            f'<newsItem xmlns="{NAR}" xml:lang="en">'
+            '<itemMeta><itemClass qcode="ninat:picture"/><firstCreated>2026-04-10T18:00:00Z</firstCreated></itemMeta>'
+            '<contentMeta><contentCreated>2026-04-09</contentCreated></contentMeta>'
+            '<contentSet><remoteContent href="https://example.com/sq.jpg" width="1200" height="1200"/></contentSet>'
+            '</newsItem>'
+        )
+        sq = expect_response(self.invoke(square_xml))
+        self.assertEqual(sq.extensions['quivr.metadata'].data['published_at'], '2026-04-10T18:00:00Z')
+        self.assertEqual(sq.extensions['newsml-g2.document'].data['content_created'], '2026-04-09')
+        sq_meta = next(p for p in sq.manifest.parts if p.key == 'metadata-1')
+        self.assertIn('Captured: 2026-04-09', sq_meta.content.text)
+        self.assertIn('Orientation: square', sq_meta.content.text)
+        self._validate_document_and_common_schemas(sq)
+
+    def test_ninat_text_fixtures_preserve_news_item_contract(self):
+        for fixture_name in ('sample.json', 'message.json', 'multi-item.json', 'oversized-header.json'):
+            with self.subTest(fixture=fixture_name):
+                response = expect_response(invoke_fixture(plugin, ROOT / 'fixtures' / fixture_name))
+                self.assertEqual(response.extensions['quivr.metadata'].data['source_type'], 'news_item')
+                roles = {part.role for part in response.manifest.parts}
+                self.assertNotIn('caption', roles)
+                self.assertNotIn('metadata', roles)
+                self._validate_document_and_common_schemas(response)
 
     def test_remote_content_metadata_sanitization_and_bounding(self):
         renditions = [

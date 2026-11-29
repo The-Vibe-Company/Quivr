@@ -47,15 +47,16 @@ The normalizer cannot change the submitted identity.
 | --- | --- |
 | `contentMeta/headline`, `slugline` | First nonblank headline is the sole `title`; later headlines and sluglines become `body` Parts |
 | `contentSet/inlineXML` paragraphs | `body` Parts keyed `paragraph-1`, …; XHTML and NITF mixed text in reading order |
-| `contentMeta/description` captions | `body` Parts keyed `caption-1`, … when no paragraphs exist or `itemClass` is `ninat:picture` (prefers caption roles, deduplicated) |
+| `contentMeta/description` captions & context | Keyed `caption-1`, … and `context-1`, … when no paragraphs exist or `itemClass` is `ninat:picture` (role `caption` for pictures, `body` otherwise; prefers caption local names, deduplicated; wire comments/advisories/credits quarantined to `newsml-g2.document.editorial_notes`) |
+| Structured photo summary (`ninat:picture` only) | `metadata` Part keyed `metadata-1` summarizing available location, country, capture date, topics, keywords, creator, de-hyphenated slug, and orientation |
 | `contentSet/remoteContent` | `newsml-g2.document.remote_content` (up to 16 entries: safe `href`, `rendition`, `contenttype`, `width`, `height`, `size`, `residref`) |
 | `xml:lang`, inherited from ancestors | Version language and each Part's `newsml-g2.text.language` |
 | `dir`, inherited from ancestors | Each Part's `newsml-g2.text.dir`; Unicode stays in logical order |
 | `contentMeta/language/@tag` | Fallback language when the item has no `xml:lang`; otherwise the first tagged text Part |
 | Item `guid`, `version` | `newsml-g2.document.guid`, `.version` |
-| `itemMeta/firstCreated`, `versionCreated` | `.first_created`, `.version_created` |
-| Provider, signal | `.provider`, `.signals`, retaining attributes and names |
-| Urgency, genre, subject, located, creator, keyword | `.urgency`, `.genres`, `.subjects`, `.located`, `.creators`, `.keywords` |
+| `itemMeta/firstCreated`, `versionCreated`, `contentMeta/contentCreated` | `.first_created`, `.version_created`, `.content_created` |
+| Provider, signal, `infoSource` | `.provider`, `.signals`, `.info_source`, retaining attributes and names |
+| Urgency, `subheadline`, `by`, `creditline`, genre, subject, located, creator, keyword | `.urgency`, `.subheadline`, `.by`, `.creditline`, `.genres`, `.subjects`, `.located`, `.creators`, `.keywords` |
 | Element roles | `.roles`, distinct in source order |
 | Every element, attribute and mixed text | `newsml-g2.xml.root`, with namespace-expanded names and ordered children |
 | Configured header paths | `newsml-g2.headers.paths`, arrays of matching element trees |
@@ -75,13 +76,17 @@ schema version `1`. Subject QCodes, catalogs and scheme declarations stay as sup
 across sources and corpora. The reserved namespace needs no manifest ownership.
 
 Publication uses an RFC 3339 `firstCreated` with up to 9 fractional digits, otherwise
-`versionCreated`, converted to UTC with its subsecond precision retained.
+`versionCreated`, converted to UTC with its subsecond precision retained (for
+`ninat:picture`, `contentCreated` is preferred first when present with a timezone).
 A correction therefore keeps the original publication date when available.
 Dates without a timezone, malformed dates and leap seconds are omitted.
-Provider/creator/subject identifiers prefer nonblank URI, QCode, name, then value.
-Place uses names from `located` and subjects typed `*:geoArea`, falling back to
-that identifier order. Country uses their `iso3166-1a2` QCodes, including broader
-locations. Keywords become tags; no remote vocabulary lookup takes place.
+Provider/creator/subject identifiers prefer nonblank URI, QCode, name, then value
+(for `ninat:picture`, subjects prefer human-readable `<name>` values and standard
+top-level IPTC Media Topic labels for `medtop:01..17`/`subj:01..17` when `<name>`
+is absent). Place walks direct `<name>` and nested `<broader>`/`<related rel="skos:broader">`
+names from `located` and subjects typed `*:geoArea`, falling back to that identifier
+order. Country accepts both `iso3166-1a2` and `iso3166-1a3` QCodes anywhere inside
+those location elements. Keywords become tags; no remote vocabulary lookup takes place.
 
 Unknown and blank values are omitted. Common strings are trimmed and shortened
 to 200 characters; arrays keep the first 50 distinct bounded values in source
