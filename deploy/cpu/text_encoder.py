@@ -34,11 +34,13 @@ DEFAULT_TIMEOUT_MS = 1000
 MIN_TIMEOUT_MS = 1
 MAX_TIMEOUT_MS = 10000
 MAX_BODY = 512 * 1024
-MAX_RUNNING = 1
-MAX_WAITING = 4
-MAX_HANDLERS = 8
+MAX_RUNNING = 2
+MAX_RUNNING_CAP = 8
+MAX_WAITING = 16
+MAX_HANDLERS = 32
 WARMUP_TEXT = 'task: search result | query: readiness'
 HEADER_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000
+KEEPALIVE_TIMEOUT_SECONDS = 30.0
 BACKEND_AUTO = 'auto'
 BACKEND_ONNX = 'onnx'
 BACKEND_PYTORCH = 'pytorch'
@@ -107,6 +109,27 @@ def _bounded_threads(threads):
     if type(threads) is not int or not 1 <= threads <= 32:
         raise ValueError('threads must be an integer from 1 to 32')
     return threads
+
+
+def _resolve_max_running(*, threads=DEFAULT_THREADS, max_running=None):
+    """Select concurrent inference slots from explicit config, env override, or threads."""
+    if max_running is not None:
+        if type(max_running) is not int or not 1 <= max_running <= MAX_RUNNING_CAP:
+            raise ValueError(f'max_running must be an integer from 1 to {MAX_RUNNING_CAP}')
+        return max_running
+    raw = os.environ.get('QUIVR_QUERY_ENCODER_MAX_RUNNING')
+    if raw is not None and raw.strip():
+        stripped = raw.strip()
+        if not stripped.isascii() or not stripped.isdecimal():
+            raise ValueError('QUIVR_QUERY_ENCODER_MAX_RUNNING must be an integer')
+        value = int(stripped)
+        if not 1 <= value <= MAX_RUNNING_CAP:
+            raise ValueError(
+                f'QUIVR_QUERY_ENCODER_MAX_RUNNING must be from 1 to {MAX_RUNNING_CAP}'
+            )
+        return value
+    effective_threads = threads if type(threads) is int and threads >= 1 else DEFAULT_THREADS
+    return min(MAX_RUNNING, effective_threads)
 
 
 def _resolve_backend(lock, backend=None):
@@ -489,8 +512,9 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
         status = code if 400 <= code <= 599 else 400
         self._error(status, 'invalid_request')
 
-    def _reply(self, status, body, *, deadline=None):
+    def _reply(self, status, body, *, deadline=None, keep_alive=False):
         raw = json.dumps(body, allow_nan=False, separators=(',', ':')).encode('utf-8')
+        should_keep_alive = keep_alive and not self.close_connection and status < 400
         try:
             if deadline is not None:
                 remaining = deadline - time.monotonic()
@@ -498,15 +522,22 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
             self.send_response(status)
             self.send_header('Content-Type', 'application/json')
             self.send_header('Content-Length', str(len(raw)))
-            self.send_header('Connection', 'close')
+            if should_keep_alive:
+                self.send_header('Connection', 'keep-alive')
+                self.send_header('Keep-Alive', f'timeout={int(KEEPALIVE_TIMEOUT_SECONDS)}')
+            else:
+                self.send_header('Connection', 'close')
             self.end_headers()
             self.wfile.write(raw)
             self.wfile.flush()
+            if should_keep_alive:
+                self.close_connection = False
+                self.connection.settimeout(KEEPALIVE_TIMEOUT_SECONDS)
+            else:
+                self.close_connection = True
         except (BrokenPipeError, ConnectionResetError, OSError):
             # A disconnected caller cannot receive a useful response. The
             # inference thread still reaches its finally block before ending.
-            pass
-        finally:
             self.close_connection = True
 
     def _error(self, status, code, param=None, *, deadline=None):
@@ -572,7 +603,7 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == '/health':
-            self._reply(200, self.server.metadata)
+            self._reply(200, self.server.metadata, keep_alive=True)
         else:
             self._error(404, 'not_found')
 
@@ -617,7 +648,7 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
             except Exception:
                 self._error(503, 'encoding_failed', deadline=deadline)
                 return
-            self._reply(200, result, deadline=deadline)
+            self._reply(200, result, deadline=deadline, keep_alive=True)
         except RequestFailure as failure:
             self._error(failure.status, failure.code, failure.param, deadline=deadline)
         finally:
@@ -646,18 +677,25 @@ class BoundedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
     daemon_threads = True
     allow_reuse_address = True
-    request_queue_size = 16
+    request_queue_size = 32
 
-    def __init__(self, server_address, handler_cls, model, metadata, *, max_handlers=MAX_HANDLERS):
+    def __init__(self, server_address, handler_cls, model, metadata, *,
+                 max_handlers=MAX_HANDLERS, max_running=None, max_waiting=MAX_WAITING):
         if type(max_handlers) is not int or max_handlers < 1:
             raise ValueError('max_handlers must be positive')
+        threads = metadata.get('threads', DEFAULT_THREADS) if isinstance(metadata, dict) else DEFAULT_THREADS
+        resolved_running = _resolve_max_running(threads=threads, max_running=max_running)
+        if type(max_waiting) is not int or max_waiting < 0:
+            raise ValueError('max_waiting must be non-negative')
+        self.max_running = resolved_running
+        self.max_waiting = max_waiting
         self._handler_slots = threading.BoundedSemaphore(max_handlers)
         self._header_watchdogs = {}
         self._header_watchdogs_lock = threading.Lock()
         self.model = model
         self.metadata = metadata
-        self.admission = threading.BoundedSemaphore(MAX_RUNNING + MAX_WAITING)
-        self.running = threading.Semaphore(MAX_RUNNING)
+        self.admission = threading.BoundedSemaphore(resolved_running + max_waiting)
+        self.running = threading.Semaphore(resolved_running)
         super().__init__(server_address, handler_cls)
 
     def _register_header_watchdog(self, request, watchdog):
@@ -709,7 +747,7 @@ class BoundedHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
 
 
 def create_server(model, *, metadata=None, host='127.0.0.1', port=DEFAULT_PORT,
-                  max_handlers=MAX_HANDLERS):
+                  max_handlers=MAX_HANDLERS, max_running=None, max_waiting=MAX_WAITING):
     if host != '127.0.0.1':
         raise ValueError('query encoder must bind loopback')
     metadata = metadata or {
@@ -717,7 +755,8 @@ def create_server(model, *, metadata=None, host='127.0.0.1', port=DEFAULT_PORT,
         'source_revision': SOURCE_REVISION, 'dimensions': DIMENSIONS,
     }
     return BoundedHTTPServer((host, port), EncoderHandler, model, metadata,
-                             max_handlers=max_handlers)
+                             max_handlers=max_handlers, max_running=max_running,
+                             max_waiting=max_waiting)
 
 
 def _parser():

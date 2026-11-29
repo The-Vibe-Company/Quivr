@@ -727,10 +727,10 @@ func TestItemSearchBoundsPassageScansToTopK(t *testing.T) {
 		return out
 	}
 
-	t.Run("hybrid bounds scan limits, skips tail text, and reuses dense tail passages", func(t *testing.T) {
+	t.Run("hybrid bounds scan limits, skips tail scan when top-K covered, and reuses dense tail passages", func(t *testing.T) {
 		var mu sync.Mutex
 		var textVersions []string
-		var tailQueriedDense bool
+		var tailQueried bool
 		denseTailVer := "v-040"
 		transport := itemSearchTransport(func(_ context.Context, query string) ([]byte, error) {
 			lim := parseLimit(query)
@@ -758,9 +758,9 @@ func TestItemSearchBoundsPassageScansToTopK(t *testing.T) {
 				if lim > 512 {
 					return nil, fmt.Errorf("passage metadata scan limit %d exceeds 512", lim)
 				}
-				if strings.Contains(query, strconv.Quote("v-039")) && strings.Contains(query, strconv.Quote(denseTailVer)) {
+				if strings.Contains(query, strconv.Quote("v-039")) || strings.Contains(query, strconv.Quote(denseTailVer)) {
 					mu.Lock()
-					tailQueriedDense = true
+					tailQueried = true
 					mu.Unlock()
 				}
 				return itemSearchResponse(filterPassages(query, false)), nil
@@ -773,11 +773,13 @@ func TestItemSearchBoundsPassageScansToTopK(t *testing.T) {
 		if err != nil {
 			t.Fatalf("hybrid search failed: %v", err)
 		}
-		if len(hits) != totalItems {
-			t.Fatalf("got %d hits, want all %d items preserved for fusion/fallback", len(hits), totalItems)
+		// Limit 5 gives selectK = 10 (5 + min(5, 10)); all 10 top items are covered so
+		// fetchTail is skipped while dense tail item v-040 is reused from denseMap.
+		if len(hits) != 11 {
+			t.Fatalf("got %d hits, want 10 top-K items + 1 dense tail item", len(hits))
 		}
-		if tailQueriedDense {
-			t.Fatal("tail passage query should reuse dense passage instead of re-querying Weaviate")
+		if tailQueried {
+			t.Fatal("tail passage query should be skipped when topCovered >= selectK")
 		}
 		// Limit 5 gives selectionK = 10 (5 + min(5, 10)), so only v-000..v-009 get text scoring.
 		seenText := map[string]bool{}
@@ -912,10 +914,10 @@ func TestItemSearchBoundsPassageScansToTopK(t *testing.T) {
 		hits, err := runItemSearch(t.Context(), transport, retrieval.Request{
 			Query: "harbour", Mode: "lexical", GroupBy: "record", Limit: retrieval.MaxLimit, K: retrieval.CandidateLimit,
 		})
-		if err != nil || len(hits) != maxLimitItems {
-			t.Fatalf("max-limit search: len=%d, err=%v", len(hits), err)
-		}
 		wantSelected := retrieval.MaxLimit + 10
+		if err != nil || len(hits) != wantSelected {
+			t.Fatalf("max-limit search: len=%d, want %d, err=%v", len(hits), wantSelected, err)
+		}
 		if len(textVers) != wantSelected {
 			t.Fatalf("fetched passageText for %d versions, want %d (MaxLimit + 10 headroom)", len(textVers), wantSelected)
 		}
@@ -995,25 +997,50 @@ func TestItemSearchBoundsPassageScansToTopK(t *testing.T) {
 				return itemSearchResponse(out), nil
 			}
 		})
-		// Limit 1 gives selectionK = 2, so v-top-starved and v-huge are in top,
-		// while v-tail-huge and v-tail-starved are in tail.
+		// Limit 1 gives selectionK = 2, so v-top-starved and v-huge are in top.
+		// Both are covered (recovering v-top-starved from the saturated 512-row scan),
+		// so fetchTail is skipped cleanly.
 		hits, err := runItemSearch(t.Context(), transport, retrieval.Request{
 			Query: "harbour", Mode: "lexical", GroupBy: "record", Limit: 1, K: retrieval.CandidateLimit,
 		})
 		if err != nil {
 			t.Fatalf("starvation test failed: %v", err)
 		}
-		if len(hits) != 4 {
-			t.Fatalf("got %d hits (%+v), want all 4 versions preserved without starvation", len(hits), hits)
+		if len(hits) != 2 {
+			t.Fatalf("got %d hits (%+v), want 2 top-K versions when topCovered >= selectK", len(hits), hits)
 		}
 		if hits[0].VersionID != "v-top-starved" || hits[0].SegmentID != "zzz-top-rich" {
 			t.Fatalf("top-ranked starved version got %+v, want v-top-starved/zzz-top-rich", hits[0])
 		}
-		if hits[3].VersionID != "v-tail-starved" || hits[3].SegmentID != "zzz-tail-only" {
-			t.Fatalf("tail starved version got %+v, want v-tail-starved/zzz-tail-only", hits[3])
-		}
 		if textVers["v-tail-starved"] || textVers["v-tail-huge"] {
 			t.Fatalf("tail versions must not fetch passageText: %v", textVers)
+		}
+
+		// When topCovered < selectK (e.g. a top item has no passages for the owner),
+		// fetchTail runs and recovers v-tail-starved even when v-tail-huge saturates the tail cap.
+		bm25WithMissingTop := []itemSearchRow{
+			{Version: "v-top-missing", Score: "11.0"},
+			{Version: "v-huge", Score: "9.0"},
+			{Version: "v-tail-huge", Score: "5.0"},
+			{Version: "v-tail-starved", Score: "4.0"},
+		}
+		tailRecoveryTransport := itemSearchTransport(func(ctx context.Context, query string) ([]byte, error) {
+			if strings.Contains(query, "bm25:") {
+				return itemSearchResponse(bm25WithMissingTop), nil
+			}
+			return transport(ctx, query)
+		})
+		recoveredTailHits, err := runItemSearch(t.Context(), tailRecoveryTransport, retrieval.Request{
+			Query: "harbour", Mode: "lexical", GroupBy: "record", Limit: 1, K: retrieval.CandidateLimit,
+		})
+		if err != nil {
+			t.Fatalf("tail starvation recovery failed: %v", err)
+		}
+		if len(recoveredTailHits) != 3 {
+			t.Fatalf("got %d hits (%+v), want 3 versions including recovered v-tail-starved", len(recoveredTailHits), recoveredTailHits)
+		}
+		if recoveredTailHits[2].VersionID != "v-tail-starved" || recoveredTailHits[2].SegmentID != "zzz-tail-only" {
+			t.Fatalf("tail starved version got %+v, want v-tail-starved/zzz-tail-only", recoveredTailHits[2])
 		}
 
 		// Ungrouped mode (GroupBy == "") must also recover starved top-ranked versions
@@ -1228,14 +1255,14 @@ func TestItemSearchScalesScanCapsForDeepCandidatePools(t *testing.T) {
 		transport := itemSearchTransport(func(_ context.Context, query string) ([]byte, error) {
 			lim := parseLim(query)
 			seenDenseLimits = append(seenDenseLimits, lim)
-			// Return lim rows belonging to only 100 versions on the first wave so grouped
-			// dense search must refill beyond 600 to reach limit=600 unique versions.
+			// Return lim rows belonging to only 100 versions on the initial 2*limit wave
+			// (1200) so grouped dense search must refill to 2400 to reach limit=600 unique versions.
 			rows := make([]itemSearchRow, lim)
 			d := 0.1
 			for i := range rows {
 				ver := fmt.Sprintf("v-%04d", i%100)
-				if lim > 600 {
-					ver = fmt.Sprintf("v-%04d", i)
+				if lim > 1200 {
+					ver = fmt.Sprintf("v-%04d", i%600)
 				}
 				rows[i] = itemSearchRow{Segment: fmt.Sprintf("seg-%04d", i), Version: ver, Distance: &d}
 			}
@@ -1250,8 +1277,8 @@ func TestItemSearchScalesScanCapsForDeepCandidatePools(t *testing.T) {
 		if len(hits) != 600 {
 			t.Fatalf("got %d hits, want 600", len(hits))
 		}
-		if len(seenDenseLimits) < 2 || seenDenseLimits[0] != 600 || seenDenseLimits[1] != 1200 {
-			t.Fatalf("dense scan limits = %v, want refill [600 1200]", seenDenseLimits)
+		if len(seenDenseLimits) < 2 || seenDenseLimits[0] != 1200 || seenDenseLimits[1] != 2400 {
+			t.Fatalf("dense scan limits = %v, want initial 2x + refill [1200 2400]", seenDenseLimits)
 		}
 	})
 
@@ -1589,11 +1616,18 @@ func TestItemSearchErrgroupPanicRecovery(t *testing.T) {
 	t.Run("concurrent ambiguous text/tail leg panic returns ErrUnavailable and cancels sibling", func(t *testing.T) {
 		tailStarted := make(chan struct{})
 		tailCanceled := make(chan struct{})
-		bm25 := []itemSearchRow{
-			{Version: "v1", Score: "3"},
-			{Version: "v2", Score: "2"},
-			{Version: "v3", Score: "1"},
+		// Limit 70 exceeds selectK (60) so topCovered == 60 still launches the
+		// concurrent resolveAmbiguousPassages + fetchTail errgroup.
+		bm25 := make([]itemSearchRow, 61)
+		topRows := make([]itemSearchRow, 0, 61)
+		for i := range 61 {
+			ver := fmt.Sprintf("v-%03d", i)
+			bm25[i] = itemSearchRow{Version: ver, Score: fmt.Sprintf("%d", 100-i)}
+			if i < 60 {
+				topRows = append(topRows, itemSearchRow{Segment: fmt.Sprintf("s-%03d-a", i), Version: ver})
+			}
 		}
+		topRows = append(topRows, itemSearchRow{Segment: "s-000-b", Version: "v-000"})
 		transport := itemSearchTransport(func(ctx context.Context, query string) ([]byte, error) {
 			switch {
 			case strings.Contains(query, "bm25:"):
@@ -1601,21 +1635,17 @@ func TestItemSearchErrgroupPanicRecovery(t *testing.T) {
 			case strings.Contains(query, "passageText"):
 				<-tailStarted
 				panic("injected ambiguous text panic")
-			case matchesFieldFilter(query, "versionId", "v3"):
+			case matchesFieldFilter(query, "versionId", "v-060"):
 				close(tailStarted)
 				<-ctx.Done()
 				close(tailCanceled)
 				return nil, ctx.Err()
 			default:
-				return itemSearchResponse([]itemSearchRow{
-					{Segment: "s1a", Version: "v1"},
-					{Segment: "s1b", Version: "v1"},
-					{Segment: "s2a", Version: "v2"},
-				}), nil
+				return itemSearchResponse(topRows), nil
 			}
 		})
 		_, err := runItemSearch(t.Context(), transport, retrieval.Request{
-			Query: "harbour", Mode: "lexical", GroupBy: "record", Limit: 1, K: 10,
+			Query: "harbour", Mode: "lexical", GroupBy: "record", Limit: 70, K: 70,
 		})
 		if !errors.Is(err, retrieval.ErrUnavailable) {
 			t.Fatalf("err = %v, want retrieval.ErrUnavailable", err)
@@ -1997,4 +2027,115 @@ func TestJSONStreamRFC8259ParityWithEncodingJSON(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestItemDenseUnfilteredMultiTenantOmitsWhereAndMetadataSchemaCheck(t *testing.T) {
+	var graphqlQueries []string
+	var schemaHits int
+	store := weaviate.New("http://index.invalid")
+	g := content.Generation{
+		ID:                    "gen-v5",
+		Collection:            weaviate.InitialCollection,
+		SpaceID:               "space",
+		ItemKeywordsProjected: true,
+		SpacesProjected:       true,
+		MetadataProjected:     true,
+		Spaces: []content.GenerationSpace{
+			{ID: "space", Role: content.SpaceServed, OwnerPluginID: "text.embed"},
+		},
+		Fields: []corpus.Field{
+			{Name: "body", PartRole: "body", Type: "string", Roles: []string{"search"}},
+			{Name: "metadata.language", Type: "string", Roles: []string{"filter"}},
+		},
+	}
+	vecName := store.VectorName(g, "space")
+	evalVecName := store.VectorName(g, "eval")
+	store.Client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1/graphql" {
+			var req struct{ Query string }
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				return nil, err
+			}
+			graphqlQueries = append(graphqlQueries, req.Query)
+			d := 0.1
+			body, _ := json.Marshal(map[string]any{
+				"data": map[string]any{
+					"Get": map[string]any{
+						weaviate.InitialCollection: []map[string]any{{
+							"segmentId":    "seg-1",
+							"generationId": "gen-v5",
+							"versionId":    "ver-1",
+							"_additional":  map[string]any{"distance": d},
+						}},
+					},
+				},
+			})
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
+		}
+		if strings.HasPrefix(r.URL.Path, "/v1/schema/") {
+			schemaHits++
+			// Return collection schema containing the target vectors and item fields
+			// without metadata properties so ensureMetadata would have tried to POST.
+			body := []byte(`{"class":"` + weaviate.InitialCollection + `","properties":[{"name":"itemKind"},{"name":"recordId"},{"name":"embeddingRevision"},{"name":"passageText"}],"vectorConfig":{"` + vecName + `":{},"`)
+			body = append(body, []byte(evalVecName+`":{}}}`)...)
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
+		}
+		if strings.Contains(r.URL.Path, "/tenants") {
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`[]`)), Request: r}, nil
+		}
+		return nil, fmt.Errorf("unexpected endpoint %s %s", r.Method, r.URL.Path)
+	})
+	routes := []retrieval.Route{{CorpusID: "corpus", Generation: g}}
+	scope := corpus.Scope{Organization: "organization"}
+
+	hits, err := store.Search(t.Context(), routes, scope, retrieval.Request{
+		Query: "harbour", Mode: "semantic", Space: "space", Vector: []float32{1, 0}, GroupBy: "record", Limit: 50, K: 62,
+	})
+	if err != nil {
+		t.Fatalf("unfiltered multi-tenant semantic search failed: %v", err)
+	}
+	if len(hits) != 1 || hits[0].SegmentID != "seg-1" {
+		t.Fatalf("hits = %+v, want seg-1", hits)
+	}
+	if len(graphqlQueries) != 1 {
+		t.Fatalf("expected 1 GraphQL query, got %d: %v", len(graphqlQueries), graphqlQueries)
+	}
+	q := graphqlQueries[0]
+	if strings.Contains(q, "where:") {
+		t.Fatalf("unfiltered V5 multi-tenant nearVector must omit where clause for pure HNSW, got: %s", q)
+	}
+	if strings.Contains(q, "itemKind") || strings.Contains(q, "NotEqual") || strings.Contains(q, "projectionPlugin") {
+		t.Fatalf("unfiltered V5 multi-tenant nearVector leaked filter clause: %s", q)
+	}
+	if !strings.Contains(q, "limit:124") {
+		t.Fatalf("grouped dense query should start at min(maxDepth, 2*limit)=124, got: %s", q)
+	}
+	// Repeat the same unfiltered search: schema must not be re-fetched by ensureMetadata.
+	hitsBefore := schemaHits
+	if _, err := store.Search(t.Context(), routes, scope, retrieval.Request{
+		Query: "harbour", Mode: "semantic", Space: "space", Vector: []float32{1, 0}, GroupBy: "record", Limit: 50, K: 62,
+	}); err != nil {
+		t.Fatalf("second unfiltered search failed: %v", err)
+	}
+	if schemaHits != hitsBefore {
+		t.Fatalf("unfiltered search unexpectedly hit schema endpoint %d extra times", schemaHits-hitsBefore)
+	}
+
+	// Adding an evaluation space must restore projectionPlugin owner filtering.
+	gWithEval := g
+	gWithEval.Spaces = append(append([]content.GenerationSpace(nil), g.Spaces...), content.GenerationSpace{
+		ID: "eval", Role: content.SpaceEvaluation, OwnerPluginID: "trial.embed",
+	})
+	graphqlQueries = nil
+	if _, err := store.Search(t.Context(), []retrieval.Route{{CorpusID: "corpus", Generation: gWithEval}}, scope, retrieval.Request{
+		Query: "harbour", Mode: "semantic", Space: "space", Vector: []float32{1, 0}, GroupBy: "record", Limit: 50, K: 62,
+	}); err != nil {
+		t.Fatalf("eval-space search failed: %v", err)
+	}
+	if len(graphqlQueries) != 1 || !strings.Contains(graphqlQueries[0], "projectionPlugin") {
+		t.Fatalf("generation with evaluation space must keep projectionPlugin filter, got: %v", graphqlQueries)
+	}
+	if strings.Contains(graphqlQueries[0], "itemKind") {
+		t.Fatalf("nearVector with evaluation space must still omit itemKind OR filter, got: %s", graphqlQueries[0])
+	}
 }

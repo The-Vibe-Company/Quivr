@@ -1271,3 +1271,82 @@ test("Explorer modality=image browse recovers images via bounded page-1 scan new
   ]);
   assert.equal(page.next_cursor, undefined);
 });
+
+test("Explorer coalesces concurrent record/version fetches and reuses sources cached from browse", async () => {
+  const counts = new Map();
+  let releaseReads;
+  const gate = new Promise((resolve) => {
+    releaseReads = resolve;
+  });
+  let inFlightRecords = 0;
+  let inFlightVersions = 0;
+  let overlappedSourceAndVersion = false;
+
+  const explorer = createExplorer({
+    upstream: async (path) => {
+      counts.set(path, (counts.get(path) || 0) + 1);
+      if (path === "/v0/search") {
+        return {
+          status: 200,
+          data: {
+            items: [
+              { record_id: "rec_shared", version_id: "ver_shared", rank: 1 },
+              { record_id: "rec_browsed", version_id: "ver_browsed", rank: 2 },
+            ],
+          },
+        };
+      }
+      if (path.startsWith("/v0/records?")) {
+        return {
+          status: 200,
+          data: {
+            items: [imageRecord("rec_browsed", "c1")],
+          },
+        };
+      }
+      if (path === "/v0/records/rec_shared") {
+        inFlightRecords++;
+        if (inFlightVersions > 0) overlappedSourceAndVersion = true;
+        await gate;
+        inFlightRecords--;
+        return { status: 200, data: imageRecord("rec_shared", "c1") };
+      }
+      if (path === "/v0/records/rec_shared/versions/ver_shared") {
+        inFlightVersions++;
+        if (inFlightRecords > 0) overlappedSourceAndVersion = true;
+        await gate;
+        inFlightVersions--;
+        return { status: 200, data: imageVersion("rec_shared", "Shared doc", "2026-11-29T08:00:00Z", { withBlob: false }) };
+      }
+      if (path === "/v0/records/rec_browsed/versions/ver_browsed") {
+        return { status: 200, data: imageVersion("rec_browsed", "Browsed doc", "2026-11-29T07:00:00Z", { withBlob: false }) };
+      }
+      return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+    history: { note() {}, of: () => [] },
+  });
+
+  // 1. Browsing caches rec_browsed's source identity and version.
+  await explorer.page(new URLSearchParams());
+
+  // 2. Two concurrent searches hitting rec_shared + rec_browsed must coalesce
+  //    rec_shared's record and version reads into 1 upstream call each, skip
+  //    GET /v0/records/rec_browsed entirely, and pipeline source + version reads.
+  const pending = Promise.all([
+    explorer.page(new URLSearchParams({ q: "shared" })),
+    explorer.page(new URLSearchParams({ q: "shared" })),
+  ]);
+  await new Promise((resolve) => setImmediate(resolve));
+  releaseReads();
+  const [p1, p2] = await pending;
+
+  assert.deepEqual(p1.items.map((i) => i.record_id), ["rec_shared", "rec_browsed"]);
+  assert.deepEqual(p2.items.map((i) => i.record_id), ["rec_shared", "rec_browsed"]);
+  assert.equal(counts.get("/v0/records/rec_shared"), 1, "concurrent record reads must coalesce");
+  assert.equal(counts.get("/v0/records/rec_shared/versions/ver_shared"), 1, "concurrent version reads must coalesce");
+  assert.equal(counts.get("/v0/records/rec_browsed"), undefined, "record source warmed by browse must skip GET /v0/records/{id}");
+  assert.equal(counts.get("/v0/records/rec_browsed/versions/ver_browsed"), 1, "version cached by browse must not be re-fetched");
+  assert.equal(overlappedSourceAndVersion, true, "source and version reads must pipeline concurrently");
+});

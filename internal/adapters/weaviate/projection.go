@@ -1193,7 +1193,11 @@ func projectionOwnerFilter(g content.Generation, evaluationPlugin string) filter
 	// includes absent properties without requiring a collection null-state
 	// index. Existing collections cannot add that index during bootstrap.
 	known := map[string]bool{}
+	hasEvaluation := false
 	for _, sp := range g.Spaces {
+		if sp.Role == content.SpaceEvaluation {
+			hasEvaluation = true
+		}
 		if sp.OwnerPluginID != "" {
 			known[sp.OwnerPluginID] = true
 		}
@@ -1204,6 +1208,37 @@ func projectionOwnerFilter(g content.Generation, evaluationPlugin string) filter
 		}
 		for _, owner := range r.Routes {
 			known[owner] = true
+		}
+	}
+	// On unified item-keyword + spaces-projected generations with no evaluation
+	// spaces and no media-type routing splits, when every known owner is a
+	// serving owner, the NotEqual + Equal OR clause is a tautology. Omitting it
+	// lets unfiltered nearVector queries run pure unfiltered HNSW.
+	if g.ItemKeywordsProjected && g.SpacesProjected && !hasEvaluation && (g.IngestionRouting == nil || len(g.IngestionRouting.Routes) == 0) {
+		if len(known) == 0 {
+			return filter{}
+		}
+		served := map[string]bool{}
+		if g.IngestionRouting != nil && g.IngestionRouting.Default != "" {
+			served[g.IngestionRouting.Default] = true
+		} else {
+			for _, sp := range g.Spaces {
+				if sp.Role == content.SpaceServed && sp.OwnerPluginID != "" {
+					served[sp.OwnerPluginID] = true
+				}
+			}
+		}
+		if len(served) == len(known) {
+			allServed := true
+			for owner := range known {
+				if !served[owner] {
+					allServed = false
+					break
+				}
+			}
+			if allServed {
+				return filter{}
+			}
 		}
 	}
 	ids := make([]string, 0, len(known))

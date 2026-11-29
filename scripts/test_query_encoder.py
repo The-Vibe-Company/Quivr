@@ -30,18 +30,33 @@ class Array:
 
 
 class FakeModel:
-    def __init__(self, *, block=False):
+    def __init__(self, *, block=False, expected_concurrent=1):
         self.block = block
+        self.expected_concurrent = expected_concurrent
         self.started = threading.Event()
         self.release = threading.Event()
         self.calls = []
+        self._lock = threading.Lock()
+        self.in_flight = 0
+        self.max_in_flight = 0
+        self.concurrent_reached = threading.Event()
 
     def encode(self, texts, **kwargs):
-        self.calls.append((list(texts), kwargs))
-        self.started.set()
-        if self.block:
-            self.release.wait()
-        return Array([VECTOR[:] for _ in texts])
+        with self._lock:
+            self.calls.append((list(texts), kwargs))
+            self.in_flight += 1
+            if self.in_flight > self.max_in_flight:
+                self.max_in_flight = self.in_flight
+            if self.in_flight >= self.expected_concurrent:
+                self.concurrent_reached.set()
+            self.started.set()
+        try:
+            if self.block:
+                self.release.wait()
+            return Array([VECTOR[:] for _ in texts])
+        finally:
+            with self._lock:
+                self.in_flight -= 1
 
 
 class QueryEncoderHTTPTest(unittest.TestCase):
@@ -151,42 +166,54 @@ class QueryEncoderHTTPTest(unittest.TestCase):
         self.assertEqual(response['error']['code'], 'encoding_failed')
         self.assertNotIn('nan', json.dumps(response).lower())
 
-    def test_queued_deadline_expires_and_running_slot_is_retained_until_model_returns(self):
+    def test_concurrent_encoding_and_queued_deadline_expiration(self):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(2)
-        self.model = FakeModel(block=True)
+        self.model = FakeModel(block=True, expected_concurrent=2)
         self.server = text_encoder.create_server(self.model, port=0)
+        self.assertEqual(self.server.max_running, 2)
+        self.assertEqual(self.server.max_waiting, 16)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-        first_result = []
+        running_results = []
 
-        def first_request():
-            first_result.append(self.request(
-                {'model': 'google/embeddinggemma-2', 'input': 'first'}))
+        def running_request(label):
+            running_results.append(self.request(
+                {'model': 'google/embeddinggemma-2', 'input': label}, timeout=5,
+                headers={'X-Quivr-Timeout-Ms': '5000'}))
 
-        first = threading.Thread(target=first_request)
-        first.start()
+        workers = [
+            threading.Thread(target=running_request, args=(f'run-{i}',))
+            for i in range(2)
+        ]
+        for worker in workers:
+            worker.start()
         try:
-            self.assertTrue(self.model.started.wait(1))
+            # Both requests must run concurrently rather than serializing on slot 1.
+            self.assertTrue(self.model.concurrent_reached.wait(2))
+            self.assertEqual(self.model.max_in_flight, 2)
 
+            # A third request queues behind both running slots and expires cleanly.
             status, response = self.request(
                 {'model': 'google/embeddinggemma-2', 'input': 'queued'},
                 headers={'X-Quivr-Timeout-Ms': '1'})
             self.assertEqual(status, 504)
             self.assertEqual(response['error']['code'], 'deadline_exceeded')
-            self.assertEqual(len(self.model.calls), 1)
+            self.assertEqual(len(self.model.calls), 2)
         finally:
             self.model.release.set()
-            first.join(2)
-        self.assertEqual(first_result[0][0], 200)
+            for worker in workers:
+                worker.join(2)
+        self.assertEqual(len(running_results), 2)
+        self.assertTrue(all(status == 200 for status, _ in running_results))
 
-    def test_fifth_waiter_is_admitted_and_sixth_request_is_overloaded(self):
+    def test_admission_admits_running_plus_waiting_and_rejects_excess(self):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(2)
-        model = FakeModel(block=True)
+        model = FakeModel(block=True, expected_concurrent=2)
         self.server = text_encoder.BoundedHTTPServer(
             ('127.0.0.1', 0), text_encoder.EncoderHandler, model,
             {'status': 'ok', 'model': 'google/embeddinggemma-2',
@@ -213,9 +240,9 @@ class QueryEncoderHTTPTest(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
+        total_admitted = text_encoder.MAX_RUNNING + text_encoder.MAX_WAITING
         results = []
-        first = None
-        waiters = []
+        threads = []
 
         def request():
             results.append(self.request(
@@ -223,15 +250,12 @@ class QueryEncoderHTTPTest(unittest.TestCase):
                 headers={'X-Quivr-Timeout-Ms': '10000'}))
 
         try:
-            first = threading.Thread(target=request)
-            first.start()
-            self.assertTrue(model.started.wait(1))
-            self.assertTrue(admitted.get(timeout=1))
-            waiters = [threading.Thread(target=request) for _ in range(4)]
-            for waiter in waiters:
-                waiter.start()
-            for _ in waiters:
-                self.assertTrue(admitted.get(timeout=1))
+            threads = [threading.Thread(target=request) for _ in range(total_admitted)]
+            for worker in threads:
+                worker.start()
+            self.assertTrue(model.concurrent_reached.wait(2))
+            for _ in range(total_admitted):
+                self.assertTrue(admitted.get(timeout=2))
 
             status, response = self.request(
                 {'model': 'google/embeddinggemma-2', 'input': 'overload'})
@@ -239,12 +263,63 @@ class QueryEncoderHTTPTest(unittest.TestCase):
             self.assertEqual(response['error']['code'], 'overloaded')
         finally:
             model.release.set()
-            if first is not None:
-                first.join(12)
-            for waiter in waiters:
-                waiter.join(12)
-        self.assertEqual(len(results), 5)
+            for worker in threads:
+                worker.join(12)
+        self.assertEqual(len(results), total_admitted)
         self.assertTrue(all(status == 200 for status, _ in results))
+
+    def test_http11_keep_alive_reuses_connection_and_honors_close(self):
+        conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)
+        try:
+            conn.request('GET', '/health')
+            r1 = conn.getresponse()
+            body1 = json.loads(r1.read())
+            self.assertEqual(r1.status, 200)
+            self.assertEqual(body1['model'], 'google/embeddinggemma-2')
+            self.assertEqual((r1.getheader('Connection') or '').lower(), 'keep-alive')
+            sock_id = id(conn.sock)
+            self.assertIsNotNone(conn.sock)
+
+            payload = json.dumps({'model': 'google/embeddinggemma-2', 'input': 'first'}).encode()
+            conn.request('POST', '/v1/embeddings', body=payload, headers={
+                'Content-Type': 'application/json',
+                'Content-Length': str(len(payload)),
+            })
+            r2 = conn.getresponse()
+            body2 = json.loads(r2.read())
+            self.assertEqual(r2.status, 200)
+            self.assertEqual(len(body2['data']), 1)
+            self.assertEqual((r2.getheader('Connection') or '').lower(), 'keep-alive')
+            self.assertEqual(id(conn.sock), sock_id)
+
+            # Explicit Connection: close terminates keep-alive cleanly.
+            payload2 = json.dumps({'model': 'google/embeddinggemma-2', 'input': 'second'}).encode()
+            conn.request('POST', '/v1/embeddings', body=payload2, headers={
+                'Content-Type': 'application/json',
+                'Content-Length': str(len(payload2)),
+                'Connection': 'close',
+            })
+            r3 = conn.getresponse()
+            r3.read()
+            self.assertEqual(r3.status, 200)
+            self.assertEqual((r3.getheader('Connection') or '').lower(), 'close')
+        finally:
+            conn.close()
+
+    def test_max_running_configuration_from_threads_and_env(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('QUIVR_QUERY_ENCODER_MAX_RUNNING', None)
+            self.assertEqual(text_encoder._resolve_max_running(threads=1), 1)
+            self.assertEqual(text_encoder._resolve_max_running(threads=2), 2)
+            self.assertEqual(text_encoder._resolve_max_running(threads=4), 2)
+        with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_RUNNING': '3'}, clear=False):
+            self.assertEqual(text_encoder._resolve_max_running(threads=4), 3)
+        with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_RUNNING': '0'}, clear=False):
+            with self.assertRaises(ValueError):
+                text_encoder._resolve_max_running(threads=4)
+        with patch.dict(os.environ, {'QUIVR_QUERY_ENCODER_MAX_RUNNING': 'bad'}, clear=False):
+            with self.assertRaises(ValueError):
+                text_encoder._resolve_max_running(threads=4)
 
 
 def _pb_varint(value):
