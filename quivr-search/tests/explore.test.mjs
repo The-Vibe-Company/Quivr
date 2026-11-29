@@ -1134,3 +1134,56 @@ test("Explorer modality=text keeps text source_type filtering with per-corpus is
     { corpus_id: "broken", fields: [], reason: "filter_too_broad" },
   ]);
 });
+
+test("Explorer searchApart merges per-corpus hits when all corpora succeed individually after a combined 422", async () => {
+  const calls = [];
+  const explorer = createExplorer({
+    upstream: async (path, _method, body) => {
+      if (path === "/v0/search") {
+        calls.push(body.corpus_ids);
+        if (body.corpus_ids.length > 1) {
+          return { status: 422, data: { code: "modality_filter_unavailable" } };
+        }
+        const cid = body.corpus_ids[0];
+        return {
+          status: 200,
+          data: {
+            items: [
+              {
+                record_id: `rec_${cid}`,
+                version_id: `ver_rec_${cid}`,
+                rank: 1,
+                score: cid === "photos" ? 0.92 : 0.78,
+              },
+            ],
+          },
+        };
+      }
+      if (path.startsWith("/v0/records/rec_") && !path.includes("/versions/")) {
+        const rid = path.split("/").at(-1);
+        const cid = rid.replace("rec_", "");
+        return { status: 200, data: imageRecord(rid, cid) };
+      }
+      if (path.includes("/versions/ver_rec_")) {
+        const rid = path.split("/")[3];
+        return {
+          status: 200,
+          data: imageVersion(rid, `Title ${rid}`, "2026-11-29T08:00:00Z", { withBlob: rid === "rec_photos" }),
+        };
+      }
+      return { status: 200, data: { name: path.split("/").at(-1), effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["legacy", "photos"],
+    demo: () => "legacy",
+    history: { note() {}, of: () => [] },
+  });
+
+  const page = await explorer.page(new URLSearchParams({ q: "voiture" }));
+  // Must NOT re-issue the exact same failing combined search after all corpora succeeded alone.
+  assert.deepEqual(calls, [["legacy", "photos"], ["legacy"], ["photos"]]);
+  assert.deepEqual(
+    page.items.map((i) => i.record_id),
+    ["rec_photos", "rec_legacy"],
+  );
+  assert.equal(page.excluded_corpora, undefined);
+});

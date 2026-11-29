@@ -966,7 +966,71 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       const other = alone.find((a) => !isolated(a.response));
       return { response: other ? (other.response ?? { status: 503, data: {} }) : refused, left: [] };
     }
-    const response = ok.length === 1 ? ok[0].response : await searchOnce(ok.map((a) => a.id), body, signal, budget);
+    if (ok.length === 1) return { response: ok[0].response, left };
+    const okIds = ok.map((a) => a.id);
+    // Re-combine only when at least one corpus was dropped; if every corpus
+    // answered alone despite the combined refusal (or if re-combining fails),
+    // merge the per-corpus hits directly instead of re-triggering the refusal.
+    let response =
+      okIds.length < ids.length
+        ? await searchOnce(okIds, body, signal, budget).catch((error) => {
+            if (signal?.aborted) throw error;
+            return null;
+          })
+        : null;
+    if (!response || response.status !== 200) {
+      const mergedItems = [];
+      const seenExcluded = new Set();
+      const mergedExcluded = [];
+      const degraded = [];
+      let retrievalProfile;
+      let serverTiming;
+      const rankScore = (h) => (typeof h?.score === "number" && Number.isFinite(h.score) ? h.score : null);
+      for (const { response: res } of ok) {
+        if (!serverTiming && res.serverTiming) serverTiming = res.serverTiming;
+        if (!retrievalProfile && res.data?.retrieval_profile) retrievalProfile = { ...res.data.retrieval_profile };
+        for (const d of res.data?.retrieval_profile?.degraded || []) degraded.push(d);
+        for (const ex of res.data?.excluded_corpora || []) {
+          if (ex?.corpus_id && !seenExcluded.has(ex.corpus_id)) {
+            seenExcluded.add(ex.corpus_id);
+            mergedExcluded.push(ex);
+          }
+        }
+        for (const hit of res.data?.items || []) {
+          if (hit?.record_id) mergedItems.push(hit);
+        }
+      }
+      if (degraded.length) {
+        retrievalProfile = { ...(retrievalProfile || {}), degraded };
+      }
+      mergedItems.sort((a, b) => {
+        const sa = rankScore(a);
+        const sb = rankScore(b);
+        if (sa !== null && sb !== null && sa !== sb) return sb - sa;
+        const ra = typeof a.rank === "number" ? a.rank : Number.MAX_SAFE_INTEGER;
+        const rb = typeof b.rank === "number" ? b.rank : Number.MAX_SAFE_INTEGER;
+        if (ra !== rb) return ra - rb;
+        return String(a.record_id).localeCompare(String(b.record_id));
+      });
+      const seen = new Set();
+      const items = [];
+      const cap = body.limit ?? SEARCH_LIMIT;
+      for (const hit of mergedItems) {
+        if (seen.has(hit.record_id)) continue;
+        seen.add(hit.record_id);
+        items.push({ ...hit, rank: items.length + 1 });
+        if (items.length >= cap) break;
+      }
+      response = {
+        status: 200,
+        ...(serverTiming ? { serverTiming } : {}),
+        data: {
+          items,
+          ...(mergedExcluded.length ? { excluded_corpora: mergedExcluded } : {}),
+          ...(retrievalProfile ? { retrieval_profile: retrievalProfile } : {}),
+        },
+      };
+    }
     return { response, left };
   }
 

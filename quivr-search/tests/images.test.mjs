@@ -816,3 +816,50 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
     { corpus_id: "archive", fields: ["modality"] },
   ]);
 });
+
+test("GET /demo/images/feed recovers images via bounded page-1 scan when cold image corpus returns filter_too_broad and fails closed on empty partial 503", async () => {
+  // 1. Cold image corpus hits 422 filter_too_broad during per-corpus fan-out: bounded page-1 scan still returns its images.
+  const cold = createImages({
+    readable: async () => ["text_only", "photos"],
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?")) {
+        const url = new URL(path, "http://local");
+        const cids = url.searchParams.get("corpus_ids");
+        const hasFilter = url.searchParams.has("metadata");
+        if (hasFilter) {
+          if (cids === "text_only") return { status: 200, data: { items: [] } };
+          return { status: 422, data: { code: "filter_too_broad" } };
+        }
+        if (cids === "photos") {
+          return { status: 200, data: { items: [photoRecord("rec_cold", "photos")] } };
+        }
+        return { status: 200, data: { items: [] } };
+      }
+      if (path === "/v0/records/rec_cold/versions/ver_rec_cold") {
+        return { status: 200, data: photoVersion("rec_cold", { headline: "Cold start photo" }) };
+      }
+      return { status: 404, data: {} };
+    },
+  });
+  const coldFeed = await cold.feed(new URLSearchParams({ limit: "10" }));
+  assert.equal(coldFeed.items.length, 1);
+  assert.equal(coldFeed.items[0].record_id, "rec_cold");
+
+  // 2. One corpus returns 200 empty while the other fails with 503: must throw 503 instead of falsely reporting 0 images.
+  const transient = createImages({
+    readable: async () => ["text_only", "photos"],
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?")) {
+        const url = new URL(path, "http://local");
+        const cids = url.searchParams.get("corpus_ids");
+        if (cids === "text_only") return { status: 200, data: { items: [] } };
+        return { status: 503, data: { code: "unavailable" } };
+      }
+      return { status: 404, data: {} };
+    },
+  });
+  await assert.rejects(
+    transient.feed(new URLSearchParams({ limit: "10" })),
+    (err) => err.status === 503,
+  );
+});
