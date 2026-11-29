@@ -1,0 +1,476 @@
+// Package signals evaluates streaming ingestion signals for one incoming
+// record against the records already committed in a bounded time window. It is
+// pure Go, deterministic and CPU-only: no GPU, no network, no clock, no global
+// mutable state. The same Record, Neighbors and Config always produce the same
+// Result, whatever order the neighbors arrive in.
+//
+// The signals are facts about text, vectors, timestamps and emitters. The
+// package never scores truth, credibility or bias.
+//
+//   - Event clustering (first story detection): a record joins the event of the
+//     best neighbor whose cosine similarity, adjusted by a name/number anchor
+//     overlap boost, reaches a language-conditional threshold. Otherwise it
+//     opens a new event whose ID is the record's own ID.
+//   - Relation: breaking_new, update, wire_relay, same_emitter_repost or
+//     independent_corroboration, from word 5-gram containment against the best
+//     neighbor (see shingle.go) and emitter identity.
+//   - Corroboration: the number of distinct emitters in the event, the earliest
+//     record, and a burst flag for many distinct emitters inside a short span.
+//   - Editorial noise: a structural classifier (see noise.go).
+//
+// Evaluate is safe for concurrent use.
+package signals
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Relation says how a record relates to the event it joined.
+type Relation string
+
+// Relations, in the order Evaluate decides them.
+const (
+	// RelationBreakingNew: no neighbor matched; the record opens a new event.
+	RelationBreakingNew Relation = "breaking_new"
+	// RelationUpdate: the same emitter published again on the event with
+	// different text (a flash followed by the full story, a development).
+	RelationUpdate Relation = "update"
+	// RelationSameEmitterRepost: the same emitter republished its own text,
+	// typically on another channel. It never counts as corroboration.
+	RelationSameEmitterRepost Relation = "same_emitter_repost"
+	// RelationWireRelay: another emitter carried the matched text.
+	RelationWireRelay Relation = "wire_relay"
+	// RelationIndependentCorroboration: another emitter covered the event in
+	// its own words.
+	RelationIndependentCorroboration Relation = "independent_corroboration"
+)
+
+// Record is the incoming document and, for Neighbor, a committed one.
+type Record struct {
+	ID       string
+	Title    string
+	LeadText string
+	// Language is a BCP 47 tag; only its primary subtag, case-folded, is
+	// compared ("fr-FR" equals "fr"). Empty means unknown.
+	Language    string
+	PublishedAt time.Time
+	// Emitter identifies who published the record. Records of one emitter on
+	// several channels count once toward corroboration.
+	Emitter string
+	// Channel is provenance only (app, social, regional edition, ...). It never
+	// changes a signal.
+	Channel string
+	// Vector is the record embedding. An empty vector, or one whose length
+	// differs from a neighbor's, yields cosine 0 with that neighbor.
+	Vector []float32
+}
+
+// Neighbor is an already-committed record and the event it belongs to.
+type Neighbor struct {
+	Record
+	// EventID is the event the record was committed under. Empty means the
+	// record opened its own event (its ID).
+	EventID string
+}
+
+func (n *Neighbor) event() string {
+	if n.EventID != "" {
+		return n.EventID
+	}
+	return n.ID
+}
+
+// Result is the full signal set for one record.
+type Result struct {
+	Relation Relation
+	// EventID is inherited from the best matching neighbor, else the record's ID.
+	EventID string
+	// MatchID is the best matching neighbor, empty for breaking_new.
+	MatchID string
+	// Cosine is the raw cosine with the best match; Score is the adjusted value
+	// compared with the threshold. Both are 0 without a match.
+	Cosine float64
+	Score  float64
+	// CrossLanguage reports that both languages are known and differ.
+	CrossLanguage bool
+	// SameEmitter reports that the best match has the record's emitter.
+	SameEmitter bool
+	// Containment is the share of the record's word 5-grams found in the best
+	// match; Ratio = Containment / (Containment + RelayCosineWeight*Cosine).
+	Containment float64
+	Ratio       float64
+	// IndependentEmitters counts distinct emitters in the event, the record
+	// included.
+	IndependentEmitters int
+	// EarliestRecordID is the earliest (PublishedAt, ID) record of the event
+	// among the record and the neighbors supplied.
+	EarliestRecordID string
+	// DistinctEmittersWindow is the largest number of distinct emitters of the
+	// event inside any span of BurstWindowMinutes. Burst is true when it reaches
+	// BurstMinEmitters. Both describe the event, not arrival order.
+	DistinctEmittersWindow int
+	Burst                  bool
+	// Noise is the structural editorial class; NoiseScore is the winning score
+	// (the best score when substantive).
+	Noise      NoiseType
+	NoiseScore float64
+}
+
+// Sentinel errors, matched with errors.Is.
+var (
+	ErrInvalidConfig = errors.New("signals: invalid config")
+	ErrInvalidRecord = errors.New("signals: invalid record")
+)
+
+// Config tunes Evaluate. Start from DefaultConfig; the zero value is invalid.
+type Config struct {
+	// WindowHours bounds neighbors: only those published within this many hours
+	// of the record, before or after it, are considered.
+	WindowHours int
+	// ThetaSameLang and ThetaCrossLang are the adjusted-score thresholds when
+	// the languages are equal (or either is unknown) and when both are known and
+	// differ.
+	ThetaSameLang  float64
+	ThetaCrossLang float64
+
+	// Anchor overlap adjusts the score of the AnchorTopK neighbors with the
+	// highest cosine by AnchorWeight * (Jaccard - AnchorCenter), where Jaccard
+	// is over capitalized tokens and numbers of title plus lead. A record or
+	// neighbor without anchors gets no adjustment.
+	AnchorEnabled bool
+	AnchorWeight  float64
+	AnchorCenter  float64
+	AnchorTopK    int
+
+	// SameEmitterPrecedence stops an emitter from relaying itself: a match from
+	// the same emitter is same_emitter_repost when containment reaches
+	// RepostContainment, else update.
+	SameEmitterPrecedence bool
+	RepostContainment     float64
+	// RelayRatio is the minimum Ratio for wire_relay between different
+	// emitters; RelayCosineWeight is the cosine weight inside Ratio.
+	RelayRatio        float64
+	RelayCosineWeight float64
+
+	// Burst: BurstMinEmitters distinct emitters within BurstWindowMinutes.
+	BurstMinEmitters   int
+	BurstWindowMinutes int
+
+	Noise NoiseConfig
+}
+
+// DefaultConfig returns the reference configuration.
+func DefaultConfig() Config {
+	return Config{
+		WindowHours:           72,
+		ThetaSameLang:         0.85,
+		ThetaCrossLang:        0.75,
+		AnchorEnabled:         true,
+		AnchorWeight:          0.30,
+		AnchorCenter:          0.15,
+		AnchorTopK:            16,
+		SameEmitterPrecedence: true,
+		RepostContainment:     0.50,
+		RelayRatio:            0.0852,
+		RelayCosineWeight:     0.25,
+		BurstMinEmitters:      5,
+		BurstWindowMinutes:    60,
+		Noise:                 DefaultNoiseConfig(),
+	}
+}
+
+// Validate reports the first invalid field.
+func (c Config) Validate() error {
+	switch {
+	case c.WindowHours < 1:
+		return invalidConfig("WindowHours must be at least 1, got %d", c.WindowHours)
+	case !inRange(c.ThetaSameLang, 0, 1) || c.ThetaSameLang == 0:
+		return invalidConfig("ThetaSameLang must be in (0, 1], got %v", c.ThetaSameLang)
+	case !inRange(c.ThetaCrossLang, 0, 1) || c.ThetaCrossLang == 0:
+		return invalidConfig("ThetaCrossLang must be in (0, 1], got %v", c.ThetaCrossLang)
+	case !inRange(c.AnchorWeight, 0, math.MaxFloat64):
+		return invalidConfig("AnchorWeight must be a non-negative number, got %v", c.AnchorWeight)
+	case !inRange(c.AnchorCenter, 0, 1):
+		return invalidConfig("AnchorCenter must be in [0, 1], got %v", c.AnchorCenter)
+	case c.AnchorEnabled && c.AnchorTopK < 1:
+		return invalidConfig("AnchorTopK must be at least 1 when anchors are enabled, got %d", c.AnchorTopK)
+	case !inRange(c.RepostContainment, 0, 1):
+		return invalidConfig("RepostContainment must be in [0, 1], got %v", c.RepostContainment)
+	case !inRange(c.RelayRatio, 0, 1):
+		return invalidConfig("RelayRatio must be in [0, 1], got %v", c.RelayRatio)
+	case !inRange(c.RelayCosineWeight, 0, math.MaxFloat64):
+		return invalidConfig("RelayCosineWeight must be a non-negative number, got %v", c.RelayCosineWeight)
+	case c.BurstMinEmitters < 1:
+		return invalidConfig("BurstMinEmitters must be at least 1, got %d", c.BurstMinEmitters)
+	case c.BurstWindowMinutes < 1:
+		return invalidConfig("BurstWindowMinutes must be at least 1, got %d", c.BurstWindowMinutes)
+	}
+	return c.Noise.validate()
+}
+
+// inRange is false for NaN.
+func inRange(v, lo, hi float64) bool { return v >= lo && v <= hi }
+
+func invalidConfig(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrInvalidConfig, fmt.Sprintf(format, args...))
+}
+
+func (r *Record) validate() error {
+	switch {
+	case r.ID == "":
+		return fmt.Errorf("%w: ID is required", ErrInvalidRecord)
+	case r.PublishedAt.IsZero():
+		return fmt.Errorf("%w: record %q has no PublishedAt", ErrInvalidRecord, r.ID)
+	case normEmitter(r.Emitter) == "":
+		return fmt.Errorf("%w: record %q has no Emitter", ErrInvalidRecord, r.ID)
+	}
+	for i, x := range r.Vector {
+		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+			return fmt.Errorf("%w: record %q vector[%d] is not finite", ErrInvalidRecord, r.ID, i)
+		}
+	}
+	return nil
+}
+
+// Evaluate computes the signals for rec against neighbors. It does not modify
+// or retain neighbors. Neighbors outside WindowHours and neighbors with rec's
+// own ID are ignored, so re-evaluating a committed record is idempotent.
+func Evaluate(rec Record, neighbors []Neighbor, cfg Config) (Result, error) {
+	if err := cfg.Validate(); err != nil {
+		return Result{}, err
+	}
+	if err := rec.validate(); err != nil {
+		return Result{}, err
+	}
+	noise, noiseScore, err := classifyNoise(&rec, cfg.Noise)
+	if err != nil {
+		return Result{}, err
+	}
+
+	sorted := windowed(&rec, neighbors, time.Duration(cfg.WindowHours)*time.Hour)
+	cands := score(&rec, sorted, &cfg)
+	best := bestMatch(&rec, cands, &cfg)
+
+	res := Result{Relation: RelationBreakingNew, EventID: rec.ID, Noise: noise, NoiseScore: noiseScore}
+	if best >= 0 {
+		m := &cands[best]
+		res.EventID = m.n.event()
+		res.MatchID = m.n.ID
+		res.Cosine = m.cos
+		res.Score = m.score
+		res.CrossLanguage = crossLanguage(rec.Language, m.n.Language)
+		res.SameEmitter = normEmitter(rec.Emitter) == normEmitter(m.n.Emitter)
+		res.Containment = containment(shingles(rec.Title, rec.LeadText), shingles(m.n.Title, m.n.LeadText))
+		res.Ratio = relayRatio(res.Containment, m.cos, cfg.RelayCosineWeight)
+		res.Relation = classifyRelation(&res, &cfg)
+	}
+	summarizeEvent(&res, &rec, sorted, &cfg)
+	return res, nil
+}
+
+// classifyRelation applies the same-emitter precedence, then the relay ratio.
+func classifyRelation(res *Result, cfg *Config) Relation {
+	if cfg.SameEmitterPrecedence && res.SameEmitter {
+		if res.Containment >= cfg.RepostContainment {
+			return RelationSameEmitterRepost
+		}
+		return RelationUpdate
+	}
+	if res.Ratio >= cfg.RelayRatio {
+		return RelationWireRelay
+	}
+	return RelationIndependentCorroboration
+}
+
+// relayRatio is c / (c + w*cos): near 1 when the text is carried over, near 0
+// when only the meaning is shared. A negative cosine counts as 0.
+func relayRatio(c, cos, w float64) float64 {
+	d := c + w*math.Max(cos, 0)
+	if d <= 0 {
+		return 0
+	}
+	return c / d
+}
+
+// compareNeighbors is a total order: (PublishedAt, ID) first, then the other
+// fields so that even malformed duplicates sort the same way on every call.
+func compareNeighbors(a, b *Neighbor) int {
+	return cmp.Or(
+		a.PublishedAt.Compare(b.PublishedAt),
+		strings.Compare(a.ID, b.ID),
+		strings.Compare(a.EventID, b.EventID),
+		strings.Compare(a.Emitter, b.Emitter),
+		strings.Compare(a.Channel, b.Channel),
+		strings.Compare(a.Language, b.Language),
+	)
+}
+
+// windowed returns the in-window neighbors ordered by (PublishedAt, ID). Every
+// later reduction walks this order, never the caller's.
+func windowed(rec *Record, neighbors []Neighbor, window time.Duration) []*Neighbor {
+	out := make([]*Neighbor, 0, len(neighbors))
+	for i := range neighbors {
+		n := &neighbors[i]
+		if n.ID == rec.ID || n.PublishedAt.Sub(rec.PublishedAt).Abs() > window {
+			continue
+		}
+		out = append(out, n)
+	}
+	slices.SortFunc(out, compareNeighbors)
+	// Drop repeated deliveries of one committed record.
+	return slices.CompactFunc(out, func(a, b *Neighbor) bool {
+		return a.ID == b.ID && a.PublishedAt.Equal(b.PublishedAt)
+	})
+}
+
+type candidate struct {
+	n     *Neighbor
+	cos   float64
+	score float64
+}
+
+// score computes the cosine of every neighbor, then applies the anchor
+// adjustment to the AnchorTopK highest cosines (ties keep the sorted order).
+func score(rec *Record, sorted []*Neighbor, cfg *Config) []candidate {
+	cands := make([]candidate, len(sorted))
+	recNorm := vecNorm(rec.Vector)
+	for i, n := range sorted {
+		c := cosine(rec.Vector, recNorm, n.Vector)
+		cands[i] = candidate{n: n, cos: c, score: c}
+	}
+	if !cfg.AnchorEnabled || len(cands) == 0 {
+		return cands
+	}
+	recAnchors := anchors(rec.Title, rec.LeadText)
+	if len(recAnchors) == 0 {
+		return cands
+	}
+	order := make([]int, len(cands))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(cands[b].cos, cands[a].cos) })
+	for _, i := range order[:min(cfg.AnchorTopK, len(order))] {
+		other := anchors(cands[i].n.Title, cands[i].n.LeadText)
+		if len(other) == 0 {
+			continue
+		}
+		cands[i].score += cfg.AnchorWeight * (jaccard(recAnchors, other) - cfg.AnchorCenter)
+	}
+	return cands
+}
+
+// bestMatch returns the candidate with the highest adjusted score among those
+// reaching their threshold; the earliest wins a tie. -1 means no match.
+func bestMatch(rec *Record, cands []candidate, cfg *Config) int {
+	best := -1
+	for i := range cands {
+		theta := cfg.ThetaSameLang
+		if crossLanguage(rec.Language, cands[i].n.Language) {
+			theta = cfg.ThetaCrossLang
+		}
+		if cands[i].score >= theta && (best < 0 || cands[i].score > cands[best].score) {
+			best = i
+		}
+	}
+	return best
+}
+
+// primaryLanguage is the case-folded primary subtag of a BCP 47 tag.
+func primaryLanguage(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if i := strings.IndexAny(tag, "-_"); i >= 0 {
+		tag = tag[:i]
+	}
+	return strings.ToLower(tag)
+}
+
+// crossLanguage is true only when both languages are known and differ. Unknown
+// languages take the stricter same-language threshold so they never merge on
+// the looser cross-language one.
+func crossLanguage(a, b string) bool {
+	a, b = primaryLanguage(a), primaryLanguage(b)
+	return a != "" && b != "" && a != b
+}
+
+func normEmitter(e string) string { return strings.ToLower(strings.TrimSpace(e)) }
+
+type member struct {
+	id      string
+	at      time.Time
+	emitter string
+}
+
+// summarizeEvent fills the corroboration, chronology and burst signals from the
+// record and every in-window neighbor committed under res.EventID.
+func summarizeEvent(res *Result, rec *Record, sorted []*Neighbor, cfg *Config) {
+	members := make([]member, 0, len(sorted)+1)
+	members = append(members, member{rec.ID, rec.PublishedAt, normEmitter(rec.Emitter)})
+	for _, n := range sorted {
+		if n.event() == res.EventID {
+			members = append(members, member{n.ID, n.PublishedAt, normEmitter(n.Emitter)})
+		}
+	}
+	slices.SortFunc(members, func(a, b member) int {
+		return cmp.Or(a.at.Compare(b.at), strings.Compare(a.id, b.id))
+	})
+	res.EarliestRecordID = members[0].id
+
+	// Unknown (empty) emitters are never counted: they cannot be told apart.
+	all := make(map[string]struct{}, len(members))
+	inWindow := make(map[string]int, len(members))
+	span := time.Duration(cfg.BurstWindowMinutes) * time.Minute
+	left, widest := 0, 0
+	for _, m := range members {
+		if m.emitter != "" {
+			all[m.emitter] = struct{}{}
+			inWindow[m.emitter]++
+		}
+		for ; m.at.Sub(members[left].at) > span; left++ {
+			if e := members[left].emitter; e != "" {
+				if inWindow[e]--; inWindow[e] == 0 {
+					delete(inWindow, e)
+				}
+			}
+		}
+		widest = max(widest, len(inWindow))
+	}
+	res.IndependentEmitters = len(all)
+	res.DistinctEmittersWindow = widest
+	res.Burst = widest >= cfg.BurstMinEmitters
+}
+
+// vecNorm is the Euclidean norm, accumulated in float64.
+func vecNorm(v []float32) float64 {
+	var s float64
+	for _, x := range v {
+		f := float64(x)
+		s += float64(f * f)
+	}
+	return math.Sqrt(s)
+}
+
+// cosine returns 0 for empty, mismatched or zero vectors. The explicit
+// float64 conversions around products forbid fused multiply-add (Go spec), so
+// the result is identical on every architecture.
+func cosine(a []float32, aNorm float64, b []float32) float64 {
+	if len(a) == 0 || len(a) != len(b) || aNorm == 0 {
+		return 0
+	}
+	var dot, bb float64
+	for i, x := range a {
+		fx, fy := float64(x), float64(b[i])
+		dot += float64(fx * fy)
+		bb += float64(fy * fy)
+	}
+	if bb == 0 {
+		return 0
+	}
+	return math.Max(-1, math.Min(1, dot/(aNorm*math.Sqrt(bb))))
+}
