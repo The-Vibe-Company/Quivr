@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -13,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
 // Observe the admission select after preflight validation, before canceling a
@@ -303,8 +306,10 @@ func TestTokenizerSpecialOmitsOffsetsAndJSONSizeExact(t *testing.T) {
 	// Oversized first row (> 4 MiB JSON line cap) is rejected before Encode is called.
 	counter := &countingWordCounter{}
 	oversized := []tokenInput{{Text: strings.Repeat("a", maxTokenizerLineBytes), Special: true}}
-	if _, err := encodeBatch(t.Context(), counter, oversized); err == nil {
-		t.Fatal("expected oversized first row to be rejected")
+	_, err = encodeBatch(t.Context(), counter, oversized)
+	var ingestErr *quivrplugin.IngestError
+	if !errors.As(err, &ingestErr) || ingestErr.Code != "tokenizer_unavailable" || !ingestErr.Retryable {
+		t.Fatalf("oversized first row err = %v, want retryable tokenizer_unavailable IngestError", err)
 	}
 	if got := counter.calls.Load(); got != 0 {
 		t.Fatalf("Encode called %d times for oversized first row, want 0", got)
