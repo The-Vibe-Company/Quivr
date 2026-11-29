@@ -27,6 +27,7 @@ type LiveIngestor struct {
 	Owners     IngestionOwners
 	BlobSource content.BlobSource
 	Signer     normalization.Signer
+	Media      content.IngestionMediaReader
 }
 
 var (
@@ -106,7 +107,7 @@ func (l LiveIngestor) EncodeImageQuery(ctx context.Context, org, space, blobID s
 // bound is pin with the live plan and the Blob storage that query encoding
 // and ingestion sign Blob references with.
 func (l LiveIngestor) bound(pin *plugins.Pin) Ingestor {
-	return Ingestor{Pin: pin, Live: l.Live, BlobSource: l.BlobSource, Signer: l.Signer}
+	return Ingestor{Pin: pin, Live: l.Live, BlobSource: l.BlobSource, Signer: l.Signer, Media: l.Media}
 }
 
 func (l LiveIngestor) ResolveQueryEncoder(ctx context.Context, space string) (retrieval.QueryEncoder, string, error) {

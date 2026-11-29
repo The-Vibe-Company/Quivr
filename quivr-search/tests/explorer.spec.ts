@@ -502,3 +502,153 @@ test("le fil et la recherche couvrent les corpus choisis, et une dépêche arriv
   expect((await searched).postDataJSON().corpus_ids).toEqual(["demo", "wires"]);
   await expect(rows.filter({ hasText: "Port reopens after three-day closure" })).toHaveCount(1);
 });
+
+test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de modalité et le temps de recherche", async ({ page }) => {
+  const cspViolations: string[] = [];
+  await page.addInitScript(() => {
+    (window as unknown as { __csp: string[] }).__csp = [];
+    document.addEventListener("securitypolicyviolation", (event) => {
+      (window as unknown as { __csp: string[] }).__csp.push(event.violatedDirective);
+    });
+  });
+
+  answer(["rec_photo", "rec_wport"]);
+  await page.goto("/?view=explorer&corpora=wires");
+
+  // Wire row renders a lazy thumbnail with fixed dimensions and loaded PNG bytes.
+  const photoRow = rows(page).filter({ hasText: "Harbor at dawn" });
+  const thumb = photoRow.locator(".wire-thumb img");
+  await expect(thumb).toHaveAttribute("loading", "lazy");
+  await expect(thumb).toHaveAttribute("decoding", "async");
+  await expect(thumb).toHaveAttribute("width", "52");
+  await expect(thumb).toHaveAttribute("height", "36");
+  await expect(thumb).toHaveAttribute(
+    "src",
+    "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=thumbnail",
+  );
+  await expect
+    .poll(() => thumb.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
+    .toBe(true);
+
+  // Preview renders preview image, clean caption (without raw metadata dump), and EXIF/IPTC facts.
+  const card = preview(page);
+  await expect(card.getByRole("heading", { level: 2 })).toHaveText("Harbor at dawn");
+  const previewImg = card.locator(".explorer-image-trigger img");
+  await expect(previewImg).toHaveAttribute(
+    "src",
+    "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=preview",
+  );
+  await expect
+    .poll(() => previewImg.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
+    .toBe(true);
+  await expect(card.locator(".preview-lede")).toHaveText("Fishing boats moored beside the northern pier.");
+  await expect(card).not.toContainText("RAW_TECH_META");
+  const exif = card.getByRole("region", { name: "EXIF / IPTC" });
+  await expect(exif).toContainText("1\u202f600 × 1\u202f200 px");
+  await expect(exif).toContainText("PNG");
+  await expect(exif).toContainText("ExampleCam M5 · 50mm f/1.8");
+  await expect(exif).toContainText("50 mm · f/2,8 · 1/250 s · ISO 400");
+  await expect(exif).toContainText("Old Pier, Harborville, Exampleland");
+  await expect(exif).toContainText("Alex Photographer");
+  await expect(exif).toContainText("Example Photo Pool");
+
+  // Preview falls back cleanly from variant=preview to variant=thumbnail on 404.
+  engine.explorer.failPreview = true;
+  await page.reload();
+  await expect(card.getByRole("heading", { level: 2 })).toHaveText("Harbor at dawn");
+  await expect(previewImg).toHaveAttribute(
+    "src",
+    "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=thumbnail",
+  );
+  await expect
+    .poll(() => previewImg.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0))
+    .toBe(true);
+  engine.explorer.failPreview = false;
+
+  // Clicking the preview opens the original image in a modal dialog with a new-tab link.
+  await card.getByRole("button", { name: /Afficher l’image originale/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Harbor at dawn" });
+  await expect(dialog.locator(".explorer-lightbox-stage img")).toHaveAttribute(
+    "src",
+    "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=original",
+  );
+  await expect(dialog.getByRole("link", { name: /Ouvrir dans un nouvel onglet/ })).toHaveAttribute(
+    "href",
+    "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=original",
+  );
+  await dialog.getByRole("button", { name: "Fermer l’image" }).click();
+  await expect(dialog).toHaveCount(0);
+
+  // Opening the full RecordPage shows image, caption, EXIF/IPTC card, and updated Source brute note.
+  await card.getByRole("button", { name: "Ouvrir" }).click();
+  await expect(page).toHaveURL(/record=rec_photo/);
+  const article = page.getByRole("article");
+  await expect(article.locator(".explorer-image-trigger img")).toHaveAttribute(
+    "src",
+    "/demo/explore/records/rec_photo/versions/ver_photo/parts/image/content?variant=preview",
+  );
+  await expect(article.locator(".record-caption")).toHaveText("Fishing boats moored beside the northern pier.");
+  await expect(article.locator(".record-text")).not.toContainText("RAW_TECH_META");
+  const recordExif = article.getByRole("region", { name: "EXIF / IPTC" });
+  await expect(recordExif).toContainText("ExampleCam M5 · 50mm f/1.8");
+  await expect(recordExif).toContainText("harbor, boats");
+  await article.locator("details").getByText("Source brute").click();
+  await expect(article.locator("details")).toContainText("L’image est servie directement par le proxy de contenu.");
+  await expect(article.locator("details")).not.toContainText("ne sert pas encore les octets");
+  await article.getByRole("button", { name: "Tous les documents" }).click();
+
+  // Modality segmented toggle syncs URL and sends server-side source_type predicates.
+  const modality = page.getByRole("group", { name: "Type de contenu" });
+  answer(["rec_photo"], { ...WIRE_FACETS, total: 1 });
+  let next = listed(page);
+  await modality.getByRole("button", { name: "Images" }).click();
+  expect(JSON.parse((await next).get("metadata")!)).toEqual([
+    { field: "metadata.source_type", any_of: ["image", "photo"] },
+  ]);
+  await expect(page).toHaveURL(/modality=image/);
+  await expect(modality.getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
+  await page.reload();
+  await expect(modality.getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
+
+  // Switching to Textes sends the complete text source_type predicate before retrieval.
+  answer(["rec_wport"], { ...WIRE_FACETS, total: 1 });
+  next = listed(page);
+  await modality.getByRole("button", { name: "Textes" }).click();
+  expect(JSON.parse((await next).get("metadata")!)).toEqual([
+    {
+      field: "metadata.source_type",
+      any_of: ["news_item", "rss", "document", "mail", "social", "text", "article", "web"],
+    },
+  ]);
+  await expect(page).toHaveURL(/modality=text/);
+  await expect(headlines(page)).toHaveText(["Port reopens after three-day closure"]);
+
+  // Back to Tous clears modality from the URL and drops the source_type predicate.
+  answer(["rec_photo", "rec_wport"]);
+  next = listed(page);
+  await modality.getByRole("button", { name: "Tous" }).click();
+  expect((await next).has("metadata")).toBe(false);
+  await expect(page).not.toHaveURL(/modality=/);
+  await expect(headlines(page)).toHaveText(["Harbor at dawn", "Port reopens after three-day closure"]);
+
+  // Search timing pill appears when timing is reported without altering the status count.
+  engine.explorer.timing = { routing: 12.2, encode: 24.4, fuse: 5.4 };
+  answer(["rec_photo"]);
+  next = listed(page);
+  await page.getByRole("searchbox", { name: "Chercher dans les documents" }).fill("harbor");
+  await next;
+  await expect(pills(page).getByRole("status")).toHaveText("1 résultat pour « harbor »");
+  await expect(pills(page).locator(".explorer-timing")).toHaveText("42 ms");
+
+  // No horizontal overflow on desktop or mobile, light or dark, and zero CSP violations.
+  for (const scheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme: scheme });
+    for (const vp of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+      await page.setViewportSize(vp);
+      const overflow = await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth);
+      expect(overflow, `${scheme} ${vp.width}x${vp.height}`).toBe(false);
+    }
+  }
+  cspViolations.push(...(await page.evaluate(() => (window as unknown as { __csp: string[] }).__csp)));
+  expect(cspViolations).toEqual([]);
+});

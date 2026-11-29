@@ -101,7 +101,7 @@ const TITLES: Record<View, string> = {
 };
 
 // The keys the Explorer keeps in the address (lib/explore.ts writeState).
-const EXPLORER_KEYS = ["q", "f", "range", "window", "sort", "selected"];
+const EXPLORER_KEYS = ["q", "f", "range", "window", "sort", "selected", "modality"];
 
 function urlState() {
   const p = new URLSearchParams(location.search);

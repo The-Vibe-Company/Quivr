@@ -1,0 +1,383 @@
+package plugin
+
+import (
+	"slices"
+	"sort"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
+)
+
+const (
+	legVisualDense         = "visual_dense"
+	maxRequests            = 8
+	maxQueryTextRunes      = 8192
+	maxVisualPrefixRunes   = 64
+	pureVisualMaxTextRunes = 40
+)
+
+func isImageQuery(req *quivrplugin.SearchRequest) bool {
+	return req != nil && req.Query.Modality == "image" && req.Query.BlobID != ""
+}
+
+func isImageOnlyScope(modalities []string) bool {
+	return len(modalities) == 1 && modalities[0] == "image"
+}
+
+func scopeAllowsImage(modalities []string) bool {
+	return len(modalities) == 0 || slices.Contains(modalities, "image")
+}
+
+func spaceIndexesImage(s quivrplugin.SearchSpace) bool {
+	return slices.Contains(s.Indexes, "image")
+}
+
+func spaceIndexesText(s quivrplugin.SearchSpace) bool {
+	return len(s.Indexes) == 0 || slices.Contains(s.Indexes, "text") || !slices.Contains(s.Indexes, "image")
+}
+
+func spaceQueriesText(s quivrplugin.SearchSpace) bool {
+	return len(s.QueryModalities) == 0 || slices.Contains(s.QueryModalities, "text")
+}
+
+func spaceQueriesImage(s quivrplugin.SearchSpace) bool {
+	return slices.Contains(s.QueryModalities, "image")
+}
+
+// servedTextSpace returns the first served space capable of text-to-text
+// dense search. On text-only corpora (including legacy spaces with empty
+// Indexes or QueryModalities), this returns the exact same space as
+// req.ServedSpace().
+func servedTextSpace(req *quivrplugin.SearchRequest) *quivrplugin.SearchSpace {
+	for i := range req.Spaces {
+		s := &req.Spaces[i]
+		if s.Role == "served" && spaceIndexesText(*s) && spaceQueriesText(*s) {
+			return s
+		}
+	}
+	return nil
+}
+
+// imageQuerySpaces returns spaces accepting image queries (query_modalities
+// includes "image"), preferring role == "served" spaces.
+func imageQuerySpaces(req *quivrplugin.SearchRequest) []quivrplugin.SearchSpace {
+	var served, fallback []quivrplugin.SearchSpace
+	for _, s := range req.Spaces {
+		if !spaceQueriesImage(s) {
+			continue
+		}
+		if s.Role == "served" {
+			served = append(served, s)
+		} else {
+			fallback = append(fallback, s)
+		}
+	}
+	if len(served) > 0 {
+		return served
+	}
+	return fallback
+}
+
+// servedImageIndexSpaces returns served spaces that index "image" segments and
+// accept text queries.
+func servedImageIndexSpaces(req *quivrplugin.SearchRequest) []quivrplugin.SearchSpace {
+	var out []quivrplugin.SearchSpace
+	for _, s := range req.Spaces {
+		if s.Role == "served" && spaceIndexesImage(s) && spaceQueriesText(s) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// textToImageSpaces resolves target vector spaces for Text->Image searches
+// (scope.modalities == ["image"]), preferring served image-indexing spaces,
+// falling back to non-served image-indexing spaces, and finally req.ServedSpace
+// only when its Indexes are unspecified (unknown) rather than explicitly non-image.
+func textToImageSpaces(req *quivrplugin.SearchRequest) []quivrplugin.SearchSpace {
+	if served := servedImageIndexSpaces(req); len(served) > 0 {
+		return served
+	}
+	var fallback []quivrplugin.SearchSpace
+	for _, s := range req.Spaces {
+		if spaceIndexesImage(s) && spaceQueriesText(s) {
+			fallback = append(fallback, s)
+		}
+	}
+	if len(fallback) > 0 {
+		return fallback
+	}
+	if sp := req.ServedSpace(); sp != nil && len(sp.Indexes) == 0 && spaceQueriesText(*sp) {
+		return []quivrplugin.SearchSpace{*sp}
+	}
+	return nil
+}
+
+func clampVisualK(configured int) int {
+	if configured <= 0 {
+		return 0
+	}
+	if configured > maxCandidates {
+		return maxCandidates
+	}
+	return configured
+}
+
+// applyVisualQueryPrefix prepends prefix to query on visual near_vector legs,
+// skipping when prefix or query is empty or when query already starts with
+// prefix (case-insensitively).
+func applyVisualQueryPrefix(query, prefix string) string {
+	qTrim := strings.TrimSpace(query)
+	pTrim := strings.TrimSpace(prefix)
+	if qTrim == "" || pTrim == "" {
+		return query
+	}
+	qLower := strings.ToLower(qTrim)
+	lastRune, _ := utf8.DecodeLastRuneInString(prefix)
+	if unicode.IsSpace(lastRune) && strings.HasPrefix(qLower, strings.ToLower(prefix)) {
+		return query
+	}
+	pTrimLower := strings.ToLower(pTrim)
+	if strings.HasPrefix(qLower, pTrimLower) {
+		rest := qLower[len(pTrimLower):]
+		if rest == "" {
+			return query
+		}
+		nextRune, _ := utf8.DecodeRuneInString(rest)
+		if !unicode.IsLetter(nextRune) && !unicode.IsDigit(nextRune) {
+			return query
+		}
+	}
+	var out string
+	if unicode.IsSpace(lastRune) {
+		out = prefix + qTrim
+	} else {
+		out = prefix + " " + qTrim
+	}
+	if utf8.RuneCountInString(out) > maxQueryTextRunes {
+		return query
+	}
+	return out
+}
+
+func filterModalitiesEqual(a, b *quivrplugin.CandidateFilter) bool {
+	var am, bm []string
+	if a != nil {
+		am = a.Modalities
+	}
+	if b != nil {
+		bm = b.Modalities
+	}
+	return slices.Equal(am, bm)
+}
+
+func requestMatchesSpec(a, b quivrplugin.CandidateRequest) bool {
+	return a.Primitive == b.Primitive &&
+		strings.TrimSpace(a.QueryText) == strings.TrimSpace(b.QueryText) &&
+		a.QueryBlobID == b.QueryBlobID &&
+		a.Space == b.Space &&
+		filterModalitiesEqual(a.Filter, b.Filter)
+}
+
+func requestFiltersOnlyImage(c quivrplugin.CandidateRequest) bool {
+	return c.Filter != nil && isImageOnlyScope(c.Filter.Modalities)
+}
+
+func candidateModality(c quivrplugin.Candidate, fromVisual bool) string {
+	if m := strings.TrimSpace(c.Modality); m != "" {
+		return m
+	}
+	if fromVisual || c.Region != nil {
+		return "image"
+	}
+	return "text"
+}
+
+// calibrateMinMax maps score into [0, 1] using the modality bucket's min/max.
+// Guards against division by zero when bucket size <= 1 or all scores are equal.
+func calibrateMinMax(score float64, st legStats) float64 {
+	if st.n <= 1 || st.max-st.min < 1e-12 {
+		return 1.0
+	}
+	return clamp01((score - st.min) / (st.max - st.min))
+}
+
+// fuseImageToImage deduplicates visual near_vector candidates by record,
+// keeping the highest-scoring segment per record with deterministic tie-breaks.
+func fuseImageToImage(visualCands []quivrplugin.Candidate) []*recordBundle {
+	if len(visualCands) == 0 {
+		return nil
+	}
+	byRecord := make(map[string]*recordBundle, len(visualCands))
+	for _, c := range visualCands {
+		if c.Modality == "" {
+			c.Modality = "image"
+		}
+		key := recordKey(c)
+		b, ok := byRecord[key]
+		if !ok {
+			byRecord[key] = &recordBundle{
+				RecordID:    key,
+				Title:       strings.TrimSpace(c.Title),
+				BestSeg:     c,
+				HasBestSeg:  true,
+				DenseScore:  c.Score,
+				HasDense:    true,
+				Modality:    candidateModality(c, true),
+				Stage1Score: c.Score,
+				FinalScore:  c.Score,
+				LegsMatched: 1,
+				Explanation: "newsroom(image,legs=1)",
+			}
+			continue
+		}
+		if c.Score > b.FinalScore || (c.Score == b.FinalScore && c.SegmentID < b.BestSeg.SegmentID) {
+			b.BestSeg = c
+			b.DenseScore = c.Score
+			b.Stage1Score = c.Score
+			b.FinalScore = c.Score
+			b.Modality = candidateModality(c, true)
+			if b.Title == "" {
+				b.Title = strings.TrimSpace(c.Title)
+			}
+		}
+	}
+	bundles := make([]*recordBundle, 0, len(byRecord))
+	for _, b := range byRecord {
+		bundles = append(bundles, b)
+	}
+	sortBundlesDeterministic(bundles)
+	return bundles
+}
+
+// isPureVisualBundle reports whether b is an image candidate with empty or
+// short text that a text-only cross-encoder reranker would mis-score.
+func isPureVisualBundle(b *recordBundle) bool {
+	if b == nil || !b.HasBestSeg {
+		return false
+	}
+	if b.effectiveModality() != "image" {
+		return false
+	}
+	text := strings.TrimSpace(candidateBodyText(b.BestSeg))
+	title := strings.TrimSpace(b.Title)
+	if title == "" {
+		title = strings.TrimSpace(b.BestSeg.Title)
+	}
+	combined := text
+	if title != "" {
+		if combined != "" {
+			combined = title + " " + combined
+		} else {
+			combined = title
+		}
+	}
+	return utf8.RuneCountInString(combined) <= pureVisualMaxTextRunes
+}
+
+// partitionPureVisual separates bundles into pinned pure-visual slot markers
+// and the remaining text-rerankable bundles in their Stage-1 order.
+func partitionPureVisual(bundles []*recordBundle) (isPinned []bool, textBundles []*recordBundle, pinnedCount int) {
+	isPinned = make([]bool, len(bundles))
+	textBundles = make([]*recordBundle, 0, len(bundles))
+	for i, b := range bundles {
+		if isPureVisualBundle(b) {
+			isPinned[i] = true
+			pinnedCount++
+		} else {
+			textBundles = append(textBundles, b)
+		}
+	}
+	return isPinned, textBundles, pinnedCount
+}
+
+// reassemblePreservedVisual splices reranked text bundles back around pinned
+// pure-visual slots, preserving exact pre-rerank slots for pure-visual hits
+// and interpolating monotonic scores across pinned runs when reranking succeeded.
+func reassemblePreservedVisual(orig []*recordBundle, isPinned []bool, rerankedText []*recordBundle, fallback bool) []*recordBundle {
+	out := make([]*recordBundle, len(orig))
+	ti := 0
+	for i := range orig {
+		if isPinned[i] {
+			out[i] = orig[i]
+		} else {
+			out[i] = rerankedText[ti]
+			ti++
+		}
+	}
+	if !fallback {
+		interpolatePinnedScores(out, isPinned)
+	}
+	return out
+}
+
+// interpolatePinnedScores assigns monotonically non-increasing FinalScores to
+// pinned pure-visual slots so the combined ranking preserves score monotonicity
+// between surrounding reranked text hits.
+func interpolatePinnedScores(out []*recordBundle, isPinned []bool) {
+	n := len(out)
+	for i := 0; i < n; {
+		if !isPinned[i] {
+			i++
+			continue
+		}
+		lo := i
+		for i < n && isPinned[i] {
+			i++
+		}
+		hi := i - 1
+		runLen := hi - lo + 1
+		hasPrev := lo > 0
+		hasNext := hi+1 < n
+		switch {
+		case hasPrev && hasNext:
+			prevScore := out[lo-1].FinalScore
+			nextScore := out[hi+1].FinalScore
+			for k := 0; k < runLen; k++ {
+				frac := float64(runLen-k) / float64(runLen+1)
+				out[lo+k].FinalScore = nextScore + frac*(prevScore-nextScore)
+			}
+		case hasNext:
+			nextScore := out[hi+1].FinalScore
+			for k := 0; k < runLen; k++ {
+				out[lo+k].FinalScore = nextScore + float64(runLen-k)*0.01
+			}
+		case hasPrev:
+			prevScore := out[lo-1].FinalScore
+			for k := 0; k < runLen; k++ {
+				out[lo+k].FinalScore = prevScore - float64(k+1)*0.01
+			}
+		}
+	}
+}
+
+// sortedModalityKeys returns the keys of m in deterministic ascending order.
+func sortedModalityKeys(m map[string]bool) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// filterQPPForBundles restricts a dense QPP candidate list to records present
+// in allowed, preserving descending order.
+func filterQPPForBundles(dense []quivrplugin.Candidate, allowed []*recordBundle) []quivrplugin.Candidate {
+	if len(dense) == 0 || len(allowed) == 0 {
+		return nil
+	}
+	keep := make(map[string]bool, len(allowed))
+	for _, b := range allowed {
+		keep[b.RecordID] = true
+	}
+	out := make([]quivrplugin.Candidate, 0, min(len(dense), len(allowed)))
+	for _, c := range dense {
+		if keep[recordKey(c)] {
+			out = append(out, c)
+		}
+	}
+	return out
+}

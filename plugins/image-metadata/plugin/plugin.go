@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -28,6 +29,11 @@ const (
 	maxThumbnailMaxEdge      = 1024
 	defaultThumbnailMaxBytes = 256 << 10
 	maxThumbnailMaxBytes     = 512 << 10
+	// The preview is the larger upright rendition a visual model or a detail
+	// view reads instead of the master (ADR 0010); the engine caps a preview
+	// at 2 MiB and 2048 pixels per edge.
+	previewMaxEdge  = 1024
+	previewMaxBytes = 1 << 20
 )
 
 type pluginConfig struct {
@@ -67,7 +73,7 @@ type imageMetadataPlugin struct{}
 // Normalize bounds and decodes one image, extracts its embedded EXIF, IPTC,
 // XMP and PNG text metadata, and returns a Manifest with the image Blob Part,
 // searchable text Parts, structured extensions, the Part's intrinsic facts and
-// an upright JPEG thumbnail the engine stores.
+// the upright JPEG thumbnail and preview the engine stores.
 func (imageMetadataPlugin) Normalize(ctx context.Context, req *quivrplugin.NormalizerRequest) (*quivrplugin.NormalizerResponse, error) {
 	cfg, err := decodeConfig(req.Configuration)
 	if err != nil {
@@ -100,9 +106,29 @@ func (imageMetadataPlugin) Normalize(ctx context.Context, req *quivrplugin.Norma
 	if err != nil {
 		resp.Warnings = append(resp.Warnings, quivrplugin.NormalizerWarning{Code: "thumbnail_skipped", Message: err.Error()})
 	} else {
-		resp.Derivatives = []quivrplugin.NormalizerDerivative{
-			quivrplugin.ImageRendition(imagePartKey, "thumbnail", "image/jpeg", thumb.width, thumb.height, thumb.data),
+		resp.Derivatives = append(resp.Derivatives,
+			quivrplugin.ImageRendition(imagePartKey, "thumbnail", "image/jpeg", thumb.width, thumb.height, thumb.data))
+	}
+	if wantsPreview(img, cfg.ThumbnailMaxEdge) {
+		if err := ctx.Err(); err != nil {
+			return nil, quivrplugin.RetryableError("deadline_exceeded", "normalization ran out of time")
+		}
+		preview, err := renderThumbnail(img, meta.orientation, previewMaxEdge, previewMaxBytes)
+		if err != nil {
+			resp.Warnings = append(resp.Warnings, quivrplugin.NormalizerWarning{Code: "preview_skipped", Message: err.Error()})
+		} else {
+			resp.Derivatives = append(resp.Derivatives,
+				quivrplugin.ImageRendition(imagePartKey, "preview", "image/jpeg", preview.width, preview.height, preview.data))
 		}
 	}
 	return resp, nil
+}
+
+// wantsPreview reports whether a preview would show more than the thumbnail:
+// only when the image's long edge exceeds the thumbnail edge, which also
+// leaves no room for a preview when thumbnail_max_edge is already 1024. A
+// smaller image is fully shown by its thumbnail and is never upscaled.
+func wantsPreview(img image.Image, thumbnailEdge int) bool {
+	b := img.Bounds()
+	return thumbnailEdge < previewMaxEdge && max(b.Dx(), b.Dy()) > thumbnailEdge
 }

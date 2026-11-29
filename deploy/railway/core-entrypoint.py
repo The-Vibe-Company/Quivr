@@ -215,6 +215,12 @@ def gemma_configuration(env):
             'usd_per_million_tokens': 0}
     if private_cpu:
         configuration.update(batch_size=1, max_batch_tokens=2048, max_concurrent_requests=1)
+    # Opt-in image indexing and image queries in a new multimodal space; unset
+    # or 0 keeps the text-only configuration, manifest and space unchanged.
+    if env.get('QUIVR_DEMO_ENABLE_IMAGES') == '1':
+        if private_cpu:
+            raise ValueError('QUIVR_DEMO_ENABLE_IMAGES needs the GPU EMBED_URL; the private CPU encoder is text-only')
+        configuration.update(enable_images=True, image_max_edge=512)
     return configuration
 
 

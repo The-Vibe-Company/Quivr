@@ -189,6 +189,22 @@ type PartContentReader interface {
 	PartObject(ctx context.Context, org, recordID, versionID, partKey, variant string) (corpusID string, object PartObject, err error)
 }
 
+// IngestionMedia is what multimodal ingestion reads about one published
+// Blob Part: its intrinsic size (zero when unknown) and the rendition a
+// visual model reads instead of the original, when one exists.
+type IngestionMedia struct {
+	Width, Height int
+	// Rendition is the Part's thumbnail, or else its preview; nil reads the
+	// original.
+	Rendition *Derivative
+}
+
+// IngestionMediaReader lists the IngestionMedia of a published Version's
+// Blob Parts by Part key. A Version not yet published has none.
+type IngestionMediaReader interface {
+	IngestionMedia(ctx context.Context, org, versionID string) (map[string]IngestionMedia, error)
+}
+
 // ObjectStreamer streams a stored object. The reader fails at the end, never
 // silently, when the bytes are not those of b.
 type ObjectStreamer interface {

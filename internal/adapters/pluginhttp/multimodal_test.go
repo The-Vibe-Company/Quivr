@@ -188,3 +188,107 @@ func TestMultimodalIngestionSignsBlobPartsAndMapsRegions(t *testing.T) {
 		t.Fatalf("transient blob store error: got %v, want ErrUnavailable", err)
 	}
 }
+
+type stubMedia struct {
+	media map[string]content.IngestionMedia
+	calls int
+}
+
+func (s *stubMedia) IngestionMedia(context.Context, string, string) (map[string]content.IngestionMedia, error) {
+	s.calls++
+	return s.media, nil
+}
+
+// A Plugin API 0.23 plugin reads each image Blob Part through its rendition
+// when the Version has one (a thumbnail, else a preview, chosen by the
+// store) and receives the Part's intrinsic size; a Part without a rendition
+// is read from its original. A 0.20 plugin keeps reading originals with no
+// size, even when renditions exist.
+func TestMultimodalIngestionPrefersRenditionsAndSendsDimensions(t *testing.T) {
+	ring, err := plugins.NewSigningKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signing, _ := json.Marshal(map[string]plugins.SigningKeys{"example.vision": ring})
+	t.Setenv(plugins.EnvSigningKeys, string(signing))
+	var received plugins.SegmentAndEmbedRequest
+	var pin *plugins.Pin
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveDiscovery(w, r, pin) {
+			return
+		}
+		received = plugins.SegmentAndEmbedRequest{}
+		if err := json.NewDecoder(r.Body).Decode(&received); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var segments []map[string]any
+		for _, bp := range received.BlobParts {
+			segments = append(segments, map[string]any{"part_key": bp.Key, "start": 0, "end": 0, "region": map[string]any{"coordinate_system": "normalized_bbox", "x": 0, "y": 0, "width": 1, "height": 1}, "vectors": map[string][]float64{"example.vision.image": {0.6, 0.8}}})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"segments": segments})
+	}))
+	defer srv.Close()
+
+	thumb := content.Blob{Key: "orgs/o1/sha256/thumb", SHA256: strings.Repeat("b", 64), Size: 2048}
+	blobs := stubBlobSource{blobs: map[string]content.VerifiedBlob{
+		"blob-photo": {ID: "blob-photo", MediaType: "image/png", Blob: content.Blob{Key: "uploads/photo", SHA256: strings.Repeat("a", 64), Size: 9 << 20}},
+		"blob-scan":  {ID: "blob-scan", MediaType: "image/webp", Blob: content.Blob{Key: "uploads/scan", SHA256: strings.Repeat("c", 64), Size: 4096}},
+	}}
+	media := &stubMedia{media: map[string]content.IngestionMedia{
+		"photo": {Width: 4000, Height: 3000, Rendition: &content.Derivative{PartKey: "photo", Kind: "image_rendition", Variant: "thumbnail", MediaType: "image/jpeg", Width: 512, Height: 384, Blob: thumb}},
+		"scan":  {Width: 800, Height: 600},
+	}}
+	v := content.Version{ID: "ver-1", RecordID: "rec-1", Manifest: content.Manifest{Kind: "manifest", Parts: []content.Part{
+		{Key: "photo", Role: "image", Content: content.Text{Kind: "blob", BlobID: "blob-photo", MediaType: "image/png"}},
+		{Key: "caption", ParentKey: "photo", Role: "caption", Content: content.Text{Kind: "text", Text: "Harbour lights"}},
+		{Key: "scan", Role: "image", Content: content.Text{Kind: "blob", BlobID: "blob-scan", MediaType: "image/webp"}},
+	}}}
+	for _, tc := range []struct {
+		api  string
+		want []plugins.IngestionBlobPart
+	}{
+		{">=0.23.0 <0.24.0", []plugins.IngestionBlobPart{
+			{Key: "photo", Role: "image", BlobID: "blob-photo", MediaType: "image/jpeg", SizeBytes: thumb.Size, SHA256: thumb.SHA256, Width: 4000, Height: 3000},
+			{Key: "scan", Role: "image", BlobID: "blob-scan", MediaType: "image/webp", SizeBytes: 4096, SHA256: strings.Repeat("c", 64), Width: 800, Height: 600},
+		}},
+		{">=0.20.0 <0.21.0", []plugins.IngestionBlobPart{
+			{Key: "photo", Role: "image", BlobID: "blob-photo", MediaType: "image/png", SizeBytes: 9 << 20, SHA256: strings.Repeat("a", 64)},
+			{Key: "scan", Role: "image", BlobID: "blob-scan", MediaType: "image/webp", SizeBytes: 4096, SHA256: strings.Repeat("c", 64)},
+		}},
+	} {
+		t.Run(tc.api, func(t *testing.T) {
+			manifest := strings.Replace(multimodalManifest, `">=0.20.0 <0.21.0"`, `"`+tc.api+`"`, 1)
+			pin, err = plugins.LoadPinManifest([]byte(manifest), "vision", plugins.PinConfig{Endpoint: srv.URL})
+			if err != nil {
+				t.Fatal(err)
+			}
+			signer := &stubSigner{}
+			ingestor := pluginhttp.Ingestor{Pin: pin, BlobSource: blobs, Signer: signer, Media: media}
+			if _, err := ingestor.SegmentAndEmbed(context.Background(), "org-1", "corpus-1", v, []string{"example.vision.image@1"}); err != nil {
+				t.Fatal(err)
+			}
+			if len(received.BlobParts) != len(tc.want) {
+				t.Fatalf("blob_parts %+v", received.BlobParts)
+			}
+			for n, got := range received.BlobParts {
+				want := tc.want[n]
+				wantURL := "https://storage.example/signed/" + map[string]string{"blob-photo": "uploads/photo", "blob-scan": "uploads/scan"}[want.BlobID]
+				if want.SHA256 == thumb.SHA256 {
+					wantURL = "https://storage.example/signed/" + thumb.Key
+				}
+				if got.Reference.URL != wantURL {
+					t.Fatalf("part %s signed %s, want %s", got.Key, got.Reference.URL, wantURL)
+				}
+				got.Reference = plugins.NormalizerReference{}
+				if got != want {
+					t.Fatalf("part %d: %+v, want %+v", n, got, want)
+				}
+			}
+		})
+	}
+	if media.calls != 1 {
+		t.Fatalf("media read %d times, want once for the 0.23 plugin", media.calls)
+	}
+}

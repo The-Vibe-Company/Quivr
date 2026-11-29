@@ -97,21 +97,27 @@ class Encoder:
             config_kwargs={'audio_config': None},
             model_kwargs={'torch_dtype': torch.bfloat16})
 
+    # Modal allows a single @modal.batched method and no other @modal.method on the
+    # same class. Accepting either text strings or image dicts lets text and image
+    # requests share one warm GPU container with dynamic batching.
     @modal.batched(max_batch_size=32, wait_ms=20)
-    def encode(self, texts: list[str]) -> list[list[float]]:
-        from embedding_api import encode_batch
-        return encode_batch(self.model, texts)
+    def encode(self, items: list) -> list[list[float] | None]:
+        from embedding_api import DIMENSIONS, InvalidRequest, encode_batch
 
-    @modal.batched(max_batch_size=8, wait_ms=20)
-    def encode_image(self, items: list[dict]) -> list[list[float] | None]:
-        from embedding_api import DIMENSIONS, InvalidRequest
+        if all(isinstance(item, str) for item in items):
+            return encode_batch(self.model, items)
 
-        images = []
+        results: list[list[float] | None] = [None] * len(items)
+        text_indices, text_inputs = [], []
         pure_indices, pure_inputs = [], []
         joint_indices, joint_inputs = [], []
-        results = [None] * len(items)
+        images = []
         try:
             for index, item in enumerate(items):
+                if isinstance(item, str):
+                    text_indices.append(index)
+                    text_inputs.append(item)
+                    continue
                 try:
                     image = _prepare_image(item['bytes'], item.get('max_edge', DEFAULT_IMAGE_MAX_EDGE))
                 except InvalidRequest:
@@ -126,6 +132,10 @@ class Encoder:
                 else:
                     pure_indices.append(index)
                     pure_inputs.append(image)
+
+            if text_inputs:
+                for index, vector in zip(text_indices, encode_batch(self.model, text_inputs)):
+                    results[index] = vector
 
             for indices, batch in ((pure_indices, pure_inputs), (joint_indices, joint_inputs)):
                 if not batch:
@@ -147,7 +157,6 @@ class Encoder:
                 image.close()
         return results
 
-
 # Authentication and validation run on CPU before any GPU dispatch. GPU containers
 # receive no bearer secret. Both layers scale to zero by default.
 web_image = (modal.Image.debian_slim(python_version='3.12')
@@ -168,20 +177,16 @@ def web():
         # gather preserves OpenAI's request order even when calls complete out of order.
         return await asyncio.gather(*(encoder.encode.remote.aio(text) for text in texts))
 
-    async def encode_one_image(item):
-        vector = await encoder.encode_image.remote.aio(item)
+    async def encode_one(item):
+        payload = item['text'] if item['type'] == 'text' else item
+        vector = await encoder.encode.remote.aio(payload)
         if vector is None:
             raise InvalidRequest('input')
         return vector
 
     async def embed_multimodal(items):
-        # Dispatch text and image items to their respective dynamic GPU batchers while
-        # preserving exact OpenAI request index order.
-        return await asyncio.gather(*(
-            encoder.encode.remote.aio(item['text'])
-            if item['type'] == 'text'
-            else encode_one_image(item)
-            for item in items
-        ))
+        # Each call supplies one item to the unified @modal.batched encoder while
+        # gather preserves exact OpenAI request index order.
+        return await asyncio.gather(*(encode_one(item) for item in items))
 
     return create_app(os.environ['EMBED_API_KEY'], embed, embed_multimodal=embed_multimodal)

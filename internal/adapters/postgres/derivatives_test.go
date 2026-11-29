@@ -165,6 +165,38 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 		t.Fatalf("orphan derivative: %v", err)
 	}
 
+	// Multimodal ingestion reads each Blob Part's intrinsic size and its
+	// thumbnail, else its preview, else nothing (the original).
+	versions := postgres.VersionStore{Pool: pool}
+	media, err := versions.IngestionMedia(ctx, org, versionID)
+	if d := media["image"].Rendition; err != nil || len(media) != 1 || media["image"].Width != 64 || media["image"].Height != 48 || d == nil ||
+		d.Variant != "thumbnail" || d.Blob.Key != objectKey || d.Blob.SHA256 != content.Hash(thumbnail) || d.Blob.Size != int64(len(thumbnail)) || d.MediaType != "image/png" || d.Width != 16 || d.Height != 12 {
+		t.Fatalf("ingestion media %+v %+v %v", media, media["image"].Rendition, err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO version_derivatives(organization,version_id,part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer) VALUES($1,$2,'image','image_rendition','preview','preview-object','image/jpeg',7,$3,32,24,'example.photo@1.0.0')`,
+		org, versionID, content.Hash([]byte("preview"))); err != nil {
+		t.Fatal(err)
+	}
+	if media, err = versions.IngestionMedia(ctx, org, versionID); err != nil || media["image"].Rendition == nil || media["image"].Rendition.Variant != "thumbnail" {
+		t.Fatalf("thumbnail beside a preview: %+v %v", media, err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM version_derivatives WHERE organization=$1 AND version_id=$2 AND variant='thumbnail'`, org, versionID); err != nil {
+		t.Fatal(err)
+	}
+	if media, err = versions.IngestionMedia(ctx, org, versionID); err != nil || media["image"].Rendition == nil || media["image"].Rendition.Variant != "preview" || media["image"].Rendition.Blob.Key != "preview-object" {
+		t.Fatalf("preview only: %+v %v", media, err)
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM version_derivatives WHERE organization=$1 AND version_id=$2`, org, versionID); err != nil {
+		t.Fatal(err)
+	}
+	if media, err = versions.IngestionMedia(ctx, org, versionID); err != nil || media["image"].Rendition != nil || media["image"].Width != 64 {
+		t.Fatalf("no rendition: %+v %v", media, err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO version_derivatives(organization,version_id,part_key,kind,variant,object_key,media_type,byte_length,sha256,width,height,producer) VALUES($1,$2,'image','image_rendition','thumbnail',$3,'image/png',$4,$5,16,12,'example.photo@1.0.0')`,
+		org, versionID, objectKey, len(thumbnail), content.Hash(thumbnail)); err != nil {
+		t.Fatal(err)
+	}
+
 	editor := visibility.WithPrincipals(ctx, []string{"group:editors"})
 	read := func(ctx context.Context, scope corpus.Scope, recordID, partKey, variant string) ([]byte, content.PartObject, error) {
 		object, err := contents.PartContent(ctx, scope, recordID, versionID, partKey, variant)

@@ -156,11 +156,43 @@ const typed = (value: Scalar, type?: Field["type"]): Scalar =>
       ? value === "true"
       : value;
 
+/** The content variant served by the streaming part content proxy. */
+export type ContentVariant = "thumbnail" | "preview" | "original";
+
+/** Proxy URL for a Blob Part's content bytes (`thumbnail`, `preview`, or `original`). */
+export const partContentUrl = (
+  recordId: string,
+  versionId: string,
+  partKey: string,
+  variant: ContentVariant = "thumbnail",
+) =>
+  `/demo/explore/records/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}/parts/${encodeURIComponent(partKey)}/content?variant=${variant}`;
+
+export type Modality = "all" | "text" | "image";
+
+export const IMAGE_SOURCE_TYPES = ["image", "photo"] as const;
+export const TEXT_SOURCE_TYPES = [
+  "news_item",
+  "rss",
+  "document",
+  "mail",
+  "social",
+  "text",
+  "article",
+  "web",
+] as const;
+
 /**
  * The engine's predicates for what is picked: a value list per field, one
- * period for another date field, and the timeline's range.
+ * period for another date field, the timeline's range, and the modality
+ * source_type filter when active without an explicit source_type pick.
  */
-export function predicatesOf(selection: Selection, types: Map<string, Field["type"]>, range?: Range) {
+export function predicatesOf(
+  selection: Selection,
+  types: Map<string, Field["type"]>,
+  range?: Range,
+  modality?: Modality,
+) {
   const out = Object.entries(selection)
     // A field of unknown type cannot be filtered on yet, and a date value
     // that is not a period cannot bound one: both are left out.
@@ -177,6 +209,13 @@ export function predicatesOf(selection: Selection, types: Map<string, Field["typ
         : { field, any_of: values.map((v) => typed(v, types.get(field))) },
     );
   if (range) out.push({ field: TIMELINE_FIELD, ...rangeBounds(range) });
+  if (!selection["metadata.source_type"]?.length) {
+    if (modality === "image") {
+      out.push({ field: "metadata.source_type", any_of: [...IMAGE_SOURCE_TYPES] });
+    } else if (modality === "text") {
+      out.push({ field: "metadata.source_type", any_of: [...TEXT_SOURCE_TYPES] });
+    }
+  }
   return out.sort((a, b) => a.field.localeCompare(b.field));
 }
 
@@ -192,6 +231,8 @@ export interface ExplorerState {
   sort: Sort;
   /** The document in the preview. */
   selected: string | null;
+  /** Optional modality filter (`"image"` | `"text"`; omitted when `"all"`). */
+  modality?: Modality;
 }
 
 // A period that names a real day: "2026-02-31" does not.
@@ -212,7 +253,7 @@ const rangeOf = (raw: string | null): Range | undefined => {
     : undefined;
 };
 
-/** The Explorer's state from its address: q, f=field:value…, from..to, window, sort, selected. */
+/** The Explorer's state from its address: q, f=field:value…, from..to, window, sort, selected, modality. */
 export function readState(params: URLSearchParams): ExplorerState {
   const selection: Selection = {};
   for (const pick of params.getAll("f")) {
@@ -224,6 +265,9 @@ export function readState(params: URLSearchParams): ExplorerState {
     const values = (selection[field] ||= []);
     if (!values.includes(value)) values.push(value);
   }
+  const rawModality = params.get("modality");
+  const modality: Modality | undefined =
+    rawModality === "image" || rawModality === "text" ? rawModality : undefined;
   return {
     q: params.get("q") || "",
     selection,
@@ -231,6 +275,7 @@ export function readState(params: URLSearchParams): ExplorerState {
     window: rangeOf(params.get("window")),
     sort: params.get("sort") === "relevance" ? "relevance" : "recent",
     selected: params.get("selected"),
+    ...(modality ? { modality } : {}),
   };
 }
 
@@ -244,6 +289,7 @@ export function writeState(state: ExplorerState) {
   if (state.window) p.set("window", `${state.window.from}..${state.window.to}`);
   if (state.sort !== "recent") p.set("sort", state.sort);
   if (state.selected) p.set("selected", state.selected);
+  if (state.modality === "image" || state.modality === "text") p.set("modality", state.modality);
   return p;
 }
 
@@ -402,23 +448,275 @@ export function fieldValues(version: VersionDetail, field: Field): Scalar[] {
   return list.filter((v): v is Scalar => ["string", "number", "boolean"].includes(typeof v));
 }
 
-/** A Version's title and readable texts, the HTML it was cut from left out. */
+export interface ImageCamera {
+  make?: string;
+  model?: string;
+  lens?: string;
+}
+
+export interface ImageExposure {
+  f_number?: number;
+  exposure_time_s?: number;
+  iso?: number;
+  focal_length_mm?: number;
+}
+
+export interface ImageLocation {
+  sublocation?: string;
+  city?: string;
+  state?: string;
+  country?: string;
+}
+
+/** Structured facts from the `image-metadata.image` extension (v1). */
+export interface ImageMetadata {
+  width?: number;
+  height?: number;
+  format?: string;
+  exif_orientation?: number;
+  camera?: ImageCamera;
+  exposure?: ImageExposure;
+  location?: ImageLocation;
+  captured_at?: string;
+  title?: string;
+  headline?: string;
+  caption?: string;
+  keywords?: string[];
+  creator?: string[];
+  credit?: string;
+  source?: string;
+  copyright?: string;
+}
+
+const asRecord = (value: unknown): Record<string, unknown> | null =>
+  value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+const nonEmpty = (value: unknown): string | undefined =>
+  typeof value === "string" && value.trim() ? value.trim() : undefined;
+const positiveNum = (value: unknown): number | undefined =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+const stringList = (value: unknown): string[] | undefined => {
+  if (!Array.isArray(value)) return undefined;
+  const items = value.map(nonEmpty).filter((v): v is string => !!v);
+  return items.length ? items : undefined;
+};
+
+/** The Version's primary image Blob Part, if any. */
+export function imagePartOf(version: VersionDetail | null | undefined) {
+  const parts = version?.manifest?.parts || [];
+  return (
+    parts.find(
+      (p): p is Part & { content: { kind: "blob"; blob_id: string; media_type: string } } =>
+        p.content.kind === "blob" && p.role === "image",
+    ) ||
+    parts.find(
+      (p): p is Part & { content: { kind: "blob"; blob_id: string; media_type: string } } =>
+        p.content.kind === "blob" && p.content.media_type.toLowerCase().startsWith("image/"),
+    )
+  );
+}
+
+/** Structured EXIF/IPTC facts from `version.extensions["image-metadata.image"].data`. */
+export function imageMetadataOf(version: VersionDetail | null | undefined): ImageMetadata | null {
+  const raw = asRecord(version?.extensions?.["image-metadata.image"]?.data);
+  if (!raw) return null;
+  const out: ImageMetadata = {};
+  const width = positiveNum(raw.width);
+  const height = positiveNum(raw.height);
+  const format = nonEmpty(raw.format);
+  const orientation = positiveNum(raw.exif_orientation);
+  if (width !== undefined) out.width = width;
+  if (height !== undefined) out.height = height;
+  if (format) out.format = format;
+  if (orientation !== undefined) out.exif_orientation = orientation;
+
+  const camRaw = asRecord(raw.camera);
+  if (camRaw) {
+    const camera: ImageCamera = {};
+    const make = nonEmpty(camRaw.make);
+    const model = nonEmpty(camRaw.model);
+    const lens = nonEmpty(camRaw.lens);
+    if (make) camera.make = make;
+    if (model) camera.model = model;
+    if (lens) camera.lens = lens;
+    if (Object.keys(camera).length) out.camera = camera;
+  }
+
+  const expRaw = asRecord(raw.exposure);
+  if (expRaw) {
+    const exposure: ImageExposure = {};
+    const fNumber = positiveNum(expRaw.f_number);
+    const timeS = positiveNum(expRaw.exposure_time_s);
+    const iso = positiveNum(expRaw.iso);
+    const focal = positiveNum(expRaw.focal_length_mm);
+    if (fNumber !== undefined) exposure.f_number = fNumber;
+    if (timeS !== undefined) exposure.exposure_time_s = timeS;
+    if (iso !== undefined) exposure.iso = Math.round(iso);
+    if (focal !== undefined) exposure.focal_length_mm = focal;
+    if (Object.keys(exposure).length) out.exposure = exposure;
+  }
+
+  const locRaw = asRecord(raw.location);
+  if (locRaw) {
+    const location: ImageLocation = {};
+    const sublocation = nonEmpty(locRaw.sublocation);
+    const city = nonEmpty(locRaw.city);
+    const state = nonEmpty(locRaw.state);
+    const country = nonEmpty(locRaw.country);
+    if (sublocation) location.sublocation = sublocation;
+    if (city) location.city = city;
+    if (state) location.state = state;
+    if (country) location.country = country;
+    if (Object.keys(location).length) out.location = location;
+  }
+
+  const capturedAt = nonEmpty(raw.captured_at);
+  const title = nonEmpty(raw.title);
+  const headline = nonEmpty(raw.headline);
+  const caption = nonEmpty(raw.caption);
+  const keywords = stringList(raw.keywords);
+  const creator = stringList(raw.creator);
+  const credit = nonEmpty(raw.credit);
+  const source = nonEmpty(raw.source);
+  const copyright = nonEmpty(raw.copyright);
+  if (capturedAt) out.captured_at = capturedAt;
+  if (title) out.title = title;
+  if (headline) out.headline = headline;
+  if (caption) out.caption = caption;
+  if (keywords) out.keywords = keywords;
+  if (creator) out.creator = creator;
+  if (credit) out.credit = credit;
+  if (source) out.source = source;
+  if (copyright) out.copyright = copyright;
+
+  return Object.keys(out).length ? out : null;
+}
+
+const shortNumber = (n: number) =>
+  Number.isInteger(n) ? String(n) : n.toLocaleString("fr-FR", { maximumFractionDigits: 1 });
+
+function formatExposureTime(seconds: number) {
+  if (seconds < 1) {
+    const denom = Math.round(1 / seconds);
+    if (denom >= 2 && Math.abs(seconds - 1 / denom) / seconds < 0.01) {
+      return `1/${denom} s`;
+    }
+  }
+  return `${seconds.toLocaleString("fr-FR", { maximumFractionDigits: 4 })} s`;
+}
+
+/** Structured EXIF/IPTC facts formatted as `[label, value]` pairs for display. */
+export function imageFactRows(meta: ImageMetadata, { includeKeywords = false } = {}): [string, string][] {
+  const rows: [string, string][] = [];
+  if (meta.width && meta.height) {
+    rows.push(["Dimensions", `${countLabel(meta.width)} × ${countLabel(meta.height)} px`]);
+  }
+  if (meta.format) {
+    rows.push(["Format", meta.format.toUpperCase()]);
+  }
+  if (meta.camera) {
+    const { make, model, lens } = meta.camera;
+    const body =
+      make && model
+        ? model.toLowerCase().startsWith(make.toLowerCase())
+          ? model
+          : `${make} ${model}`
+        : model || make || "";
+    const cameraText = [body, lens].filter(Boolean).join(" · ");
+    if (cameraText) rows.push(["Appareil", cameraText]);
+  }
+  if (meta.exposure) {
+    const { focal_length_mm, f_number, exposure_time_s, iso } = meta.exposure;
+    const parts: string[] = [];
+    if (focal_length_mm !== undefined) parts.push(`${shortNumber(focal_length_mm)} mm`);
+    if (f_number !== undefined) parts.push(`f/${shortNumber(f_number)}`);
+    if (exposure_time_s !== undefined) {
+      parts.push(formatExposureTime(exposure_time_s));
+    }
+    if (iso !== undefined) parts.push(`ISO ${iso}`);
+    if (parts.length) rows.push(["Exposition", parts.join(" · ")]);
+  }
+  if (meta.captured_at) {
+    rows.push(["Prise de vue", valueLabel(meta.captured_at, "datetime")]);
+  }
+  if (meta.location) {
+    const loc = [meta.location.sublocation, meta.location.city, meta.location.state, meta.location.country]
+      .filter(Boolean)
+      .join(", ");
+    if (loc) rows.push(["Lieu", loc]);
+  }
+  if (meta.creator?.length) rows.push(["Auteur", meta.creator.join(", ")]);
+  if (meta.credit) rows.push(["Crédit", meta.credit]);
+  if (meta.source) rows.push(["Source", meta.source]);
+  if (meta.copyright) rows.push(["Droits", meta.copyright]);
+  if (includeKeywords && meta.keywords?.length) rows.push(["Mots-clés", meta.keywords.join(", ")]);
+  return rows;
+}
+
+/** Filename extracted from a Record's source key, used as fallback title for untitled images. */
+export function filenameFrom(recordKey?: string) {
+  if (!recordKey) return "";
+  const clean = recordKey.trim().split(/[?#]/, 1)[0];
+  const last = clean.split(/[/\\]+/).filter(Boolean).at(-1) || "";
+  try {
+    return decodeURIComponent(last).replace(/\s+/g, " ").trim();
+  } catch {
+    return last.replace(/\s+/g, " ").trim();
+  }
+}
+
+/** Total search duration (ms) from Server-Timing phases, or undefined when empty. */
+export function searchTimingMs(timing?: Record<string, number>): number | undefined {
+  if (!timing) return undefined;
+  const entries = Object.entries(timing).filter(
+    ([, ms]) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0,
+  );
+  if (!entries.length) return undefined;
+  if (typeof timing.total === "number" && Number.isFinite(timing.total) && timing.total >= 0) {
+    return Math.round(timing.total);
+  }
+  return Math.round(entries.reduce((sum, [, ms]) => sum + ms, 0));
+}
+
+/** Phase-by-phase tooltip summary of a search response's Server-Timing map. */
+export function formatTimingDetail(timing?: Record<string, number>): string {
+  if (!timing) return "";
+  return Object.entries(timing)
+    .filter(([, ms]) => typeof ms === "number" && Number.isFinite(ms) && ms >= 0)
+    .map(([phase, ms]) => `${phase} : ${ms.toLocaleString("fr-FR", { maximumFractionDigits: 1 })} ms`)
+    .join(" · ");
+}
+
+/**
+ * A Version's title and readable texts, the HTML it was cut from left out.
+ * Captions (`role === "caption"`) and raw technical metadata blobs
+ * (`role === "metadata"`) are returned separately so callers can render
+ * captions cleanly and omit raw metadata dumps when structured EXIF/IPTC
+ * facts are displayed.
+ */
 export function textsOf(version: VersionDetail) {
   const parts = version.manifest.parts.filter(
     (p): p is Part & { content: { kind: "text"; text: string } } =>
       p.content.kind === "text" && p.role !== "source_html" && !!p.content.text.trim(),
   );
   const title = parts.find((p) => p.role === "title");
+  const rest = parts.filter((p) => p !== title).map((p) => ({ key: p.key, role: p.role, text: p.content.text }));
   return {
     title: title?.content.text.trim() || "",
-    texts: parts.filter((p) => p !== title).map((p) => ({ key: p.key, role: p.role, text: p.content.text })),
+    texts: rest.filter((p) => p.role !== "caption" && p.role !== "metadata"),
+    captions: rest.filter((p) => p.role === "caption"),
+    metadata: rest.filter((p) => p.role === "metadata"),
   };
 }
 
-/** How many words a Version's title and texts hold. */
+/** How many words a Version's title, captions and texts hold. */
 export function wordCount(version: VersionDetail) {
-  const { title, texts } = textsOf(version);
-  return [title, ...texts.map((t) => t.text)].join(" ").split(/\s+/).filter(Boolean).length;
+  const { title, captions, texts } = textsOf(version);
+  return [title, ...captions.map((c) => c.text), ...texts.map((t) => t.text)]
+    .join(" ")
+    .split(/\s+/)
+    .filter(Boolean).length;
 }
 
 /**
@@ -428,13 +726,15 @@ export function wordCount(version: VersionDetail) {
 export function changeSummary(before: VersionDetail, after: VersionDetail) {
   const a = textsOf(before);
   const b = textsOf(after);
+  const bodyA = [...a.captions, ...a.texts];
+  const bodyB = [...b.captions, ...b.texts];
   const out: string[] = [];
   if (a.title.trim() !== b.title.trim()) out.push("titre corrigé");
-  const paragraphs = b.texts.length - a.texts.length;
+  const paragraphs = bodyB.length - bodyA.length;
   if (paragraphs) out.push(`${paragraphs > 0 ? "+" : "−"}${Math.abs(paragraphs)} §`);
   else {
     // Words replaced count once: the larger of those added and removed.
-    const changes = diffWords(a.texts.map((t) => t.text).join("\n\n"), b.texts.map((t) => t.text).join("\n\n"));
+    const changes = diffWords(bodyA.map((t) => t.text).join("\n\n"), bodyB.map((t) => t.text).join("\n\n"));
     const words = (kind: string) =>
       changes.filter((c) => c.kind === kind).reduce((n, c) => n + c.text.split(/\s+/).filter(Boolean).length, 0);
     const changed = Math.max(words("added"), words("removed"));

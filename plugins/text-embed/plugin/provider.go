@@ -3,6 +3,7 @@ package plugin
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -143,7 +144,6 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 			body["input_type"] = "search_document"
 		}
 	}
-	encoded, _ := json.Marshal(body)
 	estimate := 0
 	if knownCost != nil {
 		estimate = *knownCost
@@ -157,6 +157,45 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 			return nil, err
 		}
 	}
+	return p.send(ctx, body, path, len(inputs), mode, invocations, admitted, estimate)
+}
+
+// imageInput is one image the model embeds, sent inline as base64.
+type imageInput struct {
+	mediaType string
+	data      []byte
+}
+
+// imageTokenEstimate is the usage logged for an image when the provider
+// reports no token count.
+const imageTokenEstimate = 256
+
+// requestImages embeds images (at most maxImagesPerRequest) in one OpenAI
+// /embeddings call with image_base64 inputs resized to image_max_edge.
+func (p provider) requestImages(ctx context.Context, images []imageInput, mode string, invocations []string) ([][]float32, error) {
+	c := p.config
+	if c.Auth != "none" && p.key == "" {
+		if mode == "document" {
+			return nil, quivrplugin.RetryableIngestError("provider_credentials", "provider credentials unavailable")
+		}
+		return nil, quivrplugin.TerminalIngestError("provider_credentials", "EMBED_API_KEY is required")
+	}
+	inputs := make([]map[string]any, len(images))
+	for n, image := range images {
+		inputs[n] = map[string]any{"type": "image_base64", "media_type": image.mediaType, "data": base64.StdEncoding.EncodeToString(image.data), "max_edge": c.ImageMaxEdge}
+	}
+	body := map[string]any{"model": c.Model, "input": inputs}
+	if c.SendDimensions {
+		body["dimensions"] = c.Dimensions
+	}
+	return p.send(ctx, body, "/embeddings", len(images), mode, invocations, false, imageTokenEstimate*len(images))
+}
+
+// send posts one embedding request with bounded retries and returns count
+// validated vectors. admitted means the caller already holds a gate slot.
+func (p provider) send(ctx context.Context, body map[string]any, path string, count int, mode string, invocations []string, admitted bool, estimate int) ([][]float32, error) {
+	c := p.config
+	encoded, _ := json.Marshal(body)
 	client := p.client
 	if client == nil {
 		client = newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, c.MaxConcurrentRequests)
@@ -195,7 +234,7 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 				p.gate.onBackoff()
 			}
 			p.gate.release()
-			p.usage(invocations, len(inputs), mode, attempt, 0, estimate, true)
+			p.usage(invocations, count, mode, attempt, 0, estimate, true)
 			return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider request failed or timed out")
 		}
 		data, readErr := io.ReadAll(io.LimitReader(res.Body, 16<<20+1))
@@ -212,17 +251,17 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 		}
 		p.gate.release()
 		if res.StatusCode == 200 && readErr == nil && len(data) <= 16<<20 {
-			vectors, tokens, known, err := decodeVectors(data, c, len(inputs))
+			vectors, tokens, known, err := decodeVectors(data, c, count)
 			if err == nil {
 				p.gate.onSuccess()
 			}
 			if !known {
 				tokens = estimate
 			}
-			p.usage(invocations, len(inputs), mode, attempt, res.StatusCode, tokens, !known)
+			p.usage(invocations, count, mode, attempt, res.StatusCode, tokens, !known)
 			return vectors, err
 		}
-		p.usage(invocations, len(inputs), mode, attempt, res.StatusCode, estimate, true)
+		p.usage(invocations, count, mode, attempt, res.StatusCode, estimate, true)
 		if res.StatusCode == 200 {
 			return nil, quivrplugin.RetryableIngestError("invalid_provider_response", "provider response is unreadable or too large")
 		}
