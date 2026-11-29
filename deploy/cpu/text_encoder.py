@@ -48,6 +48,9 @@ SUPPORTED_BACKENDS = (BACKEND_AUTO, BACKEND_ONNX, BACKEND_PYTORCH)
 DEFAULT_ONNX_MODEL_FILE = 'onnx/model_quantized.onnx'
 MAX_SEQUENCE_LENGTH = 2048
 DEFAULT_QUERY_MAX_TOKENS = 256
+MIN_QUERY_MAX_TOKENS = 32
+# Startup warmup length: a representative short query, so startup stays fast.
+WARMUP_TOKENS = 32
 MULTIMODAL_FEATURE_DIM = 512
 ONNX_MATMUL_NBITS_ACCURACY_LEVEL = 4
 _MULTIMODAL_INPUTS = ('image_features', 'video_features', 'audio_features')
@@ -160,8 +163,10 @@ def _resolve_intra_op_threads(*, threads, max_running):
 def _resolve_max_tokens(max_tokens=None):
     """Select query truncation length from explicit config, env override, or query default."""
     if max_tokens is not None:
-        if type(max_tokens) is not int or not 1 <= max_tokens <= MAX_SEQUENCE_LENGTH:
-            raise ValueError(f'max_tokens must be an integer from 1 to {MAX_SEQUENCE_LENGTH}')
+        if type(max_tokens) is not int or not MIN_QUERY_MAX_TOKENS <= max_tokens <= MAX_SEQUENCE_LENGTH:
+            raise ValueError(
+                f'max_tokens must be an integer from {MIN_QUERY_MAX_TOKENS} to {MAX_SEQUENCE_LENGTH}'
+            )
         return max_tokens
     raw = os.environ.get('QUIVR_QUERY_ENCODER_MAX_TOKENS')
     if raw is not None and raw.strip():
@@ -169,9 +174,9 @@ def _resolve_max_tokens(max_tokens=None):
         if not stripped.isascii() or not stripped.isdecimal():
             raise ValueError('QUIVR_QUERY_ENCODER_MAX_TOKENS must be an integer')
         value = int(stripped)
-        if not 1 <= value <= MAX_SEQUENCE_LENGTH:
+        if not MIN_QUERY_MAX_TOKENS <= value <= MAX_SEQUENCE_LENGTH:
             raise ValueError(
-                f'QUIVR_QUERY_ENCODER_MAX_TOKENS must be from 1 to {MAX_SEQUENCE_LENGTH}'
+                f'QUIVR_QUERY_ENCODER_MAX_TOKENS must be from {MIN_QUERY_MAX_TOKENS} to {MAX_SEQUENCE_LENGTH}'
             )
         return value
     return DEFAULT_QUERY_MAX_TOKENS
@@ -340,7 +345,8 @@ class OnnxTextEncoder:
         if not self._has_sentence_embedding and 'last_hidden_state' not in self._output_names:
             raise RuntimeError('ONNX graph must expose sentence_embedding or last_hidden_state')
         pad_id = tokenizer.token_to_id('<pad>')
-        tokenizer.enable_padding(pad_id=0 if pad_id is None else pad_id, pad_token='<pad>')
+        self._pad_id = 0 if pad_id is None else pad_id
+        tokenizer.enable_padding(pad_id=self._pad_id, pad_token='<pad>')
         tokenizer.enable_truncation(max_length=max_length)
         self._empty_features = np_module.zeros((0, MULTIMODAL_FEATURE_DIM), dtype=np_module.float32)
         self._empty_features.flags.writeable = False
@@ -362,24 +368,41 @@ class OnnxTextEncoder:
             encoded = self._tokenizer.encode_batch(batch)
             input_ids = np.asarray([item.ids for item in encoded], dtype=np.int64)
             attention_mask = np.asarray([item.attention_mask for item in encoded], dtype=np.int64)
-            feeds = {'input_ids': input_ids, 'attention_mask': attention_mask}
-            for name in _MULTIMODAL_INPUTS:
-                if name in self._input_names:
-                    feeds[name] = self._empty_features
-            if self._has_sentence_embedding:
-                vectors = self._session.run(['sentence_embedding'], feeds)[0]
-            else:
-                hidden = self._session.run(['last_hidden_state'], feeds)[0]
-                mask = attention_mask[:, :, None].astype(np.float32)
-                denom = np.maximum(mask.sum(axis=1), 1e-12)
-                vectors = (hidden * mask).sum(axis=1) / denom
-            vectors = np.asarray(vectors, dtype=np.float32)
-            if normalize_embeddings:
-                norms = np.linalg.norm(vectors, axis=1, keepdims=True)
-                vectors = vectors / np.maximum(norms, 1e-12)
-            chunks.append(vectors)
+            chunks.append(self._embed(input_ids, attention_mask, normalize_embeddings))
         result = chunks[0] if len(chunks) == 1 else np.concatenate(chunks, axis=0)
         return result if convert_to_numpy else result.tolist()
+
+    def warmup(self):
+        """Run one synthetic WARMUP_TOKENS-token encode so the first real query skips ORT cold start.
+
+        Queries themselves are never padded (padding costs more compute than it saves on CPU);
+        only this synthetic input is padded, with attention_mask 0 past the real tokens.
+        """
+        np = self._np
+        item = self._tokenizer.encode_batch([WARMUP_TEXT])[0]
+        pad = max(0, WARMUP_TOKENS - len(item.ids))
+        input_ids = np.asarray([list(item.ids) + [self._pad_id] * pad], dtype=np.int64)
+        attention_mask = np.asarray([list(item.attention_mask) + [0] * pad], dtype=np.int64)
+        return self._embed(input_ids, attention_mask, True).tolist()
+
+    def _embed(self, input_ids, attention_mask, normalize_embeddings):
+        np = self._np
+        feeds = {'input_ids': input_ids, 'attention_mask': attention_mask}
+        for name in _MULTIMODAL_INPUTS:
+            if name in self._input_names:
+                feeds[name] = self._empty_features
+        if self._has_sentence_embedding:
+            vectors = self._session.run(['sentence_embedding'], feeds)[0]
+        else:
+            hidden = self._session.run(['last_hidden_state'], feeds)[0]
+            mask = attention_mask[:, :, None].astype(np.float32)
+            denom = np.maximum(mask.sum(axis=1), 1e-12)
+            vectors = (hidden * mask).sum(axis=1) / denom
+        vectors = np.asarray(vectors, dtype=np.float32)
+        if normalize_embeddings:
+            norms = np.linalg.norm(vectors, axis=1, keepdims=True)
+            vectors = vectors / np.maximum(norms, 1e-12)
+        return vectors
 
 
 def _load_onnx_model(model_dir, lock, threads, *, intra_op_threads=None, max_tokens=DEFAULT_QUERY_MAX_TOKENS):
@@ -480,7 +503,9 @@ def load_model(model_dir=DEFAULT_MODEL_DIR, *, threads=None, lock_path=None, bac
             intra_op_threads=intra_op_threads, max_tokens=effective_max_tokens,
         )
     runtime_metadata['max_running'] = effective_max_running
-    warm_vectors = encode_batch(model, [WARMUP_TEXT])
+    # One synthetic warmup before readiness. The ONNX encoder pads it to WARMUP_TOKENS;
+    # the PyTorch path has no fixed shapes, so it warms with the plain text.
+    warm_vectors = model.warmup() if selected_backend == BACKEND_ONNX else encode_batch(model, [WARMUP_TEXT])
     response_vectors(warm_vectors, 1)
     identity.update(runtime_metadata)
     return model, identity

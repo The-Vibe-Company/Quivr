@@ -35,12 +35,28 @@ type provider struct {
 }
 
 func newProviderHTTPClient(timeout time.Duration, maxConcurrent int) *http.Client {
+	return newHTTPClient(timeout, maxConcurrent, false)
+}
+
+// newLoopbackHTTPClient serves the local query encoder. Its JSON bodies are tiny
+// and never leave the host, so compression only costs CPU; idle connections stay
+// pooled so a burst of concurrent queries reuses them instead of reconnecting.
+func newLoopbackHTTPClient(timeout time.Duration, maxConcurrent int) *http.Client {
+	return newHTTPClient(timeout, maxConcurrent, true)
+}
+
+func newHTTPClient(timeout time.Duration, maxConcurrent int, loopback bool) *http.Client {
 	transport := http.DefaultTransport
 	if base, ok := http.DefaultTransport.(*http.Transport); ok {
 		cloned := base.Clone()
 		cloned.MaxIdleConns = max(128, maxConcurrent*2)
 		cloned.MaxIdleConnsPerHost = max(32, maxConcurrent*2)
 		cloned.IdleConnTimeout = 90 * time.Second
+		cloned.DisableCompression = loopback
+		if loopback {
+			// Far above the provider gate, so it bounds stray sockets without ever queueing a query.
+			cloned.MaxConnsPerHost = max(64, maxConcurrent*8)
+		}
 		transport = cloned
 	}
 	return &http.Client{
@@ -105,7 +121,7 @@ func (i *ingester) localQueries(ctx context.Context, endpoint string) error {
 		local:   true,
 		counter: counter,
 		gate:    newProviderGate(4),
-		client:  newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, 4),
+		client:  newLoopbackHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, 4),
 	}
 	return nil
 }
