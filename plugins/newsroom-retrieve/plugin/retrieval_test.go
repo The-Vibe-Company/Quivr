@@ -68,7 +68,7 @@ func TestHighPerfDefaultsEnabledOutOfTheBox(t *testing.T) {
 		cfg.CascadeMediumJaccardThreshold != 0.30 || cfg.CascadeMediumMarginThreshold != 0.08 || cfg.CascadeMediumDGapThreshold != 1.50 {
 		t.Fatalf("unexpected 3-tier adaptive cascade defaults: %+v", cfg)
 	}
-	if cfg.VisualDenseK != 50 || cfg.VisualQueryPrefix != "" || cfg.ModalityCalibration != "minmax" || cfg.RerankVisualMode != "preserve_rank" {
+	if cfg.VisualDenseK != 50 || cfg.VisualQueryPrefix != "" || cfg.ModalityCalibration != "minmax" || cfg.RerankVisualMode != "rerank_all" {
 		t.Fatalf("unexpected multimodal defaults: %+v", cfg)
 	}
 	if got := clampK(250, 10); got != 250 {

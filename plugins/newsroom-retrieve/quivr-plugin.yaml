@@ -155,7 +155,8 @@ configuration:
         type: string
       rerank_instruction:
         type: string
-        description: Optional rubric/instruction forwarded to instruction-aware TEI rerankers (e.g. Qwen3-Reranker).
+        default: Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query
+        description: Rubric/instruction forwarded to instruction-aware TEI rerankers (e.g. Qwen3-Reranker). The default is one rubric for mixed corpora that judges articles and photos alike; set an empty string to send none.
       rerank_top_k:
         type: integer
         minimum: 1
@@ -182,6 +183,30 @@ configuration:
         minimum: 200
         maximum: 32000
         default: 2000
+        description: Maximum surrogate length per text candidate sent to the reranker.
+      rerank_photo_max_chars:
+        type: integer
+        minimum: 200
+        maximum: 4000
+        default: 400
+        description: Maximum surrogate length per photo candidate (never above the text or band cap in force). Sections are kept in the order [TITLE], [CAPTION], then metadata, so overflow trims the trailing metadata first.
+      rerank_confidence_gate_lo:
+        type: number
+        minimum: -50
+        maximum: 50
+        default: -2.2
+        description: Lower end of the confidence gate for rerank_ranking "zscore" in logit space. When the best raw reranker logit is at or below it, the blend falls back to the pure Stage-1 ranking.
+      rerank_confidence_gate_hi:
+        type: number
+        minimum: -50
+        maximum: 50
+        default: 2.2
+        description: Upper end of the confidence gate. The best raw logit maps linearly from [lo, hi] onto [0, 1] and scales rerank_weight; at or above it the full weight applies. A value not above rerank_confidence_gate_lo disables the gate.
+      rerank_depth_policy:
+        type: string
+        enum: [fixed, map_safe, map_fast]
+        default: fixed
+        description: Reranking depth. "fixed" scores the top rerank_top_k candidates in one request. "map_safe" and "map_fast" are modality-adaptive progressive policies (full tier only) that use a probe request (10 candidates, or 5 text + 5 photos on mixed scopes), read the intent from the probe, then score only the extra candidates that intent warrants in at most one more request, ranking the scored set above the Stage-1 tail. "map_safe" keeps ranking quality at about 43% fewer reranker tokens, "map_fast" about 53% fewer.
       rerank_timeout_ms:
         type: integer
         minimum: 100
@@ -287,8 +312,8 @@ configuration:
       rerank_visual_mode:
         type: string
         enum: [preserve_rank, rerank_all, skip_rerank]
-        default: preserve_rank
-        description: Deep cross-encoder policy for visual candidates. "preserve_rank" holds pure-visual image candidates at their pre-rerank rank slots while reranking text candidates around them; "rerank_all" reranks visual candidates alongside text within the configured rerank window (rerank_top_k plus any Recall Band); "skip_rerank" skips reranking when scope.modalities is ["image"] (Image-to-Image queries always skip text reranking).
+        default: rerank_all
+        description: Deep cross-encoder policy for visual candidates. "preserve_rank" (opt-in) holds pure-visual image candidates at their pre-rerank rank slots while reranking text candidates around them; "rerank_all" reranks visual candidates alongside text within the configured rerank window (rerank_top_k plus any Recall Band); "skip_rerank" skips reranking when scope.modalities is ["image"] (Image-to-Image queries always skip text reranking).
     if:
       properties:
         rerank_protocol:

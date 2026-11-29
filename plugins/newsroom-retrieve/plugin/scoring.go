@@ -515,8 +515,9 @@ func joinUniqueTrimmed(lists ...[]string) string {
 //	[DATE] ...
 //	[TOPICS] ...
 //
-// Empty sections are omitted and the caption is budgeted so trailing structured
-// metadata stays within maxChars. Returns ("", false) for pure-text Records or
+// Empty sections are omitted and the result is strictly capped at maxChars
+// runes; the caption is kept ahead of the structured metadata, so overflow
+// trims the trailing sections first. Returns ("", false) for pure-text Records or
 // uncaptioned photos without structured metadata.
 func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
 	if b == nil || !b.HasBestSeg || maxChars <= 0 || b.effectiveModality() != "image" {
@@ -577,25 +578,20 @@ func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
 		tailSections = append(tailSections, "[TOPICS] "+topics)
 	}
 
-	reservedRunes := utf8.RuneCountInString(headSection)
-	for _, sec := range tailSections {
-		if reservedRunes > 0 {
-			reservedRunes++
-		}
-		reservedRunes += utf8.RuneCountInString(sec)
-	}
-
 	var sections []string
 	if headSection != "" {
 		sections = append(sections, headSection)
 	}
 	if caption != "" {
+		// The caption outranks structured metadata: it is budgeted against the
+		// title only, so the final maxChars cap trims trailing [LOCATION] /
+		// [DATE] / [TOPICS] sections first and never starves the caption.
 		const captionPrefix = "[CAPTION] "
 		overhead := utf8.RuneCountInString(captionPrefix)
-		if reservedRunes > 0 {
+		if headSection != "" {
 			overhead++
 		}
-		budget := maxChars - reservedRunes - overhead
+		budget := maxChars - utf8.RuneCountInString(headSection) - overhead
 		if budget > 0 {
 			sections = append(sections, captionPrefix+truncateRunes(caption, budget))
 		}
@@ -706,6 +702,23 @@ func buildSurrogate(b *recordBundle, maxChars int) string {
 	return res
 }
 
+// buildRerankDoc builds the reranker document for b. Photo Records use the
+// compact photo surrogate capped at photoMaxChars (never above maxChars); every
+// other Record keeps the full inverted-pyramid surrogate (or, when lead is set,
+// the compact title+lead view) capped at maxChars.
+func buildRerankDoc(b *recordBundle, maxChars, photoMaxChars int, lead bool) string {
+	if photoMaxChars <= 0 || photoMaxChars > maxChars {
+		photoMaxChars = maxChars
+	}
+	if photo, ok := buildPhotoSurrogate(b, photoMaxChars); ok {
+		return photo
+	}
+	if lead {
+		return buildLeadView(b, maxChars)
+	}
+	return buildSurrogate(b, maxChars)
+}
+
 // buildLeadView builds a compact title+lead view for the Recall Band, strictly
 // bounded to maxChars runes.
 func buildLeadView(b *recordBundle, maxChars int) string {
@@ -773,6 +786,34 @@ func zScores(vals []float64) []float64 {
 		out[i] = (v - mean) / std
 	}
 	return out
+}
+
+// confidenceGateWeight scales the reranker blend weight w by the reranker's
+// confidence: conf = max(rawLogits) mapped linearly from [lo, hi] onto [0, 1]
+// and clamped. A low maximum margin means the cross-encoder found nothing it
+// is sure about, so the Stage-1 signal keeps more weight. The gate is disabled
+// (returns w) when hi <= lo or there are no logits.
+func confidenceGateWeight(rawLogits []float64, w, lo, hi float64) float64 {
+	if len(rawLogits) == 0 || !(hi > lo) {
+		return w
+	}
+	conf := slices.Max(rawLogits)
+	return w * math.Min(1, math.Max(0, (conf-lo)/(hi-lo)))
+}
+
+// gatedZBlend blends the z-scored pooled reranker logits with the z-scored
+// Stage-1 scores using the confidence-gated weight wq (see
+// confidenceGateWeight). Logits from every modality are pooled and standardized
+// together; there is no per-modality transform. It returns the blended scores
+// and the effective weight wq.
+func gatedZBlend(rawLogits, base []float64, w, lo, hi float64) ([]float64, float64) {
+	wq := confidenceGateWeight(rawLogits, w, lo, hi)
+	zr, zb := zScores(rawLogits), zScores(base)
+	out := make([]float64, len(rawLogits))
+	for i := range out {
+		out[i] = wq*zr[i] + (1-wq)*zb[i]
+	}
+	return out, wq
 }
 
 func minMaxNormalize(vals []float64) []float64 {
