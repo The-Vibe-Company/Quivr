@@ -18,6 +18,13 @@
 //     record, and a burst flag for many distinct emitters inside a short span.
 //   - Editorial noise: a structural classifier (see noise.go).
 //
+// Two optional layers sit on top. A Framer (framing.go) asks a /v1/classify
+// endpoint for the observable tone of the wording (supportive, critical,
+// neutral or contested) with one shared-prefix request; it is off unless a
+// caller builds one. BuildReport (report.go) wraps Evaluate and the optional
+// framing in the versioned SignalReport JSON envelope, and falls back to the
+// pure CPU report whenever framing is off or fails.
+//
 // Evaluate is safe for concurrent use.
 package signals
 
@@ -86,40 +93,42 @@ func (n *Neighbor) event() string {
 	return n.ID
 }
 
-// Result is the full signal set for one record.
+// Result is the full signal set for one record. The JSON names are the stable
+// wire contract of SignalReport (see report.go); match_id is omitted for
+// breaking_new, every other field is always present.
 type Result struct {
-	Relation Relation
+	Relation Relation `json:"relation"`
 	// EventID is inherited from the best matching neighbor, else the record's ID.
-	EventID string
+	EventID string `json:"event_id"`
 	// MatchID is the best matching neighbor, empty for breaking_new.
-	MatchID string
+	MatchID string `json:"match_id,omitempty"`
 	// Cosine is the raw cosine with the best match; Score is the adjusted value
 	// compared with the threshold. Both are 0 without a match.
-	Cosine float64
-	Score  float64
+	Cosine float64 `json:"cosine"`
+	Score  float64 `json:"score"`
 	// CrossLanguage reports that both languages are known and differ.
-	CrossLanguage bool
+	CrossLanguage bool `json:"cross_language"`
 	// SameEmitter reports that the best match has the record's emitter.
-	SameEmitter bool
+	SameEmitter bool `json:"same_emitter"`
 	// Containment is the share of the record's word 5-grams found in the best
 	// match; Ratio = Containment / (Containment + RelayCosineWeight*Cosine).
-	Containment float64
-	Ratio       float64
+	Containment float64 `json:"containment"`
+	Ratio       float64 `json:"ratio"`
 	// IndependentEmitters counts distinct emitters in the event, the record
 	// included.
-	IndependentEmitters int
+	IndependentEmitters int `json:"independent_emitters"`
 	// EarliestRecordID is the earliest (PublishedAt, ID) record of the event
 	// among the record and the neighbors supplied.
-	EarliestRecordID string
+	EarliestRecordID string `json:"earliest_record_id"`
 	// DistinctEmittersWindow is the largest number of distinct emitters of the
 	// event inside any span of BurstWindowMinutes. Burst is true when it reaches
 	// BurstMinEmitters. Both describe the event, not arrival order.
-	DistinctEmittersWindow int
-	Burst                  bool
+	DistinctEmittersWindow int  `json:"distinct_emitters_window"`
+	Burst                  bool `json:"burst"`
 	// Noise is the structural editorial class; NoiseScore is the winning score
 	// (the best score when substantive).
-	Noise      NoiseType
-	NoiseScore float64
+	Noise      NoiseType `json:"noise"`
+	NoiseScore float64   `json:"noise_score"`
 }
 
 // Sentinel errors, matched with errors.Is.
