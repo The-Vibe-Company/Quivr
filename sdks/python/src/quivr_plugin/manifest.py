@@ -5,7 +5,7 @@ import datetime
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -14,7 +14,7 @@ import yaml
 from .api_versions import FEATURE_SINCE, PLUGIN_API_VERSION, SUPPORTED_PLUGIN_API_VERSIONS
 from .errors import ConfigurationError
 from .models import PluginManifest
-from .schema import protocol_errors, schema_errors
+from .schema import compile_schema, protocol_errors, schema_errors, validate_with
 
 MANIFEST_FILE = "quivr-plugin.yaml"
 DEFAULT_MAX_RESPONSE_BYTES = 4 << 20
@@ -89,6 +89,16 @@ class LoadedManifest:
     path: Path
     raw: bytes
     model: PluginManifest
+    _validators: dict[str, Any] = field(default_factory=dict, init=False, repr=False, compare=False)
+
+    def _schema_validator(self, key: str, schema: Any) -> Any:
+        if schema is None:
+            return None
+        validator = self._validators.get(key)
+        if validator is None:
+            validator = compile_schema(schema)
+            self._validators[key] = validator
+        return validator
 
     @property
     def digest(self) -> str:
@@ -190,13 +200,19 @@ class LoadedManifest:
 
     def validate_expression(self, expression: Any) -> list[str]:
         """Problems of a Saved Query expression against the declared expression_schema."""
+        if not isinstance(expression, dict):
+            return [f"/: expected an object, got {json.dumps(expression)[:64]}"]
         subscription = self.model.contributions.subscription
-        return _object_problems(subscription.expression_schema if subscription else None, expression)
+        validator = self._schema_validator("expression", subscription.expression_schema if subscription else None)
+        return [] if validator is None else validate_with(validator, expression)
 
     def validate_subscription_configuration(self, configuration: Any) -> list[str]:
         """Problems of a Subscription evaluator configuration against the declared configuration_schema."""
+        if not isinstance(configuration, dict):
+            return [f"/: expected an object, got {json.dumps(configuration)[:64]}"]
         subscription = self.model.contributions.subscription
-        return _object_problems(subscription.configuration_schema if subscription else None, configuration)
+        validator = self._schema_validator("subscription_configuration", subscription.configuration_schema if subscription else None)
+        return [] if validator is None else validate_with(validator, configuration)
 
     @property
     def configuration_schema(self) -> Any:
@@ -204,7 +220,14 @@ class LoadedManifest:
 
     def validate_configuration(self, configuration: Any) -> None:
         """Raise ConfigurationError when configuration violates the manifest configuration schema."""
-        validate_configuration(self.configuration_schema, configuration)
+        if not isinstance(configuration, dict):
+            raise ConfigurationError([f"/: expected an object, got {json.dumps(configuration)[:64]}"])
+        validator = self._schema_validator("configuration", self.configuration_schema)
+        if validator is None:
+            return
+        problems = validate_with(validator, configuration)
+        if problems:
+            raise ConfigurationError(problems)
 
 
 def _jsonable(value: Any) -> Any:

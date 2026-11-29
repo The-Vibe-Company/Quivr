@@ -27,6 +27,8 @@ class Model:
 
 
 _hints: dict[type, dict[str, Any]] = {}
+_PRIMITIVE_TYPES = frozenset((str, int, float, bool, type(None)))
+_NUMBER_TYPES = frozenset((float, int))
 
 
 def _type_hints(cls: type) -> dict[str, Any]:
@@ -36,6 +38,8 @@ def _type_hints(cls: type) -> dict[str, Any]:
 
 
 def _encode(value: Any) -> Any:
+    if type(value) in _PRIMITIVE_TYPES:
+        return value
     if isinstance(value, Credential):
         return REDACTED
     if isinstance(value, Model):
@@ -49,6 +53,8 @@ def _encode(value: Any) -> Any:
         return out
     if isinstance(value, dict):
         return {key: _encode(item) for key, item in value.items()}
+    if type(value) is list and (not value or set(map(type, value)).issubset(_NUMBER_TYPES)):
+        return list(value)
     if isinstance(value, (list, tuple)):
         return [_encode(item) for item in value]
     return value
@@ -74,6 +80,8 @@ def _decode(tp: Any, data: Any, path: str) -> Any:
         if not isinstance(data, list):
             raise ValueError(f"{path}: expected an array")
         (item,) = typing.get_args(tp)
+        if item is float and (not data or set(map(type, data)).issubset(_NUMBER_TYPES)):
+            return list(data)
         return [_decode(item, value, f"{path}[{i}]") for i, value in enumerate(data)]
     if origin is dict:
         if not isinstance(data, dict):

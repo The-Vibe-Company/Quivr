@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 from functools import cache, lru_cache
 from importlib import resources
 from typing import Any
@@ -11,6 +12,85 @@ from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
 _BASE = "https://quivr.invalid/contracts/"
+_VECTOR_ELEMENT_TYPES = frozenset((float, int))
+_VECTOR_SENTINEL = [0.0]
+
+
+def _is_valid_vector(vector: Any) -> bool:
+    """Fast-path check for JSON Schema vector arrays (1..4096 finite numbers, no bools)."""
+    if type(vector) is not list:
+        return False
+    length = len(vector)
+    if length < 1 or length > 4096:
+        return False
+    if not set(map(type, vector)).issubset(_VECTOR_ELEMENT_TYPES):
+        return False
+    try:
+        if math.isfinite(sum(vector)):
+            return True
+    except (TypeError, OverflowError):
+        pass
+    try:
+        return all(map(math.isfinite, vector))
+    except (TypeError, OverflowError):
+        return False
+
+
+def _elide_valid_subscription_vectors(document: Any) -> Any:
+    """Return a shallow view of a subscription request with valid numeric vectors replaced by [0.0].
+
+    Invalid vectors are left untouched so jsonschema reports the exact schema error and pointer.
+    """
+    if not isinstance(document, dict):
+        return document
+    out: dict[str, Any] | None = None
+
+    record = document.get("record")
+    if isinstance(record, dict):
+        parts = record.get("parts")
+        if isinstance(parts, list):
+            new_parts: list[Any] | None = None
+            for i, part in enumerate(parts):
+                if not isinstance(part, dict):
+                    continue
+                vectors = part.get("vectors")
+                if not isinstance(vectors, list) or not vectors:
+                    continue
+                new_vectors: list[Any] | None = None
+                for j, seg in enumerate(vectors):
+                    if isinstance(seg, dict):
+                        vec = seg.get("vector")
+                        if type(vec) is list and len(vec) > 1 and _is_valid_vector(vec):
+                            if new_vectors is None:
+                                new_vectors = list(vectors)
+                            new_vectors[j] = {**seg, "vector": _VECTOR_SENTINEL}
+                if new_vectors is not None:
+                    if new_parts is None:
+                        new_parts = list(parts)
+                    new_parts[i] = {**part, "vectors": new_vectors}
+            if new_parts is not None:
+                out = {**document, "record": {**record, "parts": new_parts}}
+
+    evaluations = document.get("evaluations")
+    if isinstance(evaluations, list):
+        new_evals: list[Any] | None = None
+        for i, ev in enumerate(evaluations):
+            if not isinstance(ev, dict):
+                continue
+            qv = ev.get("query_vector")
+            if isinstance(qv, dict):
+                vec = qv.get("vector")
+                if type(vec) is list and len(vec) > 1 and _is_valid_vector(vec):
+                    if new_evals is None:
+                        new_evals = list(evaluations)
+                    new_evals[i] = {**ev, "query_vector": {**qv, "vector": _VECTOR_SENTINEL}}
+        if new_evals is not None:
+            if out is None:
+                out = {**document, "evaluations": new_evals}
+            else:
+                out["evaluations"] = new_evals
+
+    return document if out is None else out
 
 
 @cache
@@ -42,19 +122,30 @@ def _format(errors) -> list[str]:
 def protocol_errors(schema_file: str, value: Any) -> list[str]:
     """Return "<JSON pointer>: <message>" problems of value against a protocol schema file,
     such as "normalizer-request.schema.json"."""
-    return _format(_validator(schema_file).iter_errors(value))
+    target = _elide_valid_subscription_vectors(value) if schema_file == "subscription-request.schema.json" else value
+    return _format(_validator(schema_file).iter_errors(target))
 
 
 @lru_cache(maxsize=128)
-def _checked_schema(document: str) -> Any:
+def _compiled_validator(document: str) -> Draft202012Validator:
     # Copy the schema from its content key: callers may mutate their input,
-    # while each invocation constructs its own validator from checked rules.
+    # while the cached validator retains its own immutable checked copy.
     schema = json.loads(document)
     Draft202012Validator.check_schema(schema)
-    return schema
+    return Draft202012Validator(schema)
+
+
+def compile_schema(schema: Any) -> Draft202012Validator:
+    """Return a cached, checked Draft 2020-12 validator for a plugin-declared schema."""
+    document = json.dumps(schema, sort_keys=True, separators=(",", ":"))
+    return _compiled_validator(document)
+
+
+def validate_with(validator: Draft202012Validator, value: Any) -> list[str]:
+    """Validate value using a precompiled Draft 2020-12 validator."""
+    return _format(validator.iter_errors(value))
 
 
 def schema_errors(schema: Any, value: Any) -> list[str]:
     """Validate value against a plugin-declared JSON Schema 2020-12 document."""
-    document = json.dumps(schema, sort_keys=True, separators=(",", ":"))
-    return _format(Draft202012Validator(_checked_schema(document)).iter_errors(value))
+    return validate_with(compile_schema(schema), value)

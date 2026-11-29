@@ -37,6 +37,20 @@ type matchCommitter struct {
 	wg     sync.WaitGroup
 }
 
+func (b *matchCommitter) unwrapEvaluationStore() EvaluationStore {
+	return b.EvaluationStore
+}
+
+func unwrapEvaluationStore(store EvaluationStore) EvaluationStore {
+	for {
+		u, ok := store.(interface{ unwrapEvaluationStore() EvaluationStore })
+		if !ok {
+			return store
+		}
+		store = u.unwrapEvaluationStore()
+	}
+}
+
 func startMatchCommitter(ctx context.Context, store EvaluationStore) (EvaluationStore, func()) {
 	batched, ok := store.(MatchBatchStore)
 	if !ok {

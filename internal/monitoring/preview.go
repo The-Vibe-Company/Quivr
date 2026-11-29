@@ -247,7 +247,7 @@ func (s Service) previewOne(ctx context.Context, evaluator EvaluationPort, org s
 		}
 		return nil, err
 	}
-	if err := loadVectors(ctx, evaluator, s.Versions, org, r.CorpusID, r.VersionID, &article); err != nil {
+	if err := loadVectors(ctx, evaluator, s.Versions, org, r.CorpusID, r.VersionID, &article, []BatchItem{item}); err != nil {
 		return nil, err
 	}
 	outcomes, err := evaluator.Evaluate(ctx, Batch{Organization: org, CorpusID: r.CorpusID, RecordID: r.RecordID, VersionID: r.VersionID,

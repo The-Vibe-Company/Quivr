@@ -175,6 +175,52 @@ class SubscriptionTest(unittest.TestCase):
         body["record"]["provenance"]["origin"] = "robot"
         self.assertEqual(self.plugin.evaluate(body).status, 400)
 
+    def test_vector_validation_fast_path_preserves_errors_and_does_not_mutate_input(self):
+        from quivr_plugin.schema import protocol_errors
+
+        body = request()
+        vec = [0.25] * 768
+        body["record"]["vector_space_id"] = "s1"
+        body["record"]["vectors_ready"] = True
+        body["record"]["parts"][0]["vectors"] = [{"segment_id": "seg-1", "vector": vec}]
+        body["evaluations"][0]["query_vector"] = {"vector_space_id": "s1", "vector": list(vec)}
+        self.assertEqual(protocol_errors("subscription-request.schema.json", body), [])
+        # Caller's vectors must remain intact (not replaced by sentinel).
+        self.assertEqual(len(body["record"]["parts"][0]["vectors"][0]["vector"]), 768)
+        self.assertEqual(len(body["evaluations"][0]["query_vector"]["vector"]), 768)
+
+        for label, bad_vec in [
+            ("empty", []),
+            ("too_long", [0.1] * 4097),
+            ("bool_element", [True, 0.5]),
+            ("string_element", ["bad", 0.5]),
+        ]:
+            with self.subTest(case=label):
+                bad = request()
+                bad["record"]["parts"][0]["vectors"] = [{"segment_id": "seg-1", "vector": bad_vec}]
+                problems = protocol_errors("subscription-request.schema.json", bad)
+                self.assertTrue(any(p.startswith("/record/parts/0/vectors/0/vector") for p in problems), problems)
+
+                bad_q = request()
+                bad_q["evaluations"][0]["query_vector"] = {"vector_space_id": "s1", "vector": bad_vec}
+                q_problems = protocol_errors("subscription-request.schema.json", bad_q)
+                self.assertTrue(any(p.startswith("/evaluations/0/query_vector/vector") for p in q_problems), q_problems)
+
+    def test_manifest_caches_compiled_schema_validators(self):
+        from unittest.mock import patch
+        from quivr_plugin import manifest as manifest_mod
+
+        expr = {"kind": "substring", "text": "harbour"}
+        # Warm the manifest's cached validators once.
+        self.assertEqual(self.plugin.manifest.validate_expression(expr), [])
+        self.assertEqual(self.plugin.manifest.validate_subscription_configuration({}), [])
+        self.plugin.manifest.validate_configuration({"mode": "ok"})
+        with patch.object(manifest_mod, "compile_schema", side_effect=AssertionError("validator must be cached")):
+            for _ in range(10):
+                self.assertEqual(self.plugin.manifest.validate_expression(expr), [])
+                self.assertEqual(self.plugin.manifest.validate_subscription_configuration({}), [])
+                self.plugin.manifest.validate_configuration({"mode": "ok"})
+
 
 if __name__ == "__main__":
     unittest.main()
