@@ -189,6 +189,12 @@ func (cfg Config) purgeTimeout() (time.Duration, error) {
 	return timeout, nil
 }
 
+const maxCoverageCacheTTL = 5 * time.Second
+
+func coverageCacheTTL(refresh time.Duration) time.Duration {
+	return min(refresh, maxCoverageCacheTTL)
+}
+
 func (c RetrievalConfig) coverageRefresh() (time.Duration, error) {
 	if c.CoverageRefresh == "" {
 		return 10 * time.Second, nil
@@ -933,6 +939,7 @@ func Run(command string, args ...string) error {
 	search := retrieval.Service{Embedder: embedding, Routing: baseline, Registry: spaceSnapshots, Projection: metadataProjection, Content: contents, Thumbnails: blobs}
 	if command == "api" {
 		search.QueryVectors = retrieval.NewQueryVectorCache()
+		search.Coverage = &retrieval.CoverageCache{TTL: coverageCacheTTL(coverageRefresh)}
 	}
 	// External normalization runs in the worker only, before publication.
 	normalizer := normalization.Service{Content: contents, Store: normalizations, Signer: blobs, Pin: live, Plugin: pluginhttp.Normalizer{}}

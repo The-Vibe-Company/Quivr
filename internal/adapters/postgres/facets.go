@@ -46,7 +46,7 @@ func decodeFacets(fields []content.FacetField, counted [][]rawBucket) ([]content
 // whose ID sorts under it: a uniform sample, since Record IDs are hashes.
 func facetRows(ctx context.Context, db querier, org string, q content.FacetQuery, below string) ([][]rawBucket, error) {
 	out := make([][]rawBucket, len(q.Fields))
-	if len(q.Records.FilterRoutes) == 0 {
+	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
 		return out, nil
 	}
 	args := []any{org, q.Records.CorpusIDs}
@@ -63,55 +63,61 @@ func facetRows(ctx context.Context, db querier, org string, q content.FacetQuery
 		where += ` AND records.id COLLATE "C" >= ` + bind(recordIDPrefix) + ` AND records.id COLLATE "C" < ` + bind(below)
 	}
 	where += " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.")
-	columns, branches := []string{}, []string{}
-	groups := []string{}
-	multi := len(q.Fields) > 1
+
+	columns := make([]string, 0, len(q.Fields))
 	dateFields := []int{}
 	for i, f := range q.Fields {
 		column := fmt.Sprintf("f%d", i)
-		columns = append(columns, "pm.data -> "+bind(f.Field)+"::text AS "+column)
-		groups = append(groups, fmt.Sprint(i+1))
-		present := "m." + column + " IS NOT NULL AND m." + column + " <> 'null'::jsonb"
-		value, from, count := "m."+column, "matched m", "count(*)"
-		if multi {
-			count = "sum(m.documents)::bigint"
-		}
-		if f.Type == "string_array" || f.Type == "datetime" {
-			// Count equal raw values first. Repeated arrays need deduplication
-			// only once, and repeated timestamps need calendar parsing only once.
-			// Summing each group's document count preserves exact bucket counts.
-			from = "(SELECT m." + column + " AS raw_value," + count + " AS documents FROM matched m WHERE " + present + " GROUP BY 1) grouped"
-			value, count, present = "grouped.raw_value", "sum(grouped.documents)::bigint", "true"
-		}
-		if f.Type == "string_array" {
-			from += " CROSS JOIN LATERAL (SELECT DISTINCT value FROM jsonb_array_elements(grouped.raw_value)) member"
-			value = "member.value"
-		}
+		raw := "pm.data -> " + bind(f.Field) + "::text"
+		expr := "NULLIF(" + raw + ",'null'::jsonb)"
 		if f.Type == "datetime" {
-			value = "to_jsonb(to_char(date_trunc(" + bind(f.Interval) + "::text,(" + value + " #>> '{}')::timestamptz AT TIME ZONE 'UTC'),'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'))"
+			// Truncate timestamps to their UTC calendar bucket before grouping
+			// so distinct millisecond instants collapse to days/months/years.
+			intervalArg := bind(f.Interval)
+			expr = "CASE WHEN " + raw + " IS NOT NULL AND " + raw + " <> 'null'::jsonb THEN to_jsonb(to_char(date_trunc(" + intervalArg + "::text,(" + raw + " #>> '{}')::timestamptz AT TIME ZONE 'UTC'),'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"')) END"
 			dateFields = append(dateFields, i)
 		}
-		branches = append(branches, "(SELECT "+bind(i)+"::int AS idx,"+value+" AS value,"+count+" AS count FROM "+from+
-			" WHERE "+present+" GROUP BY 2 ORDER BY count DESC,"+value+"::text COLLATE \"C\" LIMIT "+bind(f.Limit)+")")
+		columns = append(columns, expr+" AS "+column)
 	}
-	// A single field can be aggregated directly in a parallel scan. Multiple
-	// fields share just their projected values, avoiding repeated storage joins
-	// and carrying unrelated JSON through PostgreSQL's materialized result.
-	materialized := "MATERIALIZED"
-	groupBy := ""
-	if !multi {
-		materialized = "NOT MATERIALIZED"
-	} else {
-		// Collapse equal facet tuples before materializing: sixteen fields
-		// should share one scan, rather than reread one wide tuple per document
-		// for every field. Weighted bucket sums preserve document counts.
-		columns = append(columns, "count(*) AS documents")
-		groupBy = " GROUP BY " + strings.Join(groups, ",")
-	}
-	sql := "WITH matched AS " + materialized + " (SELECT " + strings.Join(columns, ",") + ` FROM records
+
+	const baseFrom = ` FROM records
  JOIN record_versions v ON v.organization=records.organization AND v.id=records.current_version_id
  JOIN projection_metadata pm ON pm.organization=records.organization AND pm.version_id=v.id
-	WHERE ` + where + groupBy + ") SELECT idx,value,count FROM (" + strings.Join(branches, " UNION ALL ") + ") counted ORDER BY idx,CASE WHEN idx=ANY(" + bind(dateFields) + `::int[]) THEN value::text END COLLATE "C",count DESC,value::text COLLATE "C"`
+ WHERE `
+
+	var sql string
+	if len(q.Fields) == 1 {
+		// A single field aggregates directly in a parallel scan without
+		// materializing intermediate rows.
+		f := q.Fields[0]
+		branch := "(SELECT " + bind(0) + "::int AS idx,m.f0 AS value,count(*)::bigint AS count FROM matched m WHERE m.f0 IS NOT NULL GROUP BY 2 ORDER BY count DESC,m.f0::text COLLATE \"C\" LIMIT " + bind(f.Limit) + ")"
+		if f.Type == "string_array" {
+			// Count equal arrays first so repeated arrays deduplicate once.
+			branch = "(SELECT " + bind(0) + "::int AS idx,member.value AS value,sum(grouped.documents)::bigint AS count FROM (SELECT m.f0 AS raw_value,count(*) AS documents FROM matched m WHERE m.f0 IS NOT NULL GROUP BY 1) grouped CROSS JOIN LATERAL (SELECT DISTINCT value FROM jsonb_array_elements(grouped.raw_value)) member GROUP BY 2 ORDER BY count DESC,member.value::text COLLATE \"C\" LIMIT " + bind(f.Limit) + ")"
+		}
+		sql = "WITH matched AS NOT MATERIALIZED (SELECT " + columns[0] + baseFrom + where + ") SELECT idx,value,count FROM " + branch + " counted ORDER BY idx,CASE WHEN idx=ANY(" + bind(dateFields) + `::int[]) THEN value::text END COLLATE "C",count DESC,value::text COLLATE "C"`
+	} else {
+		// Multiple fields share a single scan via GROUPING SETS so each field
+		// aggregates independently (O(sum distinct) instead of the Cartesian
+		// product of all fields), avoiding wide-tuple temp spills.
+		idxCases := make([]string, len(q.Fields))
+		valCases := make([]string, len(q.Fields))
+		sets := make([]string, len(q.Fields))
+		branches := make([]string, len(q.Fields))
+		for i, f := range q.Fields {
+			col := fmt.Sprintf("s.f%d", i)
+			idxCases[i] = fmt.Sprintf("WHEN GROUPING(%s)=0 THEN %d", col, i)
+			valCases[i] = fmt.Sprintf("WHEN GROUPING(%s)=0 THEN %s", col, col)
+			sets[i] = "(" + col + ")"
+			if f.Type == "string_array" {
+				branches[i] = "(SELECT " + bind(i) + "::int AS idx,member.value AS value,sum(g.documents)::bigint AS count FROM grouped g CROSS JOIN LATERAL (SELECT DISTINCT value FROM jsonb_array_elements(g.value)) member WHERE g.idx=" + fmt.Sprint(i) + " GROUP BY 2 ORDER BY count DESC,member.value::text COLLATE \"C\" LIMIT " + bind(f.Limit) + ")"
+			} else {
+				branches[i] = "(SELECT g.idx,g.value,g.documents AS count FROM grouped g WHERE g.idx=" + fmt.Sprint(i) + " ORDER BY count DESC,g.value::text COLLATE \"C\" LIMIT " + bind(f.Limit) + ")"
+			}
+		}
+		valCase := "CASE " + strings.Join(valCases, " ") + " END"
+		sql = "WITH grouped AS MATERIALIZED (SELECT CASE " + strings.Join(idxCases, " ") + " END AS idx," + valCase + " AS value,count(*)::bigint AS documents FROM (SELECT " + strings.Join(columns, ",") + baseFrom + where + ") s GROUP BY GROUPING SETS (" + strings.Join(sets, ",") + ") HAVING " + valCase + " IS NOT NULL) SELECT idx,value,count FROM (" + strings.Join(branches, " UNION ALL ") + ") counted ORDER BY idx,CASE WHEN idx=ANY(" + bind(dateFields) + `::int[]) THEN value::text END COLLATE "C",count DESC,value::text COLLATE "C"`
+	}
 
 	rows, err := db.Query(ctx, sql, args...)
 	if err != nil {

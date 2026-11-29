@@ -6,6 +6,24 @@ import { fetchFacets, type Accuracy, type Facets, type MetadataFilter, type Moda
 const AT_ONCE = 3;
 // How often the age of stored counts is read again.
 const AGE_TICK_MS = 30000;
+// Delay before re-checking stored counts when multiple unfiltered fields returned
+// sample estimates while a background snapshot is warming.
+const SNAPSHOT_WARM_WAIT_MS = 2000;
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve();
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 /** The time now, read again every 30 s while `active`, so ages shown agree. */
 export function useNow(active: boolean) {
@@ -44,6 +62,8 @@ interface Session {
   active: number;
   /** Exact counts replace estimates one field after another. */
   exact: Promise<void>;
+  /** Approximate fields waiting for fast reads to finish before refining. */
+  pendingRefine: string[];
   /** Fields whose counts, or whose exact counts, failed in this session. */
   failed: Set<string>;
   refineFailed: Set<string>;
@@ -112,7 +132,7 @@ export function useFacetCounts({
       return false;
     };
     const message = (e: unknown) => (e instanceof Error ? e.message : "Les nombres ne s’affichent pas.");
-    const refine = (name: string) => {
+    const refineExact = (name: string) => {
       s.exact = s.exact.then(async () => {
         if (signal.aborted) return;
         try {
@@ -128,13 +148,46 @@ export function useFacetCounts({
         }
       });
     };
+    const flushRefines = () => {
+      if (s.active > 0 || s.queue.length > 0 || !s.pendingRefine.length) return;
+      const names = s.pendingRefine.splice(0);
+      const unfiltered = !predicates.length && !window && modality !== "text";
+      if (unfiltered && names.length > 1) {
+        // Multiple unfiltered fields returned estimates: a corpus snapshot is
+        // warming in the background. Wait briefly and probe fast counts instead
+        // of flooding full-table exact scans that compete with the refresh.
+        s.exact = s.exact.then(async () => {
+          await sleep(SNAPSHOT_WARM_WAIT_MS, signal);
+          if (signal.aborted) return;
+          for (const name of names) {
+            if (signal.aborted) return;
+            try {
+              const data = await ask(name, "fast");
+              if (!data.approximate) {
+                put(name, () => ({ ...data, key: s.key }));
+                continue;
+              }
+            } catch (e) {
+              if (over(e)) return;
+            }
+            // Snapshot is still warming; keep the fast sample estimate cleanly.
+            for (const rest of names.slice(names.indexOf(name))) {
+              put(rest, (count) => (count?.key === s.key ? { ...count, refining: false } : undefined));
+            }
+            return;
+          }
+        });
+        return;
+      }
+      for (const name of names) refineExact(name);
+    };
     while (s.active < AT_ONCE && s.queue.length) {
       const name = s.queue.shift()!;
       s.active++;
       ask(name, "fast")
         .then((data) => {
           put(name, () => ({ ...data, key: s.key, refining: data.approximate }));
-          if (data.approximate) refine(name);
+          if (data.approximate) s.pendingRefine.push(name);
         })
         .catch((e) => {
           if (over(e)) return;
@@ -143,10 +196,13 @@ export function useFacetCounts({
         })
         .finally(() => {
           s.active--;
-          if (!signal.aborted) pump(s);
+          if (!signal.aborted) {
+            pump(s);
+            flushRefines();
+          }
         });
     }
-    return { put, refine };
+    return { put, refine: refineExact };
   }, []);
 
   // Asks for the fields a session has not asked for yet; estimates already
@@ -190,6 +246,7 @@ export function useFacetCounts({
       queue: [],
       active: 0,
       exact: Promise.resolve(),
+      pendingRefine: [],
       failed: new Set(),
       refineFailed: new Set(),
     };

@@ -176,6 +176,17 @@ func TestVectorSpaceRegistryAndNamedSpaceCoverage(t *testing.T) {
 	if s := spaces[1]; s.ID != evaluation.ID || s.GenerationRole != content.SpaceEvaluation || s.Segments != 1 || s.VersionsCovered != 0 || s.TotalSegments == nil || *s.TotalSegments != 2 || s.ServingSegments == nil || *s.ServingSegments != 2 || s.VectorSpace.Dimensions != 6 {
 		t.Fatalf("evaluation space %+v", s)
 	}
+	// Pre-migration segmentations with NULL segment_count fall back to counting
+	// segments and report the exact same totals and coverage.
+	if _, err := pool.Exec(ctx, `UPDATE segmentations SET segment_count=NULL WHERE organization=$1 AND id=$2`, org, seg.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, legacySpaces, legacyTotal, err := store.VectorSpaces(ctx, org, c.ID)
+	if err != nil || legacyTotal != total || len(legacySpaces) != len(spaces) ||
+		legacySpaces[0].Segments != 2 || legacySpaces[0].VersionsCovered != 1 || *legacySpaces[0].TotalSegments != 2 ||
+		legacySpaces[1].Segments != 1 || legacySpaces[1].VersionsCovered != 0 || *legacySpaces[1].TotalSegments != 2 {
+		t.Fatalf("legacy NULL segment_count vector spaces: %+v, total %d, err %v", legacySpaces, legacyTotal, err)
+	}
 	h, err := hydrateOne(ctx, store, scope, content.Candidate{SegmentID: seg.Segments[0].ID, GenerationID: g.ID})
 	if err != nil || h.SpaceID != served.ID {
 		t.Fatalf("hydration serves the served space: %+v %v", h, err)
@@ -461,6 +472,11 @@ func (f evaluationCoverage) clone(t *testing.T, ctx context.Context, cuts, copie
  SELECT (jsonb_populate_record(NULL::segments,to_jsonb(s)||jsonb_build_object('id',s.id||'-cut-'||n))).*
  FROM segments s CROSS JOIN generate_series(1,$3::int) n WHERE s.organization=$1 AND s.id=$2`, f.org, f.served.Segments[0].ID, cuts-1); err != nil {
 		t.Fatal(err)
+	}
+	if cuts > 1 {
+		if _, err := f.pool.Exec(ctx, `UPDATE segmentations SET segment_count=$3 WHERE organization=$1 AND id=$2`, f.org, f.served.ID, cuts); err != nil {
+			t.Fatal(err)
+		}
 	}
 	for _, table := range []struct {
 		name   string

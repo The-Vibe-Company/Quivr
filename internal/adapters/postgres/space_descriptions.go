@@ -192,8 +192,10 @@ func spaceMetadataTargets(c *content.SpaceCoverage) []any {
 // spaceOwnerPresence reports whether the owner's served projection in the
 // generation selects the space for a current eligible Record of Corpus $2;
 // generations is the relation the generation's routing settings come from.
-// Start at this Corpus's Records; correlated point reads keep an absent owner
-// from scanning another Corpus's coverage, even with stale statistics.
+// Short-circuit before scanning records when the generation neither selects
+// the space for that owner nor holds a rollback gap targeting it; otherwise
+// start at this Corpus's Records with correlated point reads so an absent
+// owner cannot scan another Corpus's coverage, even with stale statistics.
 func spaceOwnerPresence(generations, generation, owner, space string) string {
 	return `SELECT EXISTS(
  SELECT 1 FROM records r
@@ -208,7 +210,23 @@ func spaceOwnerPresence(generations, generation, owner, space string) string {
   AND ` + effectiveServingSQL("pc", "selected_g") + `
   AND ` + space + `=` + selectedVectorSpaceSQL("pc", "selected_g") + ` OFFSET 0
  ) pc ON true
- WHERE r.organization=$1 AND r.corpus_id=$2 AND ` + eligibleVersionPointSQL + `)`
+ WHERE EXISTS(
+  SELECT 1 FROM ` + generations + ` gate_g
+  WHERE gate_g.id=` + generation + `
+  AND (
+   COALESCE(
+    (SELECT sp->>'id' FROM jsonb_array_elements(CASE WHEN jsonb_typeof(gate_g.spaces)='array' THEN gate_g.spaces ELSE '[]'::jsonb END) sp
+     WHERE sp->>'owner_plugin_id'=` + owner + ` AND sp->>'role'='served' LIMIT 1),
+    gate_g.space_id
+   )=` + space + `
+   OR EXISTS(
+    SELECT 1 FROM routing_coverage_gaps gap
+    JOIN routing_switch_state st ON st.singleton AND st.epoch=gap.epoch
+    WHERE gap.organization=$1 AND gap.fallback_owner=` + owner + ` AND NULLIF(gap.fallback_space,'')=` + space + `
+   )
+  )
+ )
+ AND r.organization=$1 AND r.corpus_id=$2 AND ` + eligibleVersionPointSQL + `)`
 }
 
 var spaceOwnerPresenceSQL = spaceOwnerPresence(effectiveGenerationsSQL, "$3", "$4", "$5")
