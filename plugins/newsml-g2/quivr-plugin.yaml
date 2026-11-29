@@ -1,6 +1,6 @@
 id: newsml-g2
 version: 0.1.2
-description: Normalizes IPTC NewsML-G2 text news items and preserves their metadata.
+description: Normalizes IPTC NewsML-G2 text and photo news items and preserves their metadata.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
   plugin_api: ">=0.1.0 <0.2.0"
@@ -51,14 +51,23 @@ extensions:
         language: {type: string}
         first_created: {type: string}
         version_created: {type: string}
+        content_created: {type: string}
         urgency: {type: string}
+        subheadline: {type: string}
+        by: {type: string}
+        creditline: {type: string}
         provider: {type: array, items: {type: object}}
         signals: {type: array, items: {type: object}}
+        info_source: {type: array, items: {type: object}}
         genres: {type: array, items: {type: object}}
         subjects: {type: array, items: {type: object}}
         located: {type: array, items: {type: object}}
         creators: {type: array, items: {type: object}}
         keywords: {type: array, items: {type: string}}
+        editorial_notes:
+          type: array
+          maxItems: 32
+          items: {type: string, maxLength: 2048}
         roles: {type: array, items: {type: string}}
         remote_content:
           type: array
