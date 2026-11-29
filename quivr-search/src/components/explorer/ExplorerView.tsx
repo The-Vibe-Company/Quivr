@@ -483,10 +483,13 @@ export function ExplorerView({
               `${countLabel(shown)}${page.next_cursor ? "+" : ""} ${noun(shown, gallery ? "image" : "document")}`
             : "";
   // Corpora the gallery leaves out, said quietly: a corpus of texts alone has no image to show.
-  // Both explore.mjs (fields: [], reason) and images.mjs (fields: ["modality"]) signal modality-only exclusions.
+  // Both explore.mjs (fields: [], reason: "modality_filter_unavailable") and images.mjs (fields: ["modality"])
+  // signal modality-only exclusions; operational reasons (filter_too_broad, unavailable, etc.) keep exclusionNotice.
   const galleryExcluded = gallery ? (visual ? found?.excluded_corpora || [] : page?.excluded_corpora || []) : [];
   const galleryNote = galleryExcluded.length
-    ? galleryExcluded.every((e) => e.fields.every((f) => f === "modality"))
+    ? galleryExcluded.every((e) =>
+        e.fields.length ? e.fields.every((f) => f === "modality") : !e.reason || e.reason === "modality_filter_unavailable",
+      )
       ? `${galleryExcluded.length > 1 ? "Sans images ici" : "Sans image ici"} : ${corpusNames(galleryExcluded.map((e) => e.corpus_id), corpora)}.`
       : exclusionNotice(galleryExcluded, corpora)
     : "";

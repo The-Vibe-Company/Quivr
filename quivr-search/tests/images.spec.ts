@@ -108,6 +108,18 @@ test("sur Tous, la galerie dit sans alerte quels corpus n’ont pas d’images",
   await expect(visualPill(page)).toContainText("Images similaires à Harbor at dawn");
   await expect(page.getByRole("note")).toHaveText("Sans image ici : « Espace démo ».");
   await expect(page.getByRole("alert")).toHaveCount(0);
+
+  // Operational exclusions (filter_too_broad, unavailable) keep their explicit reason instead of "Sans image ici".
+  engine.explorer.excluded = [{ corpus_id: "demo", fields: [], reason: "filter_too_broad" }];
+  await page.getByRole("button", { name: "Effacer la recherche par image" }).click();
+  await expect(page.getByRole("note")).toHaveText(
+    "Le corpus « Espace démo » est exclu : ce filtre y couvre trop de documents, précisez-le.",
+  );
+  engine.explorer.excluded = [{ corpus_id: "demo", fields: [], reason: "unavailable" }];
+  await page.goto("/?view=explorer&modality=image");
+  await expect(page.getByRole("note")).toHaveText(
+    "Le corpus « Espace démo » est exclu : il ne répond pas pour l’instant.",
+  );
   expect(await csp(page)).toEqual([]);
 });
 
@@ -253,6 +265,22 @@ test("« Importer une image » ouvre le formulaire d’import", async ({ page })
     dropzone.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt }));
   }, TINY_PNG.toString("base64"));
   await expect(dialog).toContainText("import-drop.png");
+  await expect(visualPill(page)).toHaveCount(0);
+  // An accidental file drop outside the dropzone while a modal is open still prevents browser navigation
+  // without starting a background visual search.
+  const prevented = await page.evaluate((b64) => {
+    const bin = atob(b64);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], "outside-drop.png", { type: "image/png" }));
+    const main = document.querySelector("main")!;
+    const over = new DragEvent("dragover", { bubbles: true, cancelable: true, dataTransfer: dt });
+    const drop = new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer: dt });
+    main.dispatchEvent(over);
+    main.dispatchEvent(drop);
+    return { over: over.defaultPrevented, drop: drop.defaultPrevented };
+  }, TINY_PNG.toString("base64"));
+  expect(prevented).toEqual({ over: true, drop: true });
   await expect(visualPill(page)).toHaveCount(0);
   expect(engine.imageSearches).toEqual([]);
   await page.getByRole("button", { name: "Fermer l’import d’image" }).click();
