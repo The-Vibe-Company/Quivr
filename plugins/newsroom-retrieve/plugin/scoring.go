@@ -490,11 +490,135 @@ func recordKey(c quivrplugin.Candidate) string {
 	return c.SegmentID
 }
 
+func joinUniqueTrimmed(lists ...[]string) string {
+	seen := map[string]bool{}
+	var out []string
+	for _, list := range lists {
+		for _, raw := range list {
+			s := strings.TrimSpace(raw)
+			if s == "" || seen[s] {
+				continue
+			}
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, ", ")
+}
+
+// buildPhotoSurrogate formats a compact photo-aware surrogate for image Records
+// that carry caption or CommonMetadata evidence:
+//
+//	[TITLE] ...
+//	[CAPTION] ...
+//	[LOCATION] ...
+//	[DATE] ...
+//	[TOPICS] ...
+//
+// Empty sections are omitted and the caption is budgeted so trailing structured
+// metadata stays within maxChars. Returns ("", false) for pure-text Records or
+// uncaptioned photos without structured metadata.
+func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
+	if b == nil || !b.HasBestSeg || maxChars <= 0 || b.effectiveModality() != "image" {
+		return "", false
+	}
+	title := strings.TrimSpace(b.Title)
+	if title == "" {
+		title = strings.TrimSpace(b.BestSeg.Title)
+	}
+	if title == "" && b.LeadSeg != nil {
+		title = strings.TrimSpace(b.LeadSeg.Title)
+	}
+
+	caption := strings.TrimSpace(candidateBodyText(b.BestSeg))
+	if caption == "" && b.LeadSeg != nil {
+		_, leadBody := extractOpeningParts(*b.LeadSeg, title)
+		caption = strings.TrimSpace(leadBody)
+		if caption == "" {
+			caption = strings.TrimSpace(candidateBodyText(*b.LeadSeg))
+		}
+	}
+	if caption == "" && strings.TrimSpace(b.LeadPassage) != "" {
+		caption = strings.TrimSpace(stripLeadingTitle(title, b.LeadPassage))
+	}
+	if caption == "" && b.SecondSeg != nil {
+		caption = strings.TrimSpace(candidateBodyText(*b.SecondSeg))
+	}
+	caption = strings.TrimSpace(stripLeadingTitle(title, caption))
+
+	var location, dateStr, topics string
+	if m := b.CommonMetadata; m != nil {
+		location = joinUniqueTrimmed(m.Place, m.Country)
+		if t, ok := parsePublishedAt(m); ok {
+			dateStr = t.UTC().Format("2006-01-02")
+		} else if raw := strings.TrimSpace(m.PublishedAt); raw != "" {
+			dateStr = raw
+		}
+		topics = joinUniqueTrimmed(m.Subjects, m.Tags)
+	}
+
+	hasStructuredMeta := location != "" || dateStr != "" || topics != ""
+	if !hasStructuredMeta && caption == "" {
+		return "", false
+	}
+
+	var headSection string
+	if title != "" {
+		headSection = "[TITLE] " + truncateRunes(title, min(300, maxChars))
+	}
+	var tailSections []string
+	if location != "" {
+		tailSections = append(tailSections, "[LOCATION] "+location)
+	}
+	if dateStr != "" {
+		tailSections = append(tailSections, "[DATE] "+dateStr)
+	}
+	if topics != "" {
+		tailSections = append(tailSections, "[TOPICS] "+topics)
+	}
+
+	reservedRunes := utf8.RuneCountInString(headSection)
+	for _, sec := range tailSections {
+		if reservedRunes > 0 {
+			reservedRunes++
+		}
+		reservedRunes += utf8.RuneCountInString(sec)
+	}
+
+	var sections []string
+	if headSection != "" {
+		sections = append(sections, headSection)
+	}
+	if caption != "" {
+		const captionPrefix = "[CAPTION] "
+		overhead := utf8.RuneCountInString(captionPrefix)
+		if reservedRunes > 0 {
+			overhead++
+		}
+		budget := maxChars - reservedRunes - overhead
+		if budget > 0 {
+			sections = append(sections, captionPrefix+truncateRunes(caption, budget))
+		}
+	}
+	sections = append(sections, tailSections...)
+	if len(sections) == 0 {
+		return "", false
+	}
+	res := strings.Join(sections, "\n")
+	if utf8.RuneCountInString(res) > maxChars {
+		return truncateRunes(res, maxChars), true
+	}
+	return res, true
+}
+
 // buildSurrogate builds the inverted-pyramid document text passed to the deep
 // reranker, strictly capped at maxChars runes including zone labels.
 func buildSurrogate(b *recordBundle, maxChars int) string {
 	if !b.HasBestSeg || maxChars <= 0 {
 		return ""
+	}
+	if photo, ok := buildPhotoSurrogate(b, maxChars); ok {
+		return photo
 	}
 	var out strings.Builder
 	explicitTitle := strings.TrimSpace(b.Title)
@@ -587,6 +711,9 @@ func buildSurrogate(b *recordBundle, maxChars int) string {
 func buildLeadView(b *recordBundle, maxChars int) string {
 	if !b.HasBestSeg || maxChars <= 0 {
 		return ""
+	}
+	if photo, ok := buildPhotoSurrogate(b, maxChars); ok {
+		return photo
 	}
 	explicitTitle := strings.TrimSpace(b.Title)
 	if explicitTitle == "" {

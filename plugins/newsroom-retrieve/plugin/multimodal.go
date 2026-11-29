@@ -204,11 +204,49 @@ func calibrateMinMax(score float64, st legStats) float64 {
 	return clamp01((score - st.min) / (st.max - st.min))
 }
 
+func isJointImageCandidate(c quivrplugin.Candidate) bool {
+	return c.Region != nil && strings.HasPrefix(c.Region.Label, "joint")
+}
+
+func isVisualCropCandidate(c quivrplugin.Candidate) bool {
+	return c.Region != nil && strings.HasPrefix(c.Region.Label, "visual_crop_")
+}
+
+// filterNonCropVisualCandidates removes pure-I2I corner-crop segments from T2I
+// scoring, falling back to the original list if every candidate is a crop so
+// empty results never occur.
+func filterNonCropVisualCandidates(cands []quivrplugin.Candidate) []quivrplugin.Candidate {
+	if len(cands) == 0 {
+		return cands
+	}
+	kept := make([]quivrplugin.Candidate, 0, len(cands))
+	for _, c := range cands {
+		if !isVisualCropCandidate(c) {
+			kept = append(kept, c)
+		}
+	}
+	if len(kept) == 0 {
+		return cands
+	}
+	return kept
+}
+
 // fuseImageToImage deduplicates visual near_vector candidates by record,
-// keeping the highest-scoring segment per record with deterministic tie-breaks.
+// routing strictly to pure-visual segments (skipping joint image+text segments
+// unless every candidate is joint) and keeping the highest-scoring segment per
+// record with deterministic tie-breaks.
 func fuseImageToImage(visualCands []quivrplugin.Candidate) []*recordBundle {
 	if len(visualCands) == 0 {
 		return nil
+	}
+	pureVisual := make([]quivrplugin.Candidate, 0, len(visualCands))
+	for _, c := range visualCands {
+		if !isJointImageCandidate(c) {
+			pureVisual = append(pureVisual, c)
+		}
+	}
+	if len(pureVisual) > 0 {
+		visualCands = pureVisual
 	}
 	byRecord := make(map[string]*recordBundle, len(visualCands))
 	for _, c := range visualCands {
@@ -253,7 +291,10 @@ func fuseImageToImage(visualCands []quivrplugin.Candidate) []*recordBundle {
 }
 
 // isPureVisualBundle reports whether b is an image candidate with empty or
-// short text that a text-only cross-encoder reranker would mis-score.
+// short record-level text evidence that a text-only cross-encoder reranker
+// would mis-score. Inspects Title, BestSeg text, LeadPassage, LeadSeg text,
+// and CommonMetadata strings so captioned photos whose BestSeg is an image
+// segment are not wrongly pinned out of reranking.
 func isPureVisualBundle(b *recordBundle) bool {
 	if b == nil || !b.HasBestSeg {
 		return false
@@ -261,19 +302,49 @@ func isPureVisualBundle(b *recordBundle) bool {
 	if b.effectiveModality() != "image" {
 		return false
 	}
-	text := strings.TrimSpace(candidateBodyText(b.BestSeg))
+	seen := map[string]bool{}
+	var evidence []string
+	add := func(raw string) {
+		s := strings.TrimSpace(raw)
+		if s == "" || seen[s] {
+			return
+		}
+		seen[s] = true
+		evidence = append(evidence, s)
+	}
 	title := strings.TrimSpace(b.Title)
 	if title == "" {
 		title = strings.TrimSpace(b.BestSeg.Title)
 	}
-	combined := text
-	if title != "" {
-		if combined != "" {
-			combined = title + " " + combined
-		} else {
-			combined = title
-		}
+	if title == "" && b.LeadSeg != nil {
+		title = strings.TrimSpace(b.LeadSeg.Title)
 	}
+	add(title)
+	add(candidateBodyText(b.BestSeg))
+	add(b.LeadPassage)
+	if b.LeadSeg != nil {
+		add(candidateBodyText(*b.LeadSeg))
+	}
+	if m := b.CommonMetadata; m != nil {
+		for _, v := range m.Subjects {
+			add(v)
+		}
+		for _, v := range m.Tags {
+			add(v)
+		}
+		for _, v := range m.Place {
+			add(v)
+		}
+		for _, v := range m.Country {
+			add(v)
+		}
+		for _, v := range m.Author {
+			add(v)
+		}
+		add(m.Source)
+		add(m.PublishedAt)
+	}
+	combined := strings.Join(evidence, " ")
 	return utf8.RuneCountInString(combined) <= pureVisualMaxTextRunes
 }
 

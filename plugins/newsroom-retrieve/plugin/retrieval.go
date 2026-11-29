@@ -644,10 +644,19 @@ func fuseAndScoreWithVisual(
 	denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate,
 	extras []extraLeg,
 ) ([]*recordBundle, []quivrplugin.Candidate) {
+	// Ignore pure-I2I corner-crop segments during T2I scoring (with safe
+	// fallback if only crops were returned) so 2D I2I crops never pollute T2I.
+	if req != nil && isImageOnlyScope(req.Scope.Modalities) {
+		visualDense = filterNonCropVisualCandidates(visualDense)
+		denseUngrouped = filterNonCropVisualCandidates(denseUngrouped)
+	} else if len(visualDense) > 0 {
+		visualDense = filterNonCropVisualCandidates(visualDense)
+	}
 	byRecord := map[string]*recordBundle{}
 	// Modality-safe bundle lookup: dense passages always take precedence over
 	// lexical passages for LeadSeg/DeepBestSeg so raw BM25 scores (>1) never
-	// overwrite dense cosine scores ([0,1]).
+	// overwrite dense cosine scores ([0,1]). An empty-text image segment never
+	// shadows a text-bearing lead/caption segment on the same Record.
 	getBundle := func(c quivrplugin.Candidate, fromDense bool) *recordBundle {
 		key := recordKey(c)
 		b, ok := byRecord[key]
@@ -673,9 +682,22 @@ func fuseAndScoreWithVisual(
 			}
 		}
 		if isLeadSegment(c) {
-			replace := b.LeadSeg == nil ||
-				(fromDense && !b.LeadFromDense) ||
-				(fromDense == b.LeadFromDense && (c.Score > b.LeadSeg.Score || (c.Score == b.LeadSeg.Score && c.SegmentID < b.LeadSeg.SegmentID)))
+			var replace bool
+			if b.LeadSeg == nil {
+				replace = true
+			} else {
+				leadHasText := strings.TrimSpace(candidateBodyText(*b.LeadSeg)) != ""
+				candHasText := strings.TrimSpace(candidateBodyText(c)) != ""
+				switch {
+				case !leadHasText && candHasText:
+					replace = true
+				case leadHasText && !candHasText:
+					replace = false
+				default:
+					replace = (fromDense && !b.LeadFromDense) ||
+						(fromDense == b.LeadFromDense && (c.Score > b.LeadSeg.Score || (c.Score == b.LeadSeg.Score && c.SegmentID < b.LeadSeg.SegmentID)))
+				}
+			}
 			if replace {
 				cp := c
 				b.LeadSeg = &cp

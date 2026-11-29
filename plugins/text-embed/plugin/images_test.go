@@ -7,6 +7,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -444,5 +448,351 @@ func TestImageSegmentsRespectMaxSegments(t *testing.T) {
 	req.Spaces = nil
 	if segments, err := i.SegmentAndEmbed(t.Context(), req); err != nil || len(segments) != c.maxSegments() {
 		t.Fatalf("at the limit: %d segments, %v", len(segments), err)
+	}
+}
+
+func makeSyntheticPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8((x * 255) / max(1, w)), G: uint8((y * 255) / max(1, h)), B: 120, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func makeSyntheticJPEG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8((x * 255) / max(1, w)), G: 80, B: uint8((y * 255) / max(1, h)), A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestJointAndCropConfigurationOptInAndSpaceIDParity(t *testing.T) {
+	base := `"format":"openai","base_url":"http://127.0.0.1:9","auth":"bearer","model":"test-model","dimensions":8`
+	parse := func(extra string) (configuration, error) {
+		return parseConfiguration([]byte("{" + base + extra + "}"))
+	}
+
+	defText, err := parse("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const textSpace = "text.embed.test-model-8-d62de35f52480ea0"
+	if defText.spaceID() != textSpace {
+		t.Fatalf("default text space moved: got %s, want %s", defText.spaceID(), textSpace)
+	}
+
+	defImg, err := parse(`,"enable_images":true`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	noneCrop, err := parse(`,"enable_images":true,"image_crop_mode":"none"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noneCrop.spaceID() != defImg.spaceID() {
+		t.Fatalf("image_crop_mode=none changed default image spaceID: %s vs %s", noneCrop.spaceID(), defImg.spaceID())
+	}
+
+	jointCfg, err := parse(`,"enable_images":true,"emit_joint_image_vector":true`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cropCfg, err := parse(`,"enable_images":true,"image_crop_mode":"quads_70"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bothCfg, err := parse(`,"enable_images":true,"emit_joint_image_vector":true,"image_crop_mode":"quads_70"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jointCfg.spaceID() == defImg.spaceID() || cropCfg.spaceID() == defImg.spaceID() || bothCfg.spaceID() == jointCfg.spaceID() || bothCfg.spaceID() == cropCfg.spaceID() {
+		t.Fatalf("opt-in multimodal modes should produce distinct spaceIDs: def=%s joint=%s crop=%s both=%s", defImg.spaceID(), jointCfg.spaceID(), cropCfg.spaceID(), bothCfg.spaceID())
+	}
+
+	// Generated manifest exposes opt-in properties and passes SDK admission.
+	rawManifest, err := bothCfg.manifest([]string{"text-embed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "quivr-plugin.yaml")
+	if err := os.WriteFile(path, rawManifest, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := quivrplugin.New(path); err != nil {
+		t.Fatalf("manifest admission failed for opt-in joint+crop config: %v", err)
+	}
+	if !strings.Contains(string(rawManifest), `"emit_joint_image_vector"`) || !strings.Contains(string(rawManifest), `"image_crop_mode"`) {
+		t.Fatalf("expected opt-in fields in generated manifest: %s", rawManifest)
+	}
+
+	// Validation rejects invalid values or image options when enable_images is false.
+	for _, bad := range []string{
+		`,"emit_joint_image_vector":true`,
+		`,"image_crop_mode":"quads_70"`,
+		`,"image_crop_mode":"none"`,
+		`,"enable_images":true,"image_crop_mode":"grid_3x3"`,
+	} {
+		if _, err := parse(bad); err == nil {
+			t.Errorf("expected configuration error for %s", bad)
+		}
+	}
+}
+
+func TestEmitJointImageVectorPayloadWireTagStripAndDistinctCacheKey(t *testing.T) {
+	provider := &imageProvider{}
+	server := httptest.NewServer(provider)
+	defer server.Close()
+
+	c, err := parseConfiguration([]byte(`{"format":"openai","base_url":"` + server.URL + `","auth":"bearer","model":"test-model","dimensions":8,"enable_images":true,"emit_joint_image_vector":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := imageHandler(t, c, nil)
+	imgBytes := makeSyntheticJPEG(t, 100, 80)
+
+	// Build a caption with >120 words and leading uppercase wire tags.
+	longWords := make([]string, 140)
+	for idx := range longWords {
+		longWords[idx] = "word" + strconv.Itoa(idx+1)
+	}
+	req := ingestRequest(c, "", false)
+	req.Parts = []quivrplugin.IngestPart{
+		{Key: "title", Role: "title", Text: "FILES - ARCHIVE - Harbour cranes at sunset"},
+		{Key: "caption", Role: "caption", Text: "HANDOUT - " + strings.Join(longWords, " ")},
+		{Key: "metadata", Role: "metadata", Text: "Location: Marseille"},
+	}
+	req.BlobParts = []quivrplugin.IngestBlobPart{fileBlob(t, "photo-1", "image/jpeg", imgBytes)}
+
+	// Stage 1: segments only (no provider calls).
+	got1 := invokeIngestion(t, h, c, "segment_and_embed", req)
+	if got1.Code != 200 {
+		t.Fatalf("stage 1: %d %s", got1.Code, got1.Body)
+	}
+	if provider.calls != 0 {
+		t.Fatalf("stage 1 made %d provider calls", provider.calls)
+	}
+	var stage1 ingestAnswer
+	if err := json.Unmarshal(got1.Body.Bytes(), &stage1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage 2: embeddings.
+	req.Spaces = []string{c.spaceID()}
+	got2 := invokeIngestion(t, h, c, "segment_and_embed", req)
+	if got2.Code != 200 {
+		t.Fatalf("stage 2: %d %s", got2.Code, got2.Body)
+	}
+	var stage2 ingestAnswer
+	if err := json.Unmarshal(got2.Body.Bytes(), &stage2); err != nil {
+		t.Fatal(err)
+	}
+	if len(stage1.Segments) != len(stage2.Segments) {
+		t.Fatalf("stage parity mismatch: %d vs %d", len(stage1.Segments), len(stage2.Segments))
+	}
+
+	var imageSegs []quivrplugin.Segment
+	for _, s := range stage2.Segments {
+		if s.Modality == "image" {
+			imageSegs = append(imageSegs, s)
+		}
+	}
+	if len(imageSegs) != 2 {
+		t.Fatalf("expected 2 image segments (pure + joint), got %d: %+v", len(imageSegs), imageSegs)
+	}
+	if imageSegs[0].Region.Label != "" || imageSegs[1].Region.Label != "joint" {
+		t.Fatalf("unexpected image labels: %q, %q", imageSegs[0].Region.Label, imageSegs[1].Region.Label)
+	}
+	if imageSegs[1].Region.X != 0 || imageSegs[1].Region.Y != 0 || imageSegs[1].Region.Width != 1 || imageSegs[1].Region.Height != 1 {
+		t.Fatalf("joint segment must be full-frame [0,0,1,1], got %+v", imageSegs[1].Region)
+	}
+
+	// Verify provider received 2 image items: pure (no text field) and joint (with cleaned text + <|image|>).
+	if len(provider.images) != 1 || len(provider.images[0]) != 2 {
+		t.Fatalf("expected 1 batch of 2 image items, got %v", provider.images)
+	}
+	pureItem := provider.images[0][0]
+	jointItem := provider.images[0][1]
+	if _, hasText := pureItem["text"]; hasText {
+		t.Fatalf("pure visual item must not include text: %v", pureItem)
+	}
+	jointText, ok := jointItem["text"].(string)
+	if !ok || jointText == "" {
+		t.Fatalf("joint item missing text field: %v", jointItem)
+	}
+	if !strings.HasPrefix(jointText, "title: Harbour cranes at sunset | text: word1 ") {
+		t.Fatalf("wire tags were not cleanly stripped from joint text: %q", jointText)
+	}
+	if !strings.HasSuffix(jointText, " <|image|>") {
+		t.Fatalf("joint text missing <|image|> suffix: %q", jointText)
+	}
+	if strings.Contains(jointText, "FILES") || strings.Contains(jointText, "ARCHIVE") || strings.Contains(jointText, "HANDOUT") {
+		t.Fatalf("leading uppercase wire tags leaked into joint text: %q", jointText)
+	}
+	if strings.Contains(jointText, "word121") {
+		t.Fatalf("joint editorial text exceeded 120-word cap: %q", jointText)
+	}
+
+	// Verify distinct imageKey between pure visual, joint text A, and joint text B.
+	ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+	specsA := c.imageSegmentSpecs(req.Parts, req.BlobParts)
+	reqOtherText := ingestRequest(c, "", false)
+	reqOtherText.Parts = []quivrplugin.IngestPart{{Key: "caption", Role: "caption", Text: "Different caption"}}
+	specsB := c.imageSegmentSpecs(reqOtherText.Parts, req.BlobParts)
+	keyPure := ing.imageKey("org-1", specsA[0])
+	keyJointA := ing.imageKey("org-1", specsA[1])
+	keyJointB := ing.imageKey("org-1", specsB[1])
+	if keyPure == keyJointA || keyPure == keyJointB || keyJointA == keyJointB {
+		t.Fatalf("imageKey collision detected between pure and joint specs")
+	}
+
+	// Image-only Record without editorial text emits only the pure-visual segment (no joint).
+	specsNoText := c.imageSegmentSpecs(nil, req.BlobParts)
+	if len(specsNoText) != 1 || specsNoText[0].segment.Region.Label != "" {
+		t.Fatalf("image without editorial text should not emit joint segment: %+v", specsNoText)
+	}
+}
+
+func TestImageCropModeQuads70EmitsCornerCropsWithDistinctKeysAndWebPFallback(t *testing.T) {
+	provider := &imageProvider{}
+	server := httptest.NewServer(provider)
+	defer server.Close()
+
+	c, err := parseConfiguration([]byte(`{"format":"openai","base_url":"` + server.URL + `","auth":"bearer","model":"test-model","dimensions":8,"enable_images":true,"image_crop_mode":"quads_70","emit_joint_image_vector":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := imageHandler(t, c, nil)
+	pngBytes := makeSyntheticPNG(t, 200, 100)
+	// Minimal WebP header (unsupported by stdlib image.Decode) exercises graceful fallback.
+	webpBytes := []byte("RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+
+	req := ingestRequest(c, "", false)
+	req.Parts = []quivrplugin.IngestPart{
+		{Key: "title", Role: "title", Text: "Lighthouse pier"},
+		{Key: "caption", Role: "caption", Text: "Waves breaking against the seawall."},
+	}
+	req.BlobParts = []quivrplugin.IngestBlobPart{
+		fileBlob(t, "photo-png", "image/png", pngBytes),
+		fileBlob(t, "photo-webp", "image/webp", webpBytes),
+	}
+
+	// Stage 1: segments only.
+	got1 := invokeIngestion(t, h, c, "segment_and_embed", req)
+	if got1.Code != 200 {
+		t.Fatalf("stage 1: %d %s", got1.Code, got1.Body)
+	}
+	var stage1 ingestAnswer
+	if err := json.Unmarshal(got1.Body.Bytes(), &stage1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage 2: embeddings.
+	req.Spaces = []string{c.spaceID()}
+	got2 := invokeIngestion(t, h, c, "segment_and_embed", req)
+	if got2.Code != 200 {
+		t.Fatalf("stage 2: %d %s", got2.Code, got2.Body)
+	}
+	var stage2 ingestAnswer
+	if err := json.Unmarshal(got2.Body.Bytes(), &stage2); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stage 1 and Stage 2 must match segment-for-segment (excluding vectors).
+	if len(stage1.Segments) != len(stage2.Segments) {
+		t.Fatalf("stage parity mismatch: %d vs %d", len(stage1.Segments), len(stage2.Segments))
+	}
+	for n := range stage1.Segments {
+		a, b := stage1.Segments[n], stage2.Segments[n]
+		b.Vectors = a.Vectors
+		ja, _ := json.Marshal(a)
+		jb, _ := json.Marshal(b)
+		if !bytes.Equal(ja, jb) {
+			t.Fatalf("segment %d differs between Stage 1 and Stage 2:\n%s\n%s", n, ja, jb)
+		}
+	}
+
+	// Check 6 image segments for photo-png: full + 4 crops + joint.
+	var pngSegs []quivrplugin.Segment
+	for _, s := range stage2.Segments {
+		if s.Modality == "image" && s.PartKey == "photo-png" {
+			pngSegs = append(pngSegs, s)
+		}
+	}
+	if len(pngSegs) != 6 {
+		t.Fatalf("expected 6 image segments for photo-png, got %d", len(pngSegs))
+	}
+	type wantRegion struct {
+		label      string
+		x, y, w, h float64
+	}
+	wantRegions := []wantRegion{
+		{"", 0.0, 0.0, 1.0, 1.0},
+		{"visual_crop_tl", 0.0, 0.0, 0.70, 0.70},
+		{"visual_crop_tr", 0.30, 0.0, 0.70, 0.70},
+		{"visual_crop_bl", 0.0, 0.30, 0.70, 0.70},
+		{"visual_crop_br", 0.30, 0.30, 0.70, 0.70},
+		{"joint", 0.0, 0.0, 1.0, 1.0},
+	}
+	for idx, wr := range wantRegions {
+		r := pngSegs[idx].Region
+		if r == nil || r.Label != wr.label || r.X != wr.x || r.Y != wr.y || r.Width != wr.w || r.Height != wr.h {
+			t.Fatalf("png segment %d region = %+v, want %+v", idx, r, wr)
+		}
+	}
+
+	// Verify all 6 specs for photo-png have strictly distinct imageKey cache entries.
+	ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+	specs := c.imageSegmentSpecs(req.Parts, req.BlobParts[:1])
+	seenKeys := map[[32]byte]string{}
+	for _, sp := range specs {
+		k := ing.imageKey("org-1", sp)
+		if prev, dup := seenKeys[k]; dup {
+			t.Fatalf("imageKey collision between %q and %q", prev, sp.segment.Region.Label)
+		}
+		seenKeys[k] = sp.segment.Region.Label
+	}
+
+	// Flatten provider items and verify PNG crops were actually cropped to 140x70 while WebP fell back gracefully.
+	var allItems []map[string]any
+	for _, batch := range provider.images {
+		allItems = append(allItems, batch...)
+	}
+	if len(allItems) != 12 {
+		t.Fatalf("expected 12 image items sent to provider (6 per blob), got %d", len(allItems))
+	}
+	for cropIdx := 1; cropIdx <= 4; cropIdx++ {
+		raw, err := base64.StdEncoding.DecodeString(allItems[cropIdx]["data"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatalf("crop %d not decodable PNG: %v", cropIdx, err)
+		}
+		if cfg.Width != 140 || cfg.Height != 70 {
+			t.Fatalf("crop %d dimensions = %dx%d, want 140x70", cropIdx, cfg.Width, cfg.Height)
+		}
+	}
+	// WebP crops (indices 7..10) gracefully fell back to the original WebP bytes.
+	for webpCropIdx := 7; webpCropIdx <= 10; webpCropIdx++ {
+		raw, err := base64.StdEncoding.DecodeString(allItems[webpCropIdx]["data"].(string))
+		if err != nil || !bytes.Equal(raw, webpBytes) {
+			t.Fatalf("webp crop %d did not fall back to raw webp bytes (err=%v)", webpCropIdx, err)
+		}
 	}
 }
