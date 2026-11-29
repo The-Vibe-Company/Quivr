@@ -498,7 +498,32 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
             self._header_watchdog = None
             watchdog.cancel()
 
+    def _arm_header_watchdog(self, seconds):
+        self._cancel_header_watchdog()
+        watchdog = HeaderWatchdog(self.request, seconds)
+        self._header_watchdog = watchdog
+        watchdog.start()
+
+    def handle_one_request(self):
+        if getattr(self, '_header_watchdog', None) is None:
+            # On keep-alive reuse, bound idle + request-line receipt so a client
+            # cannot drip the next request line slowly past KEEPALIVE_TIMEOUT_SECONDS.
+            self._arm_header_watchdog(KEEPALIVE_TIMEOUT_SECONDS)
+            self._keepalive_idle_watchdog = True
+        else:
+            self._keepalive_idle_watchdog = False
+        try:
+            super().handle_one_request()
+        finally:
+            self._cancel_header_watchdog()
+
     def parse_request(self):
+        if getattr(self, '_keepalive_idle_watchdog', False) or getattr(self, '_header_watchdog', None) is None:
+            # Once a subsequent keep-alive request line arrives, rearm the strict
+            # total header deadline so header dripping cannot hold a handler slot.
+            self._keepalive_idle_watchdog = False
+            self.connection.settimeout(HEADER_TIMEOUT_SECONDS)
+            self._arm_header_watchdog(HEADER_TIMEOUT_SECONDS)
         try:
             return super().parse_request()
         finally:

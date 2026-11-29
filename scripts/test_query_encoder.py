@@ -171,7 +171,9 @@ class QueryEncoderHTTPTest(unittest.TestCase):
         self.server.server_close()
         self.thread.join(2)
         self.model = FakeModel(block=True, expected_concurrent=2)
-        self.server = text_encoder.create_server(self.model, port=0)
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('QUIVR_QUERY_ENCODER_MAX_RUNNING', None)
+            self.server = text_encoder.create_server(self.model, port=0)
         self.assertEqual(self.server.max_running, 2)
         self.assertEqual(self.server.max_waiting, 16)
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -186,14 +188,14 @@ class QueryEncoderHTTPTest(unittest.TestCase):
 
         workers = [
             threading.Thread(target=running_request, args=(f'run-{i}',))
-            for i in range(2)
+            for i in range(self.server.max_running)
         ]
         for worker in workers:
             worker.start()
         try:
             # Both requests must run concurrently rather than serializing on slot 1.
             self.assertTrue(self.model.concurrent_reached.wait(2))
-            self.assertEqual(self.model.max_in_flight, 2)
+            self.assertEqual(self.model.max_in_flight, self.server.max_running)
 
             # A third request queues behind both running slots and expires cleanly.
             status, response = self.request(
@@ -201,12 +203,12 @@ class QueryEncoderHTTPTest(unittest.TestCase):
                 headers={'X-Quivr-Timeout-Ms': '1'})
             self.assertEqual(status, 504)
             self.assertEqual(response['error']['code'], 'deadline_exceeded')
-            self.assertEqual(len(self.model.calls), 2)
+            self.assertEqual(len(self.model.calls), self.server.max_running)
         finally:
             self.model.release.set()
             for worker in workers:
                 worker.join(2)
-        self.assertEqual(len(running_results), 2)
+        self.assertEqual(len(running_results), self.server.max_running)
         self.assertTrue(all(status == 200 for status, _ in running_results))
 
     def test_admission_admits_running_plus_waiting_and_rejects_excess(self):
@@ -219,7 +221,8 @@ class QueryEncoderHTTPTest(unittest.TestCase):
             {'status': 'ok', 'model': 'google/embeddinggemma-2',
              'model_revision': '914f7f89142e33e7',
              'source_revision': '914f7f89142e33e77833254d9c9b90c3cef7303b',
-             'dimensions': 768})
+             'dimensions': 768},
+            max_running=2, max_waiting=text_encoder.MAX_WAITING)
         admitted = queue.Queue()
 
         class ObservedAdmission:
@@ -240,7 +243,7 @@ class QueryEncoderHTTPTest(unittest.TestCase):
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
 
-        total_admitted = text_encoder.MAX_RUNNING + text_encoder.MAX_WAITING
+        total_admitted = self.server.max_running + self.server.max_waiting
         results = []
         threads = []
 
@@ -267,6 +270,52 @@ class QueryEncoderHTTPTest(unittest.TestCase):
                 worker.join(12)
         self.assertEqual(len(results), total_admitted)
         self.assertTrue(all(status == 200 for status, _ in results))
+
+    def test_keep_alive_subsequent_request_rearms_header_watchdog(self):
+        timers = queue.Queue()
+
+        class ControlledTimer:
+            def __init__(self, seconds, callback):
+                self.seconds = seconds
+                self.callback = callback
+                self.cancelled = threading.Event()
+
+            def start(self):
+                timers.put(self)
+
+            def cancel(self):
+                self.cancelled.set()
+
+            def fire(self):
+                self.callback()
+
+        client = None
+        with patch.object(text_encoder.threading, 'Timer', ControlledTimer):
+            try:
+                client = socket.create_connection(('127.0.0.1', self.server.server_port), timeout=2)
+                # First request completes and keeps the connection alive.
+                client.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n')
+                first_timer = timers.get(timeout=1)
+                response = client.recv(4096)
+                self.assertIn(b' 200 ', response)
+                self.assertIn(b'keep-alive', response.lower())
+                self.assertTrue(first_timer.cancelled.wait(1))
+
+                # Idle watchdog is armed while waiting for the next request line.
+                idle_timer = timers.get(timeout=1)
+                self.assertEqual(idle_timer.seconds, text_encoder.KEEPALIVE_TIMEOUT_SECONDS)
+
+                # Send a second request line without completing its headers; a fresh
+                # HEADER_TIMEOUT_SECONDS watchdog must arm and close the socket on fire.
+                client.sendall(b'GET /health HTTP/1.1\r\nHost: localhost\r\n')
+                second_header_timer = timers.get(timeout=1)
+                self.assertEqual(second_header_timer.seconds, text_encoder.HEADER_TIMEOUT_SECONDS)
+                self.assertTrue(idle_timer.cancelled.wait(1))
+                second_header_timer.fire()
+                self.assertEqual(client.recv(1), b'')
+            finally:
+                if client is not None:
+                    client.close()
 
     def test_http11_keep_alive_reuses_connection_and_honors_close(self):
         conn = http.client.HTTPConnection('127.0.0.1', self.server.server_port, timeout=2)

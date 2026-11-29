@@ -1350,3 +1350,104 @@ test("Explorer coalesces concurrent record/version fetches and reuses sources ca
   assert.equal(counts.get("/v0/records/rec_browsed/versions/ver_browsed"), 1, "version cached by browse must not be re-fetched");
   assert.equal(overlappedSourceAndVersion, true, "source and version reads must pipeline concurrently");
 });
+
+test("Explorer coalesced reads isolate caller aborts and avoid retrying failed or orphaned version prefetches", async () => {
+  // 1. Aborting the first caller of a coalesced read must NOT abort the shared upstream
+  //    request for a second joined caller; only aborting all callers cancels upstream.
+  let recordUpstreamCalls = 0;
+  let versionUpstreamCalls = 0;
+  let upstreamAborted = false;
+  let releaseShared;
+  const sharedGate = new Promise((resolve) => {
+    releaseShared = resolve;
+  });
+
+  const explorer = createExplorer({
+    upstream: async (path, _method, _body, _timeout, signal) => {
+      if (path === "/v0/search") {
+        return { status: 200, data: { items: [{ record_id: "rec_join", version_id: "ver_join", rank: 1 }] } };
+      }
+      if (path === "/v0/records/rec_join") {
+        recordUpstreamCalls++;
+        signal?.addEventListener("abort", () => {
+          upstreamAborted = true;
+        });
+        await sharedGate;
+        signal?.throwIfAborted();
+        return { status: 200, data: imageRecord("rec_join", "c1") };
+      }
+      if (path === "/v0/records/rec_join/versions/ver_join") {
+        versionUpstreamCalls++;
+        await sharedGate;
+        signal?.throwIfAborted();
+        return { status: 200, data: imageVersion("rec_join", "Joined doc", "2026-11-29T08:00:00Z", { withBlob: false }) };
+      }
+      return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+    history: { note() {}, of: () => [] },
+  });
+
+  const firstController = new AbortController();
+  const secondController = new AbortController();
+  const firstSearch = explorer.page(new URLSearchParams({ q: "shared" }), firstController.signal);
+  const secondSearch = explorer.page(new URLSearchParams({ q: "shared" }), secondController.signal);
+  await new Promise((resolve) => setImmediate(resolve));
+  // Abort caller #1 while caller #2 is still waiting on the coalesced read.
+  firstController.abort();
+  await assert.rejects(firstSearch, (err) => err.name === "AbortError");
+  assert.equal(upstreamAborted, false, "aborting one waiter must not cancel shared upstream read");
+  releaseShared();
+  const page = await secondSearch;
+  assert.deepEqual(page.items.map((i) => i.record_id), ["rec_join"]);
+  assert.equal(recordUpstreamCalls, 1);
+  assert.equal(versionUpstreamCalls, 1);
+
+  // 2. A transient 503 on prefetched version is surfaced once (not retried by hydrate),
+  //    and a 404 source detaches from its slow version prefetch without waiting for it.
+  let failedVersionCalls = 0;
+  let orphanedVersionAborted = false;
+  const failureExplorer = createExplorer({
+    upstream: async (path, _method, _body, _timeout, signal) => {
+      if (path === "/v0/search") {
+        return { status: 200, data: { items: [{ record_id: "rec_err", version_id: "ver_err", rank: 1 }] } };
+      }
+      if (path === "/v0/records/rec_err") return { status: 200, data: imageRecord("rec_err", "c1") };
+      if (path === "/v0/records/rec_err/versions/ver_err") {
+        failedVersionCalls++;
+        return { status: 503, data: { code: "unavailable" } };
+      }
+      return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+    history: { note() {}, of: () => [] },
+  });
+  await assert.rejects(failureExplorer.page(new URLSearchParams({ q: "err" })), (err) => err.status === 503);
+  assert.equal(failedVersionCalls, 1, "prefetched version 503 must not be retried a second time in hydrate()");
+
+  const missingSourceExplorer = createExplorer({
+    upstream: async (path, _method, _body, _timeout, signal) => {
+      if (path === "/v0/search") {
+        return { status: 200, data: { items: [{ record_id: "rec_gone", version_id: "ver_gone", rank: 1 }] } };
+      }
+      if (path === "/v0/records/rec_gone") return { status: 404, data: { code: "not_found" } };
+      if (path === "/v0/records/rec_gone/versions/ver_gone") {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            orphanedVersionAborted = true;
+            reject(signal.reason);
+          });
+        });
+      }
+      return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+    history: { note() {}, of: () => [] },
+  });
+  const emptyPage = await missingSourceExplorer.page(new URLSearchParams({ q: "gone" }));
+  assert.deepEqual(emptyPage.items, []);
+  assert.equal(orphanedVersionAborted, true, "missing source must abort orphaned version prefetch instead of waiting");
+});

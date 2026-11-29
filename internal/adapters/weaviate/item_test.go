@@ -2031,7 +2031,8 @@ func TestJSONStreamRFC8259ParityWithEncodingJSON(t *testing.T) {
 
 func TestItemDenseUnfilteredMultiTenantOmitsWhereAndMetadataSchemaCheck(t *testing.T) {
 	var graphqlQueries []string
-	var schemaHits int
+	var schemaGets int
+	var metadataPropPosts int
 	store := weaviate.New("http://index.invalid")
 	g := content.Generation{
 		ID:                    "gen-v5",
@@ -2072,10 +2073,20 @@ func TestItemDenseUnfilteredMultiTenantOmitsWhereAndMetadataSchemaCheck(t *testi
 			})
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
 		}
+		if r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/v1/schema/") && strings.HasSuffix(r.URL.Path, "/properties") {
+			var prop struct{ Name string }
+			if err := json.NewDecoder(r.Body).Decode(&prop); err != nil {
+				return nil, err
+			}
+			if strings.HasPrefix(prop.Name, "m_") {
+				metadataPropPosts++
+			}
+			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{}`)), Request: r}, nil
+		}
 		if strings.HasPrefix(r.URL.Path, "/v1/schema/") {
-			schemaHits++
+			schemaGets++
 			// Return collection schema containing the target vectors and item fields
-			// without metadata properties so ensureMetadata would have tried to POST.
+			// without metadata properties so ensureMetadata must POST when filtered.
 			body := []byte(`{"class":"` + weaviate.InitialCollection + `","properties":[{"name":"itemKind"},{"name":"recordId"},{"name":"embeddingRevision"},{"name":"passageText"}],"vectorConfig":{"` + vecName + `":{},"`)
 			body = append(body, []byte(evalVecName+`":{}}}`)...)
 			return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(bytes.NewReader(body)), Request: r}, nil
@@ -2110,15 +2121,33 @@ func TestItemDenseUnfilteredMultiTenantOmitsWhereAndMetadataSchemaCheck(t *testi
 	if !strings.Contains(q, "limit:124") {
 		t.Fatalf("grouped dense query should start at min(maxDepth, 2*limit)=124, got: %s", q)
 	}
+	if metadataPropPosts != 0 {
+		t.Fatalf("unfiltered search must not reconcile metadata properties, got %d POSTs", metadataPropPosts)
+	}
 	// Repeat the same unfiltered search: schema must not be re-fetched by ensureMetadata.
-	hitsBefore := schemaHits
+	hitsBefore := schemaGets
 	if _, err := store.Search(t.Context(), routes, scope, retrieval.Request{
 		Query: "harbour", Mode: "semantic", Space: "space", Vector: []float32{1, 0}, GroupBy: "record", Limit: 50, K: 62,
 	}); err != nil {
 		t.Fatalf("second unfiltered search failed: %v", err)
 	}
-	if schemaHits != hitsBefore {
-		t.Fatalf("unfiltered search unexpectedly hit schema endpoint %d extra times", schemaHits-hitsBefore)
+	if schemaGets != hitsBefore || metadataPropPosts != 0 {
+		t.Fatalf("unfiltered search unexpectedly hit schema (gets=%d, posts=%d)", schemaGets-hitsBefore, metadataPropPosts)
+	}
+
+	// A metadata-filtered search must exercise ensureMetadata and reconcile missing properties.
+	graphqlQueries = nil
+	if _, err := store.Search(t.Context(), routes, scope, retrieval.Request{
+		Query: "harbour", Mode: "semantic", Space: "space", Vector: []float32{1, 0}, GroupBy: "record", Limit: 50, K: 62,
+		Metadata: []corpus.MetadataFilter{{Field: "metadata.language", AnyOf: []any{"en"}}},
+	}); err != nil {
+		t.Fatalf("metadata-filtered semantic search failed: %v", err)
+	}
+	if metadataPropPosts == 0 {
+		t.Fatal("metadata-filtered search must reconcile missing metadata schema properties via ensureMetadata")
+	}
+	if len(graphqlQueries) != 1 || !strings.Contains(graphqlQueries[0], "where:") || !strings.Contains(graphqlQueries[0], `"m_`) {
+		t.Fatalf("metadata-filtered query missing metadata where clause: %v", graphqlQueries)
 	}
 
 	// Adding an evaluation space must restore projectionPlugin owner filtering.

@@ -510,73 +510,101 @@ export function createHistory() {
   };
 }
 
-function awaitWithSignal(promise, signal) {
-  if (!signal) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason);
+function awaitWaiter(entry, signal, timeout) {
+  if (signal?.aborted) {
+    if (entry.waiters === 0 && !entry.done) entry.controller.abort(signal.reason);
+    return Promise.reject(signal.reason);
+  }
+  entry.waiters++;
+  let settled = false;
+  let timer;
+  let rejectWaiter;
+  const release = (abortReason) => {
+    if (settled) return;
+    settled = true;
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onAbort);
+    entry.waiters--;
+    if (entry.waiters === 0 && abortReason !== undefined && !entry.done) {
+      entry.controller.abort(abortReason);
+    }
+  };
+  const onAbort = () => {
+    const reason = signal.reason;
+    release(reason);
+    rejectWaiter(reason);
+  };
   return new Promise((resolve, reject) => {
-    const onAbort = () => reject(signal.reason);
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
+    rejectWaiter = reject;
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    if (Number.isFinite(timeout) && timeout < READ_TIMEOUT_MS) {
+      timer = setTimeout(() => {
+        const err = Object.assign(new Error("timeout"), { name: "TimeoutError" });
+        release(err);
+        reject(err);
+      }, Math.max(1, timeout));
+      timer.unref?.();
+    }
+    entry.promise.then(
       (value) => {
-        signal.removeEventListener("abort", onAbort);
+        if (settled) return;
+        release();
         resolve(value);
       },
       (error) => {
-        signal.removeEventListener("abort", onAbort);
+        if (settled) return;
+        release();
         reject(error);
       },
     );
   });
 }
 
-function coalesce(inFlight, key, signal, run) {
+// Coalesce concurrent immutable reads under an independent AbortController and
+// READ_TIMEOUT_MS ceiling so one caller's abort or tighter timeout never cancels
+// other joined callers. Upstream is aborted only when every waiter detaches.
+function coalesce(inFlight, key, signal, timeout, run) {
   signal?.throwIfAborted();
-  const existing = inFlight.get(key);
-  if (existing) {
-    return awaitWithSignal(existing, signal).catch((error) => {
-      if (signal?.aborted) throw error;
-      if (error?.name === "AbortError") return coalesce(inFlight, key, signal, run);
-      throw error;
-    });
+  let entry = inFlight.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    entry = { controller, waiters: 0, done: false, promise: null };
+    inFlight.set(key, entry);
+    entry.promise = (async () => {
+      try {
+        return await run(controller.signal, READ_TIMEOUT_MS);
+      } finally {
+        entry.done = true;
+        if (inFlight.get(key) === entry) inFlight.delete(key);
+      }
+    })();
+    entry.promise.catch(() => {});
   }
-  const promise = (async () => {
-    try {
-      return await run();
-    } finally {
-      if (inFlight.get(key) === promise) inFlight.delete(key);
-    }
-  })();
-  inFlight.set(key, promise);
-  return awaitWithSignal(promise, signal);
+  return awaitWaiter(entry, signal, timeout);
 }
 
 export function createExplorer({ upstream, readable, picked, demo, history }) {
   // Corpora as the engine describes them, read again after a minute.
   const corpora = new Map();
-  const corporaInFlight = new Map();
   async function corpus(id, signal) {
     signal?.throwIfAborted();
     const known = corpora.get(id);
     if (known && Date.now() - known.at < CORPUS_TTL_MS) return known.value;
-    return coalesce(corporaInFlight, id, signal, async () => {
-      const fresh = corpora.get(id);
-      if (fresh && Date.now() - fresh.at < CORPUS_TTL_MS) return fresh.value;
-      const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, READ_TIMEOUT_MS, signal);
-      if (response.status >= 500) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
-      // A corpus the key cannot read, or that is gone, is not offered; any
-      // other answer is passing, and the corpus is described again later.
-      if (response.status === 403 || response.status === 404) throw failure(404, "Corpus introuvable.");
-      if (response.status !== 200) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
-      const data = response.data;
-      const value = {
-        corpus_id: id,
-        name: data.name || (id === demo() ? "Espace démo" : id),
-        demo: id === demo(),
-        ...fieldsOf(data),
-      };
-      corpora.set(id, { at: Date.now(), value });
-      return value;
-    });
+    const response = await upstream(`/v0/corpora/${encodeURIComponent(id)}`, "GET", undefined, READ_TIMEOUT_MS, signal);
+    if (response.status >= 500) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
+    // A corpus the key cannot read, or that is gone, is not offered; any
+    // other answer is passing, and the corpus is described again later.
+    if (response.status === 403 || response.status === 404) throw failure(404, "Corpus introuvable.");
+    if (response.status !== 200) throw failure(503, "Le moteur est momentanément indisponible. Réessayez.");
+    const data = response.data;
+    const value = {
+      corpus_id: id,
+      name: data.name || (id === demo() ? "Espace démo" : id),
+      demo: id === demo(),
+      ...fieldsOf(data),
+    };
+    corpora.set(id, { at: Date.now(), value });
+    return value;
   }
 
   // How many documents a corpus holds, for the corpus switcher only, read
@@ -602,14 +630,14 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       versions.set(id, cached);
       return cached;
     }
-    return coalesce(versionsInFlight, id, signal, async () => {
+    return coalesce(versionsInFlight, id, signal, timeout, async (sharedSignal, sharedTimeout) => {
       if (versions.has(id)) return versions.get(id);
       const response = await upstream(
         `/v0/records/${encodeURIComponent(record)}/versions/${encodeURIComponent(id)}`,
         "GET",
         undefined,
-        timeout,
-        signal,
+        sharedTimeout,
+        sharedSignal,
       );
       if (response.status === 404) return null;
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
@@ -1350,15 +1378,33 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
                 hydrationFailed = true;
                 return null;
               });
+          const versionController = new AbortController();
+          const abortVersion = () => versionController.abort(signal.reason);
+          if (signal) {
+            if (signal.aborted) versionController.abort(signal.reason);
+            else signal.addEventListener("abort", abortVersion, { once: true });
+          }
           const versionPromise = hit.version_id
-            ? version(hit.record_id, hit.version_id, signal, readTimeout).catch((error) => {
-                if (signal?.aborted) throw error;
-                // Preserve hydrate()'s error handling for version failures.
-                return undefined;
-              })
-            : Promise.resolve(null);
-          const [source] = await Promise.all([sourcePromise, versionPromise]);
-          if (source) {
+            ? version(hit.record_id, hit.version_id, versionController.signal, readTimeout).then(
+                (data) => ({ ok: true, data }),
+                (error) => {
+                  if (signal?.aborted) throw error;
+                  return { ok: false, error };
+                },
+              )
+            : Promise.resolve({ ok: true, data: null });
+          // Prevent unhandledRejection if sourcePromise throws before versionPromise is awaited.
+          versionPromise.catch(() => {});
+          let source;
+          try {
+            source = await sourcePromise;
+            if (!source) {
+              // Detach immediately when the Record is absent/unavailable instead of
+              // waiting on an unnecessary Version read or its timeout.
+              versionController.abort(new Error("source unavailable"));
+              continue;
+            }
+            const prefetched = await versionPromise;
             const hitMedia = normalizeMedia(hit.media);
             const score = finiteNumber(hit.score);
             const hitModality = nonEmpty(hit.modality);
@@ -1367,10 +1413,13 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
               source,
               withdrawn: false,
               current_version_id: hit.version_id,
+              ...(prefetched.ok ? { _version: prefetched.data } : { _versionError: prefetched.error }),
               ...(hitMedia ? { _hitMedia: hitMedia } : {}),
               ...(score !== undefined ? { _score: score } : {}),
               ...(hitModality ? { _modality: hitModality } : {}),
             };
+          } finally {
+            if (signal) signal.removeEventListener("abort", abortVersion);
           }
         }
       }),
@@ -1431,9 +1480,9 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       sources.set(record, cached);
       return cached;
     }
-    return coalesce(sourcesInFlight, record, signal, async () => {
+    return coalesce(sourcesInFlight, record, signal, timeout, async (sharedSignal, sharedTimeout) => {
       if (sources.has(record)) return sources.get(record);
-      const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, timeout, signal);
+      const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, sharedTimeout, sharedSignal);
       if (response.status === 404 || response.status === 403) return null;
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
       rememberSource(record, response.data.source);
@@ -1464,7 +1513,10 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     await Promise.all(
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
         for (let next; !signal?.aborted && (next = queue.shift()); ) {
-          const data = await version(next.record.record_id, next.record.current_version_id, signal);
+          if (next.record._versionError) throw next.record._versionError;
+          const data = "_version" in next.record
+            ? next.record._version
+            : await version(next.record.record_id, next.record.current_version_id, signal);
           if (data) out[next.index] = { record: next.record, version: data };
         }
       }),
