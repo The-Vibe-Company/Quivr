@@ -424,13 +424,13 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
 
   // Versions are immutable: each is read once and kept, the latest MAX_VERSIONS.
   const versions = new Map();
-  async function version(record, id, signal) {
+  async function version(record, id, signal, timeout = READ_TIMEOUT_MS) {
     if (versions.has(id)) return versions.get(id);
     const response = await upstream(
       `/v0/records/${encodeURIComponent(record)}/versions/${encodeURIComponent(id)}`,
       "GET",
       undefined,
-      READ_TIMEOUT_MS,
+      timeout,
       signal,
     );
     if (response.status === 404) return null;
@@ -474,13 +474,21 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // corpora are then listed one by one and merged, newest first, under a
   // cursor of the facade's own.
   async function list(ids, predicates, limit, cursor, signal) {
+    const startedAt = Date.now();
+    const listBudget = (cap) => {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed <= 0) return cap;
+      const leftMs = SEARCH_TIMEOUT_MS - elapsed;
+      if (leftMs <= 0) return 0;
+      return Math.min(cap, leftMs);
+    };
     if (cursor?.startsWith(SPLIT_CURSOR))
-      return listApart(ids, predicates, limit, readSplit(cursor, ids, predicates), signal);
-    const response = await upstream(recordsPath(ids, predicates, limit, cursor), "GET", undefined, READ_TIMEOUT_MS, signal);
+      return listApart(ids, predicates, limit, readSplit(cursor, ids, predicates), signal, listBudget);
+    const response = await upstream(recordsPath(ids, predicates, limit, cursor), "GET", undefined, listBudget(READ_TIMEOUT_MS), signal);
     if (response.status === 200) return response.data;
     if (ids.length > 1 && predicates.length && !cursor && response.status === 422 && LIST_ISOLATED.has(response.data?.code)) {
       const lanes = new Map(ids.map((id) => [id, { cursor: null, skip: 0, last: null }]));
-      return listApart(ids, predicates, limit, { lanes, excluded: [], done: [] }, signal);
+      return listApart(ids, predicates, limit, { lanes, excluded: [], done: [] }, signal, listBudget);
     }
     throw listRefusal(response);
   }
@@ -552,11 +560,13 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // moved: its rows already shown end at the last one shown when it is still
   // there. A corpus that fails, other than for a listing that changed, is
   // left out; one the browser left stops all.
-  async function lanePage(id, lane, predicates, limit, signal) {
+  async function lanePage(id, lane, predicates, limit, signal, budget) {
     let { cursor, skip, last } = lane;
     try {
       for (let reads = 0; reads < 3; reads++) {
-        const response = await upstream(recordsPath([id], predicates, limit, cursor), "GET", undefined, READ_TIMEOUT_MS, signal);
+        const timeout = budget(READ_TIMEOUT_MS);
+        if (timeout <= 0) return { id, response: null };
+        const response = await upstream(recordsPath([id], predicates, limit, cursor), "GET", undefined, timeout, signal);
         if (response.status !== 200) return { id, response };
         const items = response.data?.items || [];
         const at = last ? items.findIndex((r) => r.record_id === last) : -1;
@@ -577,8 +587,8 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // Version's acceptance time (read once, kept for the page's rows), then by
   // Record id. A corpus whose read rows run out while it has more ends the
   // page there, so no later page holds a newer row.
-  async function listApart(ids, predicates, limit, { lanes, excluded, done = [] }, signal) {
-    const read = await Promise.all(ids.filter((id) => lanes.has(id)).map((id) => lanePage(id, lanes.get(id), predicates, limit, signal)));
+  async function listApart(ids, predicates, limit, { lanes, excluded, done = [] }, signal, budget) {
+    const read = await Promise.all(ids.filter((id) => lanes.has(id)).map((id) => lanePage(id, lanes.get(id), predicates, limit, signal, budget)));
     const failed = read.filter((r) => !r.ok);
     const changed = failed.find((r) => r.response?.status === 409);
     if (changed) throw listRefusal(changed.response);
@@ -591,7 +601,12 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     const accepted = new Map();
     const readAccepted = async (record) => {
       if (!record?.current_version_id || accepted.has(record.record_id)) return;
-      const data = await version(record.record_id, record.current_version_id, signal).catch((error) => {
+      const timeout = budget(READ_TIMEOUT_MS);
+      if (timeout <= 0) {
+        accepted.set(record.record_id, -Infinity);
+        return;
+      }
+      const data = await version(record.record_id, record.current_version_id, signal, timeout).catch((error) => {
         if (signal?.aborted) throw error;
         return null;
       });
@@ -733,15 +748,23 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
         for (let next; !signal?.aborted && (next = queue.shift()); ) {
           const [index, hit] = next;
-          const source = await sourceOf(hit.record_id, signal, budget(READ_TIMEOUT_MS));
+          const remaining = SEARCH_TIMEOUT_MS - (Date.now() - startedAt);
+          if (remaining <= 0) break;
+          const source = await sourceOf(hit.record_id, signal, Math.min(READ_TIMEOUT_MS, remaining)).catch((error) => {
+            if (signal?.aborted) throw error;
+            return null;
+          });
           if (source) records[index] = { record_id: hit.record_id, source, withdrawn: false, current_version_id: hit.version_id };
         }
       }),
     );
     signal?.throwIfAborted();
+    const hydrated = records.filter(Boolean);
+    if (hits.length > 0 && hydrated.length === 0)
+      throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
     const timing = parseServerTiming(response.serverTiming);
     return {
-      items: records.filter(Boolean),
+      items: hydrated,
       ...(excluded.length ? { excluded_corpora: excluded } : {}),
       retrieval_profile: response.data.retrieval_profile,
       // As many passages as asked: more documents may match.
