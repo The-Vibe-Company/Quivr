@@ -38,10 +38,28 @@ type recordBundle struct {
 	HasUngrouped         bool
 	PassageCount         int
 	Extra                map[string]legHit
+	Modality             string
+	DenseByModality      map[string]modDenseHit
 	Stage1Score          float64
 	FinalScore           float64
 	LegsMatched          int
 	Explanation          string
+}
+
+type modDenseHit struct {
+	BestSeg quivrplugin.Candidate
+	Score   float64
+	Rank    int
+}
+
+func (b *recordBundle) effectiveModality() string {
+	if b.Modality != "" {
+		return b.Modality
+	}
+	if b.HasBestSeg {
+		return candidateModality(b.BestSeg, false)
+	}
+	return "text"
 }
 
 func (b *recordBundle) isSinglePassage() bool {
