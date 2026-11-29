@@ -105,24 +105,86 @@ func computeLegStats(cands []quivrplugin.Candidate) legStats {
 	return legStats{mean: mean, std: std, min: minV, max: maxV, n: n}
 }
 
-func normalizeLegScore(score float64, rank int, st legStats, fusion string, rrfK float64) float64 {
-	switch fusion {
-	case "rrf":
+// Stage-1 fusion modes accepted by the "fusion" setting.
+const (
+	fusionConvex   = "convex"
+	fusionDBSF     = "dbsf"
+	fusionRRF      = "rrf"
+	fusionZScore   = "zscore"
+	fusionAsinhRRF = "asinh_rrf"
+)
+
+// fusionSpec carries the per-leg normalization parameters. The asinh_rrf rank
+// constant and score weight differ for photo legs (see configuration.fusionSpec).
+type fusionSpec struct {
+	Mode        string
+	RRFK        float64
+	AsinhScale  float64
+	AsinhWeight float64
+	AsinhK      float64
+}
+
+func normalizeLegScore(score float64, rank int, st legStats, spec fusionSpec) float64 {
+	switch spec.Mode {
+	case fusionRRF:
+		rrfK := spec.RRFK
 		if rrfK <= 0 {
 			rrfK = 60
 		}
 		return 1.0 / (rrfK + float64(rank))
-	case "convex":
+	case fusionConvex:
 		if st.n <= 1 || st.max-st.min < 1e-12 {
 			return 1.0
 		}
 		return clamp01((score - st.min) / (st.max - st.min))
+	case fusionZScore:
+		// Unclipped per-leg z-score: keeps the separation of strong outliers that
+		// dbsf saturates at +-3 sigma. A flat or single-candidate leg is neutral.
+		if st.n <= 1 || st.std < 1e-9 {
+			return 0
+		}
+		return (score - st.mean) / st.std
+	case fusionAsinhRRF:
+		return asinhRRFScore(score, rank, st, spec)
 	default: // dbsf: 0.5 + (s - mu) / (6 * sigma), clamped [0, 1]
 		if st.n <= 1 || st.std < 1e-9 {
 			return 0.5
 		}
 		return clamp01(0.5 + (score-st.mean)/(6.0*st.std))
 	}
+}
+
+// asinhRRFScore blends a smooth score term with a reciprocal-rank term:
+//
+//	alpha*u + (1-alpha)*(k+1)/(k+rank)
+//
+// where u is asinh((s-mean)/std/scale) min-max normalized over the leg's
+// candidates. asinh is strictly increasing, so the leg's min and max map to the
+// extremes of u without a second pass; it compresses outliers smoothly instead
+// of clipping them. A flat or single-candidate leg gets the neutral u = 0.5.
+// A Record missing from the leg contributes nothing (0.0 floor).
+func asinhRRFScore(score float64, rank int, st legStats, spec fusionSpec) float64 {
+	scale := spec.AsinhScale
+	if scale <= 0 {
+		scale = 3.0
+	}
+	k := spec.AsinhK
+	if k <= 0 {
+		k = 60
+	}
+	alpha := clamp01(spec.AsinhWeight)
+	u := 0.5
+	if st.n > 1 && st.std >= 1e-9 {
+		asinhOf := func(v float64) float64 { return math.Asinh((v - st.mean) / st.std / scale) }
+		lo, hi := asinhOf(st.min), asinhOf(st.max)
+		if hi-lo > 1e-12 {
+			u = clamp01((asinhOf(score) - lo) / (hi - lo))
+		}
+	}
+	if rank < 1 {
+		rank = 1
+	}
+	return alpha*u + (1-alpha)*(k+1)/(k+float64(rank))
 }
 
 func clamp01(v float64) float64 {

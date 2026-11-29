@@ -788,9 +788,34 @@ func TestMultimodalManifestSchemaAndProtocolRoundTrip(t *testing.T) {
 		t.Fatalf("expected HTTP 200 for valid 0.23 text->mixed Round 1, got %d: %s", recMixed.Code, recMixed.Body.String())
 	}
 
+	// 2b. The Stage-1 fusion and CARZ calibration keys are accepted by the manifest schema.
+	recV2 := post(map[string]any{
+		"invocation_id":   "inv_v2_r1",
+		"contribution":    "retrieval",
+		"organization_id": "org_1",
+		"configuration": map[string]any{
+			"fusion": "asinh_rrf", "asinh_scale": 3.0, "asinh_score_weight": 0.7, "photo_asinh_score_weight": 0.55, "photo_rrf_k": 20,
+			"modality_calibration": "carz_moor", "carz_text_mu": 0.52, "carz_text_sigma": 0.045, "carz_image_mu": 0.53, "carz_image_sigma": 0.032,
+			"moor_peakness_tau": 4.2, "moor_peakness_gamma": 0.7, "moor_gate_floor": 0.7,
+		},
+		"profile": "default",
+		"round":   1,
+		"query":   map[string]any{"text": "red lighthouse", "mode": "hybrid"},
+		"limit":   10,
+		"scope":   map[string]any{"corpus_ids": []string{"c1"}},
+		"spaces":  []map[string]any{mmSpace},
+		"served":  []any{},
+	})
+	if recV2.Code != http.StatusOK {
+		t.Fatalf("expected HTTP 200 for fusion/CARZ configuration, got %d: %s", recV2.Code, recV2.Body.String())
+	}
+
 	// 3. Invalid multimodal config values rejected by manifest schema.
 	for name, badCfg := range map[string]map[string]any{
 		"bad_calibration": {"modality_calibration": "zscore"},
+		"bad_fusion":      {"fusion": "bogus"},
+		"zero_carz_sigma": {"carz_text_sigma": 0},
+		"zero_asinh":      {"asinh_scale": 0},
 		"bad_visual_mode": {"rerank_visual_mode": "unknown"},
 		"bad_visual_k":    {"visual_dense_k": 401},
 		"long_prefix":     {"visual_query_prefix": strings.Repeat("a", 65)},
