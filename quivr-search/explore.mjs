@@ -60,7 +60,33 @@ export const SEARCH_TIMEOUT_MS = 20000;
 export const READ_TIMEOUT_MS = 15000;
 // Refusals that concern one corpus of several: the others still answer.
 const LIST_ISOLATED = new Set(["filter_too_broad"]);
+const MODALITY_LIST_ISOLATED = new Set(["filter_too_broad", "metadata_filter_unavailable"]);
 const SEARCH_ISOLATED = new Set(["modality_filter_unavailable", "filter_too_broad"]);
+const MODALITY_SEARCH_ISOLATED = new Set([
+  "modality_filter_unavailable",
+  "metadata_filter_unavailable",
+  "unsupported_search",
+  "filter_too_broad",
+]);
+const MODALITY_ONLY_REJECTION_CODES = new Set([
+  "modality_filter_unavailable",
+  "unsupported_search",
+]);
+const MAX_CORPORA = 16;
+const MAX_FALLBACK_PAGES = 5;
+const NO_MODALITY_TTL_MS = 30_000;
+const IMAGE_SOURCE_TYPES = ["image", "photo"];
+const TEXT_SOURCE_TYPES = [
+  "news_item",
+  "rss",
+  "document",
+  "mail",
+  "social",
+  "text",
+  "article",
+  "web",
+];
+const VALID_MODALITIES = new Set(["all", "image", "text"]);
 // A listing cursor of the facade's own, for corpora listed one by one.
 const SPLIT_CURSOR = "split1.";
 // Rows of one engine page a split cursor may say were shown, at most.
@@ -69,6 +95,13 @@ const MAX_PAGE_SKIP = 1000;
 const EXCLUSION_REASONS = new Set(["filter_too_broad", "modality_filter_unavailable", "metadata_filter_unavailable", "unavailable"]);
 const exclusionReason = (response) =>
   response?.status === 422 && EXCLUSION_REASONS.has(response.data?.code) ? response.data.code : "unavailable";
+const modalityExclusionReason = (response) => {
+  const code = String(response?.data?.code || "").toLowerCase();
+  if (response?.status === 422 && EXCLUSION_REASONS.has(code)) return code;
+  if (response?.status === 422 && code === "unsupported_search")
+    return "modality_filter_unavailable";
+  return "unavailable";
+};
 // Unpicked dates: months, or days when they span at most this many months,
 // or years when they span more than this many.
 const DAYS_UP_TO_MONTHS = 2;
@@ -157,6 +190,89 @@ export function windowOf(raw) {
   if (rest.length || !RFC3339.test(gte || "") || !RFC3339.test(lte || "") || !(Date.parse(gte) < Date.parse(lte)))
     throw failure(422, "Cette période n’est pas valide.");
   return { gte, lte };
+}
+
+/** The modality filter a browser sends (?modality=all|image|text), default "all". */
+export function modalityOf(raw) {
+  if (!raw) return "all";
+  if (!VALID_MODALITIES.has(raw)) throw failure(422, "Ce type de contenu n’est pas valide.");
+  return raw;
+}
+
+const nonEmpty = (value) => (typeof value === "string" && value.trim() ? value.trim() : "");
+const positiveDim = (value) =>
+  typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
+const finiteNumber = (value) => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
+const rejectionCode = (response) => String(response?.data?.code || "").toLowerCase();
+
+function withSourceType(predicates, values) {
+  if (predicates.some((p) => p.field === "metadata.source_type")) return predicates;
+  return [...predicates, { field: "metadata.source_type", any_of: values }];
+}
+
+function normalizeMedia(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const partKey = nonEmpty(raw.part_key);
+  if (!partKey) return null;
+  const media = { part_key: partKey, media_type: nonEmpty(raw.media_type) };
+  const blobId = nonEmpty(raw.blob_id);
+  if (blobId) media.blob_id = blobId;
+  const width = positiveDim(raw.width);
+  const height = positiveDim(raw.height);
+  if (width !== undefined) media.width = width;
+  if (height !== undefined) media.height = height;
+  return media;
+}
+
+function mergeMedia(fromVersion, fromHit) {
+  if (!fromVersion) return fromHit || undefined;
+  if (!fromHit) return fromVersion;
+  const merged = {
+    part_key: nonEmpty(fromVersion.part_key) || fromHit.part_key,
+    media_type: nonEmpty(fromVersion.media_type) || fromHit.media_type,
+  };
+  const blobId = nonEmpty(fromVersion.blob_id) || nonEmpty(fromHit.blob_id);
+  if (blobId) merged.blob_id = blobId;
+  const width = positiveDim(fromVersion.width) ?? positiveDim(fromHit.width);
+  const height = positiveDim(fromVersion.height) ?? positiveDim(fromHit.height);
+  if (width !== undefined) merged.width = width;
+  if (height !== undefined) merged.height = height;
+  return merged;
+}
+
+function isModalitySearchIsolated(response) {
+  if (!response || response.status !== 422) return false;
+  return MODALITY_SEARCH_ISOLATED.has(rejectionCode(response));
+}
+
+function isModalityFallbackCandidate(response) {
+  if (!response || (response.status !== 400 && response.status !== 422)) return false;
+  const code = rejectionCode(response);
+  if (
+    response.status === 422 &&
+    (code === "modality_filter_unavailable" || code === "unsupported_search")
+  )
+    return true;
+  if (
+    code === "invalid_request" ||
+    code === "unknown_field" ||
+    code === "validation_error" ||
+    code === "invalid_schema"
+  )
+    return true;
+  const field = String(response.data?.field || "").toLowerCase();
+  if (field.includes("modalit") || field.includes("include_media")) return true;
+  const msg = String(response.data?.message || "").toLowerCase();
+  return msg.includes("modalit") || msg.includes("include_media");
+}
+
+function isIncludeMediaRejected(response) {
+  if (!response || (response.status !== 400 && response.status !== 422)) return false;
+  const field = String(response.data?.field || "").toLowerCase();
+  const msg = String(response.data?.message || "").toLowerCase();
+  if (field.includes("include_media") || msg.includes("include_media")) return true;
+  const code = rejectionCode(response);
+  return (code === "unknown_field" || code === "invalid_schema") && msg.includes("media");
 }
 
 const PERIOD = { year: 4, month: 7, day: 10 };
@@ -468,12 +584,100 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     return `/v0/records?${query}`;
   }
 
+  // Short-lived negative capability cache (30 s TTL, matching images.mjs)
+  // used on multi-corpus ("Tous") image searches so pre-0.23 or text-only
+  // corpora do not repeatedly trigger fan-out probing.
+  const noModalityUntil = new Map();
+
+  function rememberNoModality(corpusId, reason) {
+    noModalityUntil.delete(corpusId);
+    noModalityUntil.set(corpusId, {
+      until: Date.now() + NO_MODALITY_TTL_MS,
+      reason: reason || "modality_filter_unavailable",
+    });
+    if (noModalityUntil.size > MAX_CORPORA * 4) {
+      noModalityUntil.delete(noModalityUntil.keys().next().value);
+    }
+  }
+
+  function splitModalityCache(ids) {
+    const now = Date.now();
+    const candidates = [];
+    const skipped = [];
+    for (const id of ids) {
+      const cached = noModalityUntil.get(id);
+      if (cached && cached.until > now) {
+        skipped.push({ corpus_id: id, fields: [], reason: cached.reason });
+      } else {
+        if (cached) noModalityUntil.delete(id);
+        candidates.push(id);
+      }
+    }
+    return { candidates, skipped };
+  }
+
+  // Fallback for image browse on corpora without metadata filtering: scan
+  // unfiltered listing pages and keep only records carrying an image Blob Part.
+  async function scanUnfilteredImages(ids, limit, signal, budget, { maxPages = MAX_FALLBACK_PAGES } = {}) {
+    const pageLimit = Math.min(100, Math.max(limit * 2, 50));
+    const collected = [];
+    const seen = new Set();
+    let cursor = "";
+    let bounded = false;
+    for (let page = 0; page < maxPages && collected.length < limit; page++) {
+      const timeout = budget(READ_TIMEOUT_MS);
+      if (timeout <= 0) {
+        if (page === 0) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+        bounded = true;
+        break;
+      }
+      const query = new URLSearchParams({
+        corpus_ids: ids.join(","),
+        order: "accepted_at_desc",
+        limit: String(pageLimit),
+      });
+      if (cursor) query.set("page_cursor", cursor);
+      const response = await upstream(`/v0/records?${query}`, "GET", undefined, timeout, signal);
+      if (response.status !== 200) {
+        if (page === 0) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+        bounded = true;
+        break;
+      }
+      const pageRecords = Array.isArray(response.data?.items) ? response.data.items : [];
+      const hydrated = await hydrate(pageRecords, signal);
+      let truncatedPage = false;
+      for (const entry of hydrated) {
+        if (seen.has(entry.record.record_id)) continue;
+        if (!describe(entry.record, entry.version, entry.version.accepted_at).media) continue;
+        if (collected.length >= limit) {
+          truncatedPage = true;
+          break;
+        }
+        seen.add(entry.record.record_id);
+        collected.push(entry.record);
+      }
+      const next = nonEmpty(response.data?.next_page_cursor);
+      const hasMore = Boolean(next && next !== cursor && pageRecords.length);
+      if (truncatedPage || (collected.length >= limit && hasMore)) {
+        bounded = true;
+        break;
+      }
+      if (!hasMore) break;
+      if (page + 1 >= maxPages) {
+        bounded = true;
+        break;
+      }
+      cursor = next;
+    }
+    return { items: collected, ...(bounded ? { bounded: true } : {}) };
+  }
+
   // One listing page of the corpora under the predicates, newest first.
   // A filter too broad for one corpus of several (a large corpus next to
   // small ones) leaves that corpus out instead of the whole list: the
   // corpora are then listed one by one and merged, newest first, under a
   // cursor of the facade's own.
-  async function list(ids, predicates, limit, cursor, signal) {
+  async function list(ids, predicates, limit, cursor, modality, signal) {
     const startedAt = Date.now();
     const listBudget = (cap) => {
       const elapsed = Date.now() - startedAt;
@@ -482,13 +686,50 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       if (leftMs <= 0) return 0;
       return Math.min(cap, leftMs);
     };
+    const effective =
+      modality === "image"
+        ? withSourceType(predicates, IMAGE_SOURCE_TYPES)
+        : modality === "text"
+          ? withSourceType(predicates, TEXT_SOURCE_TYPES)
+          : predicates;
+    const isolatedCodes = modality === "all" ? LIST_ISOLATED : MODALITY_LIST_ISOLATED;
+
     if (cursor?.startsWith(SPLIT_CURSOR))
-      return listApart(ids, predicates, limit, readSplit(cursor, ids, predicates), signal, listBudget);
-    const response = await upstream(recordsPath(ids, predicates, limit, cursor), "GET", undefined, listBudget(READ_TIMEOUT_MS), signal);
+      return listApart(ids, effective, limit, readSplit(cursor, ids, effective), signal, listBudget, isolatedCodes);
+    const response = await upstream(recordsPath(ids, effective, limit, cursor), "GET", undefined, listBudget(READ_TIMEOUT_MS), signal);
     if (response.status === 200) return response.data;
-    if (ids.length > 1 && predicates.length && !cursor && response.status === 422 && LIST_ISOLATED.has(response.data?.code)) {
+
+    // Single-corpus bare image browse never fails with 422/503 on pre-0.23 or oversized text-only corpora.
+    if (ids.length === 1 && modality === "image" && !predicates.length && !cursor) {
+      const code = rejectionCode(response);
+      if (response.status === 422 && code === "metadata_filter_unavailable") {
+        return scanUnfilteredImages(ids, limit, signal, listBudget);
+      }
+      if (response.status === 422 && code === "filter_too_broad") {
+        const scanned = await scanUnfilteredImages(ids, limit, signal, listBudget, { maxPages: 1 });
+        return {
+          ...scanned,
+          excluded_corpora: [{ corpus_id: ids[0], fields: [], reason: "filter_too_broad" }],
+        };
+      }
+    }
+
+    const shouldSplit =
+      ids.length > 1 &&
+      effective.length &&
+      !cursor &&
+      ((response.status === 422 && isolatedCodes.has(response.data?.code)) ||
+        (modality !== "all" && response.status >= 500));
+    if (shouldSplit) {
       const lanes = new Map(ids.map((id) => [id, { cursor: null, skip: 0, last: null }]));
-      return listApart(ids, predicates, limit, { lanes, excluded: [], done: [] }, signal, listBudget);
+      try {
+        return await listApart(ids, effective, limit, { lanes, excluded: [], done: [] }, signal, listBudget, isolatedCodes);
+      } catch (error) {
+        if (modality === "image" && !predicates.length && error.code === "metadata_filter_unavailable") {
+          return scanUnfilteredImages(ids, limit, signal, listBudget);
+        }
+        throw error;
+      }
     }
     throw listRefusal(response);
   }
@@ -587,7 +828,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // Version's acceptance time (read once, kept for the page's rows), then by
   // Record id. A corpus whose read rows run out while it has more ends the
   // page there, so no later page holds a newer row.
-  async function listApart(ids, predicates, limit, { lanes, excluded, done = [] }, signal, budget) {
+  async function listApart(ids, predicates, limit, { lanes, excluded, done = [] }, signal, budget, isolatedCodes = LIST_ISOLATED) {
     const read = await Promise.all(ids.filter((id) => lanes.has(id)).map((id) => lanePage(id, lanes.get(id), predicates, limit, signal, budget)));
     const deferred = read.filter((r) => r.deferred);
     const failed = read.filter((r) => !r.ok && !r.deferred);
@@ -597,7 +838,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     if (!ok.length) {
       // None answers: a refusal other than the filter's breadth says why, else that one.
       if (!failed.length || deferred.length) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
-      const other = failed.find((r) => !(r.response?.status === 422 && LIST_ISOLATED.has(r.response.data?.code)));
+      const other = failed.find((r) => !(r.response?.status === 422 && isolatedCodes.has(r.response.data?.code)));
       throw listRefusal(other ? other.response : failed[0].response);
     }
     const accepted = new Map();
@@ -680,7 +921,19 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // A filter one corpus of several cannot apply (one built before modalities
   // were projected, next to multimodal ones) leaves that corpus out: each is
   // asked alone, and those that answer are searched together, ranked as one.
-  async function searchApart(ids, body, signal, refused, budget) {
+  async function searchApart(
+    ids,
+    body,
+    signal,
+    refused,
+    budget,
+    {
+      isolated = (res) => res?.status === 422 && SEARCH_ISOLATED.has(res.data?.code),
+      reasonOf = exclusionReason,
+      cacheModality = false,
+      cacheAllReasons = false,
+    } = {},
+  ) {
     const alone = await Promise.all(
       ids.map((id) =>
         searchOnce([id], body, signal, budget).then(
@@ -693,10 +946,24 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       ),
     );
     const ok = alone.filter((a) => a.response?.status === 200);
-    const left = alone.filter((a) => a.response?.status !== 200).map((a) => ({ corpus_id: a.id, fields: [], reason: exclusionReason(a.response) }));
+    if (cacheModality) {
+      for (const a of ok) noModalityUntil.delete(a.id);
+    }
+    const left = alone
+      .filter((a) => a.response?.status !== 200)
+      .map((a) => {
+        const reason = reasonOf(a.response);
+        if (cacheModality && isolated(a.response)) {
+          const code = rejectionCode(a.response);
+          if (cacheAllReasons || MODALITY_ONLY_REJECTION_CODES.has(code)) {
+            rememberNoModality(a.id, reason);
+          }
+        }
+        return { corpus_id: a.id, fields: [], reason };
+      });
     if (!ok.length) {
       // None answers: a failure other than the isolated refusals says why, else the first refusal.
-      const other = alone.find((a) => !(a.response?.status === 422 && SEARCH_ISOLATED.has(a.response.data?.code)));
+      const other = alone.find((a) => !isolated(a.response));
       return { response: other ? (other.response ?? { status: 503, data: {} }) : refused, left: [] };
     }
     const response = ok.length === 1 ? ok[0].response : await searchOnce(ok.map((a) => a.id), body, signal, budget);
@@ -705,7 +972,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
 
   // The best documents for a text under the predicates, as listing rows
   // would carry them: one per Record, in rank order.
-  async function search(ids, predicates, query, signal) {
+  async function search(ids, predicates, query, modality, signal) {
     // Share one request-wide deadline across search, retries/fan-out, and
     // Record source hydration so slow searches never overrun the browser budget.
     const startedAt = Date.now();
@@ -716,16 +983,112 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       if (leftMs <= 0) throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
       return Math.min(cap, leftMs);
     };
-    const body = {
-      query,
-      corpus_ids: ids,
-      limit: SEARCH_LIMIT,
-      ...(predicates.length ? { filter: { metadata: predicates } } : {}),
-    };
-    let response = await searchOnce(ids, body, signal, budget);
+
+    let response;
     let left = [];
-    if (ids.length > 1 && response.status === 422 && SEARCH_ISOLATED.has(response.data?.code))
-      ({ response, left } = await searchApart(ids, body, signal, response, budget));
+    let fallback = "";
+
+    if (modality === "image") {
+      const body = {
+        query,
+        corpus_ids: ids,
+        limit: SEARCH_LIMIT,
+        include_media: true,
+        filter: {
+          modalities: ["image"],
+          ...(predicates.length ? { metadata: predicates } : {}),
+        },
+      };
+
+      // Fast path across mixed corpora: skip corpora recently cached as lacking modality support.
+      if (ids.length > 1) {
+        const { candidates, skipped } = splitModalityCache(ids);
+        if (candidates.length === 0) {
+          response = { status: 200, data: { items: [] } };
+          left = skipped;
+        } else if (skipped.length > 0) {
+          const fast = await searchOnce(candidates, body, signal, budget);
+          if (fast.status === 200) {
+            response = fast;
+            left = skipped;
+          } else {
+            for (const id of candidates) noModalityUntil.delete(id);
+          }
+        }
+      }
+
+      if (!response) {
+        response = await searchOnce(ids, body, signal, budget);
+        if (ids.length > 1 && isModalitySearchIsolated(response)) {
+          ({ response, left } = await searchApart(ids, body, signal, response, budget, {
+            isolated: isModalitySearchIsolated,
+            reasonOf: modalityExclusionReason,
+            cacheModality: true,
+            cacheAllReasons: !predicates.length,
+          }));
+        }
+      }
+
+      // Fall back to metadata.source_type / lexical ONLY when all corpora reject modality filtering.
+      if (response.status !== 200 && isModalityFallbackCandidate(response)) {
+        fallback = "source_type_metadata";
+        const fallbackBody = {
+          query,
+          corpus_ids: ids,
+          limit: SEARCH_LIMIT,
+          filter: { metadata: withSourceType(predicates, IMAGE_SOURCE_TYPES) },
+        };
+        let fb = await upstream("/v0/search", "POST", fallbackBody, budget(SEARCH_TIMEOUT_MS), signal);
+        if (
+          (fb.status === 503 && fb.data?.code === "model_unavailable") ||
+          (fb.status === 422 && fb.data?.code === "modality_filter_unavailable")
+        ) {
+          const fromModel = fb.status === 503;
+          fb = await upstream("/v0/search", "POST", { ...fallbackBody, mode: "lexical" }, budget(SEARCH_TIMEOUT_MS), signal);
+          if (fb.status === 200 && fromModel) fb = { ...fb, data: vectorsUnavailable(fb.data, ids) };
+        }
+        left = [];
+        if (fb.status !== 200 && ids.length > 1 && isModalitySearchIsolated(fb)) {
+          ({ response: fb, left } = await searchApart(ids, fallbackBody, signal, fb, budget, {
+            isolated: isModalitySearchIsolated,
+            reasonOf: exclusionReason,
+          }));
+        }
+        response = fb;
+      }
+    } else if (modality === "text") {
+      const body = {
+        query,
+        corpus_ids: ids,
+        limit: SEARCH_LIMIT,
+        filter: { metadata: withSourceType(predicates, TEXT_SOURCE_TYPES) },
+      };
+      response = await searchOnce(ids, body, signal, budget);
+      if (ids.length > 1 && isModalitySearchIsolated(response)) {
+        ({ response, left } = await searchApart(ids, body, signal, response, budget, {
+          isolated: isModalitySearchIsolated,
+          reasonOf: exclusionReason,
+        }));
+      }
+    } else {
+      // modality === "all": unified multimodal search returning text + image hits ranked together.
+      let activeBody = {
+        query,
+        corpus_ids: ids,
+        limit: SEARCH_LIMIT,
+        include_media: true,
+        ...(predicates.length ? { filter: { metadata: predicates } } : {}),
+      };
+      response = await searchOnce(ids, activeBody, signal, budget);
+      if (response.status !== 200 && isIncludeMediaRejected(response)) {
+        const { include_media: _omitted, ...legacyBody } = activeBody;
+        activeBody = legacyBody;
+        response = await searchOnce(ids, activeBody, signal, budget);
+      }
+      if (ids.length > 1 && response.status === 422 && SEARCH_ISOLATED.has(response.data?.code))
+        ({ response, left } = await searchApart(ids, activeBody, signal, response, budget));
+    }
+
     if (response.status === 422 && response.data?.code === "metadata_filter_unavailable")
       throw failure(
         422,
@@ -744,13 +1107,15 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       throw failure(422, "Cette recherche est trop longue.");
     if (response.status === 422 && response.data?.code === "unsupported_search")
       throw failure(422, "La recherche par sens est indisponible. Réessayez par mots-clés.", "unsupported_search");
+    if (response.status === 409)
+      throw failure(409, "La recherche est en conflit. Réessayez.", response.data?.code);
     if (response.status === 422) throw failure(422, "Cette recherche n’est pas valide.");
     if (response.status !== 200) throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
     const excluded = [...(response.data.excluded_corpora || []), ...left];
     const seen = new Set();
     const hits = [...(response.data.items || [])]
-      .sort((a, b) => a.rank - b.rank)
-      .filter((hit) => !seen.has(hit.record_id) && seen.add(hit.record_id));
+      .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))
+      .filter((hit) => hit?.record_id && !seen.has(hit.record_id) && seen.add(hit.record_id));
     const records = [];
     const queue = [...hits.entries()];
     let hydrationFailed = false;
@@ -768,7 +1133,20 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
             hydrationFailed = true;
             return null;
           });
-          if (source) records[index] = { record_id: hit.record_id, source, withdrawn: false, current_version_id: hit.version_id };
+          if (source) {
+            const hitMedia = normalizeMedia(hit.media);
+            const score = finiteNumber(hit.score);
+            const hitModality = nonEmpty(hit.modality);
+            records[index] = {
+              record_id: hit.record_id,
+              source,
+              withdrawn: false,
+              current_version_id: hit.version_id,
+              ...(hitMedia ? { _hitMedia: hitMedia } : {}),
+              ...(score !== undefined ? { _score: score } : {}),
+              ...(hitModality ? { _modality: hitModality } : {}),
+            };
+          }
         }
       }),
     );
@@ -783,6 +1161,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       retrieval_profile: response.data.retrieval_profile,
       // As many passages as asked: more documents may match.
       bounded: (response.data.items || []).length >= SEARCH_LIMIT,
+      ...(fallback ? { fallback } : {}),
       ...(Object.keys(timing).length ? { timing } : {}),
     };
   }
@@ -853,6 +1232,8 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // A document as the list shows it: its title, text start, date and every field's values.
   function row({ record, version: data }, info) {
     const item = describe(record, data, data.accepted_at);
+    const media = mergeMedia(item.media, record._hitMedia);
+    if (media) item.media = media;
     const metadata = {};
     for (const field of [...info.common, ...info.own]) {
       const values = fieldValues(data, field);
@@ -861,7 +1242,13 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     // Its place among the Versions the demo read of it: 1 for the first.
     const known = history.of(record.record_id);
     const at = known.findIndex((v) => v.version_id === data.version_id);
-    return { ...item, metadata, version: at >= 0 ? at + 1 : Math.max(1, known.length) };
+    return {
+      ...item,
+      metadata,
+      version: at >= 0 ? at + 1 : Math.max(1, known.length),
+      ...(record._score !== undefined ? { score: record._score } : {}),
+      ...(record._modality ? { modality: record._modality } : {}),
+    };
   }
 
   return {
@@ -896,9 +1283,12 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     async page(params, signal) {
       const ids = await picked(params);
       const predicates = predicatesOf(params.get("metadata"));
+      const modality = modalityOf(params.get("modality"));
       const query = (params.get("q") || "").trim();
       if (query.length > QUERY_CHARS) throw failure(422, "Cette recherche est trop longue.");
-      const data = query ? await search(ids, predicates, query, signal) : await list(ids, predicates, PAGE, params.get("cursor"), signal);
+      const data = query
+        ? await search(ids, predicates, query, modality, signal)
+        : await list(ids, predicates, PAGE, params.get("cursor"), modality, signal);
       const infos = new Map((await Promise.all(ids.map((id) => corpus(id, signal)))).map((c) => [c.corpus_id, c]));
       const rows = await hydrate(data.items || [], signal);
       const page = {
@@ -908,6 +1298,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       if (data.excluded_corpora?.length) page.excluded_corpora = data.excluded_corpora;
       if (data.retrieval_profile) page.retrieval_profile = data.retrieval_profile;
       if (data.bounded) page.bounded = true;
+      if (data.fallback) page.fallback = data.fallback;
       if (data.timing) page.timing = data.timing;
       return page;
     },
