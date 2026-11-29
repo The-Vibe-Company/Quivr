@@ -3,8 +3,10 @@ import asyncio
 import base64
 import importlib.util
 import json
+import math
 import os
 import pathlib
+import struct
 import sys
 import types
 import unittest
@@ -425,13 +427,56 @@ def _fake_pil_modules(size_by_payload):
     return {'PIL': pil_pkg, 'PIL.Image': pil_image, 'PIL.ImageOps': pil_image_ops}, pil_image, opened_images
 
 
+def _f32(value):
+    return struct.unpack('<f', struct.pack('<f', float(value)))[0]
+
+
+def _unit_vec(seed):
+    a = float(seed)
+    b = 1.0
+    n = math.sqrt(a * a + b * b)
+    return [_f32(a / n), _f32(b / n)] + [0.0] * (api.DIMENSIONS - 2)
+
+
 class _FakeArray:
-    def __init__(self, rows):
-        self._rows = rows
-        self.shape = (len(rows), api.DIMENSIONS)
+    def __init__(self, rows, dtype='float64'):
+        self._rows = [list(row) for row in rows]
+        self.dtype = dtype
+        cols = len(self._rows[0]) if self._rows else api.DIMENSIONS
+        self.shape = (len(self._rows), cols)
+
+    def astype(self, dtype):
+        if dtype == 'float32':
+            return _FakeArray([[_f32(v) for v in row] for row in self._rows], dtype='float32')
+        return _FakeArray(self._rows, dtype=dtype)
+
+    def __itruediv__(self, other):
+        if isinstance(other, _FakeArray):
+            for idx, row in enumerate(self._rows):
+                denom = other._rows[idx][0]
+                self._rows[idx] = [_f32(v / denom) if self.dtype == 'float32' else v / denom for v in row]
+            return self
+        raise TypeError('unsupported divisor')
 
     def tolist(self):
-        return self._rows
+        return [list(row) for row in self._rows]
+
+
+def _fake_numpy_module():
+    np_mod = types.ModuleType('numpy')
+    np_mod.float32 = 'float32'
+
+    def norm(arr, axis=None, keepdims=False):
+        if axis != 1 or not keepdims:
+            raise ValueError('expected axis=1, keepdims=True')
+        return _FakeArray([[math.sqrt(sum(v * v for v in row))] for row in arr._rows], dtype=arr.dtype)
+
+    def maximum(arr, floor):
+        return _FakeArray([[max(v, floor) for v in row] for row in arr._rows], dtype=arr.dtype)
+
+    np_mod.linalg = types.SimpleNamespace(norm=norm)
+    np_mod.maximum = maximum
+    return np_mod
 
 
 class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
@@ -524,9 +569,11 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
                 rows = []
                 for entry in batch:
                     if isinstance(entry, dict):
-                        rows.append(_vec(100.0 + len(entry['text'])))
+                        seed = 100.0 + len(entry['text'])
                     else:
-                        rows.append(_vec(float(entry.size[0])))
+                        seed = float(entry.size[0])
+                    # Distinct 2D direction scaled slightly off unit norm to exercise float32 renorm.
+                    rows.append([seed, 1.0] + [0.0] * (api.DIMENSIONS - 2))
                 return _FakeArray(rows)
 
         encoder = module.Encoder()
@@ -537,7 +584,8 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
             {'bytes': b'corrupt', 'max_edge': 512},
             {'bytes': WEBP_BYTES, 'max_edge': 512},
         ]
-        with patch.dict(sys.modules, {**fake_mods, 'embedding_api': api}):
+        patch_mods = {**fake_mods, 'embedding_api': api, 'numpy': _fake_numpy_module()}
+        with patch.dict(sys.modules, patch_mods):
             vectors = encoder.encode(items)
 
         self.assertEqual(len(encode_calls), 2)
@@ -547,6 +595,7 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(pure_batch[0], _FakePILImage)
         self.assertIsInstance(pure_batch[1], _FakePILImage)
         self.assertEqual(len(joint_batch), 1)
+        self.assertEqual(list(joint_batch[0].keys()), ['text', 'image'])
         self.assertEqual(joint_batch[0]['text'], 'hello')
         self.assertEqual(joint_batch[0]['image'].size, (256, 256))
         expected_kwargs = {
@@ -558,8 +607,13 @@ class ModalEmbeddingGemmaContractTest(unittest.IsolatedAsyncioTestCase):
         }
         self.assertEqual(pure_kwargs, expected_kwargs)
         self.assertEqual(joint_kwargs, expected_kwargs)
-        # Exact input order preserved; corrupt item isolated as None without failing siblings.
-        self.assertEqual(vectors, [_vec(512.0), _vec(105.0), None, _vec(300.0)])
+        # Exact input order preserved with unit-norm float32 vectors; corrupt item isolated as None.
+        self.assertIsNone(vectors[2])
+        for actual, expected in zip((vectors[0], vectors[1], vectors[3]), (_unit_vec(512.0), _unit_vec(105.0), _unit_vec(300.0))):
+            self.assertEqual(len(actual), api.DIMENSIONS)
+            self.assertAlmostEqual(actual[0], expected[0], places=5)
+            self.assertAlmostEqual(actual[1], expected[1], places=5)
+            self.assertAlmostEqual(math.sqrt(sum(v * v for v in actual)), 1.0, places=5)
         # Every prepared PIL image is closed after encode_image completes.
         self.assertTrue(pure_batch[0].closed and pure_batch[1].closed and joint_batch[0]['image'].closed)
 

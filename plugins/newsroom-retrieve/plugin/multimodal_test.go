@@ -911,3 +911,361 @@ func TestMultimodalReviewRegressions(t *testing.T) {
 		t.Fatalf("expected calibrated floor 0.0 in QPP input, got %f", qppDense[5].Score)
 	}
 }
+
+func TestImageToImageSkipsJointSegmentsWithFallback(t *testing.T) {
+	cands := []quivrplugin.Candidate{
+		{
+			SegmentID: "rec1_joint",
+			RecordID:  "rec_1",
+			PartKey:   "photo",
+			Modality:  "image",
+			Region:    &quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", X: 0, Y: 0, Width: 1, Height: 1, Label: "joint"},
+			Score:     0.99,
+		},
+		{
+			SegmentID: "rec1_crop_tl",
+			RecordID:  "rec_1",
+			PartKey:   "photo",
+			Modality:  "image",
+			Region:    &quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", X: 0, Y: 0, Width: 0.7, Height: 0.7, Label: "visual_crop_tl"},
+			Score:     0.88,
+		},
+		{
+			SegmentID: "rec2_full",
+			RecordID:  "rec_2",
+			PartKey:   "photo",
+			Modality:  "image",
+			Region:    &quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", X: 0, Y: 0, Width: 1, Height: 1, Label: ""},
+			Score:     0.81,
+		},
+		{
+			SegmentID: "rec3_joint_only",
+			RecordID:  "rec_3",
+			PartKey:   "photo",
+			Modality:  "image",
+			Region:    &quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", X: 0, Y: 0, Width: 1, Height: 1, Label: "joint_v2"},
+			Score:     0.97,
+		},
+	}
+
+	bundles := fuseImageToImage(cands)
+	if len(bundles) != 2 {
+		t.Fatalf("expected only 2 pure-visual bundles (skipping joint segments), got %d: %+v", len(bundles), bundles)
+	}
+	if bundles[0].BestSeg.SegmentID != "rec1_crop_tl" || bundles[1].BestSeg.SegmentID != "rec2_full" {
+		t.Fatalf("expected rec1_crop_tl then rec2_full, got %s then %s", bundles[0].BestSeg.SegmentID, bundles[1].BestSeg.SegmentID)
+	}
+
+	// Fallback: if ALL candidates are joint, keep them so results are never empty.
+	allJoint := []quivrplugin.Candidate{cands[0], cands[3]}
+	fallback := fuseImageToImage(allJoint)
+	if len(fallback) != 2 || fallback[0].BestSeg.SegmentID != "rec1_joint" || fallback[1].BestSeg.SegmentID != "rec3_joint_only" {
+		t.Fatalf("expected safe fallback when all I2I candidates are joint, got %+v", fallback)
+	}
+}
+
+func TestTextToImageIgnoresCornerCropsWithFallback(t *testing.T) {
+	ret := New()
+	spaces := []quivrplugin.SearchSpace{{
+		ID:              "sp_mm",
+		Role:            "served",
+		Indexes:         []string{"text", "image"},
+		QueryModalities: []string{"text", "image"},
+	}}
+	visReq := quivrplugin.CandidateRequest{
+		Primitive: quivrplugin.PrimitiveNearVector,
+		QueryText: "harbour lighthouse at dawn",
+		Space:     "sp_mm",
+		K:         100,
+		Filter:    &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+	}
+
+	// Mix of a high-scoring corner crop, a joint segment, and a full-frame segment:
+	// corner crop must be ignored in Path B T2I scoring.
+	r2 := &quivrplugin.SearchRequest{
+		Profile: "default",
+		Round:   2,
+		Limit:   10,
+		Spaces:  spaces,
+		Served: []quivrplugin.ServedRequest{{
+			Round:        1,
+			RequestIndex: 0,
+			Request:      visReq,
+			Candidates: []quivrplugin.Candidate{
+				{
+					SegmentID: "crop_noise",
+					RecordID:  "rec_crop_only",
+					PartKey:   "photo",
+					Modality:  "image",
+					Region:    &quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", X: 0.3, Y: 0, Width: 0.7, Height: 0.7, Label: "visual_crop_tr"},
+					Score:     0.95,
+				},
+				{
+					SegmentID: "photo_joint",
+					RecordID:  "rec_good",
+					PartKey:   "photo",
+					Modality:  "image",
+					Region:    &quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", X: 0, Y: 0, Width: 1, Height: 1, Label: "joint"},
+					Score:     0.82,
+				},
+				{
+					SegmentID: "photo_full",
+					RecordID:  "rec_full",
+					PartKey:   "photo",
+					Modality:  "image",
+					Region:    &quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", X: 0, Y: 0, Width: 1, Height: 1, Label: ""},
+					Score:     0.74,
+				},
+			},
+		}},
+	}
+	r2.Query.Text = "harbour lighthouse at dawn"
+	r2.Query.Mode = "semantic"
+	r2.Scope.Modalities = []string{"image"}
+
+	ans, err := ret.Search(context.Background(), r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ans.Ranking) != 2 {
+		t.Fatalf("expected corner crop to be filtered out leaving 2 hits, got %d: %+v", len(ans.Ranking), ans.Ranking)
+	}
+	if ans.Ranking[0].SegmentID != "photo_joint" || ans.Ranking[1].SegmentID != "photo_full" {
+		t.Fatalf("unexpected Path B T2I ranking: %+v", ans.Ranking)
+	}
+
+	// Fallback: if ONLY corner-crop hits exist, keep them rather than returning empty.
+	r2OnlyCrops := *r2
+	r2OnlyCrops.Served = []quivrplugin.ServedRequest{{
+		Round:        1,
+		RequestIndex: 0,
+		Request:      visReq,
+		Candidates:   []quivrplugin.Candidate{r2.Served[0].Candidates[0]},
+	}}
+	ansFallback, err := ret.Search(context.Background(), &r2OnlyCrops)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ansFallback.Ranking) != 1 || ansFallback.Ranking[0].SegmentID != "crop_noise" {
+		t.Fatalf("expected safe fallback when all T2I visual hits are corner crops, got %+v", ansFallback.Ranking)
+	}
+}
+
+func TestIsPureVisualBundleChecksRecordLevelEvidenceAndPhotoSurrogate(t *testing.T) {
+	// 1. Captioned photo whose BestSeg is an image segment (empty Text) with
+	//    caption in LeadPassage / LeadSeg or rich CommonMetadata is NOT pure visual.
+	photoWithLeadSeg := &recordBundle{
+		RecordID:   "rec_lead_cap",
+		Title:      "Summit",
+		BestSeg:    quivrplugin.Candidate{SegmentID: "img_1", RecordID: "rec_lead_cap", Modality: "image", Text: ""},
+		HasBestSeg: true,
+		LeadSeg:    &quivrplugin.Candidate{SegmentID: "cap_1", RecordID: "rec_lead_cap", PartKey: "caption", Modality: "text", Text: "Delegates gather outside the convention hall ahead of climate negotiations."},
+		Modality:   "image",
+	}
+	if isPureVisualBundle(photoWithLeadSeg) {
+		t.Fatal("photo with LeadSeg caption should not be classified as pure visual")
+	}
+
+	photoWithLeadPassage := &recordBundle{
+		RecordID:    "rec_lead_p",
+		BestSeg:     quivrplugin.Candidate{SegmentID: "img_2", RecordID: "rec_lead_p", Modality: "image", Text: ""},
+		HasBestSeg:  true,
+		LeadPassage: "Aerial view of container ships waiting outside the breakwater during a storm.",
+		Modality:    "image",
+	}
+	if isPureVisualBundle(photoWithLeadPassage) {
+		t.Fatal("photo with LeadPassage text should not be classified as pure visual")
+	}
+
+	photoWithMeta := &recordBundle{
+		RecordID:   "rec_meta",
+		BestSeg:    quivrplugin.Candidate{SegmentID: "img_3", RecordID: "rec_meta", Modality: "image", Text: ""},
+		HasBestSeg: true,
+		Modality:   "image",
+		CommonMetadata: &quivrplugin.CommonMetadata{
+			Place:       []string{"Geneva"},
+			Country:     []string{"Switzerland"},
+			Subjects:    []string{"climate diplomacy", "energy transition"},
+			PublishedAt: "2026-03-14T10:00:00Z",
+		},
+	}
+	if isPureVisualBundle(photoWithMeta) {
+		t.Fatal("photo with structured CommonMetadata should not be classified as pure visual")
+	}
+
+	// Truly uncaptioned image stays pure visual.
+	uncaptioned := &recordBundle{
+		RecordID:   "rec_raw",
+		Title:      "DSC_0042.jpg",
+		BestSeg:    quivrplugin.Candidate{SegmentID: "img_raw", RecordID: "rec_raw", Modality: "image", Text: ""},
+		HasBestSeg: true,
+		Modality:   "image",
+	}
+	if !isPureVisualBundle(uncaptioned) {
+		t.Fatal("uncaptioned image without metadata should remain pure visual")
+	}
+
+	// 2. Photo surrogate formatting: compact sections, omitting empty sections,
+	//    preserving trailing metadata even with long captions, while leaving
+	//    pure-text articles untouched.
+	richPhoto := &recordBundle{
+		RecordID:   "rec_rich",
+		Title:      "Harbour cranes at dusk",
+		BestSeg:    quivrplugin.Candidate{SegmentID: "img_rich", RecordID: "rec_rich", Modality: "image", Text: ""},
+		HasBestSeg: true,
+		LeadSeg:    &quivrplugin.Candidate{SegmentID: "cap_rich", RecordID: "rec_rich", PartKey: "caption", Modality: "text", Text: "Fishing trawlers moored beside gantry cranes in calm evening water."},
+		Modality:   "image",
+		CommonMetadata: &quivrplugin.CommonMetadata{
+			Place:       []string{"Marseille"},
+			Country:     []string{"France"},
+			PublishedAt: "2026-03-14T18:30:00Z",
+			Subjects:    []string{"maritime", "trade"},
+			Tags:        []string{"harbour", "trade"},
+		},
+	}
+	gotPhoto := buildSurrogate(richPhoto, 2000)
+	wantPhoto := strings.Join([]string{
+		"[TITLE] Harbour cranes at dusk",
+		"[CAPTION] Fishing trawlers moored beside gantry cranes in calm evening water.",
+		"[LOCATION] Marseille, France",
+		"[DATE] 2026-03-14",
+		"[TOPICS] maritime, trade, harbour",
+	}, "\n")
+	if gotPhoto != wantPhoto {
+		t.Fatalf("photo surrogate mismatch:\ngot:\n%s\nwant:\n%s", gotPhoto, wantPhoto)
+	}
+
+	// Empty sections are omitted (no location/date -> neither tag appears).
+	partialPhoto := &recordBundle{
+		RecordID:       "rec_partial",
+		Title:          "Bridge silhouette",
+		BestSeg:        quivrplugin.Candidate{SegmentID: "img_p", RecordID: "rec_partial", Modality: "image", Text: "Fog rolling under the suspension bridge cables."},
+		HasBestSeg:     true,
+		Modality:       "image",
+		CommonMetadata: &quivrplugin.CommonMetadata{Subjects: []string{"infrastructure"}},
+	}
+	gotPartial := buildSurrogate(partialPhoto, 2000)
+	if strings.Contains(gotPartial, "[LOCATION]") || strings.Contains(gotPartial, "[DATE]") {
+		t.Fatalf("empty metadata sections must be omitted, got:\n%s", gotPartial)
+	}
+	if !strings.Contains(gotPartial, "[TITLE] Bridge silhouette") || !strings.Contains(gotPartial, "[CAPTION] Fog rolling") || !strings.Contains(gotPartial, "[TOPICS] infrastructure") {
+		t.Fatalf("missing expected photo surrogate sections:\n%s", gotPartial)
+	}
+
+	// Long caption stays budgeted so trailing [LOCATION]/[DATE]/[TOPICS] survive maxChars.
+	longCapPhoto := *richPhoto
+	longCapPhoto.LeadSeg = &quivrplugin.Candidate{
+		SegmentID: "cap_long",
+		RecordID:  "rec_rich",
+		PartKey:   "caption",
+		Modality:  "text",
+		Text:      strings.Repeat("Detailed photographic description of harbour activity. ", 40),
+	}
+	gotBudgeted := buildSurrogate(&longCapPhoto, 240)
+	if len([]rune(gotBudgeted)) > 240 {
+		t.Fatalf("photo surrogate exceeded maxChars=240: %d runes", len([]rune(gotBudgeted)))
+	}
+	if !strings.Contains(gotBudgeted, "[LOCATION] Marseille, France") || !strings.Contains(gotBudgeted, "[DATE] 2026-03-14") || !strings.Contains(gotBudgeted, "[TOPICS] maritime, trade, harbour") {
+		t.Fatalf("trailing structured metadata was truncated away:\n%s", gotBudgeted)
+	}
+
+	// Pure-text article stays 100% untouched (uses [TITLE]: and [LEAD]:, never [CAPTION]).
+	textArticle := &recordBundle{
+		RecordID:   "rec_txt",
+		Title:      "Port tariff update",
+		BestSeg:    quivrplugin.Candidate{SegmentID: "txt_1", RecordID: "rec_txt", PartKey: "body", Start: 0, Modality: "text", Text: "Port authorities revised freight tariffs for winter crossings."},
+		HasBestSeg: true,
+		Modality:   "text",
+		CommonMetadata: &quivrplugin.CommonMetadata{
+			Place:       []string{"Marseille"},
+			PublishedAt: "2026-03-14T18:30:00Z",
+		},
+	}
+	gotText := buildSurrogate(textArticle, 2000)
+	if !strings.Contains(gotText, "[TITLE]: Port tariff update") || !strings.Contains(gotText, "[LEAD]: Port authorities") || strings.Contains(gotText, "[CAPTION]") {
+		t.Fatalf("pure-text article surrogate was altered:\n%s", gotText)
+	}
+
+	// 3. End-to-end Path B deep rerank: captioned photo (BestSeg=image, caption from BM25)
+	//    is sent to the reranker with structured photo surrogate while uncaptioned photo stays pinned.
+	var sentDocs []string
+	rerankSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Texts []string `json:"texts"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		sentDocs = append([]string(nil), body.Texts...)
+		out := make([]map[string]any, len(body.Texts))
+		for i := range body.Texts {
+			out[i] = map[string]any{"index": i, "score": 0.9, "raw_score": 4.0}
+		}
+		_ = json.NewEncoder(w).Encode(out)
+	}))
+	defer rerankSrv.Close()
+
+	ret := retriever{client: rerankSrv.Client()}
+	spaces := []quivrplugin.SearchSpace{{
+		ID:              "sp_mm",
+		Role:            "served",
+		Indexes:         []string{"text", "image"},
+		QueryModalities: []string{"text", "image"},
+	}}
+	r2 := &quivrplugin.SearchRequest{
+		Profile:       "deep",
+		Round:         2,
+		Limit:         5,
+		Configuration: json.RawMessage(fmt.Sprintf(`{"rerank_endpoint":%q,"rerank_parallel_requests":1,"rerank_visual_mode":"preserve_rank"}`, rerankSrv.URL)),
+		Spaces:        spaces,
+		Served: []quivrplugin.ServedRequest{
+			{
+				Round:        1,
+				RequestIndex: 0,
+				Request: quivrplugin.CandidateRequest{
+					Primitive: quivrplugin.PrimitiveNearVector,
+					QueryText: "harbour cranes Marseille",
+					Space:     "sp_mm",
+					K:         100,
+					Filter:    &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+				},
+				Candidates: []quivrplugin.Candidate{
+					{SegmentID: "img_captioned", RecordID: "rec_cap", PartKey: "photo", Modality: "image", Title: "Harbour cranes", Score: 0.78, CommonMetadata: richPhoto.CommonMetadata},
+					{SegmentID: "img_raw", RecordID: "rec_raw", PartKey: "photo", Modality: "image", Title: "IMG_99.jpg", Score: 0.70},
+				},
+			},
+			{
+				Round:        1,
+				RequestIndex: 1,
+				Request: quivrplugin.CandidateRequest{
+					Primitive: quivrplugin.PrimitiveBM25,
+					QueryText: "harbour cranes Marseille",
+					Field:     quivrplugin.FieldSource,
+					K:         60,
+					GroupBy:   "record",
+				},
+				Candidates: []quivrplugin.Candidate{
+					{SegmentID: "cap_seg", RecordID: "rec_cap", PartKey: "caption", Start: 0, Modality: "text", Title: "Harbour cranes", Text: "Fishing trawlers moored beside gantry cranes in calm evening water.", Score: 12.5, CommonMetadata: richPhoto.CommonMetadata},
+				},
+			},
+		},
+	}
+	r2.Query.Text = "harbour cranes Marseille"
+	r2.Query.Mode = "hybrid"
+	r2.Scope.Modalities = []string{"image"}
+
+	ans, err := ret.Search(context.Background(), r2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sentDocs) != 1 {
+		t.Fatalf("expected exactly 1 reranked doc (captioned photo reranked, uncaptioned photo pinned), got %d: %v", len(sentDocs), sentDocs)
+	}
+	if !strings.Contains(sentDocs[0], "[CAPTION] Fishing trawlers moored") || !strings.Contains(sentDocs[0], "[LOCATION] Marseille, France") {
+		t.Fatalf("expected structured photo surrogate sent to reranker, got:\n%s", sentDocs[0])
+	}
+	if len(ans.Ranking) != 2 || ans.Ranking[0].SegmentID != "img_captioned" || ans.Ranking[1].SegmentID != "img_raw" {
+		t.Fatalf("unexpected ranking after rerank: %+v", ans.Ranking)
+	}
+	if !strings.Contains(ans.Ranking[1].Explanation, "visual=preserved") {
+		t.Fatalf("expected uncaptioned photo to stay pinned with visual=preserved, got %q", ans.Ranking[1].Explanation)
+	}
+}

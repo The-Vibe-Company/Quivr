@@ -128,7 +128,9 @@ class Encoder:
                 text = item.get('text')
                 if text is not None:
                     joint_indices.append(index)
-                    joint_inputs.append({'image': image, 'text': text})
+                    # Keep 'text' first so title/text prompt tokens stay at position 1
+                    # right after <bos> even when text has no explicit <|image|> token.
+                    joint_inputs.append({'text': text, 'image': image})
                 else:
                     pure_indices.append(index)
                     pure_inputs.append(image)
@@ -137,6 +139,8 @@ class Encoder:
                 for index, vector in zip(text_indices, encode_batch(self.model, text_inputs)):
                     results[index] = vector
 
+            if pure_inputs or joint_inputs:
+                import numpy as np
             for indices, batch in ((pure_indices, pure_inputs), (joint_indices, joint_inputs)):
                 if not batch:
                     continue
@@ -150,6 +154,9 @@ class Encoder:
                 )
                 if vectors.shape != (len(batch), DIMENSIONS):
                     raise RuntimeError('unexpected embedding shape')
+                # Cast to float32 and L2 re-normalize row-wise to remove bfloat16 norm jitter.
+                vectors = vectors.astype(np.float32)
+                vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
                 for index, vector in zip(indices, vectors.tolist()):
                     results[index] = vector
         finally:

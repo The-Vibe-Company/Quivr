@@ -162,10 +162,12 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 	return p.send(ctx, body, path, len(inputs), mode, invocations, admitted, estimate)
 }
 
-// imageInput is one image the model embeds, sent inline as base64.
+// imageInput is one image the model embeds, sent inline as base64 with an
+// optional paired editorial text payload for joint image+text embeddings.
 type imageInput struct {
 	mediaType string
 	data      []byte
+	text      string
 }
 
 // imageTokenEstimate is the usage logged for an image when the provider
@@ -184,7 +186,11 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 	}
 	inputs := make([]map[string]any, len(images))
 	for n, image := range images {
-		inputs[n] = map[string]any{"type": "image_base64", "media_type": image.mediaType, "data": base64.StdEncoding.EncodeToString(image.data), "max_edge": c.ImageMaxEdge}
+		item := map[string]any{"type": "image_base64", "media_type": image.mediaType, "data": base64.StdEncoding.EncodeToString(image.data), "max_edge": c.ImageMaxEdge}
+		if image.text != "" {
+			item["text"] = image.text
+		}
+		inputs[n] = item
 	}
 	body := map[string]any{"model": c.Model, "input": inputs}
 	if c.SendDimensions {

@@ -68,6 +68,14 @@ type configuration struct {
 	// ImageMaxEdge is the long edge, in pixels, the model resizes an image
 	// to: 512 when images are enabled and it is omitted.
 	ImageMaxEdge int `json:"image_max_edge,omitempty"`
+	// EmitJointImageVector also emits one joint image+editorial-text segment
+	// (Region.Label = "joint") per eligible image Blob Part when the Record
+	// carries editorial text. Strictly opt-in (default false).
+	EmitJointImageVector bool `json:"emit_joint_image_vector,omitempty"`
+	// ImageCropMode optionally emits additional pure-visual corner crop
+	// segments per eligible image Blob Part for cropped Image-to-Image search.
+	// Strictly opt-in (default ""; allowed: "", "none", "quads_70").
+	ImageCropMode string `json:"image_crop_mode,omitempty"`
 }
 
 // Image settings. The bounds match the hosted EmbeddingGemma 2 service: at
@@ -87,9 +95,13 @@ const (
 
 // maxSegments is the declared max_segments: 256 text passages, plus one
 // segment for each of the at most 256 Blob Parts a Version carries when
-// images are enabled.
+// images are enabled (expanded up to the contract limit of 1024 when opt-in
+// multi-vector joint or crop modes are enabled).
 func (c configuration) maxSegments() int {
 	if c.EnableImages {
+		if c.EmitJointImageVector || c.ImageCropMode == "quads_70" {
+			return 1024
+		}
 		return 512
 	}
 	return 256
@@ -200,8 +212,19 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if c.InputPrice != nil && (*c.InputPrice < 0 || *c.InputPrice > 1000000) {
 		return c, fmt.Errorf("invalid input price")
 	}
+	switch c.ImageCropMode {
+	case "", "none", "quads_70":
+	default:
+		return c, fmt.Errorf("image_crop_mode must be empty, none, or quads_70")
+	}
 	if !c.EnableImages && c.ImageMaxEdge != 0 {
 		return c, fmt.Errorf("image_max_edge requires enable_images")
+	}
+	if !c.EnableImages && c.EmitJointImageVector {
+		return c, fmt.Errorf("emit_joint_image_vector requires enable_images")
+	}
+	if !c.EnableImages && c.ImageCropMode != "" {
+		return c, fmt.Errorf("image_crop_mode requires enable_images")
 	}
 	if c.EnableImages {
 		if c.ImageMaxEdge == 0 {
@@ -245,6 +268,16 @@ func (c configuration) spaceID() string {
 		semantics = append(semantics, "multimodal:image:v1")
 		if c.ImageMaxEdge != defaultImageMaxEdge {
 			semantics = append(semantics, map[string]any{"image_max_edge": c.ImageMaxEdge})
+		}
+		if c.EmitJointImageVector || c.ImageCropMode == "quads_70" {
+			opts := map[string]any{}
+			if c.EmitJointImageVector {
+				opts["emit_joint_image_vector"] = true
+			}
+			if c.ImageCropMode == "quads_70" {
+				opts["image_crop_mode"] = c.ImageCropMode
+			}
+			semantics = append(semantics, opts)
 		}
 	}
 	raw, _ := json.Marshal(semantics)

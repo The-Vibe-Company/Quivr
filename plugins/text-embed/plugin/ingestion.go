@@ -83,11 +83,12 @@ func (i *ingester) put(key [32]byte, v []float32) {
 func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestRequest) ([]quivrplugin.Segment, error) {
 	c := i.config
 	images := c.imageParts(req.BlobParts)
+	visualSpecs := c.imageSegmentSpecs(req.Parts, images)
 	segments, inputs, costs, err := c.packedSegments(ctx, c.indexableParts(req.Parts), i.tokenizer)
 	if err != nil {
 		// An image with no text is still indexed by its pixels.
 		var refusal *quivrplugin.IngestError
-		if len(images) == 0 || !errors.As(err, &refusal) || refusal.Code != "no_indexable_text" {
+		if len(visualSpecs) == 0 || !errors.As(err, &refusal) || refusal.Code != "no_indexable_text" {
 			return nil, err
 		}
 		segments, inputs, costs = nil, nil, nil
@@ -95,8 +96,8 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	if c.EnableImages {
 		// Refuse in both stages what the embedding call would refuse, so the
 		// segments a segments-only call answers can always be embedded.
-		if len(segments)+len(images) > c.maxSegments() {
-			return nil, quivrplugin.TerminalIngestError("segmentation_limit", fmt.Sprintf("%d text and %d image segments exceed max_segments %d", len(segments), len(images), c.maxSegments()))
+		if len(segments)+len(visualSpecs) > c.maxSegments() {
+			return nil, quivrplugin.TerminalIngestError("segmentation_limit", fmt.Sprintf("%d text and %d image segments exceed max_segments %d", len(segments), len(visualSpecs), c.maxSegments()))
 		}
 		for _, cost := range costs {
 			if cost > c.BatchTokens {
@@ -107,8 +108,8 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 			segments[n].Modality = "text"
 		}
 	}
-	for _, bp := range images {
-		segments = append(segments, imageSegment(bp))
+	for _, spec := range visualSpecs {
+		segments = append(segments, spec.segment)
 	}
 	// Segments only (Stage 1): no Blob read and no provider call.
 	if len(req.Spaces) == 0 {
@@ -171,8 +172,8 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		}
 		start = end
 	}
-	if len(images) > 0 {
-		visual, err := i.embedImages(ctx, req, images)
+	if len(visualSpecs) > 0 {
+		visual, err := i.embedImageSpecs(ctx, req, visualSpecs)
 		if err != nil {
 			return nil, err
 		}
