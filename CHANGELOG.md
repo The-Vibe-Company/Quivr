@@ -1,5 +1,30 @@
 # Changelog
 
+## [2.8.0](https://github.com/The-Vibe-Company/quivr/compare/v2.7.1...v2.8.0) (2026-11-29)
+
+
+### Features
+
+* **alerts:** add an open /v1/classify classifier backend ([#4133](https://github.com/The-Vibe-Company/quivr/issues/4133)) ([955ecf4](https://github.com/The-Vibe-Company/quivr/commit/955ecf47339d31793c7a00a64a915cc5bede5a17))
+* **modal,http-rerank:** add unified 1x H100 co-located inference server with priority lanes and /v1/classify ([#4128](https://github.com/The-Vibe-Company/quivr/issues/4128)) ([bab2db6](https://github.com/The-Vibe-Company/quivr/commit/bab2db6909bce38af7744ccd8a7c53f92acfebf7))
+* **multimodal:** add joint photo embeddings, 2D I2I crops, and photo-aware retrieval ([#4126](https://github.com/The-Vibe-Company/quivr/issues/4126)) ([2caa314](https://github.com/The-Vibe-Company/quivr/commit/2caa314df9ee12bf83b0bdaa9ec4d0f7fca2dad8))
+* **newsml-g2:** unify NewsML-G2 2.34 photo extraction and metadata hierarchy ([#4125](https://github.com/The-Vibe-Company/quivr/issues/4125)) ([2bf6858](https://github.com/The-Vibe-Company/quivr/commit/2bf6858aa09ce45489bedb3bd9cb6249787b9fb6))
+* **newsroom-retrieve:** unify rerank rubric, gate blend by confidence, add MAP progressive depth ([#4134](https://github.com/The-Vibe-Company/quivr/issues/4134)) ([80f9a06](https://github.com/The-Vibe-Company/quivr/commit/80f9a06c9c7f6e07bc4864d48022b18c5fc08fce))
+
+
+### Bug Fixes
+
+* **modal:** resolve inference_h100 image build order, pip pin, and bulk budget collapse ([#4132](https://github.com/The-Vibe-Company/quivr/issues/4132)) ([9b52d6d](https://github.com/The-Vibe-Company/quivr/commit/9b52d6d152bdcb10164e796476747a867ab82cd2))
+* **postgres:** bind single-field facet placeholders once and speed up facet misses ([#4129](https://github.com/The-Vibe-Company/quivr/issues/4129)) ([59dfb88](https://github.com/The-Vibe-Company/quivr/commit/59dfb88b5d85b2ec3fc6a44104bd4ca640a35dbf))
+
+
+### Performance Improvements
+
+* **check:** run check groups and guards side by side, add check-changed ([#4123](https://github.com/The-Vibe-Company/quivr/issues/4123)) ([3a00254](https://github.com/The-Vibe-Company/quivr/commit/3a00254c76cd6f5e879c23408984f8bbbbfc8b87))
+* **rebuild:** batch rebuild publishing, cache step routing, and collapse per-record N+1 ([#4130](https://github.com/The-Vibe-Company/quivr/issues/4130)) ([9b544f4](https://github.com/The-Vibe-Company/quivr/commit/9b544f4b4d1b85132dc0ce947998b22705deaf43))
+* **retrieval,text-embed:** decouple query encoding from ingestion pool and expand query LRU ([#4127](https://github.com/The-Vibe-Company/quivr/issues/4127)) ([f0cb429](https://github.com/The-Vibe-Company/quivr/commit/f0cb4295e401b630ebd4fc2d006f3c8a94bd207d))
+* **weaviate,retrieval:** overlap query encoding with the keyword leg and collapse dense depth ladder ([#4131](https://github.com/The-Vibe-Company/quivr/issues/4131)) ([08e7cb4](https://github.com/The-Vibe-Company/quivr/commit/08e7cb4b264bedfaab4e932b4047fd2a4880220d))
+
 ## [2.7.1](https://github.com/The-Vibe-Company/quivr/compare/v2.7.0...v2.7.1) (2026-11-29)
 
 
