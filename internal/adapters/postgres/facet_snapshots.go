@@ -33,7 +33,7 @@ import (
 const (
 	facetExactAttempt = time.Second
 	// About this many Records are counted in a sample.
-	facetSampleRecords = 50000
+	facetSampleRecords = 15000
 	// A snapshot keeps this many values of a field, and days of a date field.
 	facetSnapshotValues = 1000
 	facetSnapshotDays   = 100000
@@ -42,9 +42,12 @@ const (
 	// connection per Corpus being read.
 	facetSnapshotMinAge = time.Minute
 	facetSnapshotCost   = 10
-	// A refresh that fails keeps its lease until it lapses: the back-off.
-	facetSnapshotDeadline = 5 * time.Minute
-	facetSnapshotLease    = 6 * time.Minute
+	// A refresh holds its lease while running; on failure it shrinks the lease
+	// to a short back-off so transient failures recover promptly.
+	facetSnapshotDeadline    = 5 * time.Minute
+	facetSnapshotLease       = 6 * time.Minute
+	facetSnapshotFailBackoff = 30 * time.Second
+	facetSnapshotWorkMem     = "64MB"
 	// Record IDs are this prefix and a SHA-256 in hex: a range of IDs is a
 	// uniform sample, read from the catalog index.
 	recordIDPrefix = "record_"
@@ -81,7 +84,7 @@ func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.
 			}
 		}
 	}
-	counted, err := s.boundedFacetRows(ctx, org, q, "", facetExactAttempt)
+	counted, err := s.boundedFacetRows(ctx, org, q, "", facetExactAttempt, "")
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == queryCanceled && ctx.Err() == nil {
 		return s.sampleFacets(ctx, org, q)
@@ -96,13 +99,37 @@ func (s RecordStore) CountFacetsFast(ctx context.Context, org string, q content.
 // boundedFacetRows counts in a read-only transaction whose statement
 // PostgreSQL stops itself after limit. A cancelled context only closes the
 // client's connection, and the server would finish the scan regardless.
-func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content.FacetQuery, below string, limit time.Duration) ([][]rawBucket, error) {
-	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+// Pool connections set PostgreSQL 17's transaction_timeout (default 30s),
+// which PostgreSQL arms at BEGIN from the session setting; raise it on the
+// acquired connection before BEGIN and RESET it before release. Callers that
+// run serialized background refreshes pass a non-empty workMem to avoid spills
+// without expanding memory on concurrent request-path fallback queries.
+func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content.FacetQuery, below string, limit time.Duration, workMem string) ([][]rawBucket, error) {
+	conn, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	stmtMS := max(limit.Milliseconds(), 1)
+	txMS := min(stmtMS+5000, int64(2147483647))
+	if _, err = conn.Exec(ctx, `SELECT set_config('transaction_timeout',$1,false)`, fmt.Sprint(txMS)); err != nil {
+		conn.Release()
+		return nil, err
+	}
+	defer func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(cleanup, `RESET transaction_timeout`); err != nil {
+			_ = conn.Conn().Close(cleanup)
+		}
+		conn.Release()
+	}()
+	tx, err := conn.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(context.WithoutCancel(ctx))
-	if _, err = tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true)`, fmt.Sprint(max(limit.Milliseconds(), 1))); err != nil {
+	if _, err = tx.Exec(ctx, `SELECT set_config('statement_timeout',$1,true),CASE WHEN $2<>'' THEN set_config('work_mem',$2,true) END`,
+		fmt.Sprint(stmtMS), workMem); err != nil {
 		return nil, err
 	}
 	return facetRows(ctx, tx, org, q, below)
@@ -339,18 +366,26 @@ func (s RecordStore) refreshLater(ctx context.Context, org string, targets []sna
 // still missing or old, counts every declared field without predicates, and
 // stores the counts with the time the count started.
 func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, generation string, declared []content.FacetField) error {
-	var started time.Time
+	var started, leaseUntil time.Time
 	err := s.Pool.QueryRow(ctx, `INSERT INTO facet_snapshots(organization,corpus_id,refreshing_until) VALUES($1,$2,now()+$4::float8*interval '1 second')
  ON CONFLICT(organization,corpus_id) DO UPDATE SET refreshing_until=EXCLUDED.refreshing_until
  WHERE (facet_snapshots.refreshing_until IS NULL OR facet_snapshots.refreshing_until<now())
  AND (facet_snapshots.data IS NULL OR facet_snapshots.generation_id<>$3
   OR facet_snapshots.taken_at<now()-greatest($5::float8*interval '1 second',facet_snapshots.duration_ms*$6::float8*interval '1 millisecond'))
- RETURNING clock_timestamp()`, org, corpusID, generation, facetSnapshotLease.Seconds(), facetSnapshotMinAge.Seconds(), float64(facetSnapshotCost)).Scan(&started)
+ RETURNING clock_timestamp(),refreshing_until`, org, corpusID, generation, facetSnapshotLease.Seconds(), facetSnapshotMinAge.Seconds(), float64(facetSnapshotCost)).Scan(&started, &leaseUntil)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
+	}
+	// Shrink only the lease this refresh claimed so a stale failed attempt
+	// whose lease already lapsed cannot shorten a newer refresh's lease.
+	shrinkLease := func() {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+		defer cancel()
+		_, _ = s.Pool.Exec(cleanup, `UPDATE facet_snapshots SET refreshing_until=LEAST(refreshing_until,now()+$3::float8*interval '1 second') WHERE organization=$1 AND corpus_id=$2 AND refreshing_until=$4`,
+			org, corpusID, facetSnapshotFailBackoff.Seconds(), leaseUntil)
 	}
 	fields := append([]content.FacetField(nil), declared...)
 	for i := range fields {
@@ -360,8 +395,9 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 		}
 	}
 	q := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{corpusID}, FilterRoutes: []content.CatalogFilterRoute{{CorpusID: corpusID, GenerationID: generation}}}, Fields: fields}
-	counted, err := s.boundedFacetRows(ctx, org, q, "", facetSnapshotDeadline)
+	counted, err := s.boundedFacetRows(ctx, org, q, "", facetSnapshotDeadline, facetSnapshotWorkMem)
 	if err != nil {
+		shrinkLease()
 		return err
 	}
 	snap := facetSnapshot{Fields: map[string]snapshotField{}}
@@ -370,10 +406,14 @@ func (s RecordStore) refreshFacetSnapshot(ctx context.Context, org, corpusID, ge
 	}
 	data, err := json.Marshal(snap)
 	if err != nil {
+		shrinkLease()
 		return err
 	}
 	_, err = s.Pool.Exec(ctx, `UPDATE facet_snapshots SET generation_id=$3,data=$4,taken_at=$5,duration_ms=$6,refreshing_until=NULL WHERE organization=$1 AND corpus_id=$2`,
 		org, corpusID, generation, data, started, time.Since(started).Milliseconds())
+	if err != nil {
+		shrinkLease()
+	}
 	return err
 }
 
@@ -405,7 +445,7 @@ func (s RecordStore) sampleFacets(ctx context.Context, org string, q content.Fac
 	if bound < span {
 		below = recordIDPrefix + fmt.Sprintf("%04x", bound)
 	}
-	counted, err := s.boundedFacetRows(ctx, org, q, below, limit)
+	counted, err := s.boundedFacetRows(ctx, org, q, below, limit, "")
 	if err != nil {
 		return content.FacetCounts{}, err
 	}

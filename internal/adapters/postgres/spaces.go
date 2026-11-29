@@ -134,48 +134,91 @@ func (s SpaceStore) VectorSpaces(ctx context.Context, org, corpusID string) (con
 	if err != nil {
 		return g, nil, 0, notFound(err)
 	}
-	// Bound current-version and cut lookups by each eligible Record even when freshly indexed
-	// data has stale statistics. Aggregate coverage by owner/space before
-	// joining totals so an underestimated Version count cannot cause a
-	// quadratic join. Every count still comes from one database snapshot.
-	rows, err := database(ctx, s.Pool).Query(ctx, `WITH current AS MATERIALIZED (
- SELECT cut.segment_id,v.id AS version_id,cut.plugin_id,cut.role,
- count(*) OVER (PARTITION BY cut.plugin_id,v.id) AS version_segments
- FROM records r JOIN LATERAL (
-  SELECT v.* FROM record_versions v
-  WHERE (v.organization,v.id)=(r.organization,r.current_version_id)
-  OFFSET 0
- ) v ON v.record_id=r.id
+	// Aggregate at the Version/segmentation level using segmentations.segment_count
+	// (falling back to counting segments for pre-migration rows) and per-file
+	// bit_count(compact_embedding_coverage.covered), resolving effectiveGenerationsSQL
+	// and rollback gaps once for the generation. Composite-key seeks keep work
+	// bounded even when freshly indexed data has stale statistics, and every
+	// count still comes from one database snapshot.
+	rows, err := database(ctx, s.Pool).Query(ctx, `WITH gen AS MATERIALIZED (
+ SELECT g.id,g.coverage_routed,g.ingestion_routing
+ FROM `+effectiveGenerationsSQL+` g
+ WHERE g.id=$3
+), org AS MATERIALIZED (
+ SELECT id FROM storage_organizations WHERE organization=$1
+), gaps AS MATERIALIZED (
+ SELECT st.epoch FROM routing_switch_state st
+ WHERE st.singleton AND EXISTS(
+  SELECT 1 FROM routing_coverage_gaps gap
+  WHERE gap.epoch=st.epoch AND gap.organization=$1
+ )
+), carried AS MATERIALIZED (
+ SELECT sp.id,ss.id AS storage_space_id,`+spaceMetadataSQL+`
+ FROM unnest($4::text[]) sp(id)
+ LEFT JOIN vector_spaces vs ON vs.id=sp.id
+ LEFT JOIN storage_spaces ss ON ss.space_id=sp.id
+), current AS MATERIALIZED (
+ SELECT pc.version_id,pc.segmentation_id,pc.plugin_id,
+  CASE WHEN (
+   NOT gen.coverage_routed AND pc.role='served'
+   OR gen.coverage_routed AND pc.plugin_id=COALESCE(
+    (SELECT NULLIF(gap.fallback_owner,'') FROM gaps JOIN routing_coverage_gaps gap
+     ON (gap.epoch,gap.organization,gap.record_id)=(gaps.epoch,r.organization,r.id)
+     AND gap.version_id=v.id),
+    (SELECT COALESCE(gen.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),gen.ingestion_routing->>'default','')
+     FROM accepted_revisions ar
+     WHERE (ar.organization,ar.record_id,ar.slot)=(r.organization,r.id,v.slot))
+   )
+  ) THEN 'served' ELSE 'evaluation' END AS role,
+  COALESCE(s.segment_count,(
+   SELECT count(*)::integer FROM segments sg
+   WHERE sg.organization=pc.organization AND sg.segmentation_id=pc.segmentation_id AND sg.version_id=pc.version_id
+  )) AS segments
+ FROM gen
+ CROSS JOIN records r
  JOIN LATERAL (
-  SELECT sg.id AS segment_id,pc.plugin_id,CASE WHEN `+effectiveCoverageSQL("pc")+` THEN 'served' ELSE 'evaluation' END AS role FROM projection_coverage pc
-  JOIN segments sg ON (sg.organization,sg.version_id,sg.segmentation_id)=(pc.organization,pc.version_id,pc.segmentation_id)
-  WHERE pc.organization=r.organization AND pc.version_id=v.id AND pc.generation_id=$3
+  SELECT v.organization,v.id,v.record_id,v.slot,v.baseline_ready,v.quarantined FROM record_versions v
+  WHERE (v.organization,v.id)>=(r.organization,r.current_version_id)
+  ORDER BY v.organization,v.id LIMIT 1
+ ) v ON (v.organization,v.id)=(r.organization,r.current_version_id) AND v.record_id=r.id
+ JOIN LATERAL (
+  SELECT pc.organization,pc.version_id,pc.segmentation_id,pc.plugin_id,pc.role FROM projection_coverage pc
+  WHERE pc.organization=r.organization AND pc.version_id=v.id AND pc.generation_id=gen.id
   OFFSET 0
- ) cut ON true
+ ) pc ON true
+ JOIN LATERAL (
+  SELECT s.organization,s.id,s.segment_count FROM segmentations s
+  WHERE (s.organization,s.id)>=(pc.organization,pc.segmentation_id)
+  ORDER BY s.organization,s.id LIMIT 1
+ ) s ON (s.organization,s.id)=(pc.organization,pc.segmentation_id)
  WHERE r.organization=$1 AND r.corpus_id=$2 AND `+eligibleVersionSQL+`
-), carried AS (
- SELECT sp.id,`+spaceMetadataSQL+` FROM unnest($4::text[]) sp(id) LEFT JOIN vector_spaces vs ON vs.id=sp.id
-), per_version AS (
- SELECT plugin_id,version_id,role,count(*) AS segments FROM current GROUP BY plugin_id,version_id,role
 ), owners AS (
  SELECT plugin_id,sum(segments)::bigint AS total,
- COALESCE(sum(segments) FILTER(WHERE role='served'),0)::bigint AS serving
- FROM per_version GROUP BY plugin_id
-), vectors AS (
- SELECT cur.plugin_id,cur.version_id,ec.space_id,count(*) AS covered,max(cur.version_segments) AS total
- FROM current cur JOIN LATERAL (
-  SELECT space_id FROM `+embeddingCoverageForSegmentSQL("$1", "cur.segment_id")+` ec
-  WHERE ec.organization=$1 AND ec.segment_id=cur.segment_id AND ec.generation_id=$3 AND ec.space_id=ANY($4::text[])
-  OFFSET 0
- ) ec ON true
- GROUP BY cur.plugin_id,cur.version_id,ec.space_id
+  COALESCE(sum(segments) FILTER(WHERE role='served'),0)::bigint AS serving
+ FROM current WHERE segments>0 GROUP BY plugin_id
 ), coverage AS (
- SELECT plugin_id,space_id,sum(covered)::bigint AS covered,
- count(*) FILTER(WHERE covered=total) AS versions FROM vectors GROUP BY plugin_id,space_id
+ SELECT cur.plugin_id,sp.id AS space_id,sum(cov.covered)::bigint AS covered,
+  count(*) FILTER(WHERE cov.covered=cur.segments)::bigint AS versions
+ FROM current cur
+ CROSS JOIN org
+ JOIN carried sp ON sp.owner=cur.plugin_id AND sp.storage_space_id IS NOT NULL
+ JOIN LATERAL (
+  SELECT bit_count(cc.covered)::bigint AS covered
+  FROM (SELECT ef.organization_id,ef.segmentation_id,ef.space_id,ef.id FROM embedding_files ef
+   WHERE (ef.organization_id,ef.segmentation_id,ef.space_id)>=(org.id,cur.segmentation_id,sp.storage_space_id)
+   ORDER BY ef.organization_id,ef.segmentation_id,ef.space_id LIMIT 1) ef
+  JOIN LATERAL (SELECT cc.organization_id,cc.file_id,cc.generation_id,cc.covered FROM compact_embedding_coverage cc
+   WHERE (cc.organization_id,cc.file_id,cc.generation_id)>=(ef.organization_id,ef.id,$3)
+   ORDER BY cc.organization_id,cc.file_id,cc.generation_id LIMIT 1) cc
+   ON (cc.organization_id,cc.file_id,cc.generation_id)=(ef.organization_id,ef.id,$3)
+  WHERE (ef.organization_id,ef.segmentation_id,ef.space_id)=(org.id,cur.segmentation_id,sp.storage_space_id)
+ ) cov ON cov.covered>0
+ WHERE cur.segments>0
+ GROUP BY cur.plugin_id,sp.id
 )
 SELECT sp.id,COALESCE(vec.covered,0)::bigint,COALESCE(p.total,0)::bigint,
  COALESCE(p.serving,0)::bigint,COALESCE(vec.versions,0)::bigint,
- (SELECT COALESCE(sum(segments),0)::bigint FROM per_version WHERE role='served'),
+ (SELECT COALESCE(sum(serving),0)::bigint FROM owners),
  `+spaceMetadataColumns("sp")+`
 FROM carried sp LEFT JOIN owners p ON p.plugin_id=sp.owner
  LEFT JOIN coverage vec ON vec.plugin_id=sp.owner AND vec.space_id=sp.id`, org, corpusID, g.ID, g.VectorSpaces())

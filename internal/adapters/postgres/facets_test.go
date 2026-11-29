@@ -2,11 +2,16 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
@@ -413,4 +418,90 @@ func TestFastFacets(t *testing.T) {
 			t.Fatalf("%v estimated %d, want %d within 5%% (fraction %.3f)", want.Value, got.Count, want.Count, estimate.SampleFraction)
 		}
 	}
+
+	// A snapshot refresh raises PostgreSQL 17's session transaction_timeout
+	// before BEGIN (then resets it before releasing the connection) and grants
+	// extra work_mem, so a connection-level transaction_timeout cannot kill a
+	// multi-minute refresh.
+	tracer := &facetConfigTracer{}
+	tightCfg := pool.Config().Copy()
+	tightCfg.MaxConns = 1
+	tightCfg.ConnConfig.RuntimeParams["transaction_timeout"] = "50"
+	tightCfg.ConnConfig.Tracer = tracer
+	tightPool, err := pgxpool.NewWithConfig(ctx, tightCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tightPool.Close()
+	if err = (postgres.RecordStore{Pool: tightPool}).RefreshFacetSnapshot(ctx, scope.Organization, sampled, g.ID, declared); err != nil {
+		t.Fatalf("refresh with tight connection transaction_timeout: %v", err)
+	}
+	if !tracer.sawTx || !tracer.sawStmt || tracer.stmtTimeout != "300000" || tracer.txTimeout != "305000" || tracer.workMem != "64MB" {
+		t.Fatalf("snapshot refresh config = (tx=%t stmt=%t stmtTimeout=%q txTimeout=%q work_mem=%q), want stmt=300000 tx=305000 work_mem=64MB",
+			tracer.sawTx, tracer.sawStmt, tracer.stmtTimeout, tracer.txTimeout, tracer.workMem)
+	}
+	var restoredTimeout string
+	if err = tightPool.QueryRow(ctx, `SHOW transaction_timeout`).Scan(&restoredTimeout); err != nil || restoredTimeout != "50ms" {
+		t.Fatalf("restored transaction_timeout = %q (%v), want 50ms", restoredTimeout, err)
+	}
+
+	// Request-path sampling does not request the snapshot refresh's elevated
+	// work_mem even when the request context has a long deadline (>10s).
+	sampleTracer := &facetConfigTracer{}
+	sampleCfg := pool.Config().Copy()
+	sampleCfg.ConnConfig.Tracer = sampleTracer
+	samplePool, err := pgxpool.NewWithConfig(ctx, sampleCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer samplePool.Close()
+	if _, err = (postgres.RecordStore{Pool: samplePool}).SampleFacets(ctx, scope.Organization, routed(fields[:1], nil, sampled)); err != nil {
+		t.Fatalf("sample facets with tracer: %v", err)
+	}
+	if !sampleTracer.sawStmt || sampleTracer.workMem != "" {
+		t.Fatalf("sample facets work_mem = %q (seen=%t), want empty", sampleTracer.workMem, sampleTracer.sawStmt)
+	}
+
+	// A failed snapshot refresh shrinks its lease to a short back-off instead
+	// of holding the full 6-minute refresh lease.
+	broken, _, err := cs.Create(ctx, scope, corpus.CreateInput{Key: "broken-snap", Name: "Broken"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	publishFaceted(t, ctx, pool, svc, scope, g.ID, broken.ID, "bad-date", map[string]any{"metadata.published_at": "not-a-timestamp"})
+	err = rs.RefreshFacetSnapshot(ctx, scope.Organization, broken.ID, g.ID, []content.FacetField{{Field: "metadata.published_at", Type: "datetime"}})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "22007" {
+		t.Fatalf("malformed datetime refresh error = %v, want PostgreSQL 22007 invalid_datetime_format", err)
+	}
+	var leaseShort bool
+	if err = pool.QueryRow(ctx, `SELECT refreshing_until IS NOT NULL AND refreshing_until <= now() + interval '1 minute' FROM facet_snapshots WHERE organization=$1 AND corpus_id=$2`, scope.Organization, broken.ID).Scan(&leaseShort); err != nil || !leaseShort {
+		t.Fatalf("failed refresh lease shrunk = %t (%v), want <= 1m back-off", leaseShort, err)
+	}
 }
+
+type facetConfigTracer struct {
+	mu          sync.Mutex
+	sawTx       bool
+	sawStmt     bool
+	stmtTimeout string
+	txTimeout   string
+	workMem     string
+}
+
+func (t *facetConfigTracer) TraceQueryStart(ctx context.Context, _ *pgx.Conn, d pgx.TraceQueryStartData) context.Context {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if strings.Contains(d.SQL, "set_config('transaction_timeout'") && len(d.Args) == 1 {
+		t.sawTx = true
+		t.txTimeout = fmt.Sprint(d.Args[0])
+	}
+	if strings.Contains(d.SQL, "set_config('statement_timeout'") && len(d.Args) == 2 {
+		t.sawStmt = true
+		t.stmtTimeout = fmt.Sprint(d.Args[0])
+		t.workMem = fmt.Sprint(d.Args[1])
+	}
+	return ctx
+}
+
+func (*facetConfigTracer) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}

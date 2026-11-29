@@ -109,7 +109,13 @@ INSERT INTO tombstones(organization,record_id) VALUES('example','target-4')`)
 			if err := pool.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+spaceOwnerPresenceSQL, args...).Scan(&raw); err != nil {
 				t.Fatal(err)
 			}
-			assertSpaceDescriptionRowBound(t, raw, bound)
+			ownerBound := bound
+			if owner != "example.owner" {
+				// Non-served spaces without rollback gaps short-circuit before
+				// scanning records, avoiding full-corpus scans on large corpora.
+				ownerBound = 0
+			}
+			assertSpaceDescriptionRowBound(t, raw, ownerBound)
 		}
 		var raw []byte
 		if err := pool.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+corpusEligibilityPresenceSQL, "example", corpus).Scan(&raw); err != nil {

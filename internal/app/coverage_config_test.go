@@ -28,4 +28,10 @@ func TestCoverageSnapshotConfiguration(t *testing.T) {
 			t.Fatalf("config %s: refresh=%s error=%v, want=%s valid=%v", tc.input, got, err, tc.want, tc.valid)
 		}
 	}
+	if got := coverageCacheTTL(10 * time.Second); got != 5*time.Second {
+		t.Fatalf("coverageCacheTTL(10s) = %s, want 5s", got)
+	}
+	if got := coverageCacheTTL(100 * time.Millisecond); got != 100*time.Millisecond {
+		t.Fatalf("coverageCacheTTL(100ms) = %s, want 100ms", got)
+	}
 }

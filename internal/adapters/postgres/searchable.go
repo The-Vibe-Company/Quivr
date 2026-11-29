@@ -669,6 +669,12 @@ var hydrateHeadSQL = hydrationLookupsSQL(true) + `, hits AS MATERIALIZED (
  SELECT c.*,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
 var hydrateTailSQL = `
+), storage_orgs AS MATERIALIZED (
+ SELECT o.organization,o.id FROM storage_organizations o
+ WHERE o.organization IN (SELECT DISTINCT organization FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>'')
+), storage_space_ids AS MATERIALIZED (
+ SELECT sp.space_id,sp.id FROM storage_spaces sp
+ WHERE sp.space_id IN (SELECT DISTINCT embedding_space FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>'')
 ), leads AS MATERIALIZED (
  SELECT h.n,lead.id AS segment_id,lead.part_key,lead.start_offset,lead.end_offset,lead.text_sha256,lead.derivation,` + prefixed("h.", hydrateRowFieldsSQL) + `
  FROM (SELECT DISTINCT ON (h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin) h.n,` + prefixed("h.", hydrateRowFieldsSQL) + `
@@ -688,6 +694,8 @@ SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.segmentation_id,c.segme
  coalesce(c.title,''),c.common_metadata,coalesce(s.segment_count,0),
  coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,'')
 FROM rows c
+LEFT JOIN storage_orgs so ON NOT c.lead AND so.organization=c.organization
+LEFT JOIN storage_space_ids sp ON NOT c.lead AND sp.space_id=c.embedding_space
 LEFT JOIN LATERAL (SELECT s.organization,s.id,s.segment_count FROM segmentations s
  WHERE NOT c.lead AND (s.organization,s.id)>=(c.organization,c.segmentation_id)
  ORDER BY s.organization,s.id LIMIT 1) s ON (s.organization,s.id)=(c.organization,c.segmentation_id)
@@ -700,8 +708,19 @@ LEFT JOIN LATERAL (SELECT mb.organization,mb.blob_id,mb.object_key,mb.sha256,mb.
 LEFT JOIN LATERAL (SELECT b.organization,b.blob_id,b.object_key,b.sha256,b.byte_length FROM content_blobs b
  WHERE c.derivation->'region' IS NULL AND mb.blob_id IS NULL AND p.blob_id IS NOT NULL AND (b.organization,b.blob_id)>=(c.organization,p.blob_id)
  ORDER BY b.organization,b.blob_id LIMIT 1) b ON (b.organization,b.blob_id)=(c.organization,p.blob_id)
-LEFT JOIN LATERAL (SELECT ec.artifact_id AS id,ec.space_id FROM ` + embeddingCoverageForSegmentSQL("c.organization", "c.segment_id") + ` ec WHERE NOT c.lead AND ec.generation_id=c.generation_id AND ec.space_id=c.embedding_space
-  AND ec.organization=c.organization AND ec.segment_id=c.segment_id ORDER BY ec.artifact_id LIMIT 1) e ON true
+LEFT JOIN LATERAL (SELECT encode(ce.artifact_sha256,'hex') AS id,c.embedding_space AS space_id
+ FROM (SELECT k.organization_id,k.id,k.segment_id FROM storage_segments k
+  WHERE NOT c.lead AND so.id IS NOT NULL AND sp.id IS NOT NULL AND (k.organization_id,k.segment_id)>=(so.id,c.segment_id)
+  ORDER BY k.organization_id,k.segment_id LIMIT 1) k
+ JOIN LATERAL (SELECT ce.organization_id,ce.segment_id,ce.space_id,ce.file_id,ce.ordinal,ce.artifact_sha256 FROM compact_embeddings ce
+  WHERE (ce.organization_id,ce.segment_id,ce.space_id)>=(k.organization_id,k.id,sp.id)
+  ORDER BY ce.organization_id,ce.segment_id,ce.space_id LIMIT 1) ce
+  ON (ce.organization_id,ce.segment_id,ce.space_id)=(k.organization_id,k.id,sp.id)
+ JOIN LATERAL (SELECT cc.organization_id,cc.file_id,cc.generation_id,cc.covered FROM compact_embedding_coverage cc
+  WHERE (cc.organization_id,cc.file_id,cc.generation_id)>=(ce.organization_id,ce.file_id,c.generation_id)
+  ORDER BY cc.organization_id,cc.file_id,cc.generation_id LIMIT 1) cc
+  ON (cc.organization_id,cc.file_id,cc.generation_id)=(ce.organization_id,ce.file_id,c.generation_id)
+ WHERE (k.organization_id,k.segment_id)=(so.id,c.segment_id) AND get_bit(cc.covered,ce.ordinal)=1) e ON true
 LEFT JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height FROM version_blob_parts bp
  WHERE NOT c.lead AND bp.organization=c.organization AND bp.version_id=c.version_id AND lower(bp.media_type) LIKE 'image/%'
  ORDER BY bp.part_key<>c.part_key,bp.part_key LIMIT 1) bp ON true
