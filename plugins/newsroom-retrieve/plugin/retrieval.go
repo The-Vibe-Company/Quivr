@@ -97,6 +97,35 @@ type configuration struct {
 	VisualQueryPrefix             string  `json:"visual_query_prefix"`
 	ModalityCalibration           string  `json:"modality_calibration"`
 	RerankVisualMode              string  `json:"rerank_visual_mode"`
+
+	AsinhScale            float64 `json:"asinh_scale"`
+	AsinhScoreWeight      float64 `json:"asinh_score_weight"`
+	PhotoAsinhScoreWeight float64 `json:"photo_asinh_score_weight"`
+	PhotoRRFK             float64 `json:"photo_rrf_k"`
+	CARZTextMu            float64 `json:"carz_text_mu"`
+	CARZTextSigma         float64 `json:"carz_text_sigma"`
+	CARZImageMu           float64 `json:"carz_image_mu"`
+	CARZImageSigma        float64 `json:"carz_image_sigma"`
+	MOORPeaknessTau       float64 `json:"moor_peakness_tau"`
+	MOORPeaknessGamma     float64 `json:"moor_peakness_gamma"`
+	MOORGateFloor         float64 `json:"moor_gate_floor"`
+}
+
+// fusionSpec returns the Stage-1 normalization parameters for a leg whose
+// Record has the given modality. Photo legs use the photo asinh_rrf knobs.
+func (c configuration) fusionSpec(modality string) fusionSpec {
+	spec := fusionSpec{
+		Mode:        c.Fusion,
+		RRFK:        c.RRFK,
+		AsinhScale:  c.AsinhScale,
+		AsinhWeight: c.AsinhScoreWeight,
+		AsinhK:      c.RRFK,
+	}
+	if modality == "image" {
+		spec.AsinhWeight = c.PhotoAsinhScoreWeight
+		spec.AsinhK = c.PhotoRRFK
+	}
+	return spec
 }
 
 // scoresOf selects the configured score space from a reranker response.
@@ -202,6 +231,17 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		VisualQueryPrefix:             "",
 		ModalityCalibration:           "minmax",
 		RerankVisualMode:              "rerank_all",
+		AsinhScale:                    3.0,
+		AsinhScoreWeight:              0.70,
+		PhotoAsinhScoreWeight:         0.55,
+		PhotoRRFK:                     20,
+		CARZTextMu:                    0.52,
+		CARZTextSigma:                 0.045,
+		CARZImageMu:                   0.53,
+		CARZImageSigma:                0.032,
+		MOORPeaknessTau:               4.2,
+		MOORPeaknessGamma:             0.7,
+		MOORGateFloor:                 0.70,
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -221,10 +261,21 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_query_prefix must be at most 64 characters")
 	}
 	if cfg.ModalityCalibration == "" {
-		cfg.ModalityCalibration = "minmax"
+		cfg.ModalityCalibration = calibrationMinMax
 	}
-	if cfg.ModalityCalibration != "none" && cfg.ModalityCalibration != "minmax" {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "modality_calibration must be \"none\" or \"minmax\"")
+	switch cfg.ModalityCalibration {
+	case calibrationNone, calibrationMinMax, calibrationCARZStatic, calibrationCARZMOOR:
+	default:
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "modality_calibration must be \"none\", \"minmax\", \"carz_static\", or \"carz_moor\"")
+	}
+	if !(cfg.AsinhScale > 0) || !(cfg.PhotoRRFK >= 1) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "asinh_scale must be positive and photo_rrf_k at least 1")
+	}
+	if !(cfg.CARZTextSigma > 0) || !(cfg.CARZImageSigma > 0) || !(cfg.MOORPeaknessGamma > 0) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "carz_text_sigma, carz_image_sigma and moor_peakness_gamma must be positive")
+	}
+	if !(cfg.MOORGateFloor >= 0 && cfg.MOORGateFloor <= 1) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "moor_gate_floor must be between 0 and 1")
 	}
 	if cfg.RerankVisualMode == "" {
 		cfg.RerankVisualMode = "rerank_all"
@@ -756,6 +807,7 @@ func fuseAndScoreWithVisual(
 	hasAnyFloor := false
 	denseMods := map[string]bool{}
 	seenSeg := make(map[string]bool, len(denseUngrouped)+len(visualDense))
+	seenOrdinal := map[string]bool{}
 
 	ingestDense := func(c quivrplugin.Candidate, fromVisual bool) {
 		if fromVisual && strings.TrimSpace(c.Modality) == "" {
@@ -781,7 +833,20 @@ func fuseAndScoreWithVisual(
 		firstTimeSeg := !seenSeg[c.SegmentID]
 		if firstTimeSeg {
 			seenSeg[c.SegmentID] = true
-			b.PassageCount++
+			// PassageCount counts distinct text passages only: multi-view photo
+			// vectors of one image are not corroborating passages, and several
+			// segments reporting the same passage_ordinal are one passage.
+			if mod == "text" {
+				newPassage := true
+				if c.PassageOrdinal != nil {
+					key := fmt.Sprintf("%s#%d", b.RecordID, *c.PassageOrdinal)
+					newPassage = !seenOrdinal[key]
+					seenOrdinal[key] = true
+				}
+				if newPassage {
+					b.PassageCount++
+				}
+			}
 		}
 		if !b.HasUngrouped || c.Score > b.MaxP || (c.Score == b.MaxP && c.SegmentID < b.BestSeg.SegmentID) {
 			if b.HasUngrouped && b.HasBestSeg && b.BestSeg.SegmentID != c.SegmentID {
@@ -846,10 +911,10 @@ func fuseAndScoreWithVisual(
 	// Per-modality dense calibration stats when dense candidates span >1 modality.
 	modKeys := sortedModalityKeys(denseMods)
 	multiModalDense := len(modKeys) > 1
-	useModalityCal := multiModalDense && cfg.ModalityCalibration == "minmax"
-	var modStats map[string]legStats
+	useModalityCal := multiModalDense && cfg.ModalityCalibration != calibrationNone
+	var modStats map[string]modalityBucket
 	if useModalityCal {
-		modStats = make(map[string]legStats, len(modKeys))
+		modStats = make(map[string]modalityBucket, len(modKeys))
 		for _, mod := range modKeys {
 			var modBundles []*recordBundle
 			for _, b := range byRecord {
@@ -874,13 +939,29 @@ func fuseAndScoreWithVisual(
 				c.Score = h.Score
 				modCands[i] = c
 			}
-			modStats[mod] = computeLegStats(modCands)
+			modStats[mod] = cfg.newModalityBucket(mod, modCands)
 		}
 	}
 
+	// bestModalityHit picks the record's best calibrated modality hit. forQPP
+	// selects the bounded scale used for the adaptive-cascade distribution.
+	bestModalityHit := func(b *recordBundle, forQPP bool) (cal, raw float64, mod string, seg quivrplugin.Candidate, ok bool) {
+		for _, m := range modKeys {
+			hit, has := b.DenseByModality[m]
+			if !has {
+				continue
+			}
+			c := cfg.calibrateModalityHit(m, hit.Score, hit.Rank, modStats[m], forQPP)
+			if !ok || c > cal || (c == cal && (hit.Score > raw || (hit.Score == raw && hit.BestSeg.SegmentID < seg.SegmentID))) {
+				cal, raw, mod, seg, ok = c, hit.Score, m, hit.BestSeg, true
+			}
+		}
+		return cal, raw, mod, seg, ok
+	}
+
 	// Build QPP dense distribution from calibrated modality scores when
-	// per-modality calibration is active so mixed raw cosine scales do not
-	// distort distShapeQPP / adaptive cascade tier selection.
+	// per-modality calibration is active (minmax or CARZ) so mixed raw cosine
+	// scales do not distort distShapeQPP / adaptive cascade tier selection.
 	denseForQPP := densePrimary
 	if useModalityCal && len(densePrimary) > 0 {
 		type qppItem struct {
@@ -893,24 +974,7 @@ func fuseAndScoreWithVisual(
 			if !b.HasDense {
 				continue
 			}
-			bestCal := -1.0
-			bestRaw := 0.0
-			var bestSeg quivrplugin.Candidate
-			hasBest := false
-			for _, mod := range modKeys {
-				hit, ok := b.DenseByModality[mod]
-				if !ok {
-					continue
-				}
-				cal := calibrateMinMax(hit.Score, modStats[mod])
-				if !hasBest || cal > bestCal || (cal == bestCal && (hit.Score > bestRaw || (hit.Score == bestRaw && hit.BestSeg.SegmentID < bestSeg.SegmentID))) {
-					bestCal = cal
-					bestRaw = hit.Score
-					bestSeg = hit.BestSeg
-					hasBest = true
-				}
-			}
-			if hasBest {
+			if bestCal, _, _, bestSeg, ok := bestModalityHit(b, true); ok {
 				c := bestSeg
 				c.Score = bestCal
 				items = append(items, qppItem{recID: b.RecordID, cand: c, cal: bestCal})
@@ -946,7 +1010,7 @@ func fuseAndScoreWithVisual(
 
 	// Secondary query-view legs (question-stripped dense & BM25).
 	extraStats := make([]legStats, len(extras))
-	extraModStats := make([]map[string]legStats, len(extras))
+	extraModStats := make([]map[string]modalityBucket, len(extras))
 	extraModKeys := make([][]string, len(extras))
 	extraModHits := make([]map[string]map[string]legHit, len(extras))
 	for li, el := range extras {
@@ -967,7 +1031,7 @@ func fuseAndScoreWithVisual(
 				b.Modality = candidateModality(c, false)
 			}
 		}
-		if fromDense && cfg.ModalityCalibration == "minmax" {
+		if fromDense && cfg.ModalityCalibration != calibrationNone {
 			// Preserve best hit per (record, modality) before bucketing so a
 			// record's lower-raw-score modality is not discarded prior to calibration.
 			byRecMod := map[string]map[string]quivrplugin.Candidate{}
@@ -986,7 +1050,7 @@ func fuseAndScoreWithVisual(
 			if len(modsSeen) > 1 {
 				keys := sortedModalityKeys(modsSeen)
 				extraModKeys[li] = keys
-				extraModStats[li] = make(map[string]legStats, len(keys))
+				extraModStats[li] = make(map[string]modalityBucket, len(keys))
 				extraModHits[li] = make(map[string]map[string]legHit)
 				for _, mod := range keys {
 					mc := make([]quivrplugin.Candidate, 0, len(byRecMod[mod]))
@@ -999,7 +1063,7 @@ func fuseAndScoreWithVisual(
 						}
 						return recordKey(mc[i]) < recordKey(mc[j])
 					})
-					extraModStats[li][mod] = computeLegStats(mc)
+					extraModStats[li][mod] = cfg.newModalityBucket(mod, mc)
 					for idx, c := range mc {
 						rk := recordKey(c)
 						if extraModHits[li][rk] == nil {
@@ -1044,42 +1108,18 @@ func fuseAndScoreWithVisual(
 		legs := 0
 		if b.HasDense {
 			if useModalityCal {
-				bestCal := -1.0
-				bestRaw := 0.0
-				bestMod := ""
-				var bestSeg quivrplugin.Candidate
-				hasBest := false
-				for _, mod := range modKeys {
-					hit, ok := b.DenseByModality[mod]
-					if !ok {
-						continue
-					}
-					var cal float64
-					if cfg.Fusion == "rrf" {
-						cal = normalizeLegScore(hit.Score, hit.Rank, modStats[mod], "rrf", cfg.RRFK)
-					} else {
-						cal = calibrateMinMax(hit.Score, modStats[mod])
-					}
-					if !hasBest || cal > bestCal || (cal == bestCal && (hit.Score > bestRaw || (hit.Score == bestRaw && hit.BestSeg.SegmentID < bestSeg.SegmentID))) {
-						bestCal = cal
-						bestRaw = hit.Score
-						bestMod = mod
-						bestSeg = hit.BestSeg
-						hasBest = true
-					}
-				}
-				if hasBest {
+				if bestCal, _, bestMod, bestSeg, ok := bestModalityHit(b, false); ok {
 					b.BestSeg = bestSeg
 					b.Modality = bestMod
 					fused += cfg.DenseWeight * bestCal
 				}
 			} else {
-				fused += cfg.DenseWeight * normalizeLegScore(b.DenseScore, b.DenseRank, denseStats, cfg.Fusion, cfg.RRFK)
+				fused += cfg.DenseWeight * normalizeLegScore(b.DenseScore, b.DenseRank, denseStats, cfg.fusionSpec(b.effectiveModality()))
 			}
 			legs++
 		}
 		if b.HasLexical {
-			fused += cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, cfg.Fusion, cfg.RRFK)
+			fused += cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, cfg.fusionSpec(b.effectiveModality()))
 			legs++
 		}
 		for li, el := range extras {
@@ -1092,12 +1132,7 @@ func fuseAndScoreWithVisual(
 						if !ok {
 							continue
 						}
-						var cal float64
-						if cfg.Fusion == "rrf" {
-							cal = normalizeLegScore(mh.Score, mh.Rank, extraModStats[li][mod], "rrf", cfg.RRFK)
-						} else {
-							cal = calibrateMinMax(mh.Score, extraModStats[li][mod])
-						}
+						cal := cfg.calibrateModalityHit(mod, mh.Score, mh.Rank, extraModStats[li][mod], false)
 						if !hasBest || cal > bestCal {
 							bestCal = cal
 							hasBest = true
@@ -1107,12 +1142,12 @@ func fuseAndScoreWithVisual(
 						fused += el.Weight * bestCal
 					}
 				} else {
-					fused += el.Weight * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.Fusion, cfg.RRFK)
+					fused += el.Weight * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.fusionSpec(b.effectiveModality()))
 				}
 				legs++
 			}
 		}
-		if cfg.Fusion != "rrf" {
+		if cfg.Fusion != fusionRRF {
 			fused /= activeWeightSum
 		}
 		b.LegsMatched = legs
@@ -1146,7 +1181,8 @@ func fuseAndScoreWithVisual(
 
 	// Stage 3: Inverted-pyramid FirstP/MaxP ratio & multi-passage corroboration.
 	if cfg.PassageRatioWeight > 0 || cfg.PassageSupportWeight > 0 {
-		for _, b := range bundles {
+		// stage3Bonus returns the FirstP/MaxP ratio and multi-passage support bonuses.
+		stage3Bonus := func(b *recordBundle) (ratioBonus, supportBonus float64) {
 			if cfg.PassageRatioWeight > 0 {
 				var ratio float64
 				switch {
@@ -1168,11 +1204,37 @@ func fuseAndScoreWithVisual(
 						ratio = 0.35
 					}
 				}
-				b.FinalScore += cfg.PassageRatioWeight * ratio
+				ratioBonus = cfg.PassageRatioWeight * ratio
 			}
 			if cfg.PassageSupportWeight > 0 && b.PassageCount >= 2 {
-				support := clamp01(math.Log2(float64(b.PassageCount)) / 2.0)
-				b.FinalScore += cfg.PassageSupportWeight * support
+				supportBonus = cfg.PassageSupportWeight * clamp01(math.Log2(float64(b.PassageCount))/2.0)
+			}
+			return ratioBonus, supportBonus
+		}
+		if useModalityCal {
+			// Cross-modal pools: aboutness signals are defined on text passages, so
+			// only text Records receive them, and they are zero-centered over the
+			// text pool so text never carries an additive offset over photos.
+			var textBundles []*recordBundle
+			var bonuses []float64
+			sum := 0.0
+			for _, b := range bundles {
+				if b.effectiveModality() != "text" {
+					continue
+				}
+				rb, sb := stage3Bonus(b)
+				textBundles = append(textBundles, b)
+				bonuses = append(bonuses, rb+sb)
+				sum += rb + sb
+			}
+			for i, b := range textBundles {
+				b.FinalScore += bonuses[i] - sum/float64(len(textBundles))
+			}
+		} else {
+			for _, b := range bundles {
+				rb, sb := stage3Bonus(b)
+				b.FinalScore += rb
+				b.FinalScore += sb
 			}
 		}
 	}
@@ -1235,7 +1297,7 @@ func fuseAndScoreWithVisual(
 
 	for _, b := range bundles {
 		if useModalityCal {
-			b.Explanation = fmt.Sprintf("newsroom(%s,legs=%d,cal=minmax)", cfg.Fusion, b.LegsMatched)
+			b.Explanation = fmt.Sprintf("newsroom(%s,legs=%d,cal=%s)", cfg.Fusion, b.LegsMatched, cfg.ModalityCalibration)
 		} else {
 			b.Explanation = fmt.Sprintf("newsroom(%s,legs=%d)", cfg.Fusion, b.LegsMatched)
 		}

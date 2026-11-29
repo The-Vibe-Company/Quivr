@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -202,6 +203,121 @@ func calibrateMinMax(score float64, st legStats) float64 {
 		return 1.0
 	}
 	return clamp01((score - st.min) / (st.max - st.min))
+}
+
+// Cross-modal score calibration modes ("modality_calibration").
+const (
+	calibrationNone       = "none"
+	calibrationMinMax     = "minmax"
+	calibrationCARZStatic = "carz_static"
+	calibrationCARZMOOR   = "carz_moor"
+)
+
+func isCARZMode(mode string) bool {
+	return mode == calibrationCARZStatic || mode == calibrationCARZMOOR
+}
+
+const (
+	// carzHeadSize candidates are skipped, and at least carzMinTail must remain,
+	// before the query-conditioned null estimate replaces the static prior.
+	carzHeadSize = 10
+	carzMinTail  = 20
+	// carzIQRToSigma converts an inter-quartile range to a normal sigma.
+	carzIQRToSigma = 1.349
+	// The transfer maps a null z-score through a fixed logistic. It is strictly
+	// increasing, so it never reorders hits of one modality, and unlike a CDF it
+	// does not saturate in the z range where relevant hits live (2 to 8).
+	carzTransferCenter = 3.0
+	carzTransferScale  = 1.5
+)
+
+// modalityBucket holds the per-modality statistics used to calibrate dense
+// scores when a pool spans several modalities.
+type modalityBucket struct {
+	st legStats
+	cz carzBucket
+}
+
+// carzBucket is a modality's null model for CARZ (Cross-modal Adaptive
+// Reservoir-free Z-calibration): scores are standardized against a null
+// location and scale, with no stored reservoir of past queries.
+type carzBucket struct {
+	Mu    float64
+	Sigma float64
+	// Peak is the z-score of the bucket's best hit (its peakness).
+	Peak float64
+	// Gate scales the modality channel; 1 unless carz_moor is active.
+	Gate float64
+}
+
+func (z carzBucket) z(score float64) float64 { return (score - z.Mu) / z.Sigma }
+
+// transfer is the order-statistic transfer onto a shared (0, 1) scale, scaled by
+// the MOOR gate. Strictly increasing in score within one modality.
+func (z carzBucket) transfer(score float64) float64 {
+	return z.Gate / (1 + math.Exp(-(z.z(score)-carzTransferCenter)/carzTransferScale))
+}
+
+// carzPrior returns the static null prior for a modality; modalities other than
+// image use the text prior.
+func (c configuration) carzPrior(mod string) (mu, sigma float64) {
+	if mod == "image" {
+		return c.CARZImageMu, c.CARZImageSigma
+	}
+	return c.CARZTextMu, c.CARZTextSigma
+}
+
+// newModalityBucket builds the calibration bucket of one modality from its
+// candidates sorted by descending score.
+func (c configuration) newModalityBucket(mod string, desc []quivrplugin.Candidate) modalityBucket {
+	mb := modalityBucket{st: computeLegStats(desc)}
+	if !isCARZMode(c.ModalityCalibration) || len(desc) == 0 {
+		return mb
+	}
+	mu, sigma := c.carzPrior(mod)
+	if len(desc) >= carzHeadSize+carzMinTail {
+		tail := make([]float64, 0, len(desc)-carzHeadSize)
+		for _, cand := range desc[carzHeadSize:] {
+			tail = append(tail, cand.Score)
+		}
+		slices.Sort(tail)
+		mu = quantileSorted(tail, 0.5)
+		sigma = math.Max((quantileSorted(tail, 0.75)-quantileSorted(tail, 0.25))/carzIQRToSigma, sigma)
+	}
+	cz := carzBucket{Mu: mu, Sigma: sigma, Gate: 1}
+	cz.Peak = cz.z(desc[0].Score)
+	if c.ModalityCalibration == calibrationCARZMOOR {
+		cz.Gate = c.MOORGateFloor + (1-c.MOORGateFloor)/(1+math.Exp(-(cz.Peak-c.MOORPeaknessTau)/c.MOORPeaknessGamma))
+	}
+	mb.cz = cz
+	return mb
+}
+
+// quantileSorted returns the linearly interpolated q-quantile of ascending vals.
+func quantileSorted(vals []float64, q float64) float64 {
+	pos := q * float64(len(vals)-1)
+	lo := int(math.Floor(pos))
+	hi := min(lo+1, len(vals)-1)
+	return vals[lo] + (pos-float64(lo))*(vals[hi]-vals[lo])
+}
+
+// calibrateModalityHit calibrates one modality hit of a mixed-modality pool,
+// either for Stage-1 fusion or (forQPP) for the adaptive-cascade dense
+// distribution, which always uses a bounded scale.
+func (c configuration) calibrateModalityHit(mod string, score float64, rank int, mb modalityBucket, forQPP bool) float64 {
+	if isCARZMode(c.ModalityCalibration) && (forQPP || c.Fusion != fusionRRF) {
+		if !forQPP && c.Fusion == fusionZScore {
+			return mb.cz.Gate * mb.cz.z(score)
+		}
+		return mb.cz.transfer(score)
+	}
+	if !forQPP {
+		switch c.Fusion {
+		case fusionRRF, fusionZScore, fusionAsinhRRF:
+			return normalizeLegScore(score, rank, mb.st, c.fusionSpec(mod))
+		}
+	}
+	return calibrateMinMax(score, mb.st)
 }
 
 func isJointImageCandidate(c quivrplugin.Candidate) bool {

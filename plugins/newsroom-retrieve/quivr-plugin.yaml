@@ -46,15 +46,39 @@ configuration:
         description: Strip generic multilingual stopwords and French elisions before querying BM25.
       fusion:
         type: string
-        enum: [convex, dbsf, rrf]
+        enum: [convex, dbsf, rrf, zscore, asinh_rrf]
         default: convex
-        description: Stage-1 fusion rule across retrieval legs.
+        description: Stage-1 fusion rule across retrieval legs. "zscore" standardizes each leg without clipping, keeping the separation of strong outliers that "dbsf" saturates at 3 sigma. "asinh_rrf" blends a smooth asinh-compressed, min-max normalized score with a reciprocal-rank term (asinh_score_weight, rrf_k); missing legs contribute 0.
       rrf_k:
         type: number
         minimum: 1
         maximum: 500
         default: 60
-        description: Rank constant when fusion is rrf.
+        description: Rank constant when fusion is rrf or asinh_rrf.
+      asinh_scale:
+        type: number
+        exclusiveMinimum: 0
+        maximum: 100
+        default: 3.0
+        description: Divisor applied to the z-score before asinh when fusion is asinh_rrf; larger values compress outliers less.
+      asinh_score_weight:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0.70
+        description: Weight of the asinh score term versus the reciprocal-rank term when fusion is asinh_rrf.
+      photo_asinh_score_weight:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0.55
+        description: asinh_score_weight for photo Records when fusion is asinh_rrf.
+      photo_rrf_k:
+        type: number
+        minimum: 1
+        maximum: 500
+        default: 20
+        description: Rank constant for photo Records when fusion is asinh_rrf.
       dense_weight:
         type: number
         minimum: 0
@@ -306,9 +330,51 @@ configuration:
         description: Optional prefix prepended to query_text only on visual near_vector legs (e.g. "photo of "); skipped when the query already starts with it (case-insensitive).
       modality_calibration:
         type: string
-        enum: [none, minmax]
+        enum: [none, minmax, carz_static, carz_moor]
         default: minmax
-        description: Per-modality dense score calibration when candidates span multiple modalities (text and image). "minmax" normalizes each modality bucket independently to [0, 1] before fusion.
+        description: Per-modality dense score calibration when candidates span multiple modalities (text and image). "minmax" normalizes each modality bucket independently to [0, 1] before fusion. "carz_static" standardizes each modality against a null prior (carz_*_mu / carz_*_sigma, replaced by the median and IQR of the candidate tail when enough candidates exist) and maps it through a strictly increasing transfer, so a modality with no real peak is not stretched to the top. "carz_moor" also scales each modality by a peakness gate (moor_*). In mixed pools, passage aboutness bonuses go to text Records only and are zero-centered over the text pool. CARZ needs no stored data and leaves single-modality ranking unchanged.
+      carz_text_mu:
+        type: number
+        minimum: -1
+        maximum: 1
+        default: 0.52
+        description: Static null mean of text dense scores for carz_static and carz_moor (the default is measured for google/embeddinggemma-2).
+      carz_text_sigma:
+        type: number
+        exclusiveMinimum: 0
+        maximum: 1
+        default: 0.045
+        description: Static null standard deviation of text dense scores; also the floor of the query-conditioned estimate.
+      carz_image_mu:
+        type: number
+        minimum: -1
+        maximum: 1
+        default: 0.53
+        description: Static null mean of image dense scores for carz_static and carz_moor (the default is measured for google/embeddinggemma-2).
+      carz_image_sigma:
+        type: number
+        exclusiveMinimum: 0
+        maximum: 1
+        default: 0.032
+        description: Static null standard deviation of image dense scores; also the floor of the query-conditioned estimate.
+      moor_peakness_tau:
+        type: number
+        minimum: 0
+        maximum: 20
+        default: 4.2
+        description: carz_moor peakness midpoint in null z-score units; a modality whose best hit sits above it keeps full weight.
+      moor_peakness_gamma:
+        type: number
+        exclusiveMinimum: 0
+        maximum: 10
+        default: 0.7
+        description: carz_moor gate steepness in z-score units.
+      moor_gate_floor:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0.70
+        description: Lowest weight carz_moor gives a modality whose best hit shows no peak.
       rerank_visual_mode:
         type: string
         enum: [preserve_rank, rerank_all, skip_rerank]
