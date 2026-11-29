@@ -11,10 +11,11 @@ and offers these alert kinds:
 - **`meaning`**: a plain-language description checked against stored vectors,
   entirely locally, with required `meaning_check: "vectors"`;
 - **`described`**: the existing Jev check ([below](#described-alerts)). Omitted
-  `meaning_check` or `"jev"` sends text to TypeSafe; `"vectors"` selects the local
-  check where the installation permits this kind;
+  `meaning_check`, `"jev"` or `"classifier"` sends text to the configured classifier
+  (TypeSafe, or [your own endpoint](#open-classifier-endpoint)); `"vectors"` selects
+  the local check where the installation permits this kind;
 - **`keywords_or_meaning` / `keywords_and_meaning`**: a keyword tree combined with
-  a description, with an explicit `meaning_check: "vectors"` or `"jev"`.
+  a description, with an explicit `meaning_check: "vectors"`, `"jev"` or `"classifier"`.
 
 People writing alerts should start with the guides:
 [keyword alerts](https://docs.quivr.thevibecompany.co/guides/keyword-alerts) and
@@ -344,6 +345,41 @@ protocol: a `name`, a `model` and `judge(state, descriptions) -> {description: s
 `alerts/jev.py` implements it. Another classifier, such as an in-house model,
 replaces `rule.classifier`, the factory that returns the classifier, or `None`
 when described alerts cannot be decided.
+
+## Open classifier endpoint
+
+Set `ALERTS_CLASSIFY_URL` on the plugin to send described checks to any server that
+implements `POST /v1/classify` (the reference is `deploy/modal/inference_h100_core.py`)
+instead of Jev. Unset, nothing changes: Jev is used when `TYPESAFE_API_KEY` is set.
+`meaning_check: "classifier"` is the vendor-neutral spelling of `"jev"`; both pick
+whichever backend the plugin environment selects.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `ALERTS_CLASSIFY_URL` | none | Full endpoint URL, for example `https://host.example/v1/classify` |
+| `ALERTS_CLASSIFY_API_KEY` | none | Sent as `Authorization: Bearer ...` |
+| `ALERTS_CLASSIFY_MODEL` | `Qwen/Qwen3-Reranker-4B` | Model name recorded in the evidence |
+| `ALERTS_CLASSIFY_ROLE_ORDER` | `article_first` | `article_first` shares the article's KV cache across alerts; `canonical` |
+| `ALERTS_CLASSIFY_INSTRUCTION` | server default | Optional rubric, at most 2048 bytes |
+| `ALERTS_CLASSIFY_CAL_A`, `ALERTS_CLASSIFY_CAL_B` | `1.0`, `0.0` | Platt calibration `sigmoid(a * raw_margin + b)`, applied by the endpoint |
+| `ALERTS_CLASSIFY_TIMEOUT_SECONDS` | `15` | Per request |
+
+The article is rendered once as text (title, source and mapped fields, then the body, cut
+to 16 KiB at a word boundary) and the descriptions go in requests of at most 64. The
+errors are those of Jev: 401 or 403 `classifier_unauthorized`; 408, 429, 5xx, timeout or
+network `classifier_unavailable` (retryable); another 4xx `classifier_refused_request`; a
+malformed answer or a score outside `[0, 1]` `classifier_invalid_answer`. The score is the
+endpoint's calibrated `score`, compared with the usual `threshold`.
+
+**Stage 1 gate (optional, off by default).** When an evaluation carries a query vector
+(`query_vector` from the core) and `stage1_gate_threshold` is set, in a Subscription or
+under the installer's `described`, an article whose best cosine similarity to the stored
+vectors is strictly below it is a `no_match` without calling the endpoint. When the vectors
+cannot be compared (not ready, another space), the gate lets the alert through. With all of
+`joint_wz`, `joint_wc` and `joint_b` the score of the others is
+`sigmoid(joint_wz * raw_margin + joint_wc * max_cosine + joint_b)`. The core sends query
+vectors only for expressions selected by the manifest's `query_expression_schema`, which
+today is `meaning_check: "vectors"`.
 
 ## Text notation
 

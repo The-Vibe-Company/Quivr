@@ -15,11 +15,13 @@ cannot decide; unavailability never becomes a ``no_match``.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from typing import Any, Protocol
 
 from quivr_plugin import Decision, Evaluation, match, no_match, record_field
 
+from . import vectors
 from .keywords import BUILT_IN_FIELDS, DEFAULT_TEXT_ROLES
 from .text import same_value
 
@@ -149,21 +151,87 @@ def threshold_of(evaluation: Evaluation, configuration: dict[str, Any]) -> float
     return float(evaluation.configuration.get("threshold", default))
 
 
-def decide(evaluations: list[Evaluation], record: dict[str, Any], configuration: dict[str, Any], classifier: Classifier) -> list[Decision]:
-    """Decide every described evaluation of a batch with one classifier judgement."""
+def sigmoid(value: float) -> float:
+    if math.isnan(value):
+        return 0.0
+    if value >= 0:
+        return 1.0 / (1.0 + math.exp(-value))
+    exp = math.exp(value)
+    return exp / (1.0 + exp)
+
+
+def _setting(evaluation: Evaluation, configuration: dict[str, Any], name: str) -> Any:
+    """A Subscription setting, else the installer's ``described`` setting, else None."""
+    return evaluation.configuration.get(name, configuration.get("described", {}).get(name))
+
+
+def stage1_threshold(evaluation: Evaluation, configuration: dict[str, Any]) -> float | None:
+    """The cosine below which an alert is ruled out before the classifier; None (the default) disables the gate."""
+    value = _setting(evaluation, configuration, "stage1_gate_threshold")
+    return None if value is None else float(value)
+
+
+def joint_calibration(evaluation: Evaluation, configuration: dict[str, Any]) -> tuple[float, float, float] | None:
+    """``(joint_wz, joint_wc, joint_b)`` when all three are configured, else None."""
+    values = [_setting(evaluation, configuration, name) for name in ("joint_wz", "joint_wc", "joint_b")]
+    return None if any(v is None for v in values) else (float(values[0]), float(values[1]), float(values[2]))
+
+
+def decide(evaluations: list[Evaluation], record: dict[str, Any], configuration: dict[str, Any], classifier: Classifier,
+          prepared: vectors.PreparedVectors | None = None) -> list[Decision]:
+    """Decide every described evaluation of a batch with one classifier judgement.
+
+    An evaluation with a configured ``stage1_gate_threshold`` and a query vector is first compared with the stored
+    article vectors: below the threshold it is a ``no_match`` without being asked. When the vectors cannot be
+    compared, the gate lets it through. Evaluations with ``joint_wz``, ``joint_wc`` and ``joint_b`` are scored
+    ``sigmoid(joint_wz * raw_margin + joint_wc * max_cosine + joint_b)`` instead of by the classifier's own score.
+    """
     state = article_state(record, configuration)
-    descriptions = sorted({description_of(e) for e in evaluations})
-    scores = classifier.judge(state.value, descriptions)
+    who = f"{classifier.name} ({classifier.model})"
+    cosines: dict[str, float] = {}
+    pruned: dict[str, Decision] = {}
+    for evaluation in evaluations:
+        gate = stage1_threshold(evaluation, configuration)
+        if gate is None:
+            continue
+        if prepared is None:
+            prepared = vectors.prepare(record)
+        cosine = vectors.max_cosine(prepared, evaluation)
+        if cosine is None:
+            continue
+        cosines[evaluation.id] = cosine
+        if cosine < gate:
+            pruned[evaluation.id] = no_match(evaluation, f"Best vector similarity {cosine:.4f} is below the stage 1 gate {gate:.4f}; {classifier.name} was not asked.")
+    asked = [e for e in evaluations if e.id not in pruned]
+    descriptions = sorted({description_of(e) for e in asked})
+    margins: dict[str, tuple[float, float]] = {}
+    scores: dict[str, float] = {}
+    if asked and hasattr(classifier, "judge_with_margins") and any(joint_calibration(e, configuration) for e in asked):
+        margins = classifier.judge_with_margins(state.value, descriptions)  # type: ignore[attr-defined]
+        scores = {description: score for description, (score, _) in margins.items()}
+    elif asked:
+        scores = classifier.judge(state.value, descriptions)
     decisions = []
     for evaluation in evaluations:
-        score = round(scores[description_of(evaluation)], 4)
+        if evaluation.id in pruned:
+            decisions.append(pruned[evaluation.id])
+            continue
+        description = description_of(evaluation)
+        score = scores[description]
+        joint = joint_calibration(evaluation, configuration)
+        cosine = cosines.get(evaluation.id)
+        if joint is not None and cosine is not None and description in margins:
+            score = sigmoid(joint[0] * margins[description][1] + joint[1] * cosine + joint[2])
+        score = round(score, 4)
         threshold = threshold_of(evaluation, configuration)
-        who = f"{classifier.name} ({classifier.model})"
         if score < threshold:
             decisions.append(no_match(evaluation, f"{who} scored the article {score:.2f}, below the threshold {threshold:.2f}."))
             continue
         details = {"kind": "described", "classifier": classifier.name, "model": classifier.model, "score": score,
                    "threshold": threshold, "truncated": state.truncated}
+        if cosine is not None:
+            details["stage1_similarity"] = round(cosine, 6)
+            details["joint"] = joint is not None
         explanation = f"{who} judged that the article fits the description: score {score:.2f}, threshold {threshold:.2f}."
         decisions.append(match(evaluation, explanation, part_keys=state.part_keys or None, details=details))
     return decisions
