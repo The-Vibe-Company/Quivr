@@ -480,19 +480,21 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     if (response.status === 200) return response.data;
     if (ids.length > 1 && predicates.length && !cursor && response.status === 422 && LIST_ISOLATED.has(response.data?.code)) {
       const lanes = new Map(ids.map((id) => [id, { cursor: null, skip: 0, last: null }]));
-      return listApart(ids, predicates, limit, { lanes, excluded: [] }, signal);
+      return listApart(ids, predicates, limit, { lanes, excluded: [], done: [] }, signal);
     }
     throw listRefusal(response);
   }
 
   // Where a split listing is: for each corpus still listed, the engine
   // cursor of the page it reads (null for the first), how many of that
-  // page's rows were shown and the last one shown; and the corpora left out.
-  function writeSplit(lanes, excluded) {
+  // page's rows were shown and the last one shown; the corpora left out;
+  // and the corpora whose rows were already exhausted.
+  function writeSplit(lanes, excluded, done) {
     if (!lanes.size) return undefined;
     const state = {
       l: [...lanes].map(([id, lane]) => [id, lane.cursor, lane.skip, lane.last]),
       x: excluded.map((e) => [e.corpus_id, e.reason ?? null, e.fields]),
+      d: done,
     };
     return SPLIT_CURSOR + Buffer.from(JSON.stringify(state)).toString("base64url");
   }
@@ -515,11 +517,34 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     const left = (x) =>
       Array.isArray(x) && x.length === 3 && known.has(x[0]) && (x[1] === null || EXCLUSION_REASONS.has(x[1])) &&
       Array.isArray(x[2]) && x[2].every((f) => fields.has(f));
-    if (!state || !Array.isArray(state.l) || !state.l.length || !state.l.every(lane) || !Array.isArray(state.x) || !state.x.every(left))
+    const done = Array.isArray(state?.d) ? state.d : [];
+    if (
+      !state ||
+      !Array.isArray(state.l) ||
+      !state.l.length ||
+      !state.l.every(lane) ||
+      !Array.isArray(state.x) ||
+      !state.x.every(left) ||
+      (state.d !== undefined && (!Array.isArray(state.d) || !state.d.every((id) => known.has(id))))
+    )
+      throw changed();
+    const laneIds = state.l.map((l) => l[0]);
+    const leftIds = state.x.map((x) => x[0]);
+    const allIds = [...laneIds, ...leftIds, ...done];
+    const allSet = new Set(allIds);
+    if (
+      new Set(laneIds).size !== laneIds.length ||
+      new Set(leftIds).size !== leftIds.length ||
+      new Set(done).size !== done.length ||
+      allIds.length !== ids.length ||
+      allSet.size !== ids.length ||
+      !ids.every((id) => allSet.has(id))
+    )
       throw changed();
     return {
       lanes: new Map(state.l.map(([id, at, skip, last]) => [id, { cursor: at, skip, last }])),
       excluded: state.x.map(([corpus_id, reason, f]) => ({ corpus_id, fields: f, ...(reason ? { reason } : {}) })),
+      done,
     };
   }
 
@@ -552,7 +577,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // Version's acceptance time (read once, kept for the page's rows), then by
   // Record id. A corpus whose read rows run out while it has more ends the
   // page there, so no later page holds a newer row.
-  async function listApart(ids, predicates, limit, { lanes, excluded }, signal) {
+  async function listApart(ids, predicates, limit, { lanes, excluded, done = [] }, signal) {
     const read = await Promise.all(ids.filter((id) => lanes.has(id)).map((id) => lanePage(id, lanes.get(id), predicates, limit, signal)));
     const failed = read.filter((r) => !r.ok);
     const changed = failed.find((r) => r.response?.status === 409);
@@ -564,25 +589,25 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       throw listRefusal(other ? other.response : failed[0].response);
     }
     const accepted = new Map();
+    const readAccepted = async (record) => {
+      if (!record?.current_version_id || accepted.has(record.record_id)) return;
+      const data = await version(record.record_id, record.current_version_id, signal).catch((error) => {
+        if (signal?.aborted) throw error;
+        return null;
+      });
+      const at = Date.parse(data?.accepted_at);
+      accepted.set(record.record_id, Number.isFinite(at) ? at : -Infinity);
+    };
+    const heads = ok.map((r) => ({ ...r, taken: 0 }));
     if (ok.length > 1) {
-      const queue = ok.flatMap((r) => r.items).filter((r) => r.current_version_id);
-      await Promise.all(
-        Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
-          for (let next; !signal?.aborted && (next = queue.shift()); ) {
-            const data = await version(next.record_id, next.current_version_id, signal).catch((error) => {
-              if (signal?.aborted) throw error;
-              return null;
-            });
-            const at = Date.parse(data?.accepted_at);
-            if (Number.isFinite(at)) accepted.set(next.record_id, at);
-          }
-        }),
-      );
+      // Hydrate only the current head of each surviving lane, then lazily read
+      // the next row of whichever lane emits — bounding reads to at most
+      // ok.length + items.length instead of every fetched row in every lane.
+      await Promise.all(heads.map((h) => (h.items.length ? readAccepted(h.items[0]) : undefined)));
       signal?.throwIfAborted();
     }
     const time = (r) => accepted.get(r.record_id) ?? -Infinity;
     const newer = (a, b) => time(a) > time(b) || (time(a) === time(b) && a.record_id > b.record_id);
-    const heads = ok.map((r) => ({ ...r, taken: 0 }));
     const items = [];
     while (items.length < limit) {
       let best;
@@ -591,6 +616,10 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       if (!best) break;
       items.push(best.items[best.taken++]);
       if (best.taken === best.items.length && best.next) break;
+      if (ok.length > 1 && items.length < limit && best.taken < best.items.length) {
+        await readAccepted(best.items[best.taken]);
+        signal?.throwIfAborted();
+      }
     }
     const after = new Map();
     for (const h of heads) {
@@ -601,7 +630,9 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     const left = new Map(excluded.map((e) => [e.corpus_id, e]));
     for (const e of ok.flatMap((r) => r.excluded)) if (!left.has(e.corpus_id)) left.set(e.corpus_id, e);
     for (const r of failed) left.set(r.id, { corpus_id: r.id, fields: [], reason: exclusionReason(r.response) });
-    const next_page_cursor = writeSplit(after, [...left.values()]);
+    const exhausted = new Set(done);
+    for (const h of heads) if (!after.has(h.id) && !left.has(h.id)) exhausted.add(h.id);
+    const next_page_cursor = writeSplit(after, [...left.values()], [...exhausted]);
     return {
       items,
       ...(left.size ? { excluded_corpora: [...left.values()] } : {}),
@@ -612,11 +643,11 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // One search of the corpora; a corpus mid-rebuild may have no query
   // encoder for its serving vectors: retry once by keywords and mark the
   // answer degraded, as the engine would.
-  async function searchOnce(ids, body, signal) {
+  async function searchOnce(ids, body, signal, budget) {
     const sent = { ...body, corpus_ids: ids };
-    let response = await upstream("/v0/search", "POST", sent, SEARCH_TIMEOUT_MS, signal);
+    let response = await upstream("/v0/search", "POST", sent, budget(SEARCH_TIMEOUT_MS), signal);
     if (response.status === 503 && response.data?.code === "model_unavailable") {
-      response = await upstream("/v0/search", "POST", { ...sent, mode: "lexical" }, SEARCH_TIMEOUT_MS, signal);
+      response = await upstream("/v0/search", "POST", { ...sent, mode: "lexical" }, budget(SEARCH_TIMEOUT_MS), signal);
       if (response.status === 200) response = { ...response, data: vectorsUnavailable(response.data, ids) };
     }
     return response;
@@ -625,10 +656,10 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
   // A filter one corpus of several cannot apply (one built before modalities
   // were projected, next to multimodal ones) leaves that corpus out: each is
   // asked alone, and those that answer are searched together, ranked as one.
-  async function searchApart(ids, body, signal, refused) {
+  async function searchApart(ids, body, signal, refused, budget) {
     const alone = await Promise.all(
       ids.map((id) =>
-        searchOnce([id], body, signal).then(
+        searchOnce([id], body, signal, budget).then(
           (response) => ({ id, response }),
           (error) => {
             if (signal?.aborted) throw error;
@@ -644,23 +675,33 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       const other = alone.find((a) => !(a.response?.status === 422 && SEARCH_ISOLATED.has(a.response.data?.code)));
       return { response: other ? (other.response ?? { status: 503, data: {} }) : refused, left: [] };
     }
-    const response = ok.length === 1 ? ok[0].response : await searchOnce(ok.map((a) => a.id), body, signal);
+    const response = ok.length === 1 ? ok[0].response : await searchOnce(ok.map((a) => a.id), body, signal, budget);
     return { response, left };
   }
 
   // The best documents for a text under the predicates, as listing rows
   // would carry them: one per Record, in rank order.
   async function search(ids, predicates, query, signal) {
+    // Share one request-wide deadline across search, retries/fan-out, and
+    // Record source hydration so slow searches never overrun the browser budget.
+    const startedAt = Date.now();
+    const budget = (cap) => {
+      const elapsed = Date.now() - startedAt;
+      if (elapsed <= 0) return cap;
+      const leftMs = SEARCH_TIMEOUT_MS - elapsed;
+      if (leftMs <= 0) throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
+      return Math.min(cap, leftMs);
+    };
     const body = {
       query,
       corpus_ids: ids,
       limit: SEARCH_LIMIT,
       ...(predicates.length ? { filter: { metadata: predicates } } : {}),
     };
-    let response = await searchOnce(ids, body, signal);
+    let response = await searchOnce(ids, body, signal, budget);
     let left = [];
     if (ids.length > 1 && response.status === 422 && SEARCH_ISOLATED.has(response.data?.code))
-      ({ response, left } = await searchApart(ids, body, signal, response));
+      ({ response, left } = await searchApart(ids, body, signal, response, budget));
     if (response.status === 422 && response.data?.code === "metadata_filter_unavailable")
       throw failure(
         422,
@@ -692,7 +733,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
         for (let next; !signal?.aborted && (next = queue.shift()); ) {
           const [index, hit] = next;
-          const source = await sourceOf(hit.record_id, signal);
+          const source = await sourceOf(hit.record_id, signal, budget(READ_TIMEOUT_MS));
           if (source) records[index] = { record_id: hit.record_id, source, withdrawn: false, current_version_id: hit.version_id };
         }
       }),
@@ -730,9 +771,9 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
 
   // A Record's source identity, which never changes: read once, the latest kept.
   const sources = new Map();
-  async function sourceOf(record, signal) {
+  async function sourceOf(record, signal, timeout = READ_TIMEOUT_MS) {
     if (sources.has(record)) return sources.get(record);
-    const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, READ_TIMEOUT_MS, signal);
+    const response = await upstream(`/v0/records/${encodeURIComponent(record)}`, "GET", undefined, timeout, signal);
     if (response.status === 404 || response.status === 403) return null;
     if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
     sources.set(record, response.data.source);

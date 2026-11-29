@@ -487,6 +487,8 @@ function engine({ corpora, tooBroad = new Set(), down = new Set(), searchRefused
     if (url.pathname === "/v0/search") {
       if (body.corpus_ids.some((id) => searchRefused.has(id)))
         return { status: 422, data: { code: "modality_filter_unavailable" } };
+      if (body.corpus_ids.some((id) => down.has(id)))
+        throw Object.assign(new Error("timeout"), { name: "TimeoutError" });
       const items = all
         .filter((r) => body.corpus_ids.includes(r.corpus_id))
         .map((r, i) => ({ record_id: r.record_id, version_id: `ver-${r.record_id}`, rank: i + 1 }));
@@ -566,8 +568,12 @@ test("Explorer list leaves out a corpus whose filter is too broad and merges the
   // Every image row once, newest first across pages.
   assert.deepEqual(seen, expected);
 
-  // A cursor tampered with, or for other corpora, is a list that changed.
-  for (const cursor of ["split1.not-json", `split1.${Buffer.from(JSON.stringify({ l: [["other", null, 0, null]], x: [] })).toString("base64url")}`])
+  // A cursor tampered with, omitting a selected corpus, or for other corpora, is a list that changed.
+  for (const cursor of [
+    "split1.not-json",
+    `split1.${Buffer.from(JSON.stringify({ l: [["other", null, 0, null]], x: [] })).toString("base64url")}`,
+    `split1.${Buffer.from(JSON.stringify({ l: [["img_a", null, 0, null]], x: [["big", "filter_too_broad", []]] })).toString("base64url")}`,
+  ])
     await assert.rejects(explorer.page(new URLSearchParams({ metadata: imageOnly, cursor })), (error) => error.status === 409);
 });
 
@@ -638,12 +644,38 @@ test("Explorer search leaves out a corpus that refuses the modality filter", asy
     history: { note() {}, of: () => [] },
   });
   const page = await explorer.page(new URLSearchParams({ q: "harbour", metadata: imageOnly }));
-  assert.deepEqual(idsOf(page).sort(), ["img-00", "img-01", "pic-00", "pic-01"]);
+  assert.deepEqual(idsOf(page), ["img-00", "img-01", "pic-00", "pic-01"]);
   assert.deepEqual(page.excluded_corpora, [{ corpus_id: "old", fields: [], reason: "modality_filter_unavailable" }]);
   // The corpora that answer are ranked together, in one last search.
   const searched = calls.filter((c) => c.path === "/v0/search").map((c) => c.body.corpus_ids.join(","));
   assert.deepEqual(searched.at(-1), "img_a,img_b");
-  assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.timeout === 20000));
+  assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.timeout > 0 && c.timeout <= 20000));
+
+  // A transport timeout on one corpus during search fan-out excludes it as unavailable
+  // while still returning hits from healthy corpora; if none answer, returns 503.
+  const partialSearch = createExplorer({
+    upstream: engine({ corpora, searchRefused: new Set(["old"]), down: new Set(["img_b"]) }),
+    picked: async () => ["old", "img_a", "img_b"],
+    demo: () => "old",
+    history: { note() {}, of: () => [] },
+  });
+  const partialPage = await partialSearch.page(new URLSearchParams({ q: "harbour", metadata: imageOnly }));
+  assert.deepEqual(idsOf(partialPage), ["img-00", "img-01"]);
+  assert.deepEqual(partialPage.excluded_corpora, [
+    { corpus_id: "old", fields: [], reason: "modality_filter_unavailable" },
+    { corpus_id: "img_b", fields: [], reason: "unavailable" },
+  ]);
+
+  const allDownSearch = createExplorer({
+    upstream: engine({ corpora, searchRefused: new Set(["old"]), down: new Set(["img_b"]) }),
+    picked: async () => ["old", "img_b"],
+    demo: () => "old",
+    history: { note() {}, of: () => [] },
+  });
+  await assert.rejects(
+    allDownSearch.page(new URLSearchParams({ q: "harbour", metadata: imageOnly })),
+    (error) => error.status === 503,
+  );
 
   // Every corpus refusing it: a clear 422 that names the rebuild.
   const refused = createExplorer({

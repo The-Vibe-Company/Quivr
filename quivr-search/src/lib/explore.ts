@@ -309,6 +309,8 @@ export const fetchExplore = (
     `/demo/explore?${query(corpora, predicates, { ...(cursor ? { cursor } : {}), ...(q ? { q } : {}) })}`,
     undefined,
     signal,
+    "GET",
+    25000,
   );
 
 // One field's counts. An exact count may take the engine 25 s, and the
