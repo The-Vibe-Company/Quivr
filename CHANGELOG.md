@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.5.2](https://github.com/The-Vibe-Company/quivr/compare/v2.5.1...v2.5.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* **retrieval,web:** raise retrieval deadlines and Explorer timeouts ([#4103](https://github.com/The-Vibe-Company/quivr/issues/4103)) ([bb97101](https://github.com/The-Vibe-Company/quivr/commit/bb971014ff702405024706ea5c8a990caef611a8))
+
 ## [2.5.1](https://github.com/The-Vibe-Company/quivr/compare/v2.5.0...v2.5.1) (2026-11-29)
 
 
