@@ -50,10 +50,14 @@ export interface SearchDegradation {
   reason: "vectors_unavailable";
   corpus_ids: string[];
 }
-/** A corpus a filter left out, and the fields it lacks, as the engine says. */
+/**
+ * A corpus a filter left out, and the fields it lacks, as the engine says;
+ * or, with no field, why the facade left it out of several (`reason`).
+ */
 export interface Exclusion {
   corpus_id: string;
   fields: string[];
+  reason?: "filter_too_broad" | "modality_filter_unavailable" | "metadata_filter_unavailable" | "unavailable";
 }
 export interface SearchProfile {
   name: string;

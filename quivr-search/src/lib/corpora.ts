@@ -76,21 +76,38 @@ export function corpusNames(ids: string[], corpora: Corpus[]) {
   return list(ids.map((id) => `« ${corpora.find((c) => c.corpus_id === id)?.name || id} »`));
 }
 
+/** Why the facade left a corpus out of several, for a sentence. */
+const REASONS: Record<NonNullable<Exclusion["reason"]>, [string, string]> = {
+  filter_too_broad: ["ce filtre y couvre trop de documents, précisez-le", "ce filtre y couvre trop de documents, précisez-le"],
+  modality_filter_unavailable: [
+    "il doit être reconstruit pour être filtré par type de contenu",
+    "ils doivent être reconstruits pour être filtrés par type de contenu",
+  ],
+  metadata_filter_unavailable: [
+    "il doit être reconstruit pour être filtré par métadonnées",
+    "ils doivent être reconstruits pour être filtrés par métadonnées",
+  ],
+  unavailable: ["il ne répond pas pour l’instant", "ils ne répondent pas pour l’instant"],
+};
+
 /**
  * The sentences telling which corpora a filter excluded and why: corpora
- * lacking the same fields share one.
+ * lacking the same fields, or left out for the same reason, share one.
  */
 export function exclusionNotice(excluded: Exclusion[], corpora: Corpus[]) {
   const byFields = new Map<string, Exclusion[]>();
   for (const e of excluded) {
-    const key = [...e.fields].sort().join("\n");
+    const key = e.fields.length || !e.reason ? [...e.fields].sort().join("\n") : `reason:${e.reason}`;
     byFields.set(key, [...(byFields.get(key) || []), e]);
   }
   return [...byFields.values()]
     .map((group) => {
       const one = group.length === 1;
       const fields = group[0].fields.map((f) => `« ${fieldLabel(f)} »`);
-      const lacks = `${one ? "il n’a" : "ils n’ont"} pas ${fields.length > 1 ? "les champs" : "le champ"} ${list(fields)}`;
+      const reason = !fields.length && group[0].reason ? REASONS[group[0].reason] : undefined;
+      const lacks = reason
+        ? reason[one ? 0 : 1]
+        : `${one ? "il n’a" : "ils n’ont"} pas ${fields.length > 1 ? "les champs" : "le champ"} ${list(fields)}`;
       return `${one ? "Le corpus" : "Les corpus"} ${corpusNames(group.map((e) => e.corpus_id), corpora)} ${one ? "est exclu" : "sont exclus"} : ${lacks}.`;
     })
     .join(" ");

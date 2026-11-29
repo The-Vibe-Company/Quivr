@@ -19,7 +19,7 @@ Both retrieval tiers share a single Weaviate vector and lexical index backed by 
 
 ### High-performance defaults (opt-out to lighten)
 
-`newsroom.retrieve` (`0.2.0`, Plugin API `0.21.0`) ships with the highest-performing settings enabled out of the box so operators do not need to tune dozens of parameters. To trade recall for lower latency or GPU cost—or opt into deeper pools and live-news recency—override selectively:
+`newsroom.retrieve` (`0.3.1`, Plugin API `0.23.0`) ships with the highest-performing settings enabled out of the box so operators do not need to tune dozens of parameters. To trade recall for lower latency or GPU cost—or opt into deeper pools and live-news recency—override selectively:
 
 - **Disable secondary query views** (`dense_view_mode: "none"`, `lexical_view_mode: "none"`): reduces Round 1 to 2 legs (one dense, one BM25) when remote query-encoding latency dominates.
 - **Tune candidate pool depth & lead hydration** (`dense_k` / `lexical_k` / `rerank_top_k` / `rerank_band_end` up to `400`, `include_lead: false` to skip lead hydration): widen recall on long archives or turn off `include_lead` to minimize hydration work.
