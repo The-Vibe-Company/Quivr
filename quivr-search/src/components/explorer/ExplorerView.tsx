@@ -92,9 +92,9 @@ const subscribeNarrow = (change: () => void) => {
 };
 
 /**
- * The Explorer (THE-1171, THE-1204), the demo's home page: every corpus the
- * demo reads, texts and images alike. On top, one search, by words or by an
- * image, then the mode (Tout, Images, Textes), the corpora and the timeline,
+ * The Explorer (THE-1171, THE-1204), the tab after the Fil: every corpus
+ * the demo reads, texts and images alike. On top, one search, by words or
+ * by an image, then the mode (Tout, Images, Textes), the corpora and the timeline,
  * folded until asked for. Texts read in three columns: the facets with their
  * counts, the wire list, the preview of the document selected. Images, and
  * any search by image, show as a gallery with its viewer. The address keeps
@@ -255,6 +255,7 @@ export function ExplorerView({
     corpora: picked,
     predicates,
     window: state.window,
+    modality,
     fields: countedFields,
     enabled: !record && typed && !visual,
     onUnauthorized,
@@ -629,7 +630,7 @@ export function ExplorerView({
       <button
         type="button"
         className="explorer-camera"
-        data-tip="Rechercher par image : choisissez ou déposez une photo"
+        title="Rechercher par image : choisissez ou déposez une photo"
         disabled={image.uploading}
         onClick={() => fileInput.current?.click()}
       >

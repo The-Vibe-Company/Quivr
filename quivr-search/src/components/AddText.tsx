@@ -95,7 +95,6 @@ export function AddText({
       clearTimeout(timer);
     };
     // Poll owns the successive receipt snapshots until completion or explicit retry.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [draft.receipt?.receipt_id, pollAttempt]);
   async function submit() {
     if (sendingRef.current || !draft.text.trim() || bytes > 262144) return;

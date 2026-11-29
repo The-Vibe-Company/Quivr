@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { APIError } from "../../lib/search";
-import { fetchFacets, type Accuracy, type Facets, type MetadataFilter, type Range } from "../../lib/explore";
+import { fetchFacets, type Accuracy, type Facets, type MetadataFilter, type Modality, type Range } from "../../lib/explore";
 
 // Fields one view counts at once: the engine admits eight counts per instance.
 const AT_ONCE = 3;
@@ -36,6 +36,7 @@ interface Session {
   corpora: string[];
   predicates: MetadataFilter[];
   window?: Range;
+  modality?: Modality;
   controller: AbortController;
   /** Fields read, or waiting to be. */
   asked: Set<string>;
@@ -62,6 +63,7 @@ export function useFacetCounts({
   corpora,
   predicates,
   window,
+  modality,
   fields,
   enabled,
   onUnauthorized,
@@ -69,6 +71,8 @@ export function useFacetCounts({
   corpora: string[];
   predicates: MetadataFilter[];
   window?: Range;
+  /** The mode shown: Textes counts texts only. */
+  modality?: Modality;
   fields: string[];
   enabled: boolean;
   onUnauthorized: () => void;
@@ -76,17 +80,17 @@ export function useFacetCounts({
   const [counts, setCounts] = useState<Map<string, FieldCount>>(() => new Map());
   const latest = useRef(counts);
   latest.current = counts;
-  const key = JSON.stringify([corpora, predicates, window]);
+  const key = JSON.stringify([corpora, predicates, window, modality === "text" ? modality : undefined]);
   const session = useRef<Session | null>(null);
   const shownFor = useRef(corpora.join(","));
   // What a new session reads, as of the last render.
-  const reading = useRef({ corpora, predicates, window, fields, onUnauthorized });
-  reading.current = { corpora, predicates, window, fields, onUnauthorized };
+  const reading = useRef({ corpora, predicates, window, modality, fields, onUnauthorized });
+  reading.current = { corpora, predicates, window, modality, fields, onUnauthorized };
 
   // Starts the reads a session still owes, within its bound, and returns
   // how to queue an estimate's exact count.
   const pump = useCallback((s: Session): { put: Put; refine: (name: string) => void } => {
-    const { corpora, predicates, window } = s;
+    const { corpora, predicates, window, modality } = s;
     const { onUnauthorized } = reading.current;
     const { signal } = s.controller;
     const put: Put = (field, change) =>
@@ -95,7 +99,7 @@ export function useFacetCounts({
         return next ? new Map(all).set(field, next) : all;
       });
     const ask = (field: string, accuracy: Accuracy) =>
-      fetchFacets(corpora, predicates, window, { field, accuracy }, signal);
+      fetchFacets(corpora, predicates, window, { field, accuracy, modality }, signal);
     // Whether a failure ends the reads: this view left, or the session did.
     const over = (e: unknown) => {
       if (signal.aborted) return true;
@@ -180,6 +184,7 @@ export function useFacetCounts({
       corpora: reading.current.corpora,
       predicates: reading.current.predicates,
       window: reading.current.window,
+      modality: reading.current.modality,
       controller: new AbortController(),
       asked: new Set(),
       queue: [],
@@ -191,7 +196,7 @@ export function useFacetCounts({
     session.current = s;
     ask(s, reading.current.fields);
     return () => s.controller.abort();
-    // The key holds the corpora, the predicates and the span shown.
+    // The key holds the corpora, the predicates, the span and the mode shown.
   }, [key, enabled, ask]);
 
   // More fields shown: they join the reads under way.

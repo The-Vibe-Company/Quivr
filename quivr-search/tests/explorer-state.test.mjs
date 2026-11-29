@@ -34,7 +34,7 @@ test("l’adresse de l’Explorer se relit à l’identique, et une date impossi
   assert.equal(rangeLabel({ from: "2026-10-03", to: "2026-10-05" }), "3 – 5 oct. 2026");
 });
 
-test("modality round-trips in URL state (omitted for all/invalid) and adds source_type predicate for image", () => {
+test("modality round-trips in URL state (omitted for all/invalid) and adds no predicate", () => {
   const imgState = readState(new URLSearchParams("modality=image&q=harbor"));
   assert.equal(imgState.modality, "image");
   assert.equal(writeState(imgState).toString(), "q=harbor&modality=image");
@@ -53,27 +53,14 @@ test("modality round-trips in URL state (omitted for all/invalid) and adds sourc
     ["metadata.language", "string"],
     ["metadata.source_type", "string"],
   ]);
-  assert.deepEqual(predicatesOf({}, types, undefined, "image"), [
-    { field: "metadata.source_type", any_of: ["image", "photo"] },
-  ]);
-  assert.deepEqual(
-    predicatesOf({ "metadata.source_type": ["photo"] }, types, undefined, "image"),
-    [{ field: "metadata.source_type", any_of: ["photo"] }],
-  );
-  assert.deepEqual(predicatesOf({}, types, undefined, "text"), [
-    {
-      field: "metadata.source_type",
-      any_of: ["news_item", "rss", "document", "mail", "social", "text", "article", "web"],
-    },
-  ]);
-  assert.deepEqual(
-    predicatesOf({ "metadata.source_type": ["rss"] }, types, undefined, "text"),
-    [{ field: "metadata.source_type", any_of: ["rss"] }],
-  );
-  assert.deepEqual(predicatesOf({}, types, undefined, "all"), []);
-  // Calling predicatesOf without the legacy modality arg leaves source_type untouched.
+  // The mode is no predicate: nothing picked filters nothing, and a source
+  // type is filtered only when picked as a value.
+  assert.deepEqual(predicatesOf({}, types), []);
   assert.deepEqual(predicatesOf({ "metadata.language": ["fr"] }, types), [
     { field: "metadata.language", any_of: ["fr"] },
+  ]);
+  assert.deepEqual(predicatesOf({ "metadata.source_type": ["photo"] }, types), [
+    { field: "metadata.source_type", any_of: ["photo"] },
   ]);
 });
 

@@ -18,7 +18,8 @@ export function shapeOf(item: Pick<ImageItem, "media">) {
 /**
  * The gallery (Explorer's Images mode): justified rows where each photo
  * keeps its own shape, a click opens it in the viewer, and the overlay
- * names its corpus and score and offers "Similaires".
+ * names its corpus and score and offers "Similaires". A labelled list
+ * inside the page's gallery region, not a landmark of its own.
  */
 export function PhotoGrid({
   items,
@@ -34,13 +35,13 @@ export function PhotoGrid({
   onSimilar: (item: ImageItem, blobId: string) => void;
 }) {
   return (
-    <section className="photo-grid" aria-label={label}>
+    <ul className="photo-grid" role="list" aria-label={label}>
       {items.map((item, index) => {
         const shape = shapeOf(item);
         const score = formatScore(item.score);
         const meta = [item.source || corpusName(item.corpus_id), formatImageDate(item.created_at)].filter(Boolean);
         return (
-          <article
+          <li
             key={item.record_id}
             className="photo-card"
             style={{ "--shape": shape } as CSSProperties}
@@ -87,10 +88,10 @@ export function PhotoGrid({
               </span>
               {meta.length > 0 && <span className="photo-meta">{meta.join(" · ")}</span>}
             </p>
-          </article>
+          </li>
         );
       })}
-    </section>
+    </ul>
   );
 }
 

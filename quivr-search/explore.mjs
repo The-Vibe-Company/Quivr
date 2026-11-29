@@ -210,6 +210,13 @@ function withSourceType(predicates, values) {
   return [...predicates, { field: "metadata.source_type", any_of: values }];
 }
 
+/** The predicates scoped to a mode by source type; a source type picked stays as picked. */
+function withModalityPredicates(predicates, modality) {
+  if (modality === "image") return withSourceType(predicates, IMAGE_SOURCE_TYPES);
+  if (modality === "text") return withSourceType(predicates, TEXT_SOURCE_TYPES);
+  return predicates;
+}
+
 function normalizeMedia(raw) {
   if (!raw || typeof raw !== "object") return null;
   const partKey = nonEmpty(raw.part_key);
@@ -689,12 +696,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       if (leftMs <= 0) return 0;
       return Math.min(cap, leftMs);
     };
-    const effective =
-      modality === "image"
-        ? withSourceType(predicates, IMAGE_SOURCE_TYPES)
-        : modality === "text"
-          ? withSourceType(predicates, TEXT_SOURCE_TYPES)
-          : predicates;
+    const effective = withModalityPredicates(predicates, modality);
     const isolatedCodes = modality === "all" ? LIST_ISOLATED : MODALITY_LIST_ISOLATED;
 
     if (cursor?.startsWith(SPLIT_CURSOR))
@@ -1454,11 +1456,12 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     /**
      * GET /demo/explore/facets: each field's values and how many documents
      * have them, or one field's (?field=). ?accuracy=fast lets the engine
-     * answer from its stored counts or a sample.
+     * answer from its stored counts or a sample. ?modality= scopes the
+     * counts like the list of that mode (Textes counts texts only).
      */
     async facets(params, signal) {
       const ids = await picked(params);
-      const predicates = predicatesOf(params.get("metadata"));
+      const predicates = withModalityPredicates(predicatesOf(params.get("metadata")), modalityOf(params.get("modality")));
       const accuracy = params.get("accuracy") || "exact";
       if (!["exact", "fast"].includes(accuracy)) throw failure(422, "Cette précision de comptage n’est pas valide.");
       const infos = await Promise.all(ids.map((id) => corpus(id, signal)));

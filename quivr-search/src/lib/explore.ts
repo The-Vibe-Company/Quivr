@@ -176,34 +176,15 @@ export const partContentUrl = (
 
 export type Modality = "all" | "text" | "image";
 
-export const IMAGE_SOURCE_TYPES = ["image", "photo"] as const;
-export const TEXT_SOURCE_TYPES = [
-  "news_item",
-  "rss",
-  "document",
-  "mail",
-  "social",
-  "text",
-  "article",
-  "web",
-] as const;
-
 /**
  * The engine's predicates for what is picked: a value list per field, one
- * period for another date field, and the timeline's range.
- *
- * Callers that pass `modality` directly to `fetchExplore(..., { modality })`
- * should omit the legacy `modality` argument here so the facade applies native
- * multimodal search (`filter.modalities`) instead of forcing a
- * `metadata.source_type` predicate. The optional 4th argument is retained only
- * for callers not yet sending `?modality=`.
+ * period for another date field, and the timeline's range. The mode is not
+ * a predicate here: it goes to the facade as `?modality=` (`fetchExplore`,
+ * `fetchFacets`), which searches images with the engine's native
+ * `filter.modalities` and scopes texts, browsing and counts by
+ * `metadata.source_type`, keeping a source type picked as is.
  */
-export function predicatesOf(
-  selection: Selection,
-  types: Map<string, Field["type"]>,
-  range?: Range,
-  modality?: Modality,
-) {
+export function predicatesOf(selection: Selection, types: Map<string, Field["type"]>, range?: Range) {
   const out = Object.entries(selection)
     // A field of unknown type cannot be filtered on yet, and a date value
     // that is not a period cannot bound one: both are left out.
@@ -220,13 +201,6 @@ export function predicatesOf(
         : { field, any_of: values.map((v) => typed(v, types.get(field))) },
     );
   if (range) out.push({ field: TIMELINE_FIELD, ...rangeBounds(range) });
-  if (!selection["metadata.source_type"]?.length) {
-    if (modality === "image") {
-      out.push({ field: "metadata.source_type", any_of: [...IMAGE_SOURCE_TYPES] });
-    } else if (modality === "text") {
-      out.push({ field: "metadata.source_type", any_of: [...TEXT_SOURCE_TYPES] });
-    }
-  }
   return out.sort((a, b) => a.field.localeCompare(b.field));
 }
 
@@ -334,12 +308,18 @@ export const fetchFacets = (
   corpora: string[],
   predicates: MetadataFilter[],
   window: Range | undefined,
-  { field, accuracy }: { field: string; accuracy: Accuracy },
+  { field, accuracy, modality }: { field: string; accuracy: Accuracy; modality?: Modality },
   signal?: AbortSignal,
 ) => {
   const bounds = window && rangeBounds(window);
   return request<Facets>(
-    `/demo/explore/facets?${query(corpora, predicates, { field, accuracy, ...(bounds ? { window: `${bounds.gte},${bounds.lte}` } : {}) })}`,
+    `/demo/explore/facets?${query(corpora, predicates, {
+      field,
+      accuracy,
+      ...(bounds ? { window: `${bounds.gte},${bounds.lte}` } : {}),
+      // Textes counts texts only; the gallery counts no text field.
+      ...(modality === "text" ? { modality } : {}),
+    })}`,
     undefined,
     signal,
     "GET",

@@ -76,6 +76,9 @@ test("l’ancienne adresse des Images ouvre l’Explorer en mode Images, avec sa
   await expect(modality(page).getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("searchbox", { name: "Chercher dans les documents" })).toHaveValue("harbor");
   await expect(cards(page)).toHaveCount(3);
+  // One gallery landmark; its photos are a list inside it, not a second region.
+  await expect(page.getByRole("region", { name: "Images trouvées" })).toHaveCount(1);
+  await expect(page.getByRole("list", { name: "Images trouvées" }).getByRole("listitem")).toHaveCount(3);
   // The gallery counts no text field, and the timeline stays folded.
   await expect(page.getByRole("complementary", { name: "Filtres" })).toHaveCount(0);
   expect(asked).toEqual([]);
@@ -193,6 +196,12 @@ test("la recherche par image part du sélecteur ou d’un dépôt, s’affiche e
   // From texts and images together: a search by image turns to the gallery.
   await page.goto("/?view=explorer&corpora=wires&q=port");
   await expect(page.getByRole("listbox", { name: "Documents" })).toBeVisible();
+  // The camera, an icon alone, says what it takes on hover.
+  // (the hidden file input shares its name: the camera is the <button>).
+  const camera = page.getByRole("search").locator("button").filter({ hasText: "Rechercher par image" });
+  await expect(camera).toHaveAccessibleDescription(
+    "Rechercher par image : choisissez ou déposez une photo",
+  );
   await page.locator('input[type="file"][aria-label="Rechercher par image"]').setInputFiles({
     name: "query-sample.png",
     mimeType: "image/png",
@@ -210,8 +219,12 @@ test("la recherche par image part du sélecteur ou d’un dépôt, s’affiche e
   expect(engine.imageSearches.at(-1)).toEqual({ query_blob_id: "blob_uploaded_query", corpora: ["wires"], limit: 48 });
   expect(engine.sent.filter((s) => s.path === "/demo/uploads/image").map((s) => s.body.mode)).toEqual(["query"]);
 
-  // Cleared, the page goes back to the reading room it left.
-  await page.getByRole("button", { name: "Effacer la recherche par image" }).click();
+  // Cleared, the page goes back to the reading room it left. The clear
+  // button is a target of at least 24 × 24 px (WCAG 2.5.8).
+  const clear = page.getByRole("button", { name: "Effacer la recherche par image" });
+  const box = await clear.boundingBox();
+  expect([box!.width >= 24, box!.height >= 24]).toEqual([true, true]);
+  await clear.click();
   await expect(visualPill(page)).toHaveCount(0);
   await expect(page.getByRole("listbox", { name: "Documents" })).toBeVisible();
 
