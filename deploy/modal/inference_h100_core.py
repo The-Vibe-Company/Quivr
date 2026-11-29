@@ -185,7 +185,7 @@ class SchedulerConfig:
     bulk_token_budget_cap: int = 16384
     l0_wait_target_ms: float = 10.0
     l2_queue_cap_units: int = 4096
-    slice_target_ms: float = 15.0  # bulk micro-batch wall time the budget is trimmed to
+    slice_target_ms: float = 50.0  # bulk micro-batch wall time the budget is trimmed to
     classify_chunk_alerts: int = 16
     metrics_window: int = 256
     busy_window_s: float = 60.0
@@ -349,7 +349,7 @@ class PriorityScheduler:
         self._busy.append((now, piece.lane, duration_s))
         self._slice_s = 0.8 * self._slice_s + 0.2 * duration_s
         if (piece.kind == 'embed' and piece.lane is not Lane.L0 and duration_s > 0
-                and piece.padded_tokens >= 0.5 * piece.budget):
+                and len(piece.units) >= 4 and piece.padded_tokens >= 0.5 * piece.budget):
             sample = piece.padded_tokens / (duration_s * 1000.0)
             self._tokens_per_ms = sample if self._tokens_per_ms is None else 0.8 * self._tokens_per_ms + 0.2 * sample
         for unit, result in zip(piece.units, results):
