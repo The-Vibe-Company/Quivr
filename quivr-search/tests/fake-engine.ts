@@ -230,6 +230,82 @@ export function workspace() {
         },
       },
     ),
+    article(
+      "photo_court",
+      "Banque photo exemple",
+      12,
+      "Basketball court at dusk",
+      "Outdoor basketball match illuminated under evening floodlights.",
+      ["sport", "basket", "match"],
+      {
+        corpus_id: "demo",
+        metadata: {
+          language: "en",
+          subjects: ["sport"],
+          source_type: "image",
+          published_at: daysAgo(0, 10),
+        },
+        media: {
+          part_key: "image",
+          media_type: "image/png",
+          blob_id: "blob_rec_photo_court",
+          width: 1920,
+          height: 1080,
+        },
+        caption: "Outdoor basketball match illuminated under evening floodlights.",
+        imageMetadata: {
+          width: 1920,
+          height: 1080,
+          format: "png",
+          camera: { make: "ExampleCam", model: "ExampleCam R3", lens: "70-200mm f/2.8" },
+          exposure: { focal_length_mm: 135, f_number: 2.8, exposure_time_s: 0.001, iso: 1600 },
+          location: { city: "Riverdale", country: "Exampleland" },
+          captured_at: "2026-05-02T19:45:00Z",
+          headline: "Basketball court at dusk",
+          caption: "Outdoor basketball match illuminated under evening floodlights.",
+          keywords: ["basketball", "sport", "court"],
+          creator: ["Sam Reporter"],
+          credit: "Example Sports Desk",
+        },
+      },
+    ),
+    article(
+      "photo_tram",
+      "Banque photo exemple",
+      20,
+      "Morning tram crossing the bridge",
+      "Electric tram gliding over the river bridge in soft fog.",
+      ["transport", "tram", "ville"],
+      {
+        corpus_id: "wires",
+        metadata: {
+          language: "en",
+          subjects: ["transport"],
+          source_type: "photo",
+          published_at: daysAgo(1, 7),
+        },
+        media: {
+          part_key: "image",
+          media_type: "image/png",
+          blob_id: "blob_rec_photo_tram",
+          width: 1400,
+          height: 933,
+        },
+        caption: "Electric tram gliding over the river bridge in soft fog.",
+        imageMetadata: {
+          width: 1400,
+          height: 933,
+          format: "png",
+          camera: { make: "ExampleCam", model: "ExampleCam M5", lens: "35mm f/2" },
+          captured_at: "2026-05-01T07:15:00Z",
+          headline: "Morning tram crossing the bridge",
+          caption: "Electric tram gliding over the river bridge in soft fog.",
+          keywords: ["tram", "bridge", "commute"],
+          creator: ["Robin Lens"],
+          credit: "Example Transit Archive",
+        },
+      },
+    ),
   ];
   // The common fields these articles carry, as the facade declares them.
   const common = ["language", "published_at", "subjects"].map((name) => ({
@@ -312,7 +388,17 @@ export interface Engine {
    * Search requests the app sent; sources is their source filter, if any, and
    * profile is set when it is not "default".
    */
-  searches: { query: string; mode: string; limit: number; sources?: string[]; profile?: string }[];
+  searches: {
+    query?: string;
+    query_blob_id?: string;
+    mode?: string;
+    limit?: number;
+    sources?: string[];
+    modalities?: string[];
+    profile?: string;
+  }[];
+  /** Image search requests sent to POST /demo/images/search. */
+  imageSearches: { query?: string; query_blob_id?: string; corpora?: string[]; limit?: number }[];
   /**
    * sourceFilter false answers like a corpus built before source filtering.
    * profiles is the list GET /v0/search/profiles answers (absent: 404, like an
@@ -354,6 +440,7 @@ export interface Engine {
 export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> {
   const sent: Engine["sent"] = [];
   const searches: Engine["searches"] = [];
+  const imageSearches: Engine["imageSearches"] = [];
   const options: Engine["options"] = { sourceFilter: true, deep: "jev" };
   const explorer: Engine["explorer"] = { listed: [], facets: { fields: [] } };
   const streams = new Set<http.ServerResponse>();
@@ -473,7 +560,11 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
     const url = new URL(request.url());
     const path = url.pathname;
     const method = request.method();
-    const body = method === "GET" ? undefined : request.postDataJSON();
+    const contentType = (request.headers()["content-type"] || "").toLowerCase();
+    const body =
+      method === "GET" || !contentType.includes("application/json")
+        ? undefined
+        : request.postDataJSON();
     if (body !== undefined) sent.push({ path, body });
     if (path === "/demo/feed/stream") return route.continue({ url: streamURL });
     if (path === "/demo/session")
@@ -484,6 +575,111 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
       return json(route, {
         items: ws.corpora.map((c) => ({ ...c, documents: stored([c.corpus_id]).length })),
       });
+    const imageItem = (a: Article, extra: Record<string, unknown> = {}) => {
+      const meta = (a.imageMetadata || {}) as Record<string, unknown>;
+      return {
+        record_id: a.record_id,
+        version_id: a.version_id,
+        corpus_id: a.corpus_id || "demo",
+        headline: (meta.headline as string) || a.title,
+        caption: a.caption || a.body,
+        source: (meta.credit as string) || a.namespace,
+        created_at: (meta.captured_at as string) || a.received_at || null,
+        media: a.media!,
+        ...extra,
+      };
+    };
+    if (path === "/demo/images/feed" && method === "GET") {
+      const rawCorpora = url.searchParams.get("corpora");
+      const scopes = rawCorpora ? rawCorpora.split(",").filter(Boolean) : ws.corpora.map((c) => c.corpus_id);
+      const rawLimit = Number(url.searchParams.get("limit"));
+      const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 60;
+      const matched = ws.photos.filter((a) => a.media && scopes.includes(a.corpus_id || "demo"));
+      return json(route, {
+        items: matched.slice(0, limit).map((a) => imageItem(a)),
+        total: matched.length,
+        corpora: scopes,
+        timing: { total_ms: 14, core_ms: 9 },
+      });
+    }
+    if (path === "/demo/images/search" && method === "POST") {
+      imageSearches.push({
+        query: body.query,
+        query_blob_id: body.query_blob_id,
+        corpora: body.corpora,
+        limit: body.limit,
+      });
+      const scopes =
+        Array.isArray(body.corpora) && body.corpora.length
+          ? body.corpora
+          : ws.corpora.map((c) => c.corpus_id);
+      const rawLimit = Number(body.limit);
+      const limit = Number.isInteger(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, 100) : 48;
+      const pool = ws.photos.filter((a) => a.media && scopes.includes(a.corpus_id || "demo"));
+      if (body.query_blob_id) {
+        const seed = pool.find((a) => a.media?.blob_id === body.query_blob_id);
+        const ordered = seed
+          ? [seed, ...pool.filter((a) => a !== seed)]
+          : pool;
+        return json(route, {
+          mode: "image_to_image",
+          items: ordered.slice(0, limit).map((a, idx) =>
+            imageItem(a, {
+              rank: idx + 1,
+              score: Number((0.96 - idx * 0.11).toFixed(2)),
+              modality: "image",
+            }),
+          ),
+          total: ordered.length,
+          corpora: scopes,
+          timing: { total_ms: 98, core_ms: 74, phases: { encode: 52, index: 22 } },
+        });
+      }
+      const typed = words(String(body.query || ""));
+      const matched = pool.filter((a) => {
+        const hay = fold(`${a.title} ${a.caption || ""} ${a.body} ${a.topics.join(" ")}`);
+        return typed.some((w) => hay.includes(w));
+      });
+      return json(route, {
+        mode: "text_to_image",
+        items: matched.slice(0, limit).map((a, idx) =>
+          imageItem(a, {
+            rank: idx + 1,
+            score: Number((0.93 - idx * 0.09).toFixed(2)),
+            modality: "image",
+          }),
+        ),
+        total: matched.length,
+        corpora: scopes,
+        timing: { total_ms: 42, core_ms: 31, phases: { encode: 18, index: 13 } },
+      });
+    }
+    if (path === "/demo/uploads/image" && method === "POST") {
+      const mode = url.searchParams.get("mode") || "ingest";
+      const buf = request.postDataBuffer() || TINY_PNG;
+      sent.push({ path, body: { mode, media_type: contentType, size_bytes: buf.length } });
+      if (mode === "query") {
+        return json(route, {
+          blob_id: "blob_uploaded_query",
+          media_type: contentType || "image/png",
+          size_bytes: buf.length,
+          sha256: "ab".repeat(32),
+        });
+      }
+      return json(
+        route,
+        {
+          blob_id: "blob_uploaded_ingest",
+          record_id: "rec_photo_court",
+          receipt: {
+            receipt_id: "rcpt_uploaded_img",
+            availability: { state: "retrieval_ready", searchable: true, is_current: true },
+            processing: { state: "idle" },
+          },
+        },
+        202,
+      );
+    }
     const excluded = explorer.excluded?.length ? { excluded_corpora: explorer.excluded } : {};
     if (path === "/demo/explore") {
       const start = Number(url.searchParams.get("cursor") || 0);
@@ -632,8 +828,45 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
       return json(route, { items: options.profiles });
     if (path === "/v0/search") {
       const sources: string[] | undefined = body.filter?.source_namespaces;
+      const modalities: string[] | undefined = body.filter?.modalities;
       const profile = body.profile === "default" ? undefined : body.profile;
-      searches.push({ query: body.query, mode: body.mode, limit: body.limit, sources, profile });
+      searches.push({
+        query: body.query,
+        query_blob_id: body.query_blob_id,
+        mode: body.mode,
+        limit: body.limit,
+        sources,
+        modalities,
+        profile,
+      });
+      if (body.query_blob_id || modalities?.includes("image")) {
+        const pool = ws.photos.filter(
+          (a) => a.media && (body.corpus_ids || ["demo"]).includes(a.corpus_id || "demo"),
+        );
+        const typed = words(String(body.query || ""));
+        const matched = body.query_blob_id
+          ? pool
+          : pool.filter((a) => {
+              const hay = fold(`${a.title} ${a.caption || ""} ${a.body} ${a.topics.join(" ")}`);
+              return !typed.length || typed.some((w) => hay.includes(w));
+            });
+        return json(route, {
+          items: matched.map((a, idx) => ({
+            record_id: a.record_id,
+            version_id: a.version_id,
+            corpus_id: a.corpus_id || "demo",
+            part_key: a.media!.part_key,
+            segment_id: `seg_${a.record_id}`,
+            segmentation_id: "s",
+            rank: idx + 1,
+            score: Number((0.95 - idx * 0.1).toFixed(2)),
+            modality: "image",
+            ...(body.include_media ? { media: a.media } : {}),
+            excerpt: { text: a.caption || a.body, start: 0, end: (a.caption || a.body).length, coordinate_system: "unicode_code_point" },
+          })),
+          retrieval_profile: { name: "default", version: "1" },
+        });
+      }
       if (profile === "deep" && options.deep === "deadline")
         return json(route, { code: "search_deadline_exceeded", message: "search deadline exceeded", retryable: true }, 504);
       if (sources && !options.sourceFilter)
@@ -898,6 +1131,7 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
     ws,
     sent,
     searches,
+    imageSearches,
     options,
     explorer,
     arrive() {
