@@ -151,8 +151,8 @@ export function createMixedFakeCore() {
         part_key: "image",
         blob_id: p.blob_id,
         media_type: "image/png",
-        width: 800,
-        height: 600,
+        width: 600,
+        height: 1000,
       },
     });
   }

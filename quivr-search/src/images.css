@@ -16,7 +16,7 @@
   content: "";
   flex: 999 1 0;
 }
-/* A row aims at 220 px high (150 px on a phone): each photo takes its
+/* A row aims at 220 px high (140 px on a phone): each photo takes its
    width from its own shape. */
 .photo-card {
   --row: 220px;
@@ -56,13 +56,17 @@
 .photo-overlay {
   position: absolute;
   inset: 0 0 auto;
+  box-sizing: border-box;
+  max-width: 100%;
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 6px;
   padding: 8px;
   border-radius: 10px 10px 0 0;
   background: linear-gradient(to bottom, #0b0c10a6, #0b0c1000);
+  overflow: hidden;
   opacity: 0;
   transition: opacity 160ms var(--ease);
   pointer-events: none;
@@ -83,9 +87,11 @@
   flex-wrap: wrap;
   gap: 4px;
   min-width: 0;
+  max-width: 100%;
 }
 .photo-tag {
-  max-width: 160px;
+  box-sizing: border-box;
+  max-width: min(160px, 100%);
   overflow: hidden;
   padding: 2px 7px;
   border-radius: 999px;
@@ -103,6 +109,8 @@
 }
 .photo-similar {
   flex: none;
+  box-sizing: border-box;
+  max-width: 100%;
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -173,7 +181,8 @@
     gap: 8px;
   }
   .photo-card {
-    --row: 120px;
+    --row: 140px;
+    min-width: min(145px, 100%);
   }
 }
 

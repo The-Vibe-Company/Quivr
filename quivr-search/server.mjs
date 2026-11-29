@@ -1242,8 +1242,8 @@ async function handle(req, res) {
         )
           throw fail(403, "Corpus non autorisé.");
         // The body goes through unchanged, profile included. A deep search
-        // may take up to the engine's hard bound, 9 s, before it answers.
-        response = await upstream(path, "POST", body, 10000);
+        // may take up to the engine's 25 s hard cap before it answers.
+        response = await upstream(path, "POST", body, 27000);
         if (response.status === 200) searchPhases.record(response.serverTiming);
       } else if (path === "/v0/search/profiles" && req.method === "GET") {
         // The profiles the engine answers: the page offers deep only when listed.
