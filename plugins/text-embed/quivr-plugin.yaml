@@ -12,7 +12,8 @@
       "request_timeout_ms",
       "call_budget_ms",
       "batch_wait_ms",
-      "max_retries"
+      "max_retries",
+      "encoding_format"
     ],
     "schema": {
       "additionalProperties": false,
@@ -49,6 +50,12 @@
         },
         "dual_lead_segment": {
           "const": false
+        },
+        "encoding_format": {
+          "enum": [
+            "float",
+            ""
+          ]
         },
         "format": {
           "const": "openai"
