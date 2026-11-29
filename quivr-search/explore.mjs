@@ -596,7 +596,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     const ok = read.filter((r) => r.ok);
     if (!ok.length) {
       // None answers: a refusal other than the filter's breadth says why, else that one.
-      if (!failed.length) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+      if (!failed.length || deferred.length) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
       const other = failed.find((r) => !(r.response?.status === 422 && LIST_ISOLATED.has(r.response.data?.code)));
       throw listRefusal(other ? other.response : failed[0].response);
     }
