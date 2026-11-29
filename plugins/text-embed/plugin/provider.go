@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -93,6 +94,7 @@ func (i *ingester) localQueries(ctx context.Context, endpoint string) error {
 	c := i.config
 	c.BaseURL, c.Auth = strings.TrimRight(endpoint, "/"), "none"
 	c.RequestTimeoutMS, c.MaxRetries = 1000, 0
+	c.EncodingFormat = "" // the loopback encoder is not the hosted provider; keep its wire as is
 	counter := i.provider.counter
 	if local, ok := counter.(*localTokenizer); ok {
 		counter = local.queryCounter()
@@ -136,6 +138,9 @@ func (p provider) requestWithCost(ctx context.Context, inputs []string, mode str
 		body["input"] = inputs
 		if c.SendDimensions {
 			body["dimensions"] = c.Dimensions
+		}
+		if c.EncodingFormat != "" {
+			body["encoding_format"] = c.EncodingFormat
 		}
 	} else {
 		path = "/embed"
@@ -199,6 +204,9 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 	body := map[string]any{"model": c.Model, "input": inputs}
 	if c.SendDimensions {
 		body["dimensions"] = c.Dimensions
+	}
+	if c.EncodingFormat != "" {
+		body["encoding_format"] = c.EncodingFormat
 	}
 	return p.send(ctx, body, "/embeddings", len(images), mode, invocations, false, imageTokenEstimate*len(images))
 }
@@ -433,8 +441,8 @@ func retryAfter(value string, now time.Time) (time.Duration, bool) {
 func decodeVectors(raw []byte, c configuration, count int) ([][]float32, int, bool, error) {
 	var response struct {
 		Data []struct {
-			Index     *int      `json:"index"`
-			Embedding []float32 `json:"embedding"`
+			Index     *int            `json:"index"`
+			Embedding json.RawMessage `json:"embedding"`
 		} `json:"data"`
 		Embeddings struct {
 			Float [][]float32 `json:"float"`
@@ -465,7 +473,11 @@ func decodeVectors(raw []byte, c configuration, count int) ([][]float32, int, bo
 			if item.Index == nil || *item.Index < 0 || *item.Index >= count || vectors[*item.Index] != nil {
 				return nil, 0, false, bad
 			}
-			vectors[*item.Index] = item.Embedding
+			vector, ok := decodeEmbedding(item.Embedding, c.Dimensions)
+			if !ok {
+				return nil, 0, false, bad
+			}
+			vectors[*item.Index] = vector
 		}
 	}
 	known := tokens != nil && *tokens >= 0
@@ -492,6 +504,32 @@ func decodeVectors(raw []byte, c configuration, count int) ([][]float32, int, bo
 		}
 	}
 	return vectors, n, known, nil
+}
+
+// decodeEmbedding reads one OpenAI embedding: a JSON array of numbers, or the
+// base64 string of its little-endian float32 values that encoding_format
+// "base64" asks for. Either form is accepted whatever was requested, since
+// compatible servers differ. A null, malformed or wrong-length value is
+// refused; the length is checked before anything is allocated.
+func decodeEmbedding(raw json.RawMessage, dimensions int) ([]float32, bool) {
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 || raw[0] != '"' {
+		var vector []float32
+		return vector, json.Unmarshal(raw, &vector) == nil && vector != nil
+	}
+	var text string
+	if json.Unmarshal(raw, &text) != nil || len(text) != base64.StdEncoding.EncodedLen(4*dimensions) {
+		return nil, false
+	}
+	packed, err := base64.StdEncoding.DecodeString(text)
+	if err != nil || len(packed) != 4*dimensions {
+		return nil, false
+	}
+	vector := make([]float32, dimensions)
+	for i := range vector {
+		vector[i] = math.Float32frombits(binary.LittleEndian.Uint32(packed[4*i:]))
+	}
+	return vector, true
 }
 
 func (p provider) inputCost(ctx context.Context, input string) (int, error) {
