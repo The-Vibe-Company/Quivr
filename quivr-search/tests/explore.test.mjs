@@ -1189,3 +1189,41 @@ test("Explorer searchApart merges per-corpus hits when all corpora succeed indiv
   );
   assert.equal(page.excluded_corpora, undefined);
 });
+
+test("Explorer modality=image browse recovers images via bounded page-1 scan when all corpora return filter_too_broad", async () => {
+  let unfilteredPhotosPages = 0;
+  const explorer = createExplorer({
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?")) {
+        const url = new URL(path, "http://local");
+        const cids = url.searchParams.get("corpus_ids");
+        if (url.searchParams.has("metadata")) {
+          return { status: 422, data: { code: "filter_too_broad" } };
+        }
+        if (cids === "photos") {
+          unfilteredPhotosPages++;
+          return {
+            status: 200,
+            data: { items: [imageRecord("rec_cold_img", "photos")], next_page_cursor: "page_2" },
+          };
+        }
+        return { status: 200, data: { items: [] } };
+      }
+      if (path === "/v0/records/rec_cold_img/versions/ver_rec_cold_img") {
+        return { status: 200, data: imageVersion("rec_cold_img", "Cold photo", "2026-11-29T08:00:00Z") };
+      }
+      return { status: 200, data: { name: path.split("/").at(-1), effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["archive", "photos"],
+    demo: () => "archive",
+    history: { note() {}, of: () => [] },
+  });
+
+  const page = await explorer.page(new URLSearchParams({ modality: "image" }));
+  assert.deepEqual(
+    page.items.map((i) => i.record_id),
+    ["rec_cold_img"],
+  );
+  assert.equal(unfilteredPhotosPages, 1);
+  assert.equal(page.next_cursor, undefined);
+});

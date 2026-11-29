@@ -722,11 +722,61 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
         (modality !== "all" && response.status >= 500));
     if (shouldSplit) {
       const lanes = new Map(ids.map((id) => [id, { cursor: null, skip: 0, last: null }]));
+      const scanBroadCorpora = async (targetIds) => {
+        let sawFailure = false;
+        const results = await Promise.all(
+          targetIds.map((id) =>
+            scanUnfilteredImages([id], limit, signal, listBudget, { maxPages: 1 }).catch((err) => {
+              if (signal?.aborted) throw err;
+              sawFailure = true;
+              return { items: [], bounded: false };
+            }),
+          ),
+        );
+        const seen = new Set();
+        const items = [];
+        let bounded = false;
+        for (const res of results) {
+          if (res.bounded) bounded = true;
+          for (const rec of res.items) {
+            if (seen.has(rec.record_id)) continue;
+            seen.add(rec.record_id);
+            items.push(rec);
+          }
+        }
+        return { items: items.slice(0, limit), bounded: bounded || items.length > limit, sawFailure };
+      };
       try {
-        return await listApart(ids, effective, limit, { lanes, excluded: [], done: [] }, signal, listBudget, isolatedCodes);
+        const split = await listApart(ids, effective, limit, { lanes, excluded: [], done: [] }, signal, listBudget, isolatedCodes);
+        if (modality === "image" && !predicates.length && !split.items?.length) {
+          const broadIds = (split.excluded_corpora || [])
+            .filter((e) => e?.reason === "filter_too_broad" && e?.corpus_id)
+            .map((e) => e.corpus_id);
+          if (broadIds.length) {
+            const scanned = await scanBroadCorpora(broadIds);
+            if (scanned.items.length) {
+              const matched = new Set(scanned.items.map((r) => r.source?.corpus_id).filter(Boolean));
+              const remainingExcluded = (split.excluded_corpora || []).filter((e) => !matched.has(e.corpus_id));
+              return {
+                items: scanned.items,
+                ...(remainingExcluded.length ? { excluded_corpora: remainingExcluded } : {}),
+                ...(scanned.bounded ? { bounded: true } : {}),
+              };
+            }
+          }
+        }
+        return split;
       } catch (error) {
         if (modality === "image" && !predicates.length && error.code === "metadata_filter_unavailable") {
           return scanUnfilteredImages(ids, limit, signal, listBudget);
+        }
+        if (modality === "image" && !predicates.length && error.code === "filter_too_broad") {
+          const scanned = await scanBroadCorpora(ids);
+          if (scanned.items.length) {
+            return { items: scanned.items, ...(scanned.bounded ? { bounded: true } : {}) };
+          }
+          if (scanned.sawFailure) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+          return { items: [] };
         }
         throw error;
       }
