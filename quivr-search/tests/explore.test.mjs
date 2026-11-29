@@ -1152,8 +1152,10 @@ test("Explorer searchApart merges per-corpus hits when all corpora succeed indiv
               {
                 record_id: `rec_${cid}`,
                 version_id: `ver_rec_${cid}`,
-                rank: 1,
-                score: cid === "photos" ? 0.92 : 0.78,
+                // Intentionally give higher raw score to rank-2 item to prove
+                // cross-corpus merge orders by rank rather than raw score.
+                rank: cid === "photos" ? 1 : 2,
+                score: cid === "photos" ? 0.55 : 0.99,
               },
             ],
           },

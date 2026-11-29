@@ -579,7 +579,9 @@ export function createImages({ upstream, readable, history }) {
         : [];
       // A cold image corpus can briefly hit filter_too_broad on its first
       // filtered listing; check page 1 bounded before concluding there are
-      // zero images across the selected corpora.
+      // zero images across the selected corpora. When another corpus already
+      // returned indexed images, skip scanning large text-only broad corpora
+      // so a million-doc text archive does not add 60 version reads per load.
       const broadItems =
         !primaryItems.length && broadIds.length
           ? (
@@ -588,7 +590,11 @@ export function createImages({ upstream, readable, history }) {
                   scanUnfilteredImages(timed.call, [id], limit, signal, {
                     maxPages: 1,
                     stopOnEmpty: true,
-                  }).catch(() => []),
+                  }).catch((err) => {
+                    if (signal?.aborted) throw err;
+                    failedCount++;
+                    return [];
+                  }),
                 ),
               )
             ).flat()

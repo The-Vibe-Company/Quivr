@@ -985,7 +985,8 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       const degraded = [];
       let retrievalProfile;
       let serverTiming;
-      const rankScore = (h) => (typeof h?.score === "number" && Number.isFinite(h.score) ? h.score : null);
+      // Order cross-corpus hits by per-corpus rank (raw scores are not
+      // comparable across corpora), breaking ties deterministically.
       for (const { response: res } of ok) {
         if (!serverTiming && res.serverTiming) serverTiming = res.serverTiming;
         if (!retrievalProfile && res.data?.retrieval_profile) retrievalProfile = { ...res.data.retrieval_profile };
@@ -996,26 +997,25 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
             mergedExcluded.push(ex);
           }
         }
-        for (const hit of res.data?.items || []) {
-          if (hit?.record_id) mergedItems.push(hit);
+        const laneItems = res.data?.items || [];
+        for (let idx = 0; idx < laneItems.length; idx++) {
+          const hit = laneItems[idx];
+          if (!hit?.record_id) continue;
+          const rank = typeof hit.rank === "number" && Number.isFinite(hit.rank) ? hit.rank : idx + 1;
+          mergedItems.push({ hit, rank });
         }
       }
       if (degraded.length) {
         retrievalProfile = { ...(retrievalProfile || {}), degraded };
       }
       mergedItems.sort((a, b) => {
-        const sa = rankScore(a);
-        const sb = rankScore(b);
-        if (sa !== null && sb !== null && sa !== sb) return sb - sa;
-        const ra = typeof a.rank === "number" ? a.rank : Number.MAX_SAFE_INTEGER;
-        const rb = typeof b.rank === "number" ? b.rank : Number.MAX_SAFE_INTEGER;
-        if (ra !== rb) return ra - rb;
-        return String(a.record_id).localeCompare(String(b.record_id));
+        if (a.rank !== b.rank) return a.rank - b.rank;
+        return String(a.hit.record_id).localeCompare(String(b.hit.record_id));
       });
       const seen = new Set();
       const items = [];
       const cap = body.limit ?? SEARCH_LIMIT;
-      for (const hit of mergedItems) {
+      for (const { hit } of mergedItems) {
         if (seen.has(hit.record_id)) continue;
         seen.add(hit.record_id);
         items.push({ ...hit, rank: items.length + 1 });

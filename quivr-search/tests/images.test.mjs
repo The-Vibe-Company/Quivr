@@ -818,7 +818,9 @@ test("POST /demo/images/search fans out across mixed text-only and multimodal co
 });
 
 test("GET /demo/images/feed recovers images via bounded page-1 scan when cold image corpus returns filter_too_broad and fails closed on empty partial 503", async () => {
-  // 1. Cold image corpus hits 422 filter_too_broad during per-corpus fan-out: bounded page-1 scan still returns its images.
+  // 1. Cold image corpus hits 422 filter_too_broad during per-corpus fan-out: bounded page-1 scan
+  //    recovers its images and stops after page 1 even when a continuation cursor is returned.
+  let unfilteredPhotosPages = 0;
   const cold = createImages({
     readable: async () => ["text_only", "photos"],
     upstream: async (path) => {
@@ -831,7 +833,14 @@ test("GET /demo/images/feed recovers images via bounded page-1 scan when cold im
           return { status: 422, data: { code: "filter_too_broad" } };
         }
         if (cids === "photos") {
-          return { status: 200, data: { items: [photoRecord("rec_cold", "photos")] } };
+          unfilteredPhotosPages++;
+          return {
+            status: 200,
+            data: {
+              items: [photoRecord("rec_cold", "photos")],
+              next_page_cursor: "cursor_page_2",
+            },
+          };
         }
         return { status: 200, data: { items: [] } };
       }
@@ -844,8 +853,31 @@ test("GET /demo/images/feed recovers images via bounded page-1 scan when cold im
   const coldFeed = await cold.feed(new URLSearchParams({ limit: "10" }));
   assert.equal(coldFeed.items.length, 1);
   assert.equal(coldFeed.items[0].record_id, "rec_cold");
+  assert.equal(unfilteredPhotosPages, 1);
 
-  // 2. One corpus returns 200 empty while the other fails with 503: must throw 503 instead of falsely reporting 0 images.
+  // 2. Cold broad corpus whose bounded page-1 fallback scan fails with 503 fails closed with 503.
+  const broadFailed = createImages({
+    readable: async () => ["text_only", "photos"],
+    upstream: async (path) => {
+      if (path.startsWith("/v0/records?")) {
+        const url = new URL(path, "http://local");
+        const cids = url.searchParams.get("corpus_ids");
+        const hasFilter = url.searchParams.has("metadata");
+        if (hasFilter) {
+          if (cids === "text_only") return { status: 200, data: { items: [] } };
+          return { status: 422, data: { code: "filter_too_broad" } };
+        }
+        return { status: 503, data: { code: "unavailable" } };
+      }
+      return { status: 404, data: {} };
+    },
+  });
+  await assert.rejects(
+    broadFailed.feed(new URLSearchParams({ limit: "10" })),
+    (err) => err.status === 503,
+  );
+
+  // 3. One corpus returns 200 empty while the other fails with 503: must throw 503 instead of falsely reporting 0 images.
   const transient = createImages({
     readable: async () => ["text_only", "photos"],
     upstream: async (path) => {
