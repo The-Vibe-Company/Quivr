@@ -72,6 +72,36 @@ def _query_vector_fields(evaluation: Evaluation) -> tuple[str | None, Any]:
     return getattr(qv, "vector_space_id", None), getattr(qv, "vector", None)
 
 
+def _best_segment(prepared: PreparedVectors, query_vector: list[float]) -> tuple[float, str, str] | None:
+    """The (similarity, part key, segment ID) of the segment closest to a unit query vector, if any share its dimensions."""
+    best: tuple[float, str, str] | None = None
+    fsum = math.fsum
+    mul = operator.mul
+    for vector, part_key, segment_id in prepared.by_dim.get(len(query_vector)) or ():
+        similarity = fsum(map(mul, query_vector, vector))
+        if similarity > 1.0:
+            similarity = 1.0
+        elif similarity < -1.0:
+            similarity = -1.0
+        if best is None or similarity > best[0]:
+            best = (similarity, part_key, segment_id)
+    return best
+
+
+def max_cosine(prepared: PreparedVectors, evaluation: Evaluation) -> float | None:
+    """The best cosine similarity between the evaluation's query vector and the article's segments.
+
+    None when the comparison is not possible (vectors not ready, another vector space, an invalid vector or other
+    dimensions): a caller using it as a gate then lets the pair through.
+    """
+    query_space, raw_query_vector = _query_vector_fields(evaluation)
+    query_vector = _unit(raw_query_vector)
+    if not prepared.ready or query_space != prepared.space or query_vector is None:
+        return None
+    best = _best_segment(prepared, query_vector)
+    return None if best is None else best[0]
+
+
 def decide(
     record: dict[str, Any],
     evaluation: Evaluation,
@@ -87,21 +117,9 @@ def decide(
     query_vector = _unit(raw_query_vector)
     if query_vector is None:
         return not_ready(evaluation, "Waiting for a valid query vector.")
-    candidates = prepared.by_dim.get(len(query_vector))
-    if not candidates:
+    best = _best_segment(prepared, query_vector)
+    if best is None:
         return not_ready(evaluation, "Waiting for valid article vectors with the query's dimensions.")
-    best: tuple[float, str, str] | None = None
-    fsum = math.fsum
-    mul = operator.mul
-    for vector, part_key, segment_id in candidates:
-        similarity = fsum(map(mul, query_vector, vector))
-        if similarity > 1.0:
-            similarity = 1.0
-        elif similarity < -1.0:
-            similarity = -1.0
-        if best is None or similarity > best[0]:
-            best = (similarity, part_key, segment_id)
-    assert best is not None
     similarity, part_key, segment_id = best
     space = prepared.space
     threshold = evaluation.configuration.get("threshold", configuration.get("vectors", {}).get("thresholds", {}).get(space))

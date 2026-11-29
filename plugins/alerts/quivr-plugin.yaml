@@ -3,7 +3,7 @@
 # README.md here for the expression reference.
 id: alerts
 version: 0.4.0
-description: Keyword and meaning alerts, alone or combined. Meaning checks use local stored vectors or TypeSafe's Jev classifier.
+description: Keyword and meaning alerts, alone or combined. Meaning checks use local stored vectors, an open /v1/classify endpoint or TypeSafe's Jev classifier.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
   plugin_api: ">=0.10.0 <0.11.0"
@@ -99,8 +99,8 @@ contributions:
           description: What the articles are about, in plain language, for example "Tensions between two countries over visa rules".
         meaning_check:
           type: string
-          enum: [jev, vectors]
-          description: Jev sends text to TypeSafe; vectors compares stored embeddings locally without calling a classifier. Required for mixed kinds; omitted on described means Jev.
+          enum: [jev, classifier, vectors]
+          description: classifier (alias jev) sends text to the configured classifier, the /v1/classify endpoint of ALERTS_CLASSIFY_URL or else Jev; vectors compares stored embeddings locally without calling a classifier. Required for mixed kinds; omitted on described means jev.
         sources:
           type: array
           minItems: 1
@@ -267,7 +267,27 @@ contributions:
           type: number
           minimum: 0.2
           maximum: 0.95
-          description: Meaning threshold, inclusive. Jev uses the installer's described.threshold or 0.5; vectors requires vectors.thresholds[vector_space_id] or a Subscription threshold. These scores are not interchangeable.
+          description: Meaning threshold, inclusive. Classifiers use the installer's described.threshold or 0.5; vectors requires vectors.thresholds[vector_space_id] or a Subscription threshold. These scores are not interchangeable.
+        stage1_gate_threshold:
+          type: number
+          minimum: -1
+          maximum: 1
+          description: Optional zero-GPU gate for classifier alerts that carry a query vector. A best cosine similarity strictly below it is a no_match without a classifier call. Absent disables the gate.
+        joint_wz:
+          type: number
+          minimum: -1000000
+          maximum: 1000000
+          description: With joint_wc and joint_b, scores a gated pair as sigmoid(joint_wz * raw_margin + joint_wc * max_cosine + joint_b) instead of the classifier's own score. All three are required.
+        joint_wc:
+          type: number
+          minimum: -1000000
+          maximum: 1000000
+          description: Weight of the best cosine similarity in the joint score. See joint_wz.
+        joint_b:
+          type: number
+          minimum: -1000000
+          maximum: 1000000
+          description: Bias of the joint score. See joint_wz.
     max_batch_size: 64
     # A described batch makes one classifier call, split only past its request size limit.
     timeout_ms: 20000
@@ -308,6 +328,26 @@ configuration:
             minimum: 0.2
             maximum: 0.95
             description: Default score threshold of described alerts (default 0.5). A Subscription may override it.
+          stage1_gate_threshold:
+            type: number
+            minimum: -1
+            maximum: 1
+            description: Optional zero-GPU gate for classifier alerts that carry a query vector. A best cosine similarity strictly below it is a no_match without a classifier call. Absent disables the gate.
+          joint_wz:
+            type: number
+            minimum: -1000000
+            maximum: 1000000
+            description: With joint_wc and joint_b, scores a gated pair as sigmoid(joint_wz * raw_margin + joint_wc * max_cosine + joint_b) instead of the classifier's own score. All three are required.
+          joint_wc:
+            type: number
+            minimum: -1000000
+            maximum: 1000000
+            description: Weight of the best cosine similarity in the joint score. See joint_wz.
+          joint_b:
+            type: number
+            minimum: -1000000
+            maximum: 1000000
+            description: Bias of the joint score. See joint_wz.
       vectors:
         type: object
         additionalProperties: false
@@ -324,6 +364,9 @@ configuration:
 secrets:
   - name: TYPESAFE_API_KEY
     description: TypeSafe API key for Jev meaning checks. Not required for keyword or local-vector decisions; an unresolved Jev check without it is unavailable.
+    required: false
+  - name: ALERTS_CLASSIFY_API_KEY
+    description: Optional Bearer token for the /v1/classify endpoint named by ALERTS_CLASSIFY_URL (also ALERTS_CLASSIFY_MODEL, ROLE_ORDER, INSTRUCTION, CAL_A, CAL_B and TIMEOUT_SECONDS; see README.md). Without ALERTS_CLASSIFY_URL, classifier checks use Jev.
     required: false
 run:
   command: [python3, -m, alerts]
