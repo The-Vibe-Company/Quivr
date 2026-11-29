@@ -40,17 +40,20 @@ type byteCounter struct{}
 func (byteCounter) Encode(_ context.Context, inputs []tokenInput) ([]tokenEncoding, error) {
 	out := make([]tokenEncoding, len(inputs))
 	for i, in := range inputs {
+		if in.Special {
+			out[i].Tokens = len(in.Text) + specialTokens
+			continue
+		}
+		offsets := make([][2]int, 0, len(in.Text))
 		n := 0
 		for _, r := range in.Text {
 			for range utf8.RuneLen(r) {
-				out[i].Offsets = append(out[i].Offsets, [2]int{n, n + 1})
+				offsets = append(offsets, [2]int{n, n + 1})
 			}
 			n++
 		}
-		out[i].Tokens = len(out[i].Offsets)
-		if in.Special {
-			out[i].Tokens += specialTokens
-		}
+		out[i].Offsets = offsets
+		out[i].Tokens = len(offsets)
 	}
 	return out, nil
 }
@@ -123,8 +126,11 @@ for line in sys.stdin.buffer:
         result=[]
         for row in rows:
             e=t.encode(row['text'],add_special_tokens=row['special'])
-            result.append({'tokens':len(e.ids),'offsets':e.offsets})
-        print(json.dumps(result),flush=True)
+            if row['special']:
+                result.append({'tokens':len(e.ids)})
+            else:
+                result.append({'tokens':len(e.ids),'offsets':e.offsets})
+        print(json.dumps(result,separators=(',',':')),flush=True)
     except Exception:
         print('null',flush=True)
 `
@@ -196,7 +202,10 @@ func (p *tokenizerProcess) exchange(ctx context.Context, raw []byte, count int) 
 	if raw == nil {
 		return nil, nil
 	}
-	if _, writeErr := p.writer.Write(append(raw, '\n')); writeErr != nil {
+	if _, writeErr := p.writer.Write(raw); writeErr != nil {
+		return nil, errTokenizer
+	}
+	if writeErr := p.writer.WriteByte('\n'); writeErr != nil {
 		return nil, errTokenizer
 	}
 	if p.writer.Flush() != nil {

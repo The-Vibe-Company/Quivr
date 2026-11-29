@@ -2,7 +2,6 @@ package plugin
 
 import (
 	"context"
-	"encoding/json"
 	"math"
 	"strings"
 	"unicode"
@@ -68,28 +67,74 @@ func (c configuration) documentInput(title, body string) string {
 	}
 	return strings.NewReplacer("{prefix}", c.DocumentPrefix, "{title}", title, "{text}", body).Replace(c.DocumentTemplate)
 }
+
+// tokenInputJSONSize returns the exact UTF-8 byte length that encoding/json
+// produces for one tokenInput row without allocating or marshaling.
+func tokenInputJSONSize(in tokenInput) int {
+	// {"text":"","special":true} = 26 bytes; {"text":"","special":false} = 27 bytes.
+	n := 27
+	if in.Special {
+		n = 26
+	}
+	s := in.Text
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < utf8.RuneSelf {
+			switch b {
+			case '"', '\\', '\n', '\r', '\t', '\b', '\f':
+				n += 2
+			case '<', '>', '&':
+				n += 6
+			default:
+				if b < 0x20 {
+					n += 6
+				} else {
+					n++
+				}
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		switch {
+		case r == utf8.RuneError && size == 1:
+			n += 3 // encoding/json emits literal UTF-8 U+FFFD (3 bytes)
+		case r == '\u2028' || r == '\u2029':
+			n += 6
+		default:
+			n += size
+		}
+		i += size
+	}
+	return n
+}
+
 func encodeBatch(ctx context.Context, t tokenCounter, inputs []tokenInput) ([]tokenEncoding, error) {
 	if len(inputs) == 0 {
 		return nil, nil
 	}
 	results := make([]tokenEncoding, 0, len(inputs))
 	for start := 0; start < len(inputs); {
-		end := start
-		lineBytes := 2 // '[' and ']'
-		for end < len(inputs) && end-start < maxTokenizerRows {
-			rowRaw, err := json.Marshal(inputs[end])
-			if err != nil {
-				return nil, quivrplugin.RetryableIngestError("tokenizer_unavailable", "configured model tokenizer unavailable")
+		limit := min(len(inputs), start+maxTokenizerRows)
+		worstCase := 2 // '[' and ']'
+		for i := start; i < limit; i++ {
+			worstCase += len(inputs[i].Text)*6 + 28
+		}
+		end := limit
+		if worstCase > maxTokenizerLineBytes {
+			end = start
+			lineBytes := 2 // '[' and ']'
+			for end < limit {
+				add := tokenInputJSONSize(inputs[end])
+				if end > start {
+					add++ // ',' separator
+				}
+				if end > start && lineBytes+add > maxTokenizerLineBytes {
+					break
+				}
+				lineBytes += add
+				end++
 			}
-			add := len(rowRaw)
-			if end > start {
-				add++ // ',' separator
-			}
-			if end > start && lineBytes+add > maxTokenizerLineBytes {
-				break
-			}
-			lineBytes += add
-			end++
 		}
 		chunk := inputs[start:end]
 		out, err := t.Encode(ctx, chunk)
