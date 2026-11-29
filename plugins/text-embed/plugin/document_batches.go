@@ -16,6 +16,7 @@ type documentResult struct {
 
 type documentRequest struct {
 	ctx        context.Context
+	org        string
 	inputs     []string
 	tokens     int
 	invocation string
@@ -27,18 +28,138 @@ type documentBatch struct {
 	requests      []documentRequest
 	items, tokens int
 	ctx           context.Context
-	timer         *time.Timer
-	once          sync.Once
+	// timer first closes the BatchWaitMS window, then, if the batch is held
+	// behind an in-flight call, bounds the extra wait.
+	timer *time.Timer
+	// held marks a batch whose window closed while the Organization already had
+	// document calls in flight. dispatched is set once, under documentBatcher.mu,
+	// when the batch is committed to a provider call.
+	held, dispatched bool
 }
+
+const (
+	// defaultCoalesceDepth is how many document calls an Organization may have
+	// in flight before a batch whose window closed may keep collecting.
+	defaultCoalesceDepth = 1
+	// defaultCoalesceDemand is how many full batches of work an Organization
+	// must have outstanding before holding can pay. Below it, waiting for a
+	// call to finish idles callers without filling a batch: 16 callers with two
+	// passages each can never form more than one 32-input batch, and making
+	// them wait for each other cut throughput by a third in simulation. Above
+	// it, a full batch is always reachable and holding fills it.
+	// See TestDocumentBatchCoalescePolicies.
+	defaultCoalesceDemand = 2
+)
+
+// minCoalesceCap floors the longest a held batch may wait, so a provider round
+// trip longer than the batch window does not defeat coalescing.
+const minCoalesceCap = 150 * time.Millisecond
 
 // documentBatcher combines only document inputs from the same Organization and
 // configured plugin process. Provider admission and throttling remain shared
 // with queries. No worker is kept alive when the queue is idle.
+//
+// Coalescing is queue-aware. A batch whose BatchWaitMS window closes is sent at
+// once unless its Organization both has a document call in flight and more than
+// defaultCoalesceDemand full batches of inputs outstanding. Sparse traffic and
+// modest concurrency therefore pay only the window, as before. Under bulk load
+// the batch keeps collecting until it is full, a call completes, or the bounded
+// cap elapses. Nothing here is a configuration key: it changes when a call is
+// made, never what is embedded.
 type documentBatcher struct {
 	provider provider
 	slots    chan struct{}
-	mu       sync.Mutex
-	pending  map[string]*documentBatch
+	// holdDepth is the in-flight call count at which a closed window is held;
+	// zero disables holding and sends every closed window immediately.
+	holdDepth int
+	// holdDemand is the number of full batches an Organization must have
+	// outstanding before a closed window is held; zero ignores demand.
+	holdDemand int
+	mu         sync.Mutex
+	pending    map[string]*documentBatch
+	// inflight counts batches committed to a provider call, per Organization.
+	inflight map[string]int
+	// outstanding counts inputs and tokens submitted but not yet answered.
+	outstanding map[string]demand
+}
+
+type demand struct{ items, tokens int }
+
+func newDocumentBatcher(p provider) *documentBatcher {
+	c := p.config
+	return &documentBatcher{
+		provider:    p,
+		slots:       make(chan struct{}, min(256, c.MaxConcurrentRequests*c.BatchSize)),
+		holdDepth:   defaultCoalesceDepth,
+		holdDemand:  defaultCoalesceDemand,
+		pending:     map[string]*documentBatch{},
+		inflight:    map[string]int{},
+		outstanding: map[string]demand{},
+	}
+}
+
+// holdCap is the longest a batch may wait in total, from its first request.
+func (b *documentBatcher) holdCap() time.Duration {
+	c := b.provider.config
+	wait := time.Duration(c.BatchWaitMS) * time.Millisecond
+	return min(time.Duration(c.CallBudgetMS)*time.Millisecond/4, max(4*wait, minCoalesceCap))
+}
+
+// shouldHoldLocked reports whether a closed window should keep collecting.
+// BatchWaitMS == 0 disables batching entirely and is never held.
+func (b *documentBatcher) shouldHoldLocked(organization string) bool {
+	c := b.provider.config
+	if b.holdDepth <= 0 || c.BatchWaitMS <= 0 || b.inflight[organization] < b.holdDepth {
+		return false
+	}
+	d := b.outstanding[organization]
+	return d.items > b.holdDemand*c.BatchSize || d.tokens > b.holdDemand*c.BatchTokens
+}
+
+// windowClosed runs when a batch's BatchWaitMS window ends.
+func (b *documentBatcher) windowClosed(batch *documentBatch) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if batch.dispatched {
+		return
+	}
+	extra := b.holdCap() - time.Duration(b.provider.config.BatchWaitMS)*time.Millisecond
+	if extra > 0 && b.shouldHoldLocked(batch.organization) {
+		batch.held = true
+		batch.timer = time.AfterFunc(extra, func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			b.dispatchLocked(batch)
+		})
+		return
+	}
+	b.dispatchLocked(batch)
+}
+
+// dispatchLocked commits batch to one provider call, at most once. The batch
+// stays pending until it holds a provider slot, so it keeps absorbing requests
+// while admission is saturated.
+func (b *documentBatcher) dispatchLocked(batch *documentBatch) {
+	if batch.dispatched {
+		return
+	}
+	batch.dispatched = true
+	batch.timer.Stop()
+	b.inflight[batch.organization]++
+	go b.flush(batch)
+}
+
+// finish records a completed call and releases a held batch that no longer has
+// to wait, so the provider does not idle behind a closed window.
+func (b *documentBatcher) finish(organization string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.inflight[organization]--; b.inflight[organization] <= 0 {
+		delete(b.inflight, organization)
+	}
+	if batch := b.pending[organization]; batch != nil && batch.held && !b.shouldHoldLocked(organization) {
+		b.dispatchLocked(batch)
+	}
 }
 
 func (b *documentBatcher) embed(ctx context.Context, organization string, inputs []string, tokens int, invocation string) ([][]float32, error) {
@@ -74,65 +195,64 @@ func (b *documentBatcher) submit(ctx context.Context, organization string, input
 			return nil, err
 		}
 	}
-	job := documentRequest{ctx: ctx, inputs: inputs, tokens: tokens, invocation: invocation, result: make(chan documentResult, 1)}
+	job := documentRequest{ctx: ctx, org: organization, inputs: inputs, tokens: tokens, invocation: invocation, result: make(chan documentResult, 1)}
 	b.mu.Lock()
 	batch := b.pending[organization]
 	if batch != nil && (batch.items+len(inputs) > c.BatchSize || batch.tokens+tokens > c.BatchTokens) {
 		delete(b.pending, organization)
-		batch.timer.Stop()
-		go b.flush(batch)
+		b.dispatchLocked(batch)
 		batch = nil
 	}
 	if batch == nil {
 		batch = &documentBatch{organization: organization, ctx: context.WithoutCancel(ctx)}
 		b.pending[organization] = batch
-		batch.timer = time.AfterFunc(time.Duration(c.BatchWaitMS)*time.Millisecond, func() { b.flush(batch) })
+		batch.timer = time.AfterFunc(time.Duration(c.BatchWaitMS)*time.Millisecond, func() { b.windowClosed(batch) })
 	}
 	batch.requests = append(batch.requests, job)
+	d := b.outstanding[organization]
+	b.outstanding[organization] = demand{d.items + len(inputs), d.tokens + tokens}
 	batch.items += len(inputs)
 	batch.tokens += tokens
 	if batch.items == c.BatchSize || batch.tokens == c.BatchTokens {
 		delete(b.pending, organization)
-		batch.timer.Stop()
-		go b.flush(batch)
+		b.dispatchLocked(batch)
 	}
 	b.mu.Unlock()
 	return job.result, nil
 }
 
 func (b *documentBatcher) flush(batch *documentBatch) {
-	batch.once.Do(func() {
-		ctx, cancel := context.WithTimeout(batch.ctx, time.Duration(b.provider.config.CallBudgetMS)*time.Millisecond)
-		defer cancel()
-		// Keep collecting into this bounded batch while another provider call
-		// occupies admission. Sparse traffic waits only the configured window.
-		err := b.provider.gate.acquire(ctx, "document")
-		b.mu.Lock()
-		if b.pending[batch.organization] == batch {
-			delete(b.pending, batch.organization)
-		}
-		requests := batch.requests
-		b.mu.Unlock()
-		if err != nil {
-			for _, job := range requests {
-				b.reply(job, documentResult{err: quivrplugin.RetryableIngestError("provider_unavailable", "provider admission cancelled")})
-			}
-			return
-		}
-		active := requests[:0]
+	defer b.finish(batch.organization)
+	ctx, cancel := context.WithTimeout(batch.ctx, time.Duration(b.provider.config.CallBudgetMS)*time.Millisecond)
+	defer cancel()
+	// Keep collecting into this bounded batch while another provider call
+	// occupies admission. Sparse traffic waits only the configured window.
+	err := b.provider.gate.acquire(ctx, "document")
+	b.mu.Lock()
+	if b.pending[batch.organization] == batch {
+		delete(b.pending, batch.organization)
+	}
+	requests := batch.requests
+	b.mu.Unlock()
+	if err != nil {
 		for _, job := range requests {
-			if job.ctx.Err() == nil {
-				active = append(active, job)
-			} else {
-				b.reply(job, documentResult{err: job.ctx.Err()})
-			}
+			b.reply(job, documentResult{err: quivrplugin.RetryableIngestError("provider_unavailable", "provider admission cancelled")})
 		}
-		if len(active) == 0 {
-			b.provider.gate.release()
-			return
+		return
+	}
+	active := requests[:0]
+	for _, job := range requests {
+		if job.ctx.Err() == nil {
+			active = append(active, job)
+		} else {
+			b.reply(job, documentResult{err: job.ctx.Err()})
 		}
-		b.send(ctx, active, true)
-	})
+	}
+	if len(active) == 0 {
+		b.provider.gate.release()
+		return
+	}
+	b.send(ctx, active, true)
 }
 
 func (b *documentBatcher) send(ctx context.Context, jobs []documentRequest, admitted bool) {
@@ -182,6 +302,14 @@ func (b *documentBatcher) send(ctx context.Context, jobs []documentRequest, admi
 }
 
 func (b *documentBatcher) reply(job documentRequest, result documentResult) {
+	b.mu.Lock()
+	d := b.outstanding[job.org]
+	if d.items -= len(job.inputs); d.items <= 0 {
+		delete(b.outstanding, job.org)
+	} else {
+		b.outstanding[job.org] = demand{d.items, d.tokens - job.tokens}
+	}
+	b.mu.Unlock()
 	job.result <- result
 	<-b.slots
 }
