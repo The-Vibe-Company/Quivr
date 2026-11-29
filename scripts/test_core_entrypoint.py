@@ -454,6 +454,29 @@ class CoreEntrypointTest(unittest.TestCase):
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, 'EMBED_API_KEY'):
                 core_entrypoint.build_config({**env, 'EMBED_API_KEY': key})
 
+    def test_gemma_sends_base64_embeddings_only_when_selected(self):
+        env = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'gemma',
+               'EMBED_URL': 'https://example--embeddings.modal.run', 'EMBED_API_KEY': 'fixture-modal-token'}
+
+        def text_embed(env):
+            config = core_entrypoint.build_config(env)
+            return next(p for p in config['plugins']
+                        if p['manifest'] == '/tmp/text-embed/quivr-plugin.yaml')['configuration']
+
+        omitted = text_embed(env)
+        self.assertNotIn('encoding_format', omitted)
+        self.assertEqual(text_embed({**env, 'EMBED_ENCODING_FORMAT': ' '}), omitted)
+        self.assertEqual(text_embed({**env, 'EMBED_ENCODING_FORMAT': 'float'}), {**omitted, 'encoding_format': 'float'})
+        self.assertEqual(text_embed({**env, 'EMBED_ENCODING_FORMAT': 'base64'}), {**omitted, 'encoding_format': 'base64'})
+        for value in ('Base64', 'hex', 'int8'):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'EMBED_ENCODING_FORMAT'):
+                core_entrypoint.build_config({**env, 'EMBED_ENCODING_FORMAT': value})
+        cohere = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'cohere', 'AZURE_FOUNDRY_ENDPOINT': 'https://resource.example.org',
+                  'AZURE_FOUNDRY_KEY': 'fixture-foundry-key'}
+        self.assertNotIn('encoding_format', text_embed(cohere))
+        with self.assertRaisesRegex(ValueError, 'EMBED_ENCODING_FORMAT'):
+            core_entrypoint.build_config({**cohere, 'EMBED_ENCODING_FORMAT': 'base64'})
+
     def test_gemma_indexes_images_only_when_opted_in(self):
         env = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'gemma',
                'EMBED_URL': 'https://example--embeddings.modal.run', 'EMBED_API_KEY': 'fixture-modal-token'}
