@@ -4,6 +4,7 @@ import binascii
 import hmac
 import json
 import math
+import struct
 
 MODEL = 'google/embeddinggemma-2'
 REVISION = '914f7f89142e33e77833254d9c9b90c3cef7303b'
@@ -21,6 +22,7 @@ MIN_IMAGE_MAX_EDGE = 64
 MAX_IMAGE_MAX_EDGE = 1024
 _MAX_IMAGE_BASE64_CHARS = ((MAX_IMAGE_BYTES + 2) // 3) * 4
 _SUPPORTED_IMAGE_MEDIA_TYPES = frozenset({'image/jpeg', 'image/png', 'image/webp'})
+ENCODING_FORMATS = ('float', 'base64')
 _TEXT_ITEM_KEYS = frozenset({'type', 'text'})
 _IMAGE_ITEM_KEYS = frozenset({'type', 'media_type', 'data', 'text', 'max_edge'})
 
@@ -47,8 +49,15 @@ def _validate_envelope(body):
     dimensions = body.get('dimensions', DIMENSIONS)
     if type(dimensions) is not int or dimensions != DIMENSIONS:
         raise InvalidRequest('dimensions')
-    if body.get('encoding_format', 'float') != 'float':
+    request_encoding_format(body)
+
+
+def request_encoding_format(body):
+    """OpenAI `encoding_format`: 'float' (default) or opt-in 'base64' little-endian float32."""
+    encoding_format = body.get('encoding_format', 'float')
+    if not isinstance(encoding_format, str) or encoding_format not in ENCODING_FORMATS:
         raise InvalidRequest('encoding_format')
+    return encoding_format
 
 
 def _validate_text(text):
@@ -161,11 +170,25 @@ def encode_batch(model, texts):
     return vectors.tolist()
 
 
-def response_vectors(vectors, count):
+def pack_float32_base64(row):
+    """OpenAI-standard base64 of a row as packed little-endian IEEE-754 float32."""
+    return base64.b64encode(struct.pack(f'<{len(row)}f', *row)).decode('ascii')
+
+
+def unpack_float32_base64(data):
+    raw = base64.b64decode(data, validate=True)
+    if len(raw) != 4 * DIMENSIONS:
+        raise ValueError('unexpected base64 embedding length')
+    return list(struct.unpack(f'<{DIMENSIONS}f', raw))
+
+
+def response_vectors(vectors, count, encoding_format='float'):
     if (len(vectors) != count or any(len(row) != DIMENSIONS
             or any(type(value) not in (int, float) or not math.isfinite(value) for value in row)
             for row in vectors)):
         raise RuntimeError('invalid embeddings')
+    if encoding_format == 'base64':
+        vectors = [pack_float32_base64(row) for row in vectors]
     return {'object': 'list', 'model': MODEL,
             'data': [{'object': 'embedding', 'index': index, 'embedding': row}
                      for index, row in enumerate(vectors)]}
@@ -247,7 +270,7 @@ def create_app(token, embed, *, embed_multimodal=None):
             else:
                 vectors = await embed_multimodal(items)
                 count = len(items)
-            result = response_vectors(vectors, count)
+            result = response_vectors(vectors, count, request_encoding_format(parsed))
         except InvalidRequest as exc:
             await error(400, 'invalid_request', exc.param)
             return

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -125,10 +126,40 @@ type retriever struct {
 	stats  *diagnostics
 }
 
+// Connection pool sizing. Go's default transport keeps only two idle connections per host, so a
+// burst of concurrent Deep searches against one reranker would re-dial and re-handshake TLS for
+// most of them. The reranker is a single host, so the pool is sized for the concurrency of the
+// searches rather than for many hosts.
+const (
+	maxIdleConns        = 64
+	maxIdleConnsPerHost = 32
+	idleConnTimeout     = 90 * time.Second
+	dialTimeout         = 30 * time.Second
+	tlsHandshakeTimeout = 10 * time.Second
+)
+
+// newTransport returns a dedicated transport for the reranker. It keeps the default transport's
+// proxy and dial behaviour, offers HTTP/2 (one connection multiplexes concurrent requests), and
+// retires idle connections so a quiet reranker is not held open. Request deadlines still come
+// from each request's context, so the search budget and timeout_ms are unchanged.
+func newTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           (&net.Dialer{Timeout: dialTimeout, KeepAlive: 30 * time.Second}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          maxIdleConns,
+		MaxIdleConnsPerHost:   maxIdleConnsPerHost,
+		IdleConnTimeout:       idleConnTimeout,
+		TLSHandshakeTimeout:   tlsHandshakeTimeout,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
 // New creates a retriever for the plugin SDK. It reads its optional secret once at startup.
 func New() quivrplugin.Retriever {
 	return retriever{
 		client: &http.Client{
+			Transport:     newTransport(),
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 		apiKey: os.Getenv("RERANKER_API_KEY"),

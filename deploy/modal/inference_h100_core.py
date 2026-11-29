@@ -1,0 +1,846 @@
+"""Pure-Python core of the unified single-H100 inference server (no Modal, torch or numpy).
+
+Everything the GPU container decides *before* touching a tensor lives here so CI can prove it
+without a GPU: the one-GPU deploy guard, the three-lane strict-priority scheduler with
+cross-request length bucketing and a closed-loop AIMD bulk throttle, the `/v1/classify`
+contract with Platt calibration, Prometheus exposition and the authenticated ASGI boundary.
+`inference_h100.py` wires these pieces to the real models. See that file for the operator guide.
+"""
+import asyncio
+import bisect
+import collections
+import dataclasses
+import enum
+import hmac
+import io
+import json
+import math
+import time
+
+import embedding_api as emb
+import reranker_api as rr
+
+# --------------------------------------------------------------------------- deploy-time guard
+
+MAX_GPU_CONTAINERS = 1
+GPU_TYPE = 'H100'
+
+
+def validate_container_limits(min_containers, max_containers):
+    """Refuse any configuration that could ever run more than one GPU container."""
+    for value in (min_containers, max_containers):
+        if type(value) is not int:
+            raise ValueError('container limits must be integers')
+    if max_containers > MAX_GPU_CONTAINERS:
+        raise ValueError(
+            f'max_containers={max_containers} exceeds the unified server ceiling of '
+            f'{MAX_GPU_CONTAINERS} GPU container (1x H100 total)')
+    if max_containers < 1 or not 0 <= min_containers <= max_containers:
+        raise ValueError('require 0 <= min_containers <= max_containers == 1')
+    return min_containers, max_containers
+
+
+def validate_gpu_spec(gpu):
+    """Exactly one H100: reject GPU counts, fallback lists and other GPU types."""
+    if gpu not in (GPU_TYPE, f'{GPU_TYPE}:1'):
+        raise ValueError('the unified server runs on exactly one H100 (gpu="H100")')
+    return gpu
+
+
+# --------------------------------------------------------------------------- lanes and priority
+
+class Lane(enum.IntEnum):
+    L0 = 0  # live-interactive: /rerank and small live embeds
+    L1 = 1  # live-async: /v1/classify and streaming ingest
+    L2 = 2  # bulk: rebuild and backfill embedding
+
+
+LANE_NAMES = {Lane.L0: 'live-interactive', Lane.L1: 'live-async', Lane.L2: 'bulk'}
+PRIORITY_LANES = {'live': Lane.L0, 'async': Lane.L1, 'bulk': Lane.L2}
+PRIORITY_HEADER = b'x-quivr-priority'
+# A request with no explicit priority is live when it is a single or small batch (a search query),
+# and bulk otherwise (a 32-text ingest or rebuild batch).
+SMALL_LIVE_BATCH = 4
+
+
+class InvalidRequest(ValueError):
+    def __init__(self, param=None):
+        super().__init__(param)
+        self.param = param
+
+
+class Overloaded(Exception):
+    """The bulk lane is full: map to HTTP 429 with Retry-After."""
+
+    def __init__(self, retry_after):
+        super().__init__('overloaded')
+        self.retry_after = retry_after
+
+
+def resolve_embed_lane(body, header_value, item_count):
+    """Pick the lane from the body field and/or header; a conflict or unknown value is invalid."""
+    values = [body['priority']] if 'priority' in body else []
+    if header_value is not None:
+        values.append(header_value)
+    if any(not isinstance(value, str) or value not in PRIORITY_LANES for value in values):
+        raise InvalidRequest('priority')
+    if len(set(values)) > 1:
+        raise InvalidRequest('priority')
+    if not values:
+        return Lane.L0 if item_count <= SMALL_LIVE_BATCH else Lane.L2
+    return PRIORITY_LANES[values[0]]
+
+
+# --------------------------------------------------------------------------- length bucketing
+
+LENGTH_BUCKETS = (64, 128, 256, 384, 512, 640)
+_OVERSIZE_STEP = 128  # beyond the last bucket, pad to the next multiple (model window is 2,048)
+
+
+def bucket_length(tokens):
+    """Smallest padded length that holds `tokens`."""
+    index = bisect.bisect_left(LENGTH_BUCKETS, tokens)
+    if index < len(LENGTH_BUCKETS):
+        return LENGTH_BUCKETS[index]
+    return -(-tokens // _OVERSIZE_STEP) * _OVERSIZE_STEP
+
+
+def plan_microbatches(lengths, token_budget):
+    """Group item indices by length bucket; each micro-batch pads to <= `token_budget` tokens.
+
+    Items sort by length so a batch holds similar lengths. A batch always holds at least one item.
+    """
+    if type(token_budget) is not int or token_budget < 1:
+        raise ValueError('token_budget must be a positive integer')
+    by_bucket = {}
+    for index, tokens in sorted(enumerate(lengths), key=lambda pair: (pair[1], pair[0])):
+        by_bucket.setdefault(bucket_length(tokens), []).append(index)
+    batches = []
+    for bucket in sorted(by_bucket):
+        current = []
+        for index in by_bucket[bucket]:
+            if current and (len(current) + 1) * bucket > token_budget:
+                batches.append(current)
+                current = []
+            current.append(index)
+        if current:
+            batches.append(current)
+    return batches
+
+
+# --------------------------------------------------------------------------- AIMD bulk throttle
+
+def percentile95(samples):
+    """Nearest-rank 95th percentile; 0.0 without samples."""
+    if not samples:
+        return 0.0
+    ordered = sorted(samples)
+    return ordered[max(0, math.ceil(0.95 * len(ordered)) - 1)]
+
+
+class AimdThrottle:
+    """Closed loop on the bulk token budget: halve when L0's p95 queue wait is over target.
+
+    Recovery grows the budget by 10% (and at least `increase_step` tokens, so it climbs from the
+    floor) up to the cap. A decrease clears the sample window so the next decision judges the new,
+    smaller budget instead of stale waits.
+    """
+
+    def __init__(self, *, initial, floor, cap, target_ms=10.0, decrease_factor=0.5,
+                 increase_factor=0.10, increase_step=64, window=128):
+        if not 1 <= floor <= initial <= cap:
+            raise ValueError('require 1 <= floor <= initial <= cap')
+        if not 0 < decrease_factor < 1 or increase_factor <= 0 or increase_step < 1 or window < 1:
+            raise ValueError('invalid AIMD parameters')
+        self.budget = initial
+        self.floor = floor
+        self.cap = cap
+        self.target_ms = target_ms
+        self.decrease_factor = decrease_factor
+        self.increase_factor = increase_factor
+        self.increase_step = increase_step
+        self._waits = collections.deque(maxlen=window)
+
+    def observe(self, l0_wait_ms):
+        self._waits.append(l0_wait_ms)
+
+    def update(self):
+        if self._waits and percentile95(self._waits) > self.target_ms:
+            self.budget = max(self.floor, int(self.budget * self.decrease_factor))
+            self._waits.clear()
+        else:
+            grown = max(int(self.budget * (1 + self.increase_factor)), self.budget + self.increase_step)
+            self.budget = min(self.cap, grown)
+        return self.budget
+
+
+# --------------------------------------------------------------------------- scheduler
+
+@dataclasses.dataclass
+class SchedulerConfig:
+    l0_token_budget: int = 4096
+    l1_token_budget: int = 8192
+    bulk_token_budget_initial: int = 8192
+    bulk_token_budget_min: int = 640  # one maximum-length bucket must always fit
+    bulk_token_budget_cap: int = 16384
+    l0_wait_target_ms: float = 10.0
+    l2_queue_cap_units: int = 4096
+    slice_target_ms: float = 15.0  # bulk micro-batch wall time the budget is trimmed to
+    classify_chunk_alerts: int = 16
+    metrics_window: int = 256
+    busy_window_s: float = 60.0
+    retry_after_min_s: int = 1
+    retry_after_max_s: int = 30
+
+
+class Job:
+    __slots__ = ('lane', 'results', 'remaining', 'future')
+
+    def __init__(self, lane, size, future):
+        self.lane = lane
+        self.results = [None] * size
+        self.remaining = size
+        self.future = future
+
+
+class _Unit:
+    __slots__ = ('job', 'index', 'payload', 'tokens', 'key', 'enqueued')
+
+    def __init__(self, job, index, payload, tokens, key, enqueued):
+        self.job = job
+        self.index = index
+        self.payload = payload
+        self.tokens = tokens
+        self.key = key  # (modality, bucket) for poolable embeds; None for work that runs alone
+        self.enqueued = enqueued
+
+
+@dataclasses.dataclass
+class Slice:
+    """One bounded unit of GPU work: a pooled embed micro-batch or a single scoring request."""
+    lane: Lane
+    kind: str  # 'embed' or 'score'
+    key: object
+    units: list
+    padded_tokens: int
+    budget: int
+
+    @property
+    def payloads(self):
+        return [unit.payload for unit in self.units]
+
+
+class PriorityScheduler:
+    """Strict L0 > L1 > L2 dispatch over bounded slices; the GPU runs one slice at a time.
+
+    Slices are never preempted, so an L0 request waits at most for the slice in flight; the AIMD
+    throttle keeps bulk slices short enough that this stays near the L0 wait target.
+    `next_slice`/`finish_slice` are synchronous and deterministic; `run` is the asyncio worker.
+    """
+
+    def __init__(self, execute=None, *, clock=time.monotonic, config=None):
+        self.config = config or SchedulerConfig()
+        self._execute = execute
+        self._clock = clock
+        cfg = self.config
+        self.aimd = AimdThrottle(initial=cfg.bulk_token_budget_initial, floor=cfg.bulk_token_budget_min,
+                                 cap=cfg.bulk_token_budget_cap, target_ms=cfg.l0_wait_target_ms)
+        self._queues = {lane: collections.deque() for lane in Lane}
+        self._waits = {lane: collections.deque(maxlen=cfg.metrics_window) for lane in Lane}
+        self._busy = collections.deque()
+        self._started = clock()
+        self._tokens_per_ms = None
+        self._slice_s = 0.02
+        self.backpressure_429_total = 0
+        self._wake = asyncio.Event()
+        self._closed = False
+
+    # -- submission ---------------------------------------------------------------------------
+
+    def _new_job(self, lane, size):
+        return Job(lane, size, asyncio.get_running_loop().create_future())
+
+    def _purge(self, lane):
+        queue = self._queues[lane]
+        if any(unit.job.future.done() for unit in queue):
+            self._queues[lane] = collections.deque(u for u in queue if not u.job.future.done())
+
+    def submit_embed(self, lane, items):
+        """Queue `(modality, payload, tokens)` items; the future resolves to vectors in order."""
+        lane = Lane(lane)
+        if lane is Lane.L2:
+            self._purge(lane)
+            if len(self._queues[lane]) + len(items) > self.config.l2_queue_cap_units:
+                self.backpressure_429_total += 1
+                raise Overloaded(self.retry_after())
+        job = self._new_job(lane, len(items))
+        now = self._clock()
+        for index, (modality, payload, tokens) in enumerate(items):
+            key = (modality, bucket_length(max(1, tokens)))
+            self._queues[lane].append(_Unit(job, index, payload, max(1, tokens), key, now))
+        self._wake.set()
+        return job.future
+
+    def submit_score(self, lane, requests, tokens=1):
+        """Queue scoring requests, each its own slice; the future resolves to their results in order."""
+        lane = Lane(lane)
+        job = self._new_job(lane, len(requests))
+        now = self._clock()
+        for index, payload in enumerate(requests):
+            self._queues[lane].append(_Unit(job, index, payload, tokens, None, now))
+        self._wake.set()
+        return job.future
+
+    # -- dispatch -----------------------------------------------------------------------------
+
+    def bulk_budget(self):
+        """AIMD budget, trimmed so one bulk micro-batch should take about `slice_target_ms`."""
+        budget = self.aimd.budget
+        if self._tokens_per_ms:
+            budget = min(budget, int(self._tokens_per_ms * self.config.slice_target_ms))
+        return max(self.config.bulk_token_budget_min, budget)
+
+    def _budget(self, lane):
+        if lane is Lane.L0:
+            return self.config.l0_token_budget
+        if lane is Lane.L1:
+            return self.config.l1_token_budget
+        return self.bulk_budget()
+
+    def next_slice(self):
+        for lane in Lane:
+            self._purge(lane)
+            queue = self._queues[lane]
+            if not queue:
+                continue
+            if lane is Lane.L2:
+                self.aimd.update()
+            head = queue[0]
+            if head.key is None:
+                chosen, budget = [queue.popleft()], 0
+                padded = head.tokens
+            else:
+                budget = self._budget(lane)
+                bucket = head.key[1]
+                chosen = []
+                for unit in queue:
+                    if unit.key != head.key:
+                        continue
+                    if chosen and (len(chosen) + 1) * bucket > budget:
+                        break
+                    chosen.append(unit)
+                taken = {id(unit) for unit in chosen}
+                self._queues[lane] = collections.deque(u for u in queue if id(u) not in taken)
+                chosen.sort(key=lambda unit: unit.tokens)
+                padded = len(chosen) * bucket
+            now = self._clock()
+            wait_ms = max((now - unit.enqueued) * 1000.0 for unit in chosen)
+            self._waits[lane].append(wait_ms)
+            if lane is Lane.L0:
+                self.aimd.observe(wait_ms)
+            return Slice(lane, 'embed' if head.key is not None else 'score',
+                         head.key, chosen, padded, budget)
+        return None
+
+    def finish_slice(self, piece, results, duration_s):
+        if len(results) != len(piece.units):
+            return self.fail_slice(piece, RuntimeError('slice result count mismatch'))
+        now = self._clock()
+        self._busy.append((now, piece.lane, duration_s))
+        self._slice_s = 0.8 * self._slice_s + 0.2 * duration_s
+        if (piece.kind == 'embed' and piece.lane is not Lane.L0 and duration_s > 0
+                and piece.padded_tokens >= 0.5 * piece.budget):
+            sample = piece.padded_tokens / (duration_s * 1000.0)
+            self._tokens_per_ms = sample if self._tokens_per_ms is None else 0.8 * self._tokens_per_ms + 0.2 * sample
+        for unit, result in zip(piece.units, results):
+            job = unit.job
+            if job.future.done():
+                continue
+            job.results[unit.index] = result
+            job.remaining -= 1
+            if job.remaining == 0:
+                job.future.set_result(job.results)
+
+    def fail_slice(self, piece, error):
+        for unit in piece.units:
+            if not unit.job.future.done():
+                unit.job.future.set_exception(error)
+
+    async def run(self):
+        """Worker loop: always dispatch the highest-priority bounded slice next."""
+        while not self._closed:
+            piece = self.next_slice()
+            if piece is None:
+                self._wake.clear()
+                await self._wake.wait()
+                continue
+            started = self._clock()
+            try:
+                results = await self._execute(piece)
+            except Exception as error:  # noqa: BLE001 - the error reaches the waiting requests
+                self.fail_slice(piece, error)
+            else:
+                self.finish_slice(piece, results, self._clock() - started)
+            await asyncio.sleep(0)
+
+    def close(self):
+        self._closed = True
+        self._wake.set()
+
+    # -- observability ------------------------------------------------------------------------
+
+    def queue_depth(self, lane):
+        self._purge(lane)
+        return len(self._queues[lane])
+
+    def retry_after(self):
+        queued = sum(unit.tokens for unit in self._queues[Lane.L2])
+        seconds = math.ceil(queued / max(1, self.bulk_budget()) * self._slice_s)
+        return min(self.config.retry_after_max_s, max(self.config.retry_after_min_s, seconds))
+
+    def wait_p95_ms(self, lane):
+        return percentile95(self._waits[lane])
+
+    def busy_ratio(self, lane):
+        now = self._clock()
+        window = self.config.busy_window_s
+        while self._busy and self._busy[0][0] < now - window:
+            self._busy.popleft()
+        elapsed = min(window, max(now - self._started, 1e-9))
+        return min(1.0, sum(d for end, ln, d in self._busy if ln is lane) / elapsed)
+
+    def metrics_text(self):
+        return render_metrics(
+            waits={lane: self.wait_p95_ms(lane) for lane in Lane},
+            busy={lane: self.busy_ratio(lane) for lane in Lane},
+            depth={lane: self.queue_depth(lane) for lane in Lane},
+            bulk_token_budget=self.aimd.budget,
+            bulk_effective_budget=self.bulk_budget(),
+            backpressure_429_total=self.backpressure_429_total)
+
+
+def _number(value):
+    return repr(int(value)) if float(value).is_integer() else repr(round(float(value), 6))
+
+
+def render_metrics(*, waits, busy, depth, bulk_token_budget, bulk_effective_budget, backpressure_429_total):
+    """Prometheus text exposition format 0.0.4."""
+    lines = []
+
+    def family(name, kind, help_text, samples):
+        lines.append(f'# HELP {name} {help_text}')
+        lines.append(f'# TYPE {name} {kind}')
+        lines.extend(f'{name}{labels} {_number(value)}' for labels, value in samples)
+
+    family('lane_queue_wait_ms', 'gauge', 'p95 queue wait in milliseconds over recent slices, by lane.',
+           [(f'{{lane="{lane.name}"}}', waits[lane]) for lane in Lane])
+    family('lane_queue_depth', 'gauge', 'Queued work units, by lane.',
+           [(f'{{lane="{lane.name}"}}', depth[lane]) for lane in Lane])
+    family('bulk_token_budget', 'gauge', 'AIMD-controlled padded-token budget of one bulk micro-batch.',
+           [('', bulk_token_budget)])
+    family('bulk_effective_token_budget', 'gauge', 'Bulk budget after trimming to the micro-batch time target.',
+           [('', bulk_effective_budget)])
+    family('gpu_busy_ratio', 'gauge', 'Share of the last minute the GPU executed slices, by lane.',
+           [(f'{{lane="{lane.name}"}}', busy[lane]) for lane in Lane])
+    family('l2_backpressure_429_total', 'counter', 'Bulk requests refused with HTTP 429.',
+           [('', backpressure_429_total)])
+    return '\n'.join(lines) + '\n'
+
+
+METRICS_CONTENT_TYPE = b'text/plain; version=0.0.4; charset=utf-8'
+
+
+# --------------------------------------------------------------------------- /v1/classify
+
+CLASSIFY_INSTRUCTION = ('Given an alert description and a news article, judge whether the article '
+                        'matches what the alert describes')
+ROLE_ORDERS = ('canonical', 'article_first')
+MAX_CLASSIFY_BODY = 1024 * 1024
+MAX_ARTICLE_BYTES = 16 * 1024
+MAX_ALERT_BYTES = 2048
+MAX_ALERTS = 64
+MAX_CALIBRATION = 1e6
+_CLASSIFY_KEYS = frozenset({'article', 'alerts', 'instruction', 'role_order',
+                            'calibration_a', 'calibration_b'})
+
+
+@dataclasses.dataclass(frozen=True)
+class ClassifyRequest:
+    article: str
+    alerts: list
+    instruction: str | None
+    role_order: str
+    calibration_a: float
+    calibration_b: float
+
+
+def _calibration_value(body, name):
+    value = body[name]
+    if (type(value) not in (int, float) or not math.isfinite(value) or abs(value) > MAX_CALIBRATION):
+        raise InvalidRequest(name)
+    return float(value)
+
+
+def parse_classify_request(body):
+    """Validate one article against 1..MAX_ALERTS alert descriptions."""
+    if not isinstance(body, dict) or not _CLASSIFY_KEYS >= set(body):
+        raise InvalidRequest()
+    try:
+        article = rr.checked_text(body.get('article'), MAX_ARTICLE_BYTES, 'article')
+        alerts = body.get('alerts')
+        if not isinstance(alerts, list) or not 1 <= len(alerts) <= MAX_ALERTS:
+            raise InvalidRequest('alerts')
+        for alert in alerts:
+            rr.checked_text(alert, MAX_ALERT_BYTES, 'alerts')
+        instruction = body.get('instruction')
+        if instruction is not None:
+            rr.checked_text(instruction, rr.MAX_INSTRUCTION_BYTES, 'instruction')
+    except rr.InvalidRequest as exc:
+        raise InvalidRequest(exc.args[0] if exc.args else None) from None
+    role_order = body.get('role_order', 'canonical')
+    if not isinstance(role_order, str) or role_order not in ROLE_ORDERS:
+        raise InvalidRequest('role_order')
+    if ('calibration_a' in body) != ('calibration_b' in body):
+        raise InvalidRequest('calibration_b' if 'calibration_a' in body else 'calibration_a')
+    a, b = 1.0, 0.0  # identity Platt: the plain sigmoid of the raw margin
+    if 'calibration_a' in body:
+        a = _calibration_value(body, 'calibration_a')
+        b = _calibration_value(body, 'calibration_b')
+        if a <= 0:
+            raise InvalidRequest('calibration_a')  # a non-positive slope would invert the ranking
+    return ClassifyRequest(article, alerts, instruction, role_order, a, b)
+
+
+def classify_pairs(request):
+    """`(query, document)` pairs for the reranker prompt, in alert order.
+
+    `canonical` is the model's own orientation (the alert is the query, the article the document)
+    so the long article follows each alert. `article_first` makes the article the query: every
+    pair then starts with the same instruction and article, a long shared token prefix whose
+    KV cache the scorer computes once for all alerts.
+    """
+    if request.role_order == 'article_first':
+        return [(request.article, alert) for alert in request.alerts]
+    return [(alert, request.article) for alert in request.alerts]
+
+
+def chunk_alerts(count, size):
+    return [list(range(start, min(start + size, count))) for start in range(0, count, size)]
+
+
+def platt(margin, a, b):
+    """Calibrated probability sigmoid(a * margin + b), in [0, 1]."""
+    return rr.sigmoid(a * margin + b)
+
+
+def classify_response(margins, request, model):
+    if len(margins) != len(request.alerts) or any(
+            type(m) not in (int, float) or not math.isfinite(m) for m in margins):
+        raise RuntimeError('invalid classification margins')
+    return {'object': 'list', 'model': model, 'role_order': request.role_order,
+            'data': [{'object': 'classification', 'index': index,
+                      'score': platt(margin, request.calibration_a, request.calibration_b),
+                      'raw_margin': margin}
+                     for index, margin in enumerate(margins)]}
+
+
+# --------------------------------------------------------------------------- image preparation
+
+MAX_IMAGE_PIXELS = 40_000_000
+
+
+def prepare_image(image_bytes, max_edge=emb.DEFAULT_IMAGE_MAX_EDGE):
+    """GPU-side helper: decode, EXIF-orient, convert to RGB and downscale to <= max_edge."""
+    from PIL import Image, ImageOps
+
+    if type(max_edge) is not int or not emb.MIN_IMAGE_MAX_EDGE <= max_edge <= emb.MAX_IMAGE_MAX_EDGE:
+        raise emb.InvalidRequest('input')
+    Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
+    bomb_error = getattr(Image, 'DecompressionBombError', ValueError)
+    try:
+        with Image.open(io.BytesIO(image_bytes)) as opened:
+            width, height = opened.size
+            if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
+                raise emb.InvalidRequest('input')
+            oriented = ImageOps.exif_transpose(opened)
+            try:
+                rgb = oriented.convert('RGB')
+            finally:
+                if oriented is not opened:
+                    oriented.close()
+        width, height = rgb.size
+        if max(width, height) > max_edge:
+            if width >= height:
+                new_size = (max_edge, max(1, round(height * max_edge / width)))
+            else:
+                new_size = (max(1, round(width * max_edge / height)), max_edge)
+            resized = rgb.resize(new_size, Image.Resampling.BICUBIC)
+            rgb.close()
+            return resized
+        return rgb
+    except emb.InvalidRequest:
+        raise
+    except (ValueError, OSError, SyntaxError, bomb_error):
+        raise emb.InvalidRequest('input') from None
+
+
+# --------------------------------------------------------------------------- frontend and wire adapters
+
+IMAGE_TOKEN_ESTIMATE = 256  # soft-token estimate used only to pick a bucket for image items
+
+
+@dataclasses.dataclass(frozen=True)
+class ScoreRequest:
+    """One reranker scoring slice: `(query, document)` pairs sharing an instruction."""
+    pairs: tuple
+    instruction: str | None
+    truncate: bool
+    direction: str
+
+
+def estimate_tokens_by_bytes(texts):
+    """Fallback length estimate (about three UTF-8 bytes per token) when no tokenizer is available."""
+    return [max(1, -(-len(text.encode('utf-8')) // 3)) for text in texts]
+
+
+class InferenceFrontend:
+    """Turn whole requests into scheduler work in the GPU container: one call per request.
+
+    `execute` runs one `Slice` on the GPU (in the single CUDA thread) and returns one result per
+    unit. Embedding vectors are float lists; a scoring result is a margin list, or None when a
+    pair exceeds the model window.
+    """
+
+    def __init__(self, execute, *, estimate_tokens=estimate_tokens_by_bytes, prepare=prepare_image,
+                 config=None, clock=time.monotonic):
+        self._estimate_tokens = estimate_tokens
+        self._prepare = prepare
+        self._scheduler = PriorityScheduler(execute, clock=clock, config=config)
+        self._worker = None
+
+    @property
+    def scheduler(self):
+        return self._scheduler
+
+    def _ensure_worker(self):
+        if self._worker is None or self._worker.done():
+            self._worker = asyncio.get_running_loop().create_task(self._scheduler.run())
+
+    async def embed(self, items, lane):
+        self._ensure_worker()
+        loop = asyncio.get_running_loop()
+        texts = [item['text'] for item in items if 'text' in item]
+        counts = iter(self._estimate_tokens(texts)) if texts else iter(())
+        entries, images = [], []
+        try:
+            for item in items:
+                if item['type'] == 'text':
+                    entries.append(('text', item['text'], next(counts)))
+                    continue
+                image = await loop.run_in_executor(
+                    None, self._prepare, item['bytes'], item.get('max_edge', emb.DEFAULT_IMAGE_MAX_EDGE))
+                images.append(image)
+                if 'text' in item:
+                    # `text` first keeps the prompt tokens right after <bos> (the legacy contract).
+                    entries.append(('joint', {'text': item['text'], 'image': image},
+                                    next(counts) + IMAGE_TOKEN_ESTIMATE))
+                else:
+                    entries.append(('image', image, IMAGE_TOKEN_ESTIMATE))
+            return await self._scheduler.submit_embed(lane, entries)
+        except asyncio.CancelledError:
+            images.clear()  # a slice may still be reading them; the garbage collector frees them
+            raise
+        finally:
+            for image in images:
+                image.close()
+
+    async def rerank(self, request):
+        self._ensure_worker()
+        score = ScoreRequest(tuple((request.query, text) for text in request.texts), request.instruction,
+                             request.truncate, request.truncation_direction)
+        return (await self._scheduler.submit_score(Lane.L0, [score]))[0]
+
+    async def classify(self, request):
+        self._ensure_worker()
+        pairs = classify_pairs(request)
+        chunks = chunk_alerts(len(pairs), self._scheduler.config.classify_chunk_alerts)
+        scores = [ScoreRequest(tuple(pairs[i] for i in chunk), request.instruction or CLASSIFY_INSTRUCTION,
+                               False, 'right') for chunk in chunks]
+        results = await self._scheduler.submit_score(Lane.L1, scores)
+        if any(margins is None for margins in results):
+            return None
+        return [margin for margins in results for margin in margins]
+
+    async def metrics(self):
+        return self._scheduler.metrics_text()
+
+    def close(self):
+        self._scheduler.close()
+        if self._worker is not None:
+            self._worker.cancel()
+
+
+async def to_wire(call):
+    """Convert expected failures to plain dicts so they cross the Modal boundary unchanged."""
+    try:
+        return await call
+    except Overloaded as exc:
+        return {'overloaded': exc.retry_after}
+    except emb.InvalidRequest as exc:
+        return {'invalid': exc.param}
+
+
+def from_wire(value):
+    if isinstance(value, dict) and 'overloaded' in value:
+        raise Overloaded(value['overloaded'])
+    if isinstance(value, dict) and 'invalid' in value:
+        raise emb.InvalidRequest(value['invalid'])
+    return value
+
+
+class ModalBackend:
+    """CPU-gateway adapter: exactly one remote GPU-class call per HTTP request."""
+
+    def __init__(self, inference):
+        self._inference = inference
+
+    async def embed(self, items, lane):
+        return from_wire(await self._inference.embed.remote.aio(items, lane))
+
+    async def rerank(self, request):
+        return from_wire(await self._inference.rerank.remote.aio(request))
+
+    async def classify(self, request):
+        return from_wire(await self._inference.classify.remote.aio(request))
+
+    async def metrics(self):
+        return await self._inference.metrics.remote.aio()
+
+
+# --------------------------------------------------------------------------- ASGI boundary
+
+def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision):
+    """Authenticate, validate on CPU, then hand whole requests to `backend` in one call each.
+
+    `backend` provides `async embed(items, lane)`, `async rerank(request)`,
+    `async classify(request)` and `async metrics()`; it raises `Overloaded` when bulk is full.
+    """
+    if not token or any(not '!' <= c <= '~' for c in token):
+        raise ValueError('INFERENCE_API_KEY must be a nonempty printable ASCII bearer token without spaces')
+    expected = ('Bearer ' + token).encode()
+    routes = {'/health': 'GET', '/metrics': 'GET', '/v1/embeddings': 'POST',
+              '/rerank': 'POST', '/v1/classify': 'POST'}
+
+    async def app(scope, receive, send):
+        if scope['type'] == 'lifespan':
+            while True:
+                message = await receive()
+                if message['type'] == 'lifespan.startup':
+                    await send({'type': 'lifespan.startup.complete'})
+                elif message['type'] == 'lifespan.shutdown':
+                    await send({'type': 'lifespan.shutdown.complete'})
+                    return
+        if scope['type'] != 'http':
+            return
+
+        async def respond(status, raw, content_type=b'application/json', extra=()):
+            headers = [(b'content-type', content_type), (b'content-length', str(len(raw)).encode()), *extra]
+            await send({'type': 'http.response.start', 'status': status, 'headers': headers})
+            await send({'type': 'http.response.body', 'body': raw})
+
+        async def reply(status, body, extra=()):
+            await respond(status, json.dumps(body, allow_nan=False).encode(), extra=extra)
+
+        async def error(status, code, param=None, extra=()):
+            kind = 'rate_limit_error' if status == 429 else 'invalid_request_error' if status < 500 else 'server_error'
+            await reply(status, {'error': {'message': code, 'type': kind, 'code': code, 'param': param}},
+                        extra=extra)
+
+        headers = scope.get('headers', [])
+        authorization = [value for name, value in headers if name.lower() == b'authorization']
+        if len(authorization) != 1 or not hmac.compare_digest(authorization[0], expected):
+            await error(401, 'unauthorized', extra=[(b'www-authenticate', b'Bearer')])
+            return
+        path, method = scope['path'], scope['method']
+        if path not in routes:
+            await error(404, 'not_found')
+            return
+        if method != routes[path]:
+            await error(405, 'method_not_allowed')
+            return
+        if path == '/health':
+            await reply(200, {'status': 'ok', 'embedder': {'model': emb.MODEL, 'revision': embedder_revision},
+                              'reranker': {'model': reranker_model, 'revision': reranker_revision},
+                              'modalities': ['text', 'image'], 'lanes': [lane.name for lane in Lane]})
+            return
+        if path == '/metrics':
+            try:
+                text = await backend.metrics()
+            except Exception:
+                await error(503, 'metrics_unavailable')
+                return
+            await respond(200, text.encode(), METRICS_CONTENT_TYPE)
+            return
+
+        limit = {'/v1/embeddings': emb.MAX_MULTIMODAL_BODY, '/rerank': rr.MAX_BODY,
+                 '/v1/classify': MAX_CLASSIFY_BODY}[path]
+        try:
+            raw = bytearray()
+            while True:
+                message = await receive()
+                if message['type'] == 'http.disconnect':
+                    return
+                chunk = message.get('body', b'')
+                if len(raw) + len(chunk) > limit:
+                    raise InvalidRequest()
+                raw.extend(chunk)
+                if not message.get('more_body', False):
+                    break
+            parsed = json.loads(raw, object_pairs_hook=emb.unique_members)
+            if path == '/v1/embeddings':
+                items = emb.request_inputs(parsed)
+                encoding_format = emb.request_encoding_format(parsed)
+                header = [value for name, value in headers if name.lower() == PRIORITY_HEADER]
+                if len(header) > 1:
+                    raise InvalidRequest('priority')
+                lane = resolve_embed_lane(parsed, header[0].decode('latin-1').strip().lower() if header else None,
+                                          len(items))
+                request = items
+            elif path == '/rerank':
+                request = rr.parse_request(parsed)
+            else:
+                request = parse_classify_request(parsed)
+        except (ValueError, UnicodeError, RecursionError) as exc:
+            param = getattr(exc, 'param', None)
+            if param is None and isinstance(exc, rr.InvalidRequest) and exc.args:
+                param = exc.args[0]
+            await error(400, 'invalid_request', param)
+            return
+
+        try:
+            if path == '/v1/embeddings':
+                vectors = await backend.embed(request, int(lane))
+                result = emb.response_vectors(vectors, len(request), encoding_format)
+            elif path == '/rerank':
+                margins = await backend.rerank(request)
+                result = rr.response_ranks(margins, request) if margins is not None else None
+            else:
+                margins = await backend.classify(request)
+                result = classify_response(margins, request, reranker_model) if margins is not None else None
+        except Overloaded as exc:
+            await error(429, 'rate_limited', extra=[(b'retry-after', str(exc.retry_after).encode())])
+            return
+        except emb.InvalidRequest as exc:
+            await error(400, 'invalid_request', exc.param)
+            return
+        except Exception:
+            # Dependency errors may contain inputs; never return or log their payloads.
+            await error(503, {'/v1/embeddings': 'encoding_failed', '/rerank': 'reranking_failed'}
+                        .get(path, 'classification_failed'))
+            return
+        if result is None:
+            await error(400, 'input_too_long', 'texts' if path == '/rerank' else 'article')
+            return
+        await reply(200, result)
+
+    return app

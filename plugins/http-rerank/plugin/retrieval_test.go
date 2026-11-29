@@ -450,3 +450,65 @@ func TestTailPreservationWhenCandidateCountBelowLimit(t *testing.T) {
 		})
 	}
 }
+
+func TestNewUsesDedicatedPooledHTTP2Transport(t *testing.T) {
+	transport, ok := New().(retriever).client.Transport.(*http.Transport)
+	if !ok || transport == http.DefaultTransport {
+		t.Fatalf("expected a dedicated *http.Transport, got %T", New().(retriever).client.Transport)
+	}
+	if transport.MaxIdleConnsPerHost != 32 || transport.MaxIdleConns != 64 {
+		t.Fatalf("idle pool = %d per host, %d total; want 32 and 64", transport.MaxIdleConnsPerHost, transport.MaxIdleConns)
+	}
+	if !transport.ForceAttemptHTTP2 {
+		t.Fatal("HTTP/2 must stay enabled for the reranker")
+	}
+	if transport.IdleConnTimeout <= 0 || transport.TLSHandshakeTimeout <= 0 || transport.DialContext == nil {
+		t.Fatal("idle, handshake and dial timeouts must be bounded")
+	}
+	if transport.Proxy == nil {
+		t.Fatal("proxy settings from the environment must still apply")
+	}
+	if other := New().(retriever).client.Transport; other == http.RoundTripper(transport) {
+		t.Fatal("each retriever must own its transport")
+	}
+}
+
+func TestDedicatedTransportNegotiatesHTTP2AndKeepsChecksIntact(t *testing.T) {
+	const key = "placeholder-key"
+	t.Setenv("RERANKER_API_KEY", key)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		if r.ProtoMajor != 2 {
+			t.Errorf("request used HTTP/%d, want HTTP/2", r.ProtoMajor)
+		}
+		io.WriteString(w, `[{"index":0,"score":1},{"index":1,"score":3},{"index":2,"score":2}]`)
+	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+
+	r := New().(retriever)
+	// Trust only the test server's certificate; every other transport setting stays as shipped.
+	transport := r.client.Transport.(*http.Transport)
+	transport.TLSClientConfig = server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	answer, err := r.Search(context.Background(), searchRequest(server.URL+"/rerank", ""))
+	if err != nil || len(answer.Ranking) != 3 || answer.Ranking[0].SegmentID != "b" {
+		t.Fatalf("expected the reranked order b, c, a over HTTP/2, got %+v, %v", answer, err)
+	}
+	if snap := r.Diagnostics(); snap.Succeeded != 1 || snap.Fallbacks != 0 {
+		t.Fatalf("expected one clean success, got %+v", snap)
+	}
+
+	// Redirects stay refused: the dedicated transport must not change the client's redirect policy.
+	redirect := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/elsewhere", http.StatusFound)
+	}))
+	defer redirect.Close()
+	r.client.Transport = redirect.Client().Transport
+	req := searchRequest(redirect.URL+"/rerank", `,"fallback_on_error":true`)
+	req.Limit = 1
+	answer, err = r.Search(context.Background(), req)
+	if err != nil || len(answer.Ranking) != 1 || !strings.Contains(answer.Ranking[0].Explanation, "HTTP 302") {
+		t.Fatalf("a redirect must degrade to the base profile, got %+v, %v", answer, err)
+	}
+}
