@@ -183,6 +183,7 @@ func TestVectorSpaceRegistryAndNamedSpaceCoverage(t *testing.T) {
 	}
 	_, legacySpaces, legacyTotal, err := store.VectorSpaces(ctx, org, c.ID)
 	if err != nil || legacyTotal != total || len(legacySpaces) != len(spaces) ||
+		legacySpaces[0].ID != served.ID || legacySpaces[1].ID != evaluation.ID ||
 		legacySpaces[0].Segments != 2 || legacySpaces[0].VersionsCovered != 1 || *legacySpaces[0].TotalSegments != 2 ||
 		legacySpaces[1].Segments != 1 || legacySpaces[1].VersionsCovered != 0 || *legacySpaces[1].TotalSegments != 2 {
 		t.Fatalf("legacy NULL segment_count vector spaces: %+v, total %d, err %v", legacySpaces, legacyTotal, err)

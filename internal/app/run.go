@@ -171,6 +171,8 @@ type RetrievalConfig struct {
 	// (default true when omitted).
 	ProfileFallback *bool `json:"profile_fallback,omitempty"`
 	// CoverageRefresh paces background snapshots (Go duration, default 10s).
+	// It also caps the API search-path CoverageCache TTL (bounded at 5s) when
+	// set below 5s.
 	CoverageRefresh string `json:"coverage_refresh"`
 	// HydrationBlobCacheBytes bounds the API's in-memory content-addressed text
 	// blob LRU cache in bytes (default 64 MiB; 0 disables; at most 1 GiB).

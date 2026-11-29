@@ -2,6 +2,7 @@ package postgres_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
@@ -443,6 +445,23 @@ func TestFastFacets(t *testing.T) {
 		t.Fatalf("restored transaction_timeout = %q (%v), want 50ms", restoredTimeout, err)
 	}
 
+	// Request-path sampling does not request the snapshot refresh's elevated
+	// work_mem even when the request context has a long deadline (>10s).
+	sampleTracer := &facetConfigTracer{}
+	sampleCfg := pool.Config().Copy()
+	sampleCfg.ConnConfig.Tracer = sampleTracer
+	samplePool, err := pgxpool.NewWithConfig(ctx, sampleCfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer samplePool.Close()
+	if _, err = (postgres.RecordStore{Pool: samplePool}).SampleFacets(ctx, scope.Organization, routed(fields[:1], nil, sampled)); err != nil {
+		t.Fatalf("sample facets with tracer: %v", err)
+	}
+	if !sampleTracer.sawStmt || sampleTracer.workMem != "" {
+		t.Fatalf("sample facets work_mem = %q (seen=%t), want empty", sampleTracer.workMem, sampleTracer.sawStmt)
+	}
+
 	// A failed snapshot refresh shrinks its lease to a short back-off instead
 	// of holding the full 6-minute refresh lease.
 	broken, _, err := cs.Create(ctx, scope, corpus.CreateInput{Key: "broken-snap", Name: "Broken"})
@@ -450,8 +469,10 @@ func TestFastFacets(t *testing.T) {
 		t.Fatal(err)
 	}
 	publishFaceted(t, ctx, pool, svc, scope, g.ID, broken.ID, "bad-date", map[string]any{"metadata.published_at": "not-a-timestamp"})
-	if err = rs.RefreshFacetSnapshot(ctx, scope.Organization, broken.ID, g.ID, []content.FacetField{{Field: "metadata.published_at", Type: "datetime"}}); err == nil {
-		t.Fatal("malformed datetime refresh succeeded, want error")
+	err = rs.RefreshFacetSnapshot(ctx, scope.Organization, broken.ID, g.ID, []content.FacetField{{Field: "metadata.published_at", Type: "datetime"}})
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "22007" {
+		t.Fatalf("malformed datetime refresh error = %v, want PostgreSQL 22007 invalid_datetime_format", err)
 	}
 	var leaseShort bool
 	if err = pool.QueryRow(ctx, `SELECT refreshing_until IS NOT NULL AND refreshing_until <= now() + interval '1 minute' FROM facet_snapshots WHERE organization=$1 AND corpus_id=$2`, scope.Organization, broken.ID).Scan(&leaseShort); err != nil || !leaseShort {

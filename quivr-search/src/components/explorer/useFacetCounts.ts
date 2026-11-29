@@ -159,7 +159,8 @@ export function useFacetCounts({
         s.exact = s.exact.then(async () => {
           await sleep(SNAPSHOT_WARM_WAIT_MS, signal);
           if (signal.aborted) return;
-          for (const name of names) {
+          for (let i = 0; i < names.length; i++) {
+            const name = names[i];
             if (signal.aborted) return;
             try {
               const data = await ask(name, "fast");
@@ -169,9 +170,17 @@ export function useFacetCounts({
               }
             } catch (e) {
               if (over(e)) return;
+              s.refineFailed.add(name);
+              put(name, (count) =>
+                count?.key === s.key ? { ...count, refining: false, refineError: message(e) } : undefined,
+              );
+              for (const rest of names.slice(i + 1)) {
+                put(rest, (count) => (count?.key === s.key ? { ...count, refining: false } : undefined));
+              }
+              return;
             }
             // Snapshot is still warming; keep the fast sample estimate cleanly.
-            for (const rest of names.slice(names.indexOf(name))) {
+            for (const rest of names.slice(i)) {
               put(rest, (count) => (count?.key === s.key ? { ...count, refining: false } : undefined));
             }
             return;
