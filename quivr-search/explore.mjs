@@ -622,6 +622,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     const pageLimit = Math.min(100, Math.max(limit * 2, 50));
     const collected = [];
     const seen = new Set();
+    const acceptedAt = new Map();
     let cursor = "";
     let bounded = false;
     for (let page = 0; page < maxPages && collected.length < limit; page++) {
@@ -654,6 +655,8 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
           break;
         }
         seen.add(entry.record.record_id);
+        const at = Date.parse(entry.version.accepted_at);
+        acceptedAt.set(entry.record.record_id, Number.isFinite(at) ? at : -Infinity);
         collected.push(entry.record);
       }
       const next = nonEmpty(response.data?.next_page_cursor);
@@ -669,7 +672,7 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
       }
       cursor = next;
     }
-    return { items: collected, ...(bounded ? { bounded: true } : {}) };
+    return { items: collected, acceptedAt, ...(bounded ? { bounded: true } : {}) };
   }
 
   // One listing page of the corpora under the predicates, newest first.
@@ -723,28 +726,46 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
     if (shouldSplit) {
       const lanes = new Map(ids.map((id) => [id, { cursor: null, skip: 0, last: null }]));
       const scanBroadCorpora = async (targetIds) => {
-        let sawFailure = false;
+        const failedIds = new Set();
+        const emptyIds = new Set();
+        const acceptedAt = new Map();
         const results = await Promise.all(
           targetIds.map((id) =>
-            scanUnfilteredImages([id], limit, signal, listBudget, { maxPages: 1 }).catch((err) => {
-              if (signal?.aborted) throw err;
-              sawFailure = true;
-              return { items: [], bounded: false };
-            }),
+            scanUnfilteredImages([id], limit, signal, listBudget, { maxPages: 1 })
+              .then((res) => ({ id, res }))
+              .catch((err) => {
+                if (signal?.aborted) throw err;
+                failedIds.add(id);
+                return { id, res: { items: [], bounded: false } };
+              }),
           ),
         );
         const seen = new Set();
         const items = [];
         let bounded = false;
-        for (const res of results) {
+        for (const { id, res } of results) {
           if (res.bounded) bounded = true;
+          if (!failedIds.has(id) && !res.items.length) emptyIds.add(id);
           for (const rec of res.items) {
             if (seen.has(rec.record_id)) continue;
             seen.add(rec.record_id);
+            const at = res.acceptedAt?.get(rec.record_id);
+            acceptedAt.set(rec.record_id, at ?? -Infinity);
             items.push(rec);
           }
         }
-        return { items: items.slice(0, limit), bounded: bounded || items.length > limit, sawFailure };
+        items.sort((a, b) => {
+          const da = acceptedAt.get(a.record_id) ?? -Infinity;
+          const db = acceptedAt.get(b.record_id) ?? -Infinity;
+          if (da !== db) return db - da;
+          return String(b.record_id).localeCompare(String(a.record_id));
+        });
+        return {
+          items: items.slice(0, limit),
+          bounded: bounded || items.length > limit,
+          failedIds,
+          emptyIds,
+        };
       };
       try {
         const split = await listApart(ids, effective, limit, { lanes, excluded: [], done: [] }, signal, listBudget, isolatedCodes);
@@ -756,7 +777,13 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
             const scanned = await scanBroadCorpora(broadIds);
             if (scanned.items.length) {
               const matched = new Set(scanned.items.map((r) => r.source?.corpus_id).filter(Boolean));
-              const remainingExcluded = (split.excluded_corpora || []).filter((e) => !matched.has(e.corpus_id));
+              const remainingExcluded = (split.excluded_corpora || [])
+                .filter((e) => !matched.has(e.corpus_id))
+                .map((e) =>
+                  scanned.failedIds.has(e.corpus_id)
+                    ? { corpus_id: e.corpus_id, fields: [], reason: "unavailable" }
+                    : e,
+                );
               return {
                 items: scanned.items,
                 ...(remainingExcluded.length ? { excluded_corpora: remainingExcluded } : {}),
@@ -773,9 +800,17 @@ export function createExplorer({ upstream, readable, picked, demo, history }) {
         if (modality === "image" && !predicates.length && error.code === "filter_too_broad") {
           const scanned = await scanBroadCorpora(ids);
           if (scanned.items.length) {
-            return { items: scanned.items, ...(scanned.bounded ? { bounded: true } : {}) };
+            const excluded_corpora = [
+              ...[...scanned.failedIds].map((corpus_id) => ({ corpus_id, fields: [], reason: "unavailable" })),
+              ...[...scanned.emptyIds].map((corpus_id) => ({ corpus_id, fields: [], reason: "filter_too_broad" })),
+            ];
+            return {
+              items: scanned.items,
+              ...(excluded_corpora.length ? { excluded_corpora } : {}),
+              ...(scanned.bounded ? { bounded: true } : {}),
+            };
           }
-          if (scanned.sawFailure) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
+          if (scanned.failedIds.size > 0) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
           return { items: [] };
         }
         throw error;
