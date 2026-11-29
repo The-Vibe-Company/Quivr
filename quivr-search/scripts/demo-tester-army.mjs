@@ -1241,7 +1241,7 @@ async function runBrowserPhase(opts, discovered) {
           const tabs = [
             ["feed", "Fil", "main.feed-board"],
             ["explorer", "Explorer", "main.explorer-board"],
-            ["alerts", "Alertes", "main.alerts-board, main.board-single:not(.sources-board)"],
+            ["alerts", "Alertes", "main.alerts-board"],
             ["sources", "Sources", "main.sources-board"],
             ["admin", "Admin", "main.admin-board"],
           ];

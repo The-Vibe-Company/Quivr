@@ -346,17 +346,36 @@ test("la galerie tient sans débordement horizontal à 1440, 900 et 390 px, en c
         (el) => el.getBoundingClientRect().right,
       ),
     );
+    const maxTagRight = Math.max(
+      0,
+      ...Array.from(document.querySelectorAll<HTMLElement>(".photo-tag")).map(
+        (el) => el.getBoundingClientRect().right,
+      ),
+    );
+    const maxOverlayOverflow = Math.max(
+      0,
+      ...cardEls.flatMap((card) => {
+        const cardRight = card.getBoundingClientRect().right;
+        return Array.from(card.querySelectorAll<HTMLElement>(".photo-tag, .photo-similar")).map(
+          (el) => el.getBoundingClientRect().right - cardRight,
+        );
+      }),
+    );
     return {
       innerWidth,
       scrollWidth,
       maxCardRight,
       maxSimilarRight,
+      maxTagRight,
+      maxOverlayOverflow,
       maxPerRow: Math.max(0, ...rows.values()),
     };
   });
   expect(portraitMetrics.scrollWidth).toBeLessThanOrEqual(portraitMetrics.innerWidth);
   expect(portraitMetrics.maxCardRight).toBeLessThanOrEqual(portraitMetrics.innerWidth + 0.5);
   expect(portraitMetrics.maxSimilarRight).toBeLessThanOrEqual(portraitMetrics.innerWidth + 0.5);
+  expect(portraitMetrics.maxTagRight).toBeLessThanOrEqual(portraitMetrics.innerWidth + 0.5);
+  expect(portraitMetrics.maxOverlayOverflow).toBeLessThanOrEqual(0.5);
   expect(portraitMetrics.maxPerRow).toBeLessThanOrEqual(2);
   // On a short desktop window the gallery scrolls inside the board, never the page,
   // and resets its scroll position when switching corpora.
