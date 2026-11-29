@@ -91,11 +91,17 @@ var metadataCatalogSync string
 // schema expansion. Install it atomically before any source is marked indexed.
 // A canceled attempt leaves all unpopulated sources on the bounded read path.
 func ensureMetadataCatalogSync(ctx context.Context, conn *pgx.Conn) error {
+	// The statement triggers replace an earlier per-row trigger of the same
+	// name; transition tables tell the two generations apart. The first keeps
+	// that name and function so earlier binaries still find it installed.
 	var installed bool
-	if err := conn.QueryRow(ctx, `SELECT EXISTS(SELECT FROM pg_trigger
- WHERE tgrelid='projection_metadata'::regclass AND tgname='projection_metadata_filter_sync'
- AND tgenabled='O' AND NOT tgisinternal
- AND tgfoid=to_regprocedure('projection_metadata_filter_sync()'))`).Scan(&installed); err != nil {
+	if err := conn.QueryRow(ctx, `SELECT count(*)=4 FROM pg_trigger
+ WHERE tgrelid='projection_metadata'::regclass AND tgenabled='O' AND NOT tgisinternal AND (
+  (tgname='projection_metadata_filter_mark' AND tgfoid=to_regprocedure('projection_metadata_filter_mark()') AND tgtype&1=1)
+  OR (tgname IN ('projection_metadata_filter_sync','projection_metadata_filter_sync_update') AND tgnewtable IS NOT NULL
+      AND tgfoid=to_regprocedure('projection_metadata_filter_sync()') AND tgtype&1=0)
+  OR (tgname='projection_metadata_filter_sync_delete' AND tgoldtable IS NOT NULL
+      AND tgfoid=to_regprocedure('projection_metadata_filter_sync()') AND tgtype&1=0))`).Scan(&installed); err != nil {
 		return err
 	}
 	if installed {
