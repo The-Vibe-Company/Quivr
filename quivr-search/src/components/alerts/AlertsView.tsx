@@ -409,7 +409,7 @@ export function AlertsView({
 
   if (status !== "ready")
     return (
-      <main className="board board-single">
+      <main className="board board-single alerts-board">
         <h1 className="visually-hidden">Alertes</h1>
         <section className="panel panel-pad">
           {status === "loading" && <LoadingState label="Chargement des alertes…" />}

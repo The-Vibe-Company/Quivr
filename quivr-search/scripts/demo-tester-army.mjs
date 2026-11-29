@@ -1239,10 +1239,10 @@ async function runBrowserPhase(opts, discovered) {
         // Step 8: Rail tabs sweep (Fil, Explorer, Alertes, Sources, Admin)
         await runStep("rail_tabs_sweep", async () => {
           const tabs = [
-            ["feed", "Fil", "main.feed-board, main.board"],
+            ["feed", "Fil", "main.feed-board"],
             ["explorer", "Explorer", "main.explorer-board"],
-            ["alerts", "Alertes", "main.board"],
-            ["sources", "Sources", "main.board"],
+            ["alerts", "Alertes", "main.alerts-board, main.board-single:not(.sources-board)"],
+            ["sources", "Sources", "main.sources-board"],
             ["admin", "Admin", "main.admin-board"],
           ];
           for (const [section, label, selector] of tabs) {

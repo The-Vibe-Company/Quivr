@@ -317,6 +317,47 @@ test("la galerie tient sans débordement horizontal à 1440, 900 et 390 px, en c
       expect(fits, `${viewport.width}x${viewport.height} ${scheme}`).toBe(true);
     }
   }
+  // Portrait photos (shape = 0.6) on 390px mobile must stay at most 2 per row
+  // and keep every overlay / "Similaires" button strictly inside the viewport.
+  for (const photo of engine.ws.photos) {
+    if (photo.media) {
+      photo.media.width = 600;
+      photo.media.height = 1000;
+    }
+  }
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/?view=explorer&modality=image");
+  await expect(cards(page)).toHaveCount(3);
+  const portraitMetrics = await page.evaluate(() => {
+    const innerWidth = window.innerWidth;
+    const scrollWidth = document.documentElement.scrollWidth;
+    const cardEls = Array.from(document.querySelectorAll<HTMLElement>(".photo-card"));
+    const rows = new Map<number, number>();
+    let maxCardRight = 0;
+    for (const el of cardEls) {
+      const r = el.getBoundingClientRect();
+      maxCardRight = Math.max(maxCardRight, r.right);
+      const rowKey = Math.round(r.top / 20);
+      rows.set(rowKey, (rows.get(rowKey) || 0) + 1);
+    }
+    const maxSimilarRight = Math.max(
+      0,
+      ...Array.from(document.querySelectorAll<HTMLElement>(".photo-similar")).map(
+        (el) => el.getBoundingClientRect().right,
+      ),
+    );
+    return {
+      innerWidth,
+      scrollWidth,
+      maxCardRight,
+      maxSimilarRight,
+      maxPerRow: Math.max(0, ...rows.values()),
+    };
+  });
+  expect(portraitMetrics.scrollWidth).toBeLessThanOrEqual(portraitMetrics.innerWidth);
+  expect(portraitMetrics.maxCardRight).toBeLessThanOrEqual(portraitMetrics.innerWidth + 0.5);
+  expect(portraitMetrics.maxSimilarRight).toBeLessThanOrEqual(portraitMetrics.innerWidth + 0.5);
+  expect(portraitMetrics.maxPerRow).toBeLessThanOrEqual(2);
   // On a short desktop window the gallery scrolls inside the board, never the page,
   // and resets its scroll position when switching corpora.
   await page.setViewportSize({ width: 1440, height: 480 });
