@@ -87,12 +87,12 @@ def _local_files(image):
 app = modal.App('quivr-inference')
 _gpu_image = (modal.Image.debian_slim(python_version='3.12')
               .pip_install('torch==2.8.0', 'torchvision==0.23.0', index_url='https://download.pytorch.org/whl/cu126')
-              .pip_install('sentence-transformers==6.1.0', 'transformers==5.19.0', 'huggingface-hub==2.5.0',
+              .pip_install('sentence-transformers==6.1.0', 'transformers==5.19.0',
                            'sentencepiece==0.2.1', 'pillow==13.0.0'))
 if RERANKER_QUANT == 'fp8':
     _gpu_image = _gpu_image.pip_install('torchao==0.13.0')
-gpu_image = _local_files(
-    _gpu_image
+gpu_image = (
+    _local_files(_gpu_image)
     .env({'HF_HOME': '/opt/huggingface', 'HF_HUB_DISABLE_TELEMETRY': '1', 'TOKENIZERS_PARALLELISM': 'false'})
     .run_function(cache_model, args=(EMBEDDER[0], EMBEDDER[1], EMBEDDER[2], '/models/embedder',
                                      ['*.bin', '*.h5', '*.msgpack', '*.ot', 'onnx/*']))

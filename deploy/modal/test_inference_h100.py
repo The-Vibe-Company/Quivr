@@ -271,6 +271,15 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         scheduler.finish_slice(piece, [None] * len(piece.units), 0.100)  # 81.92 tokens per ms
         self.assertEqual(scheduler.bulk_budget(), int(8192 / 100.0 * 15.0))
 
+    async def test_small_bulk_slice_does_not_collapse_throughput_estimate(self):
+        scheduler = self.make(bulk_token_budget_initial=8192, bulk_token_budget_min=640,
+                              bulk_token_budget_cap=8192, slice_target_ms=50.0)
+        # Fewer than 4 units carry fixed eager overhead and must not trap bulk_budget at the floor.
+        scheduler.submit_embed(Lane.L2, embed_entries(1, 640))
+        piece = scheduler.next_slice()
+        scheduler.finish_slice(piece, [None], 0.100)
+        self.assertEqual(scheduler.bulk_budget(), 8192)
+
     async def test_run_loop_serves_l0_before_queued_bulk_and_returns_results(self):
         calls = []
 
