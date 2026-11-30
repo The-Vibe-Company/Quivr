@@ -366,6 +366,29 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scheduler.bulk_budget('text'), 16384)  # trimmed, then held at the text floor
         self.assertEqual(scheduler.bulk_budget('image'), 4096)
 
+    async def test_default_slice_target_ms_is_20ms_and_bounds_slow_l2_slices_for_l0_fairness(self):
+        defaults = core.SchedulerConfig()
+        self.assertEqual(defaults.slice_target_ms, 20.0)
+        clock = FakeClock()
+        scheduler = core.PriorityScheduler(clock=clock)
+        # Simulate a 32,768-token bulk text slice taking 40 ms (819.2 tokens/ms).
+        # With slice_target_ms=20.0, budget trims immediately to ~16,384 instead of allowing 65k slices.
+        scheduler.submit_embed(Lane.L2, embed_entries(64, 512))
+        piece = scheduler.next_slice()
+        self.assertEqual(piece.padded_tokens, 32768)
+        scheduler.finish_slice(piece, [None] * 64, 0.040)
+        self.assertEqual(scheduler.bulk_budget('text'), int(32768 / 40.0 * 20.0))
+        # L0 still preempts L2, while aged L1/L2 still receive single-slice starvation promotion.
+        scheduler.submit_embed(Lane.L2, embed_entries(32, 512))
+        scheduler.submit_score(Lane.L0, ['live-rerank'])
+        self.assertEqual(scheduler.next_slice().lane, Lane.L0)
+        clock.advance_ms(defaults.l2_starvation_ms)
+        scheduler.submit_score(Lane.L0, ['live-rerank-2'])
+        promoted = scheduler.next_slice()
+        self.assertEqual(promoted.lane, Lane.L2)
+        self.assertLessEqual(promoted.padded_tokens, int(32768 / 40.0 * 20.0))
+        self.assertEqual(scheduler.next_slice().lane, Lane.L0)
+
     async def test_run_loop_serves_l0_before_queued_bulk_and_returns_results(self):
         calls = []
 
@@ -1176,6 +1199,468 @@ class CudaTransferTest(unittest.TestCase):
         self.assertEqual(ids.moved, ('cuda', None, True))
         self.assertEqual(grid.moved, ('cuda', None, True))
         self.assertEqual(pixels.moved, ('cuda', None, True))
+
+
+    def test_pin_memory_pins_cpu_tensors_once_skips_cuda_and_tolerates_runtime_error(self):
+        class PinTensor:
+            def __init__(self, device_type='cpu', pinned=False, fail=False):
+                self.device = types.SimpleNamespace(type=device_type)
+                self._pinned = pinned
+                self._fail = fail
+                self.pin_calls = 0
+
+            def is_pinned(self):
+                return self._pinned
+
+            def pin_memory(self):
+                self.pin_calls += 1
+                if self._fail:
+                    raise RuntimeError('no cuda driver')
+                self._pinned = True
+                return self
+
+        fake_torch = types.ModuleType('torch')
+        fake_torch.Tensor = PinTensor
+        module, _ = load_entrypoint()
+        cpu_t = PinTensor('cpu')
+        already = PinTensor('cpu', pinned=True)
+        cuda_t = PinTensor('cuda')
+        broken = PinTensor('cpu', fail=True)
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            out = module._pin_memory({'a': cpu_t, 'b': [already, cuda_t], 'c': (broken, 'raw')})
+        self.assertEqual(cpu_t.pin_calls, 1)
+        self.assertTrue(cpu_t.is_pinned())
+        self.assertEqual(already.pin_calls, 0)
+        self.assertEqual(cuda_t.pin_calls, 0)
+        self.assertEqual(broken.pin_calls, 1)
+        self.assertIs(out['c'][0], broken)
+        self.assertEqual(out['c'][1], 'raw')
+
+
+def _nested_shape(data):
+    shape = []
+    cur = data
+    while isinstance(cur, list):
+        shape.append(len(cur))
+        cur = cur[0] if cur else None
+    return tuple(shape)
+
+
+def _map_leaves(data, fn):
+    return [_map_leaves(item, fn) for item in data] if isinstance(data, list) else fn(data)
+
+
+def _zip_leaves(a, b, fn):
+    if isinstance(a, list) and isinstance(b, list):
+        if len(a) == 1 and len(b) > 1:
+            a = a * len(b)
+        elif len(b) == 1 and len(a) > 1:
+            b = b * len(a)
+        return [_zip_leaves(x, y, fn) for x, y in zip(a, b)]
+    if isinstance(a, list):
+        return [_zip_leaves(x, b, fn) for x in a]
+    if isinstance(b, list):
+        return [_zip_leaves(a, y, fn) for y in b]
+    return fn(a, b)
+
+
+class MiniTensor:
+    """Minimal multi-dim tensor for GPU-free prefix-cache math tests; forbids `copy.deepcopy`."""
+
+    def __init__(self, data, *, dtype='long', device='cpu', pinned=False):
+        self.data = data
+        self.dtype = dtype
+        self.device = types.SimpleNamespace(type=device if isinstance(device, str) else device.type)
+        self._pinned = pinned
+        self.pin_calls = 0
+
+    def __deepcopy__(self, memo):
+        raise AssertionError('copy.deepcopy must never be called on prefix-cache tensors')
+
+    @property
+    def shape(self):
+        return _nested_shape(self.data)
+
+    @property
+    def ndim(self):
+        return len(self.shape)
+
+    def tolist(self):
+        return _map_leaves(self.data, lambda x: x)
+
+    def is_pinned(self):
+        return self._pinned
+
+    def pin_memory(self):
+        self.pin_calls += 1
+        return MiniTensor(self.tolist(), dtype=self.dtype, device=self.device.type, pinned=True)
+
+    def to(self, device_or_dtype, dtype=None, non_blocking=False):
+        if device_or_dtype in ('long', 'float', 'bfloat16'):
+            return MiniTensor(self.tolist(), dtype=device_or_dtype, device=self.device.type, pinned=self._pinned)
+        dev = device_or_dtype.type if hasattr(device_or_dtype, 'type') else str(device_or_dtype)
+        return MiniTensor(self.tolist(), dtype=dtype or self.dtype, device=dev, pinned=self._pinned)
+
+    def long(self):
+        return MiniTensor(_map_leaves(self.data, int), dtype='long', device=self.device.type, pinned=self._pinned)
+
+    def float(self):
+        return MiniTensor(_map_leaves(self.data, float), dtype='float', device=self.device.type, pinned=self._pinned)
+
+    def unsqueeze(self, dim):
+        if dim == 0:
+            return MiniTensor([self.data], dtype=self.dtype, device=self.device.type, pinned=self._pinned)
+        raise NotImplementedError(dim)
+
+    def expand(self, *sizes):
+        if len(sizes) == 1 and isinstance(sizes[0], tuple):
+            sizes = sizes[0]
+        cur_shape = self.shape
+        if len(sizes) != len(cur_shape):
+            raise RuntimeError('expand rank mismatch')
+
+        def rec(node, cur_s, tgt_s):
+            if not cur_s:
+                return node
+            c0, t0 = cur_s[0], tgt_s[0]
+            if t0 == -1 or t0 == c0:
+                return [rec(item, cur_s[1:], tgt_s[1:]) for item in node]
+            if c0 == 1:
+                child = rec(node[0], cur_s[1:], tgt_s[1:])
+                return [child for _ in range(t0)]
+            raise RuntimeError('cannot expand non-singleton dim')
+
+        return MiniTensor(rec(self.data, cur_shape, sizes), dtype=self.dtype,
+                          device=self.device.type, pinned=self._pinned)
+
+    def cumsum(self, dim):
+        if dim != -1:
+            raise NotImplementedError(dim)
+
+        def rec(node):
+            if node and isinstance(node[0], list):
+                return [rec(item) for item in node]
+            total = 0
+            out = []
+            for value in node:
+                total += value
+                out.append(total)
+            return out
+
+        return MiniTensor(rec(self.data), dtype=self.dtype, device=self.device.type, pinned=self._pinned)
+
+    def masked_fill_(self, mask, value):
+        self.data = _zip_leaves(self.data, mask.data, lambda x, m: value if m else x)
+        return self
+
+    def gather(self, dim, index):
+        if dim != 1 or self.ndim != 2:
+            raise NotImplementedError((dim, self.ndim))
+        rows = [[row[col] for col in idx_row] for row, idx_row in zip(self.data, index.data)]
+        return MiniTensor(rows, dtype=self.dtype, device=self.device.type, pinned=self._pinned)
+
+    def __eq__(self, other):
+        if isinstance(other, MiniTensor):
+            return MiniTensor(_zip_leaves(self.data, other.data, lambda a, b: a == b),
+                              dtype='bool', device=self.device.type)
+        return MiniTensor(_map_leaves(self.data, lambda a: a == other), dtype='bool', device=self.device.type)
+
+    def __add__(self, other):
+        other_data = other.data if isinstance(other, MiniTensor) else other
+        return MiniTensor(_zip_leaves(self.data, other_data, lambda a, b: a + b),
+                          dtype=self.dtype, device=self.device.type)
+
+    def __sub__(self, other):
+        other_data = other.data if isinstance(other, MiniTensor) else other
+        return MiniTensor(_zip_leaves(self.data, other_data, lambda a, b: a - b),
+                          dtype=self.dtype, device=self.device.type)
+
+    def __mul__(self, other):
+        other_data = other.data if isinstance(other, MiniTensor) else other
+        return MiniTensor(_zip_leaves(self.data, other_data, lambda a, b: a * b),
+                          dtype=self.dtype, device=self.device.type)
+
+    def __getitem__(self, key):
+        if not isinstance(key, tuple):
+            key = (key,)
+
+        def rec(node, keys):
+            if not keys:
+                return node
+            head, *tail = keys
+            if isinstance(head, slice):
+                return [rec(item, tail) for item in node[head]]
+            if isinstance(head, list):
+                return [rec(node[i], tail) for i in head]
+            return rec(node[head], tail)
+
+        result = rec(self.data, list(key))
+        return MiniTensor(result, dtype=self.dtype, device=self.device.type, pinned=self._pinned) if isinstance(
+            result, list) else result
+
+
+def fake_torch_module():
+    """Minimal torch stand-in backed by MiniTensor for GPU-free prefix-cache equivalence tests."""
+    import contextlib
+
+    mod = types.ModuleType('torch')
+    mod.Tensor = MiniTensor
+    mod.long = 'long'
+    mod.bfloat16 = 'bfloat16'
+    mod.inference_mode = contextlib.nullcontext
+
+    def tensor(data, dtype='long', device='cpu'):
+        return MiniTensor(data, dtype=dtype, device=device or 'cpu')
+
+    def ones(shape, dtype='long', device='cpu'):
+        def build(dims):
+            return 1 if not dims else [build(dims[1:]) for _ in range(dims[0])]
+        return MiniTensor(build(shape), dtype=dtype, device=device or 'cpu')
+
+    def arange(start, end=None, dtype='long', device='cpu'):
+        values = list(range(start)) if end is None else list(range(start, end))
+        return MiniTensor(values, dtype=dtype, device=device or 'cpu')
+
+    def cat(tensors, dim=0):
+        rank = tensors[0].ndim
+        if dim < 0:
+            dim += rank
+
+        def merge(nodes, axis):
+            if axis == 0:
+                out = []
+                for node in nodes:
+                    out.extend(node)
+                return out
+            return [merge([node[i] for node in nodes], axis - 1) for i in range(len(nodes[0]))]
+
+        return MiniTensor(merge([t.data for t in tensors], dim),
+                          dtype=tensors[0].dtype, device=tensors[0].device.type)
+
+    mod.tensor = tensor
+    mod.ones = ones
+    mod.arange = arange
+    mod.cat = cat
+    return mod
+
+
+class FakeDynamicLayer:
+    """Matches transformers 5.x `DynamicLayer`: `.keys` / `.values` concatenated on update."""
+
+    def __init__(self, keys=None, values=None):
+        self.keys = keys
+        self.values = values
+        self.is_initialized = keys is not None
+
+    def update(self, key_states, value_states):
+        if not self.is_initialized:
+            self.keys = key_states
+            self.values = value_states
+            self.is_initialized = True
+        else:
+            ft = fake_torch_module()
+            self.keys = ft.cat([self.keys, key_states], dim=-2)
+            self.values = ft.cat([self.values, value_states], dim=-2)
+        return self.keys, self.values
+
+
+class FakeDynamicCache:
+    """Matches transformers 5.x `DynamicCache` with `.layers` list of `FakeDynamicLayer`."""
+
+    def __init__(self, layers):
+        self.layers = layers
+
+    def get_seq_length(self):
+        return self.layers[0].keys.shape[-2] if self.layers and self.layers[0].keys is not None else 0
+
+
+class PrefixCacheTest(unittest.TestCase):
+    def test_expand_prefix_cache_eliminates_deepcopy_and_never_mutates_base(self):
+        module, _ = load_entrypoint()
+        # 1. Transformers 5.x DynamicCache with .layers
+        k0 = MiniTensor([[[[1.0, 2.0], [3.0, 4.0]]]], dtype='float', device='cuda')  # (1, 1, 2, 2)
+        v0 = MiniTensor([[[[5.0, 6.0], [7.0, 8.0]]]], dtype='float', device='cuda')
+        base = FakeDynamicCache([FakeDynamicLayer(k0, v0), FakeDynamicLayer(k0, v0)])
+        expanded = module._expand_prefix_cache(base, 4)
+        self.assertIsNotNone(expanded)
+        self.assertEqual(expanded.get_seq_length(), 2)
+        self.assertEqual(expanded.layers[0].keys.shape, (4, 1, 2, 2))
+        # Mutating expanded layer via update() must NEVER mutate base_cache.
+        suffix_k = MiniTensor([[[[9.0, 10.0]]] for _ in range(4)], dtype='float', device='cuda')
+        expanded.layers[0].update(suffix_k, suffix_k)
+        self.assertEqual(expanded.layers[0].keys.shape, (4, 1, 3, 2))
+        self.assertEqual(base.layers[0].keys.shape, (1, 1, 2, 2))
+        self.assertEqual(base.get_seq_length(), 2)
+
+        # 2. Transformers 4.x DynamicCache with .key_cache / .value_cache
+        legacy_obj = types.SimpleNamespace(key_cache=[k0], value_cache=[v0], get_seq_length=lambda: 2)
+        expanded_v4 = module._expand_prefix_cache(legacy_obj, 3)
+        self.assertEqual(expanded_v4.key_cache[0].shape, (3, 1, 2, 2))
+        self.assertEqual(legacy_obj.key_cache[0].shape, (1, 1, 2, 2))
+
+        # 3. Legacy tuple cache
+        expanded_tuple = module._expand_prefix_cache(((k0, v0),), 3)
+        self.assertEqual(expanded_tuple[0][0].shape, (3, 1, 2, 2))
+
+        # 4. Unsafe caches (sliding / static / wrong batch / empty) return None for safe fallback.
+        sliding = FakeDynamicLayer(k0, v0)
+        sliding.is_sliding = True
+        self.assertIsNone(module._expand_prefix_cache(FakeDynamicCache([sliding]), 2))
+        static = FakeDynamicLayer(k0, v0)
+        static.max_cache_len = 16
+        self.assertIsNone(module._expand_prefix_cache(FakeDynamicCache([static]), 2))
+        batch2_k = MiniTensor([[[[1.0]]], [[[2.0]]]], dtype='float', device='cuda')
+        self.assertIsNone(module._expand_prefix_cache(FakeDynamicCache([FakeDynamicLayer(batch2_k, batch2_k)]), 2))
+        self.assertIsNone(module._expand_prefix_cache(FakeDynamicCache([]), 2))
+        self.assertIsNone(module._expand_prefix_cache(None, 2))
+
+    def test_4b_static_prefix_cache_reuses_system_instruction_across_queries_and_matches_standard(self):
+        fake_torch = fake_torch_module()
+        module, _ = load_entrypoint()
+
+        class CharTokenizer:
+            def __init__(self):
+                self.truncation_side = 'right'
+                self.padding_side = 'left'
+
+            def __call__(self, texts, add_special_tokens=False, truncation=False, max_length=None, verbose=False):
+                ids = [[ord(c) for c in text] for text in texts]
+                return {'input_ids': [row[:max_length] if truncation else row for row in ids]}
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) for c in text]
+
+            def pad(self, items, padding=True, return_tensors='pt'):
+                max_len = max(len(item['input_ids']) for item in items)
+                ids, masks = [], []
+                for item in items:
+                    pad = max_len - len(item['input_ids'])
+                    ids.append([0] * pad + list(item['input_ids']))
+                    masks.append([0] * pad + [1] * len(item['input_ids']))
+                return {'input_ids': MiniTensor(ids, dtype='long', device='cpu'),
+                        'attention_mask': MiniTensor(masks, dtype='long', device='cpu')}
+
+        class CausalReranker:
+            """Deterministic causal attention stand-in: logits depend on every unmasked (token, pos)."""
+
+            def __init__(self):
+                self.calls = []
+                self.fail_on_prefix_use = False
+
+            def __call__(self, *, input_ids, attention_mask=None, position_ids=None,
+                         past_key_values=None, use_cache=False, logits_to_keep=1):
+                id_rows = input_ids.tolist()
+                batch_size, seq_len = len(id_rows), len(id_rows[0])
+                self.calls.append((batch_size, seq_len, past_key_values is not None, use_cache))
+                if self.fail_on_prefix_use and past_key_values is not None:
+                    raise RuntimeError('simulated cache failure')
+                if attention_mask is None:
+                    mask_rows = [[1] * seq_len for _ in range(batch_size)]
+                else:
+                    mask_rows = attention_mask.tolist()
+                if position_ids is None:
+                    pos_rows = []
+                    for row in mask_rows:
+                        p, acc = [], 0
+                        for m in row:
+                            p.append(acc if m else 1)
+                            acc += m
+                        pos_rows.append(p[-seq_len:])
+                else:
+                    pos_rows = position_ids.tolist()
+
+                # Build (B, 1, seq_len, 2) KV storing [token_id, pos] per active position (0 if masked).
+                suffix_mask_rows = [row[-seq_len:] for row in mask_rows]
+                k_data = [[[[float(tok) if m else 0.0, float(pos) if m else 0.0]
+                            for tok, pos, m in zip(id_rows[b], pos_rows[b], suffix_mask_rows[b])]]
+                          for b in range(batch_size)]
+                k_tensor = MiniTensor(k_data, dtype='float', device='cuda')
+                if past_key_values is None:
+                    cache = FakeDynamicCache([FakeDynamicLayer(k_tensor, k_tensor)]) if use_cache else None
+                    full_kv = k_data
+                else:
+                    cache = past_key_values
+                    merged_k, _ = cache.layers[0].update(k_tensor, k_tensor)
+                    full_kv = merged_k.tolist()
+
+                # Score = weighted sum over all active (token_id, pos) pairs across prefix + suffix.
+                logits = []
+                for b in range(batch_size):
+                    yes_score = 0.0
+                    no_score = 0.0
+                    for tok, pos in full_kv[b][0]:
+                        if tok != 0.0:
+                            yes_score += (tok * 0.01) * (1.0 + pos * 0.001)
+                            no_score += (tok * 0.005)
+                    row = [0.0, no_score, yes_score]
+                    logits.append([row])
+                return types.SimpleNamespace(logits=MiniTensor(logits, dtype='float', device='cuda'),
+                                             past_key_values=cache)
+
+        inference = object.__new__(module.Inference)
+        inference.tokenizer = CharTokenizer()
+        inference.prefix = [11, 12, 13]
+        inference.suffix = [14, 15]
+        inference.label_ids = [1, 2]
+        inference.reranker = CausalReranker()
+
+        with patch.dict(sys.modules, {'torch': fake_torch}), patch.object(module, 'MAX_BATCH_SIZE', 2):
+            req1 = core.ScoreRequest((('storm', 'harbour'), ('storm', 'longer caption text'), ('storm', 'boat')),
+                                     'judge', False, 'right')
+            # Reference: uncached standard scoring of every pair.
+            inputs1 = inference._prepare(req1)
+            ref1 = [rr.logit_margin(row) for row in
+                    inference._score_standard(inputs1).float().tolist()]
+            inference.reranker.calls.clear()
+
+            # Cached scoring of req1: computes static prefix (len S), extends by query delta, then 2 sub-batches.
+            got1 = inference._score(req1)
+            for a, b in zip(got1, ref1):
+                self.assertAlmostEqual(a, b, places=9)
+            self.assertEqual(len(inference._static_prefix_caches), 1)
+            static_len = len(inference._text_static_prefix_ids('judge'))
+            # Call 0: static prefix (batch=1, len=static_len, past=False)
+            # Call 1: query delta (batch=1, len=delta, past=True)
+            # Call 2, 3: 2 suffix sub-batches (past=True)
+            self.assertEqual(inference.reranker.calls[0], (1, static_len, False, True))
+            self.assertEqual(inference.reranker.calls[1][0], 1)
+            self.assertTrue(inference.reranker.calls[1][2])
+            self.assertEqual(len(inference.reranker.calls), 4)
+
+            # Query 2 with SAME instruction: static prefix MUST BE REUSED (no past=False call!).
+            inference.reranker.calls.clear()
+            req2 = core.ScoreRequest((('different query', 'doc a'), ('different query', 'doc b long')),
+                                     'judge', False, 'right')
+            ref2 = [rr.logit_margin(row) for row in
+                    inference._score_standard(inference._prepare(req2)).float().tolist()]
+            inference.reranker.calls.clear()
+            got2 = inference._score(req2)
+            for a, b in zip(got2, ref2):
+                self.assertAlmostEqual(a, b, places=9)
+            self.assertTrue(all(has_past for _, _, has_past, _ in inference.reranker.calls))
+            self.assertEqual(len(inference.reranker.calls), 2)  # query delta + 1 suffix batch
+
+            # Single-document request with SAME instruction: reuses static prefix directly (1 call total!).
+            inference.reranker.calls.clear()
+            req_single = core.ScoreRequest((('solo', 'doc solo'),), 'judge', False, 'right')
+            ref_single = [rr.logit_margin(row) for row in
+                          inference._score_standard(inference._prepare(req_single)).float().tolist()]
+            inference.reranker.calls.clear()
+            got_single = inference._score(req_single)
+            self.assertAlmostEqual(got_single[0], ref_single[0], places=9)
+            self.assertEqual(len(inference.reranker.calls), 1)
+            self.assertTrue(inference.reranker.calls[0][2])
+
+            # LRU cap: > STATIC_PREFIX_CACHE_MAX instructions stay bounded.
+            for idx in range(module.STATIC_PREFIX_CACHE_MAX + 3):
+                inference._score(core.ScoreRequest((('q', 'd1'), ('q', 'd2')), f'instr-{idx}', False, 'right'))
+            self.assertEqual(len(inference._static_prefix_caches), module.STATIC_PREFIX_CACHE_MAX)
+
+            # Failure during prefix suffix scoring falls back cleanly to standard uncached forward.
+            inference.reranker.fail_on_prefix_use = True
+            fallback = inference._score(req1)
+            for a, b in zip(fallback, ref1):
+                self.assertAlmostEqual(a, b, places=9)
 
 
 class EmbedderLoadTest(unittest.TestCase):

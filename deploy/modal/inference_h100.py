@@ -46,8 +46,13 @@ Settings (environment at deploy time): INFERENCE_MIN_CONTAINERS (default 1),
 INFERENCE_MAX_CONTAINERS (default 1, never above 1), RERANKER_MODEL (Qwen3-Reranker-4B or 0.6B),
 RERANKER_QUANT ("bf16" default or "fp8": torchao W8A8, unverified; compare rankings with bf16
 before enabling), MM_RERANKER_MODEL ("off" default, or Qwen/Qwen3-VL-Reranker-2B: Apache-2.0, +4.26 GB
-BF16 weights co-located in the same container and CUDA context; ~16-19 GB of 80 GB in total). Create secret `quivr-inference` with `INFERENCE_API_KEY`, as for the legacy apps.
+BF16 weights co-located in the same container and CUDA context; ~16-19 GB of 80 GB in total),
+MM_IMAGE_MAX_EDGE (default 512, range 256-1024: default max image edge for multimodal reranking).
+Create secret `quivr-inference` with `INFERENCE_API_KEY`, as for the legacy apps.
 """
+import collections
+import dataclasses
+import inspect
 import os
 import pathlib
 import sys
@@ -83,12 +88,14 @@ if MM_RERANKER_MODEL != 'off' and MM_RERANKER_MODEL not in MM_RERANKERS:
     raise ValueError('MM_RERANKER_MODEL must be off or Qwen/Qwen3-VL-Reranker-2B')
 MM_RERANKER_ENABLED = MM_RERANKER_MODEL != 'off'
 MM_RERANKER_REVISION, MM_RERANKER_LICENSE = MM_RERANKERS.get(MM_RERANKER_MODEL, (None, None))
+MM_IMAGE_MAX_EDGE = core.mm_image_max_edge_from_env(os.environ)
 MIN_CONTAINERS, MAX_CONTAINERS = core.validate_container_limits(
     int(os.environ.get('INFERENCE_MIN_CONTAINERS', '1')),
     int(os.environ.get('INFERENCE_MAX_CONTAINERS', '1')))
 core.validate_gpu_spec(GPU)
 MAX_BATCH_TOKENS = 12288  # reranker padded-token budget per forward pass
 MAX_BATCH_SIZE = 32
+STATIC_PREFIX_CACHE_MAX = 8  # bounded LRU of static system+instruction KV caches per reranker
 
 
 def cache_model(model, revision, license_id, local_dir, ignore_patterns=None, allow_patterns=None):
@@ -129,6 +136,7 @@ DEPLOY_ENV = {
     'RERANKER_MODEL': RERANKER_MODEL,
     'RERANKER_QUANT': RERANKER_QUANT,
     'MM_RERANKER_MODEL': MM_RERANKER_MODEL,
+    'MM_IMAGE_MAX_EDGE': str(MM_IMAGE_MAX_EDGE),
 }
 gpu_image = gpu_image.env({
     'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'TOKENIZERS_PARALLELISM': 'true',
@@ -139,22 +147,88 @@ gpu_image = gpu_image.env({
 def _cache_seq_length(cache):
     if hasattr(cache, 'get_seq_length'):
         return cache.get_seq_length()
+    layers = getattr(cache, 'layers', None)
+    if layers and getattr(layers[0], 'keys', None) is not None:
+        return layers[0].keys.shape[-2]
     if isinstance(cache, tuple) and cache and isinstance(cache[0], tuple) and cache[0]:
         return cache[0][0].shape[-2]
     return None
 
 
 def _expand_prefix_cache(base_cache, batch_size):
+    """Build a zero-deepcopy batch view of `base_cache` (batch=1 -> batch=`batch_size`).
+
+    `DynamicCache` layers append suffix keys/values via `torch.cat`, which reads stride-0
+    `.expand(...)` views directly into the output buffer without mutating `base_cache`.
+    """
     import copy
-    if base_cache is None:
+    if base_cache is None or batch_size < 1:
         return None
-    if hasattr(base_cache, 'batch_repeat_interleave'):
-        cache = copy.deepcopy(base_cache)
-        cache.batch_repeat_interleave(batch_size)
+    layers = getattr(base_cache, 'layers', None)
+    if layers is not None:
+        if not layers:
+            return None
+        expanded_layers = []
+        for layer in layers:
+            if getattr(layer, 'is_sliding', False) or getattr(layer, 'max_cache_len', None) is not None:
+                return None
+            keys = getattr(layer, 'keys', None)
+            values = getattr(layer, 'values', None)
+            if keys is None or values is None or keys.shape[0] != 1 or values.shape[0] != 1:
+                return None
+            new_layer = copy.copy(layer)
+            new_layer.keys = keys.expand(batch_size, *keys.shape[1:])
+            new_layer.values = values.expand(batch_size, *values.shape[1:])
+            expanded_layers.append(new_layer)
+        cache = copy.copy(base_cache)
+        cache.layers = expanded_layers
+        return cache
+    key_cache = getattr(base_cache, 'key_cache', None)
+    value_cache = getattr(base_cache, 'value_cache', None)
+    if key_cache is not None and value_cache is not None:
+        if not key_cache or len(key_cache) != len(value_cache):
+            return None
+        if any(k is None or v is None or k.shape[0] != 1 or v.shape[0] != 1
+               for k, v in zip(key_cache, value_cache)):
+            return None
+        cache = copy.copy(base_cache)
+        cache.key_cache = [k.expand(batch_size, *k.shape[1:]) for k in key_cache]
+        cache.value_cache = [v.expand(batch_size, *v.shape[1:]) for v in value_cache]
         return cache
     if isinstance(base_cache, tuple):
-        return tuple(tuple(t.expand(batch_size, *t.shape[1:]).contiguous() for t in layer) for layer in base_cache)
+        if not base_cache or any(
+                not isinstance(layer, tuple) or not layer or any(t.shape[0] != 1 for t in layer)
+                for layer in base_cache):
+            return None
+        return tuple(tuple(t.expand(batch_size, *t.shape[1:]) for t in layer) for layer in base_cache)
     return None
+
+
+def _pin_memory(value):
+    """Pin CPU tensors in nested structures so CUDA H2D transfers run asynchronously via DMA."""
+    import collections.abc
+    try:
+        import torch
+    except ImportError:
+        return value
+    if isinstance(value, torch.Tensor):
+        device = getattr(value, 'device', None)
+        if device is None or getattr(device, 'type', 'cpu') == 'cpu':
+            pin = getattr(value, 'pin_memory', None)
+            is_pinned = getattr(value, 'is_pinned', None)
+            if callable(pin) and not (callable(is_pinned) and is_pinned()):
+                try:
+                    return pin()
+                except RuntimeError:
+                    return value
+        return value
+    if isinstance(value, collections.abc.Mapping):
+        return {key: _pin_memory(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_pin_memory(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_pin_memory(item) for item in value)
+    return value
 
 
 def _to_cuda_bf16(value):
@@ -176,6 +250,188 @@ def _to_cuda_bf16(value):
     if isinstance(value, tuple):
         return tuple(_to_cuda_bf16(item) for item in value)
     return value
+
+
+def _tensor_rows_2d(value):
+    """Return `value` as a list of integer rows if it is a 2D sequence/tensor, else None."""
+    if value is None or isinstance(value, (str, bytes)):
+        return None
+    tolist = getattr(value, 'tolist', None)
+    rows = tolist() if callable(tolist) else value
+    if (not isinstance(rows, list) or not rows
+            or any(not isinstance(row, list) or not row for row in rows)
+            or any(not isinstance(elem, int) or isinstance(elem, bool) for row in rows for elem in row)):
+        return None
+    return rows
+
+
+def _mm_vision_stop_token_ids(model, processor):
+    """All vision/image/video special token ids that must never enter a shared text KV prefix."""
+    stop = set()
+    config = getattr(model, 'config', None)
+    for attr in ('image_token_id', 'video_token_id', 'vision_start_token_id',
+                 'vision_end_token_id', 'vision_token_id'):
+        token_id = getattr(config, attr, None)
+        if type(token_id) is int:
+            stop.add(token_id)
+    tokenizer = getattr(processor, 'tokenizer', None)
+    convert = getattr(tokenizer, 'convert_tokens_to_ids', None)
+    if callable(convert):
+        unk_id = getattr(tokenizer, 'unk_token_id', None)
+        for token in ('<|vision_start|>', '<|vision_end|>', '<|image_pad|>', '<|video_pad|>'):
+            try:
+                token_id = convert(token)
+            except Exception:  # noqa: BLE001 - best-effort special-token lookup
+                continue
+            if type(token_id) is int and token_id >= 0 and token_id != unk_id:
+                stop.add(token_id)
+    return stop
+
+
+def _strip_left_padded_prefix(features, prefix_len, expected_prefix_ids=None):
+    """Strip `prefix_len` real prefix tokens per left-padded row, keeping vision tensors intact."""
+    try:
+        import torch
+    except ImportError:
+        return None
+
+    input_ids = features.get('input_ids')
+    attention_mask = features.get('attention_mask')
+    id_rows = _tensor_rows_2d(input_ids)
+    mask_rows = _tensor_rows_2d(attention_mask)
+    if id_rows is None or mask_rows is None or len(id_rows) != len(mask_rows):
+        return None
+    checked = core.left_padded_suffix_gather_indices(mask_rows, prefix_len)
+    if checked is None:
+        return None
+    pad_lengths, gather_rows = checked
+    if expected_prefix_ids is not None:
+        if len(expected_prefix_ids) != prefix_len:
+            return None
+        for row, pad_len in zip(id_rows, pad_lengths):
+            if row[pad_len:pad_len + prefix_len] != expected_prefix_ids:
+                return None
+    seq_len = len(id_rows[0])
+    gather_index = torch.tensor(gather_rows, dtype=torch.long, device=getattr(input_ids, 'device', None))
+    suffix = dict(features)
+    for key in ('input_ids', 'attention_mask', 'mm_token_type_ids', 'token_type_ids'):
+        tensor = features.get(key)
+        if tensor is None:
+            continue
+        shape = getattr(tensor, 'shape', None)
+        if shape is None or len(shape) != 2 or tuple(shape) != (len(id_rows), seq_len):
+            if key in ('input_ids', 'attention_mask'):
+                return None
+            continue
+        suffix[key] = tensor.gather(1, gather_index)
+    return suffix
+
+
+def _get_or_build_static_prefix_cache(cache_store, model, static_ids):
+    """Fetch or compute the batch=1 KV cache for static `static_ids` (bounded LRU)."""
+    import torch
+
+    key = tuple(static_ids)
+    cached = cache_store.get(key)
+    if cached is not None:
+        cache_store.move_to_end(key)
+        return cached
+    ids_tensor = torch.tensor([list(static_ids)], dtype=torch.long, device='cuda')
+    out = model(input_ids=ids_tensor, use_cache=True, logits_to_keep=1)
+    base_cache = getattr(out, 'past_key_values', None)
+    if base_cache is None or _cache_seq_length(base_cache) != len(static_ids):
+        return None
+    cache_store[key] = base_cache
+    while len(cache_store) > STATIC_PREFIX_CACHE_MAX:
+        cache_store.popitem(last=False)
+    return base_cache
+
+
+def _build_prefix_cache_from_ids(model, cache_store, prefix_ids, static_ids=None):
+    """Build batch=1 KV cache for `prefix_ids`, reusing cached `static_ids` KV when it matches."""
+    import torch
+
+    prefix_len = len(prefix_ids)
+    if prefix_len <= 0:
+        return 0, None
+    try:
+        if (static_ids and len(static_ids) <= prefix_len
+                and list(prefix_ids[:len(static_ids)]) == list(static_ids)):
+            static_cache = _get_or_build_static_prefix_cache(cache_store, model, static_ids)
+            if static_cache is not None:
+                if len(static_ids) == prefix_len:
+                    return prefix_len, static_cache
+                seed_cache = _expand_prefix_cache(static_cache, 1)
+                if seed_cache is not None:
+                    delta_ids = torch.tensor([list(prefix_ids[len(static_ids):])], dtype=torch.long, device='cuda')
+                    full_mask = torch.ones((1, prefix_len), dtype=torch.long, device='cuda')
+                    position_ids = torch.arange(len(static_ids), prefix_len, dtype=torch.long,
+                                                device='cuda').unsqueeze(0)
+                    out = model(input_ids=delta_ids, attention_mask=full_mask, position_ids=position_ids,
+                                past_key_values=seed_cache, use_cache=True, logits_to_keep=1)
+                    extended = getattr(out, 'past_key_values', None)
+                    if extended is not None and _cache_seq_length(extended) == prefix_len:
+                        return prefix_len, extended
+    except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
+        pass
+    try:
+        ids_tensor = torch.tensor([list(prefix_ids)], dtype=torch.long, device='cuda')
+        out = model(input_ids=ids_tensor, use_cache=True, logits_to_keep=1)
+        base_cache = getattr(out, 'past_key_values', None)
+        if base_cache is None or _cache_seq_length(base_cache) != prefix_len:
+            return 0, None
+        return prefix_len, base_cache
+    except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
+        return 0, None
+
+
+def _clear_model_rope_deltas(model):
+    inner = getattr(model, 'model', None)
+    if inner is not None and hasattr(inner, 'rope_deltas'):
+        inner.rope_deltas = None
+
+
+def _compute_mm_position_ids(model, suffix_features, prefix_len, full_mask):
+    """Compute exact 4-channel `(4, B, S)` position_ids for Qwen3-VL suffix tokens after a text prefix."""
+    import torch
+
+    suffix_ids = suffix_features['input_ids']
+    suffix_mask = suffix_features['attention_mask']
+    text_positions = full_mask.long().cumsum(-1) - 1
+    text_positions.masked_fill_(full_mask == 0, 1)
+    text_positions = text_positions[:, prefix_len:]
+    image_grid_thw = suffix_features.get('image_grid_thw')
+    video_grid_thw = suffix_features.get('video_grid_thw')
+    if image_grid_thw is not None or video_grid_thw is not None:
+        rope_owner = getattr(model, 'model', None)
+        get_rope_index = getattr(rope_owner, 'get_rope_index', None) or getattr(model, 'get_rope_index', None)
+        if get_rope_index is None:
+            return None
+        rope_kwargs = {'attention_mask': suffix_mask}
+        if image_grid_thw is not None:
+            rope_kwargs['image_grid_thw'] = image_grid_thw
+        if video_grid_thw is not None:
+            rope_kwargs['video_grid_thw'] = video_grid_thw
+        if 'mm_token_type_ids' in suffix_features and suffix_features['mm_token_type_ids'] is not None:
+            try:
+                params = inspect.signature(get_rope_index).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if 'mm_token_type_ids' in params:
+                rope_kwargs['mm_token_type_ids'] = suffix_features['mm_token_type_ids']
+        rope_out = get_rope_index(suffix_ids, **rope_kwargs)
+        vision_positions = rope_out[0] if isinstance(rope_out, tuple) else rope_out
+        if getattr(vision_positions, 'ndim', None) != 3 or vision_positions.shape[0] != 3:
+            return None
+        target_device = getattr(text_positions, 'device', None)
+        if target_device is not None and getattr(vision_positions, 'device', None) != target_device:
+            vision_positions = vision_positions.to(target_device)
+        # Prefix is pure text: every active suffix token shifts by (+prefix_len, +prefix_len, +prefix_len).
+        shift = suffix_mask.unsqueeze(0).to(vision_positions.dtype) * prefix_len
+        vision_positions = vision_positions + shift
+    else:
+        vision_positions = text_positions.unsqueeze(0).expand(3, -1, -1)
+    return torch.cat([text_positions.unsqueeze(0), vision_positions], dim=0)
 
 
 # One container, one CUDA context, many concurrent requests: a single scheduler thread owns the GPU.
@@ -236,7 +492,11 @@ class Inference:
         directory = '/models/mm_reranker'
         if ModelCard.load(f'{directory}/README.md').data.license != MM_RERANKER_LICENSE:
             raise ValueError('baked model card licence does not match the expected licence')
-        self.mm_processor = AutoProcessor.from_pretrained(directory, local_files_only=True)
+        try:
+            self.mm_processor = AutoProcessor.from_pretrained(directory, local_files_only=True,
+                                                              backend='torchvision')
+        except (TypeError, ValueError, ImportError):
+            self.mm_processor = AutoProcessor.from_pretrained(directory, local_files_only=True)
         self.mm_processor.tokenizer.padding_side = 'left'
         vocab = self.mm_processor.tokenizer.get_vocab()
         core.check_mm_label_ids(vocab.get('yes'), vocab.get('no'))
@@ -248,11 +508,19 @@ class Inference:
             attn_implementation='sdpa').to('cuda').eval()
 
     def _init_preprocess_worker(self):
-        """One CPU thread that tokenizes / patch-preprocesses slice N+1 while the GPU runs slice N."""
+        """Dedicated CPU preprocess threads (embed prefetch + text/VL scoring) off the GPU thread."""
         import concurrent.futures
         import threading
         self.cpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='preprocess')
         self.preprocess_lock = threading.Lock()  # held by the CPU prefetch while it preprocesses
+        self.score_cpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='score_prep')
+        self.score_preprocess_lock = threading.Lock()
+        self.mm_cpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='mm_prep')
+        self.mm_preprocess_lock = threading.Lock()
+        self._static_prefix_caches = collections.OrderedDict()
+        self._mm_static_prefix_caches = collections.OrderedDict()
+        self._static_prefix_ids = {}
+        self._mm_static_prefix_ids = {}
 
     def _frontend(self):
         import asyncio
@@ -267,14 +535,25 @@ class Inference:
                 return await loop.run_in_executor(self.cpu_thread, self._prefetch_slice, piece.key[0],
                                                   piece.payloads)
 
+            prepare_score = None
+            if getattr(self, 'tokenizer', None) is not None and hasattr(self, 'score_cpu_thread'):
+                async def prepare_score(score):
+                    return await loop.run_in_executor(self.score_cpu_thread, self._prepare_score_request, score)
+
+            prepare_mm_score = None
+            if getattr(self, 'mm_processor', None) is not None and hasattr(self, 'mm_cpu_thread'):
+                async def prepare_mm_score(score):
+                    return await loop.run_in_executor(self.mm_cpu_thread, self._prepare_mm_request, score)
+
             self.frontend = core.InferenceFrontend(execute, estimate_tokens=core.estimate_tokens_by_bytes,
-                                                   prefetch=prefetch)
+                                                   prefetch=prefetch, prepare_score=prepare_score,
+                                                   prepare_mm_score=prepare_mm_score)
         return self.frontend
 
     def _estimate_tokens(self, texts):
         return core.estimate_tokens_by_bytes(texts)
 
-    # ---- CPU preprocess thread: tokenization and image patching, never CUDA -----------------
+    # ---- CPU preprocess threads: tokenization and image patching, never CUDA ----------------
 
     @staticmethod
     def _embed_payloads(modality, payloads):
@@ -307,7 +586,7 @@ class Inference:
         return features
 
     def _prefetch_slice(self, modality, payloads):
-        """CPU thread: preprocess a queued slice while the GPU thread runs the previous one.
+        """CPU thread: preprocess and pin a queued embed slice while the GPU runs the previous one.
 
         Any failure (including a fast-tokenizer 'Already borrowed' clash with the GPU thread) only
         drops the prefetch: the slice is then preprocessed inline, exactly as without prefetch, so
@@ -317,7 +596,7 @@ class Inference:
             features = self._preprocess(modality, self._embed_payloads(modality, payloads))
         if features is None:
             raise LookupError('no prefetched features')  # inline path decides: encode() fallback
-        return features
+        return _pin_memory(features)
 
     def _preprocess_inline(self, modality, payloads):
         """GPU thread: preprocess without waiting on the CPU prefetch, unless the tokenizer clashes.
@@ -334,6 +613,183 @@ class Inference:
         with self.preprocess_lock:
             return self._preprocess(modality, payloads)
 
+    def _text_static_prefix_ids(self, instruction):
+        """Token ids for the static `<system> + <Instruct>: {instruction}\\n<Query>:` prefix."""
+        from reranker_api import QWEN_INSTRUCTION
+        key = instruction or QWEN_INSTRUCTION
+        cache = getattr(self, '_static_prefix_ids', None)
+        if cache is None:
+            cache = self._static_prefix_ids = {}
+        ids = cache.get(key)
+        if ids is None:
+            encode = getattr(self.tokenizer, 'encode', None)
+            if not callable(encode):
+                return None
+            # Stop at `<Query>:` (before the space) so BPE merging `' ' + first_word` cannot break match.
+            body = encode(f'<Instruct>: {key}\n<Query>:', add_special_tokens=False)
+            ids = list(self.prefix) + list(body)
+            if len(cache) >= STATIC_PREFIX_CACHE_MAX * 4:
+                cache.clear()
+            cache[key] = ids
+        return ids
+
+    def _mm_static_prefix_ids_for(self, instruction, sample_prompt):
+        """Token ids for the static VLM `<system> + <Instruct>: {instruction}<Query>:` prefix."""
+        key = instruction or core.MM_INSTRUCTION
+        cache = getattr(self, '_mm_static_prefix_ids', None)
+        if cache is None:
+            cache = self._mm_static_prefix_ids = {}
+        ids = cache.get(key)
+        if ids is not None:
+            return ids
+        tokenizer = getattr(self.mm_processor, 'tokenizer', None)
+        encode = getattr(tokenizer, 'encode', None)
+        if not callable(encode) or not isinstance(sample_prompt, str):
+            return None
+        marker = '<Query>:'
+        pos = sample_prompt.find(marker)
+        if pos < 0:
+            return None
+        ids = list(encode(sample_prompt[:pos + len(marker)], add_special_tokens=False))
+        if not ids:
+            return None
+        if len(cache) >= STATIC_PREFIX_CACHE_MAX * 4:
+            cache.clear()
+        cache[key] = ids
+        return ids
+
+    def _prepare_score_request(self, request):
+        """CPU thread: tokenize, plan batches, pre-pad suffixes and pin host tensors for 4B rerank."""
+        import contextlib
+        from reranker_api import plan_dynamic_batches, shared_token_prefix_len
+
+        lock = getattr(self, 'score_preprocess_lock', None)
+        with (lock if lock is not None else contextlib.nullcontext()):
+            inputs = self._prepare(request)
+            if inputs is None or any(len(pair['input_ids']) > RERANKER_MAX_TOKENS for pair in inputs):
+                return None
+            static_ids = self._text_static_prefix_ids(request.instruction)
+            prefix_len = shared_token_prefix_len([pair['input_ids'] for pair in inputs], min_suffix_len=1)
+            if (prefix_len <= 0 and static_ids and len(inputs[0]['input_ids']) > len(static_ids)
+                    and inputs[0]['input_ids'][:len(static_ids)] == static_ids):
+                prefix_len = len(static_ids)
+            prefix_ids = inputs[0]['input_ids'][:prefix_len] if prefix_len > 0 else []
+            batch_indices = plan_dynamic_batches(inputs, max_batch_tokens=MAX_BATCH_TOKENS,
+                                                 max_batch_size=MAX_BATCH_SIZE)
+            batches = []
+            for indices in batch_indices:
+                batch_inputs = [inputs[i] for i in indices]
+                suffix_batch = None
+                standard_batch = None
+                if prefix_len > 0:
+                    suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
+                    suffix_batch = _pin_memory(dict(self.tokenizer.pad(suffix_inputs, padding=True,
+                                                                       return_tensors='pt')))
+                else:
+                    standard_batch = _pin_memory(dict(self.tokenizer.pad(batch_inputs, padding=True,
+                                                                         return_tensors='pt')))
+                batches.append((indices, batch_inputs, suffix_batch, standard_batch))
+        prepared = {
+            'prefix_len': prefix_len,
+            'prefix_ids': prefix_ids,
+            'static_ids': static_ids,
+            'batches': batches,
+        }
+        return dataclasses.replace(request, prepared=prepared)
+
+    def _prepare_mm_request(self, request):
+        """CPU thread: render prompts, run `mm_processor`, split text prefix, pin tensors, close PIL images."""
+        import contextlib
+        from reranker_api import plan_dynamic_batches
+
+        try:
+            if self.mm_processor is None:
+                raise RuntimeError('multimodal reranker is not loaded')
+            lock = getattr(self, 'mm_preprocess_lock', None)
+            raw_batches = []
+            with (lock if lock is not None else contextlib.nullcontext()):
+                prompts = [self.mm_processor.apply_chat_template(
+                    core.mm_messages(request.instruction, request.query, text, image is not None),
+                    tokenize=False, add_generation_prompt=True) for text, image in request.documents]
+                items = list(range(len(request.documents)))
+                estimates = [core.mm_estimate_tokens(text, image) for text, image in request.documents]
+                batch_indices = plan_dynamic_batches(items, max_batch_tokens=core.MM_MAX_BATCH_TOKENS,
+                                                     max_batch_size=core.MM_MAX_BATCH_SIZE,
+                                                     length_fn=estimates.__getitem__)
+                for indices in batch_indices:
+                    images = [request.documents[i][1] for i in indices if request.documents[i][1] is not None]
+                    kwargs = {'text': [prompts[i] for i in indices], 'padding': True, 'return_tensors': 'pt'}
+                    if images:
+                        kwargs.update(images=images, do_resize=False)
+                    raw_batches.append((indices, dict(self.mm_processor(**kwargs))))
+                static_ids = self._mm_static_prefix_ids_for(request.instruction, prompts[0]) if prompts else None
+        finally:
+            core.close_mm_images(request)
+
+        # Extract unpadded token sequences across every batch to find the shared pure-text prefix.
+        unpadded_ids = []
+        unpadded_types = []
+        has_types = True
+        can_cache_prefix = bool(raw_batches)
+        for _, features in raw_batches:
+            id_rows = _tensor_rows_2d(features.get('input_ids'))
+            mask_rows = _tensor_rows_2d(features.get('attention_mask'))
+            if id_rows is None or mask_rows is None or len(id_rows) != len(mask_rows):
+                can_cache_prefix = False
+                break
+            type_rows = _tensor_rows_2d(features.get('mm_token_type_ids'))
+            if type_rows is None or len(type_rows) != len(id_rows):
+                has_types = False
+            for row_idx, (ids, mask) in enumerate(zip(id_rows, mask_rows)):
+                try:
+                    pad_len = mask.index(1)
+                except ValueError:
+                    can_cache_prefix = False
+                    break
+                if any(m != 0 for m in mask[:pad_len]) or any(m != 1 for m in mask[pad_len:]):
+                    can_cache_prefix = False
+                    break
+                unpadded_ids.append(ids[pad_len:])
+                if has_types:
+                    unpadded_types.append(type_rows[row_idx][pad_len:])
+            if not can_cache_prefix:
+                break
+
+        prefix_len = 0
+        prefix_ids = []
+        if can_cache_prefix and unpadded_ids:
+            stop_ids = _mm_vision_stop_token_ids(getattr(self, 'mm_reranker', None), self.mm_processor)
+            token_types = unpadded_types if has_types else None
+            prefix_len = core.mm_shared_text_prefix_len(
+                unpadded_ids, stop_ids, min_suffix_len=1, token_type_sequences=token_types)
+            if (prefix_len <= 0 and static_ids and len(unpadded_ids) == 1
+                    and len(unpadded_ids[0]) > len(static_ids)
+                    and unpadded_ids[0][:len(static_ids)] == static_ids
+                    and not any(tok in stop_ids for tok in static_ids)
+                    and (token_types is None or all(t == 0 for t in token_types[0][:len(static_ids)]))):
+                prefix_len = len(static_ids)
+            if prefix_len > 0:
+                prefix_ids = unpadded_ids[0][:prefix_len]
+
+        batches = []
+        for indices, features in raw_batches:
+            pinned_features = _pin_memory(features)
+            suffix_features = None
+            if prefix_len > 0:
+                stripped = _strip_left_padded_prefix(pinned_features, prefix_len, prefix_ids)
+                if stripped is not None:
+                    suffix_features = _pin_memory(stripped)
+            batches.append((indices, pinned_features, suffix_features))
+
+        prepared = {
+            'prefix_len': prefix_len,
+            'prefix_ids': prefix_ids,
+            'static_ids': static_ids,
+            'batches': batches,
+        }
+        cleared_docs = tuple((text, None) for text, _ in request.documents)
+        return core.MultimodalScoreRequest(request.query, request.instruction, cleared_docs, prepared=prepared)
+
     # ---- GPU thread only: everything below runs inside the single CUDA thread -----------------
 
     def _run_slice(self, kind, key, payloads, prepared=None):
@@ -344,36 +800,77 @@ class Inference:
             return [self._mm_score(request) if isinstance(request, core.MultimodalScoreRequest)
                     else self._score(request) for request in payloads]
 
-    def _mm_score(self, request):
-        """Yes-minus-no margins of Qwen3-VL-Reranker, one forward per padded-token-bounded batch.
+    def _mm_score_with_prefix(self, suffix_features, prefix_len, base_cache, count):
+        import torch
 
-        `use_cache=False` and `logits_to_keep=1` keep only the last position's logits (no KV cache, no
-        full-vocabulary tensor per token). Images are already grid-snapped, so do_resize=False. The
-        decoded images are closed here once scored.
+        cuda_suffix = _to_cuda_bf16(suffix_features)
+        suffix_mask = cuda_suffix['attention_mask']
+        batch_size = suffix_mask.shape[0]
+        if batch_size != count:
+            return None
+        cache = _expand_prefix_cache(base_cache, batch_size)
+        if cache is None or _cache_seq_length(cache) != prefix_len:
+            return None
+        prefix_mask = torch.ones((batch_size, prefix_len), dtype=suffix_mask.dtype,
+                                 device=getattr(suffix_mask, 'device', 'cuda'))
+        full_mask = torch.cat([prefix_mask, suffix_mask], dim=1)
+        position_ids = _compute_mm_position_ids(self.mm_reranker, cuda_suffix, prefix_len, full_mask)
+        if position_ids is None:
+            return None
+        model_inputs = dict(cuda_suffix)
+        model_inputs['attention_mask'] = full_mask
+        model_inputs['position_ids'] = position_ids
+        logits = self.mm_reranker(**model_inputs, past_key_values=cache, use_cache=True,
+                                  logits_to_keep=1).logits[:, -1, :]
+        rows = logits[:, [core.MM_NO_TOKEN_ID, core.MM_YES_TOKEN_ID]].float().tolist()
+        return core.mm_margins(rows, count)
+
+    def _mm_score_standard(self, features, count):
+        cuda_features = _to_cuda_bf16(features)
+        logits = self.mm_reranker(**cuda_features, use_cache=False, logits_to_keep=1).logits[:, -1, :]
+        return core.mm_margins(logits[:, [core.MM_NO_TOKEN_ID, core.MM_YES_TOKEN_ID]].float().tolist(), count)
+
+    def _mm_score(self, request):
+        """Yes-minus-no margins of Qwen3-VL-Reranker with shared text-prefix KV cache and fallback.
+
+        Shared `<System><Instruct><Query>` text tokens are cached once per request (reusing the
+        static `<System><Instruct>` KV cache across requests), expanded without deepcopy, and
+        combined with exact 3D M-RoPE positions for each batch's visual/text suffix. Any prefix
+        cache mismatch or failure falls back transparently to standard `use_cache=False` scoring.
         """
+        from reranker_api import unsort_scores
         try:
             if self.mm_reranker is None:
                 raise RuntimeError('multimodal reranker is not loaded')
-            prompts = [self.mm_processor.apply_chat_template(
-                core.mm_messages(request.instruction, request.query, text, image is not None),
-                tokenize=False, add_generation_prompt=True) for text, image in request.documents]
-            items = list(range(len(request.documents)))
-            estimates = [core.mm_estimate_tokens(text, image) for text, image in request.documents]
+            if request.prepared is None:
+                request = self._prepare_mm_request(request)
+            prepared = request.prepared
+            prefix_len = prepared['prefix_len']
+            base_cache = None
+            if prefix_len > 0:
+                mm_cache_store = getattr(self, '_mm_static_prefix_caches', None)
+                if mm_cache_store is None:
+                    mm_cache_store = self._mm_static_prefix_caches = collections.OrderedDict()
+                prefix_len, base_cache = _build_prefix_cache_from_ids(
+                    self.mm_reranker, mm_cache_store, prepared['prefix_ids'], prepared['static_ids'])
 
-            def score_batch(indices):
-                images = [request.documents[i][1] for i in indices if request.documents[i][1] is not None]
-                kwargs = {'text': [prompts[i] for i in indices], 'padding': True, 'return_tensors': 'pt'}
-                if images:
-                    kwargs.update(images=images, do_resize=False)
-                features = _to_cuda_bf16(dict(self.mm_processor(**kwargs)))
-                logits = self.mm_reranker(**features, use_cache=False, logits_to_keep=1).logits[:, -1, :]
-                return core.mm_margins(logits[:, [core.MM_NO_TOKEN_ID, core.MM_YES_TOKEN_ID]].float().tolist(),
-                                       len(indices))
-
-            from reranker_api import score_dynamic_batches
-            return score_dynamic_batches(items, score_batch, max_batch_tokens=core.MM_MAX_BATCH_TOKENS,
-                                         max_batch_size=core.MM_MAX_BATCH_SIZE,
-                                         length_fn=estimates.__getitem__)
+            batch_indices = []
+            batch_scores = []
+            for indices, features, suffix_features in prepared['batches']:
+                batch_indices.append(indices)
+                margins = None
+                if base_cache is not None and suffix_features is not None:
+                    try:
+                        margins = self._mm_score_with_prefix(suffix_features, prefix_len, base_cache, len(indices))
+                    except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
+                        margins = None
+                    if margins is None:
+                        base_cache = None
+                        _clear_model_rope_deltas(self.mm_reranker)
+                if margins is None:
+                    margins = self._mm_score_standard(features, len(indices))
+                batch_scores.append(margins)
+            return unsort_scores(batch_indices, batch_scores)
         finally:
             core.close_mm_images(request)
 
@@ -450,31 +947,24 @@ class Inference:
                                 max_length=budget, verbose=False)['input_ids']
         return [{'input_ids': self.prefix + body + self.suffix} for body in bodies]
 
-    def _build_prefix_cache(self, inputs):
-        import torch
-        from reranker_api import shared_token_prefix_len
-        prefix_len = shared_token_prefix_len([pair['input_ids'] for pair in inputs], min_suffix_len=1)
-        if prefix_len <= 0:
-            return 0, None
-        try:
-            prefix_ids = torch.tensor([inputs[0]['input_ids'][:prefix_len]], dtype=torch.long, device='cuda')
-            out = self.reranker(input_ids=prefix_ids, use_cache=True, logits_to_keep=1)
-            base_cache = getattr(out, 'past_key_values', None)
-            if base_cache is None or _cache_seq_length(base_cache) != prefix_len:
-                return 0, None
-            return prefix_len, base_cache
-        except (RuntimeError, ValueError, TypeError, IndexError):
-            return 0, None
+    def _pad_score_inputs(self, inputs):
+        import contextlib
+        lock = getattr(self, 'score_preprocess_lock', None)
+        with (lock if lock is not None else contextlib.nullcontext()):
+            return _pin_memory(dict(self.tokenizer.pad(inputs, padding=True, return_tensors='pt')))
 
-    def _score_with_prefix(self, batch_inputs, prefix_len, base_cache):
+    def _score_with_prefix(self, batch_inputs, prefix_len, base_cache, prepared_suffix=None):
         import torch
-        suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
-        suffix = self.tokenizer.pad(suffix_inputs, padding=True, return_tensors='pt').to('cuda')
+        if prepared_suffix is None:
+            suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
+            prepared_suffix = self._pad_score_inputs(suffix_inputs)
+        suffix = _to_cuda_bf16(prepared_suffix)
         batch_size = suffix['input_ids'].shape[0]
         cache = _expand_prefix_cache(base_cache, batch_size)
         if cache is None or _cache_seq_length(cache) != prefix_len:
             return None
-        prefix_mask = torch.ones((batch_size, prefix_len), dtype=suffix['attention_mask'].dtype, device='cuda')
+        prefix_mask = torch.ones((batch_size, prefix_len), dtype=suffix['attention_mask'].dtype,
+                                 device=getattr(suffix['attention_mask'], 'device', 'cuda'))
         full_mask = torch.cat([prefix_mask, suffix['attention_mask']], dim=1)
         position_ids = full_mask.long().cumsum(-1) - 1
         position_ids.masked_fill_(full_mask == 0, 1)
@@ -483,34 +973,46 @@ class Inference:
                                use_cache=True, logits_to_keep=1).logits[:, -1, self.label_ids]
         return logits if tuple(logits.shape) == (batch_size, len(self.label_ids)) else None
 
-    def _score_standard(self, batch_inputs):
-        batch = self.tokenizer.pad(batch_inputs, padding=True, return_tensors='pt').to('cuda')
+    def _score_standard(self, batch_inputs, prepared_batch=None):
+        if prepared_batch is None:
+            prepared_batch = self._pad_score_inputs(batch_inputs)
+        batch = _to_cuda_bf16(prepared_batch)
         return self.reranker(**batch, use_cache=False, logits_to_keep=1).logits[:, -1, self.label_ids]
 
     def _score(self, request):
         """Yes-minus-no margins for the pairs, or None when a pair exceeds the model window."""
-        from reranker_api import logit_margin, score_dynamic_batches
-        inputs = self._prepare(request)
-        if inputs is None or any(len(pair['input_ids']) > RERANKER_MAX_TOKENS for pair in inputs):
-            return None
-        prefix_len, base_cache = self._build_prefix_cache(inputs)
+        from reranker_api import logit_margin, unsort_scores
+        if request.prepared is None:
+            request = self._prepare_score_request(request)
+            if request is None:
+                return None
+        prepared = request.prepared
+        prefix_len = prepared['prefix_len']
+        base_cache = None
+        if prefix_len > 0:
+            cache_store = getattr(self, '_static_prefix_caches', None)
+            if cache_store is None:
+                cache_store = self._static_prefix_caches = collections.OrderedDict()
+            prefix_len, base_cache = _build_prefix_cache_from_ids(
+                self.reranker, cache_store, prepared['prefix_ids'], prepared['static_ids'])
 
-        def score_batch(batch_inputs):
-            nonlocal base_cache
+        batch_indices = []
+        batch_scores = []
+        for indices, batch_inputs, suffix_batch, standard_batch in prepared['batches']:
+            batch_indices.append(indices)
             logits = None
             if base_cache is not None:
                 try:
-                    logits = self._score_with_prefix(batch_inputs, prefix_len, base_cache)
-                except (RuntimeError, ValueError, TypeError, IndexError):
+                    logits = self._score_with_prefix(batch_inputs, prefix_len, base_cache,
+                                                     prepared_suffix=suffix_batch)
+                except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
                     logits = None
                 if logits is None:
                     base_cache = None
             if logits is None:
-                logits = self._score_standard(batch_inputs)
-            return [logit_margin(row) for row in logits.float().tolist()]
-
-        return score_dynamic_batches(inputs, score_batch, max_batch_tokens=MAX_BATCH_TOKENS,
-                                     max_batch_size=MAX_BATCH_SIZE)
+                logits = self._score_standard(batch_inputs, prepared_batch=standard_batch)
+            batch_scores.append([logit_margin(row) for row in logits.float().tolist()])
+        return unsort_scores(batch_indices, batch_scores)
 
     # ---- one remote call per HTTP request -----------------------------------------------------
 
@@ -549,4 +1051,5 @@ def web():
                            embedder_revision=EMBEDDER[1], reranker_model=RERANKER_MODEL,
                            reranker_revision=RERANKER_REVISION,
                            mm_reranker_model=MM_RERANKER_MODEL if MM_RERANKER_ENABLED else None,
-                           mm_reranker_revision=MM_RERANKER_REVISION)
+                           mm_reranker_revision=MM_RERANKER_REVISION,
+                           mm_image_max_edge=MM_IMAGE_MAX_EDGE)

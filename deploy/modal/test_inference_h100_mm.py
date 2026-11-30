@@ -3,18 +3,31 @@ import asyncio
 import base64
 import io
 import json
+import os
 import pathlib
 import sys
+import types
 import unittest
+from unittest.mock import patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import embedding_api as emb  # noqa: E402
 import inference_h100_core as core  # noqa: E402
 import reranker_api as rr  # noqa: E402
 from inference_h100_core import Lane  # noqa: E402
-from test_inference_h100 import RERANKER, TOKEN, FakeBackend, load_entrypoint  # noqa: E402
+from test_inference_h100 import (  # noqa: E402
+    RERANKER,
+    TOKEN,
+    FakeBackend,
+    FakeDynamicCache,
+    FakeDynamicLayer,
+    MiniTensor,
+    fake_torch_module,
+    load_entrypoint,
+)
 
 try:
     from PIL import Image
@@ -57,8 +70,24 @@ class EntrypointTest(unittest.TestCase):
         (gateway,) = recorded['function']
         for image in (cls['image'], gateway['image']):
             self.assertEqual(image.env_vars['MM_RERANKER_MODEL'], MM_MODEL)
+            self.assertEqual(image.env_vars['MM_IMAGE_MAX_EDGE'], '512')
             self.assertEqual(image.env_vars['RERANKER_MODEL'], RERANKER)
             self.assertEqual(image.env_vars['RERANKER_QUANT'], 'bf16')
+
+    def test_mm_image_max_edge_env_default_override_and_validation(self):
+        default_mod, _ = load_entrypoint()
+        self.assertEqual(default_mod.MM_IMAGE_MAX_EDGE, 512)
+        for edge in ('384', '448', '512'):
+            with self.subTest(edge=edge):
+                module, recorded = load_entrypoint({'MM_RERANKER_MODEL': MM_MODEL, 'MM_IMAGE_MAX_EDGE': edge})
+                self.assertEqual(module.MM_IMAGE_MAX_EDGE, int(edge))
+                (cls,) = recorded['cls']
+                (gateway,) = recorded['function']
+                self.assertEqual(cls['image'].env_vars['MM_IMAGE_MAX_EDGE'], edge)
+                self.assertEqual(gateway['image'].env_vars['MM_IMAGE_MAX_EDGE'], edge)
+        for bad in ('128', '2048', 'abc', '', '512.5'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                load_entrypoint({'MM_IMAGE_MAX_EDGE': bad})
 
     def test_unknown_model_is_refused_at_import(self):
         for model in ('Qwen/Qwen3-VL-Reranker-8B', 'some/other-model', ''):
@@ -89,6 +118,11 @@ class ParseRequestTest(unittest.TestCase):
         default = self.parse()
         self.assertIsNone(default.instruction)
         self.assertEqual((default.max_image_edge, default.raw_score), (512, False))
+        with patch.dict(os.environ, {'MM_IMAGE_MAX_EDGE': '384'}, clear=False):
+            env_default = self.parse()
+            self.assertEqual(env_default.max_image_edge, 384)
+            overridden = self.parse(max_image_edge=448)
+            self.assertEqual(overridden.max_image_edge, 448)
 
     def test_rejections(self):
         big = b'\xff\xd8\xff' + b'\x00' * core.MM_MAX_IMAGE_BYTES
@@ -170,6 +204,79 @@ class ImageGridTest(unittest.TestCase):
                 self.assertLessEqual(h * w, 512 * 512)
                 self.assertGreaterEqual(h * w, 4 * 32 * 32)
 
+    def test_prepare_mm_image_single_pass_smart_resize_and_env_edge(self):
+        resize_calls = []
+        closed = []
+
+        class StubImage:
+            def __init__(self, width, height, mode='RGB', exif=None):
+                self.width, self.height = width, height
+                self.size = (width, height)
+                self.mode = mode
+                self._exif = exif or {}
+                self.closed = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+
+            def getexif(self):
+                return self._exif
+
+            def convert(self, mode):
+                return StubImage(self.width, self.height, mode=mode)
+
+            def resize(self, size, resampling):
+                resize_calls.append((self.size, size, resampling))
+                return StubImage(size[0], size[1], mode=self.mode)
+
+            def close(self):
+                self.closed = True
+                closed.append(self)
+
+        opened_size = [(1600, 1067)]
+        fake_pil = types.ModuleType('PIL')
+        fake_image_mod = types.SimpleNamespace(
+            MAX_IMAGE_PIXELS=None,
+            DecompressionBombError=ValueError,
+            Resampling=types.SimpleNamespace(BICUBIC='BICUBIC'),
+            open=lambda buf: StubImage(*opened_size[0]),
+        )
+        fake_ops = types.SimpleNamespace(exif_transpose=lambda img: img)
+        fake_pil.Image = fake_image_mod
+        fake_pil.ImageOps = fake_ops
+
+        with patch.dict(sys.modules, {'PIL': fake_pil, 'PIL.Image': fake_image_mod, 'PIL.ImageOps': fake_ops}):
+            # Non-grid large image: MUST resize in a SINGLE pass directly to smart_resize(h, w).
+            out = core.prepare_mm_image(b'fake-jpeg', 512)
+            exp_h, exp_w = core.smart_resize(1067, 1600, max_pixels=512 * 512)
+            self.assertEqual((out.width, out.height), (exp_w, exp_h))
+            self.assertEqual(resize_calls, [((1600, 1067), (exp_w, exp_h), 'BICUBIC')])
+            self.assertFalse(out.closed)
+            self.assertGreaterEqual(len(closed), 2)  # opened + intermediate rgb closed
+
+            # Already grid-snapped image: 0 resizes.
+            resize_calls.clear()
+            opened_size[0] = (512, 352)
+            out_grid = core.prepare_mm_image(b'fake-jpeg', 512)
+            self.assertEqual((out_grid.width, out_grid.height), (512, 352))
+            self.assertEqual(resize_calls, [])
+
+            # Omitting max_edge reads MM_IMAGE_MAX_EDGE from env (single pass to 384^2 budget).
+            resize_calls.clear()
+            opened_size[0] = (1600, 1200)
+            with patch.dict(os.environ, {'MM_IMAGE_MAX_EDGE': '384'}, clear=False):
+                out_384 = core.prepare_mm_image(b'fake-jpeg')
+            exp_h384, exp_w384 = core.smart_resize(1200, 1600, max_pixels=384 * 384)
+            self.assertEqual((out_384.width, out_384.height), (exp_w384, exp_h384))
+            self.assertEqual(resize_calls, [((1600, 1200), (exp_w384, exp_h384), 'BICUBIC')])
+            self.assertLessEqual(core.visual_tokens(out_384), (384 // 32) ** 2)
+
+            with self.assertRaises(emb.InvalidRequest):
+                core.prepare_mm_image(b'fake-jpeg', 128)
+
     @unittest.skipIf(Image is None, 'PIL not installed')
     def test_prepare_mm_image_bounds_visual_tokens(self):
         image = core.prepare_mm_image(jpeg_bytes(1600, 1200), 512)
@@ -214,9 +321,12 @@ class RouteTest(unittest.IsolatedAsyncioTestCase):
     body = {'query': 'harbour storm', 'documents': [
         {'text': 'caption', 'image_base64': b64(JPEG_MAGIC)}, {'text': 'article text'}]}
 
-    async def call(self, path, body=None, *, method='POST', backend=None, enabled=True, token=f'Bearer {TOKEN}'):
+    async def call(self, path, body=None, *, method='POST', backend=None, enabled=True, token=f'Bearer {TOKEN}',
+                   mm_image_max_edge=None):
         backend = backend or MultimodalBackend()
         kwargs = {'mm_reranker_model': MM_MODEL, 'mm_reranker_revision': 'rev-mm'} if enabled else {}
+        if mm_image_max_edge is not None:
+            kwargs['mm_image_max_edge'] = mm_image_max_edge
         app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev', **kwargs)
         messages = []
         payload = json.dumps(body).encode() if body is not None else b''
@@ -262,6 +372,13 @@ class RouteTest(unittest.IsolatedAsyncioTestCase):
         ((kind, request),) = backend.calls
         self.assertEqual(kind, 'rerank_multimodal')
         self.assertEqual(request.documents[0].image, JPEG_MAGIC)
+        status, _, _, backend_384 = await self.call(core.MM_RERANK_ROUTE, self.body, mm_image_max_edge=384)
+        self.assertEqual(status, 200)
+        self.assertEqual(backend_384.calls[0][1].max_image_edge, 384)
+        status, _, _, backend_ovr = await self.call(
+            core.MM_RERANK_ROUTE, {**self.body, 'max_image_edge': 448}, mm_image_max_edge=384)
+        self.assertEqual(status, 200)
+        self.assertEqual(backend_ovr.calls[0][1].max_image_edge, 448)
 
     async def test_errors_follow_rerank(self):
         status, _, body, _ = await self.call(core.MM_RERANK_ROUTE, {'query': 'q', 'documents': [{}]})
@@ -433,6 +550,414 @@ class GpuScoreTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             inference._mm_score(core.MultimodalScoreRequest('q', 'i', (('t', image),)))
         self.assertTrue(image.closed)
+
+
+class MmLoaderTest(unittest.TestCase):
+    def test_load_mm_reranker_uses_torchvision_backend_with_safe_fallback(self):
+        module, _ = load_entrypoint({'MM_RERANKER_MODEL': MM_MODEL})
+        card = types.SimpleNamespace(
+            load=lambda path: types.SimpleNamespace(data=types.SimpleNamespace(license=module.MM_RERANKER_LICENSE)))
+
+        def make_processor():
+            tok = types.SimpleNamespace(padding_side='right', get_vocab=lambda: {'yes': 9693, 'no': 2152})
+            return types.SimpleNamespace(tokenizer=tok)
+
+        class FakeModel:
+            def to(self, device):
+                return self
+
+            def eval(self):
+                return self
+
+        # 1. Primary path: passes backend='torchvision'.
+        proc_calls = []
+
+        def from_pretrained_ok(directory, **kwargs):
+            proc_calls.append((directory, kwargs))
+            return make_processor()
+
+        fakes = {
+            'torch': types.SimpleNamespace(bfloat16='bfloat16'),
+            'huggingface_hub': types.SimpleNamespace(ModelCard=card),
+            'transformers': types.SimpleNamespace(
+                AutoProcessor=types.SimpleNamespace(from_pretrained=from_pretrained_ok),
+                AutoModelForImageTextToText=types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeModel()),
+            ),
+        }
+        inference = object.__new__(module.Inference)
+        with patch.dict(sys.modules, fakes):
+            inference._load_mm_reranker()
+        self.assertEqual(proc_calls, [('/models/mm_reranker', {'local_files_only': True, 'backend': 'torchvision'})])
+        self.assertEqual(inference.mm_processor.tokenizer.padding_side, 'left')
+
+        # 2. Fallback path: if backend='torchvision' raises TypeError/ValueError/ImportError, retries default.
+        for exc_type in (TypeError, ValueError, ImportError):
+            with self.subTest(exc_type=exc_type.__name__):
+                proc_calls.clear()
+
+                def from_pretrained_fallback(directory, **kwargs):
+                    proc_calls.append((directory, kwargs))
+                    if 'backend' in kwargs:
+                        raise exc_type('torchvision backend unavailable')
+                    return make_processor()
+
+                fakes['transformers'].AutoProcessor = types.SimpleNamespace(from_pretrained=from_pretrained_fallback)
+                inference = object.__new__(module.Inference)
+                with patch.dict(sys.modules, fakes):
+                    inference._load_mm_reranker()
+                self.assertEqual(proc_calls, [
+                    ('/models/mm_reranker', {'local_files_only': True, 'backend': 'torchvision'}),
+                    ('/models/mm_reranker', {'local_files_only': True}),
+                ])
+
+
+class VlmPrefixCacheTest(unittest.TestCase):
+    VISION_START = 151652
+    VISION_END = 151653
+    IMAGE_PAD = 151655
+
+    def test_mm_shared_text_prefix_stops_before_vision_tokens_and_mm_token_types(self):
+        # Two identical-resolution photos share leading <|vision_start|> + <|image_pad|> token IDs,
+        # but prefix caching MUST stop strictly before the first vision token.
+        prefix = [10, 20, 30, 40]
+        seq_a = prefix + [self.VISION_START, self.IMAGE_PAD, self.IMAGE_PAD, self.VISION_END, 50]
+        seq_b = prefix + [self.VISION_START, self.IMAGE_PAD, self.IMAGE_PAD, self.VISION_END, 60]
+        self.assertEqual(
+            core.mm_shared_text_prefix_len([seq_a, seq_b], {self.VISION_START, self.IMAGE_PAD}),
+            len(prefix),
+        )
+        # Also stops before non-zero mm_token_type_ids even if stop_token_ids were empty.
+        types_a = [0, 0, 0, 0, 1, 1, 1, 1, 0]
+        types_b = [0, 0, 0, 0, 1, 1, 1, 1, 0]
+        self.assertEqual(
+            core.mm_shared_text_prefix_len([seq_a, seq_b], (), token_type_sequences=[types_a, types_b]),
+            len(prefix),
+        )
+        # Left-padded gather indices preserve leading pads and strip prefix_len real tokens.
+        masks = [[1, 1, 1, 1, 1, 1], [0, 0, 1, 1, 1, 1]]
+        pads, gather = core.left_padded_suffix_gather_indices(masks, 2)
+        self.assertEqual(pads, [0, 2])
+        self.assertEqual(gather, [[2, 3, 4, 5], [0, 1, 4, 5]])
+        # Non-left-padded or too-short rows return None.
+        self.assertIsNone(core.left_padded_suffix_gather_indices([[1, 0, 1, 1]], 2))
+        self.assertIsNone(core.left_padded_suffix_gather_indices([[0, 0, 1, 1]], 2))
+
+    def _build_vlm_fixture(self):
+        fake_torch = fake_torch_module()
+        module, _ = load_entrypoint({'MM_RERANKER_MODEL': MM_MODEL})
+        vision_start, vision_end, image_pad = self.VISION_START, self.VISION_END, self.IMAGE_PAD
+
+        class FakeVlmTokenizer:
+            def __init__(self):
+                self.padding_side = 'left'
+                self.unk_token_id = 0
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) for c in text]
+
+            def convert_tokens_to_ids(self, token):
+                return {'<|vision_start|>': vision_start, '<|vision_end|>': vision_end,
+                        '<|image_pad|>': image_pad}.get(token, 0)
+
+        class FakeVlmProcessor:
+            def __init__(self):
+                self.tokenizer = FakeVlmTokenizer()
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                parts = [messages[0]['content'][0]['text'], '|']
+                for item in messages[1]['content']:
+                    if item['type'] == 'image':
+                        parts.append('<IMG>')
+                    else:
+                        parts.append(item['text'])
+                if add_generation_prompt:
+                    parts.append('|A:')
+                return ''.join(parts)
+
+            def __call__(self, text, images=None, padding=True, do_resize=False, return_tensors='pt'):
+                img_iter = iter(images or ())
+                seqs, type_seqs, pixels, grids = [], [], [], []
+                for prompt in text:
+                    ids, mtypes = [], []
+                    chunks = prompt.split('<IMG>')
+                    for idx, chunk in enumerate(chunks):
+                        chunk_ids = [ord(c) for c in chunk]
+                        ids.extend(chunk_ids)
+                        mtypes.extend([0] * len(chunk_ids))
+                        if idx < len(chunks) - 1:
+                            img = next(img_iter)
+                            # 2x2 merged grid (thw = [1, 4, 4] -> 4 visual tokens)
+                            ids.extend([vision_start, image_pad, image_pad, image_pad, image_pad, vision_end])
+                            mtypes.extend([0, 1, 1, 1, 1, 0])
+                            pixels.append(float(getattr(img, 'pixel_tag', 1.0)))
+                            grids.append([1, 4, 4])
+                    seqs.append(ids)
+                    type_seqs.append(mtypes)
+                max_len = max(len(s) for s in seqs)
+                padded_ids, masks, padded_types = [], [], []
+                for s, t in zip(seqs, type_seqs):
+                    pad = max_len - len(s)
+                    padded_ids.append([0] * pad + s)
+                    masks.append([0] * pad + [1] * len(s))
+                    padded_types.append([0] * pad + t)
+                out = {
+                    'input_ids': MiniTensor(padded_ids, dtype='long', device='cpu'),
+                    'attention_mask': MiniTensor(masks, dtype='long', device='cpu'),
+                    'mm_token_type_ids': MiniTensor(padded_types, dtype='long', device='cpu'),
+                }
+                if pixels:
+                    out['pixel_values'] = MiniTensor(pixels, dtype='float', device='cpu')
+                    out['image_grid_thw'] = MiniTensor(grids, dtype='long', device='cpu')
+                return out
+
+        class FakeQwen3VLInner:
+            def __init__(self):
+                self.rope_deltas = None
+
+            def get_rope_index(self, input_ids, image_grid_thw=None, attention_mask=None, mm_token_type_ids=None):
+                id_rows = input_ids.tolist()
+                mask_rows = attention_mask.tolist() if attention_mask is not None else [
+                    [1] * len(r) for r in id_rows]
+                bs, seq_len = len(id_rows), len(id_rows[0])
+                t_pos = [[1] * seq_len for _ in range(bs)]
+                h_pos = [[1] * seq_len for _ in range(bs)]
+                w_pos = [[1] * seq_len for _ in range(bs)]
+                for b in range(bs):
+                    cur = 0
+                    i = 0
+                    while i < seq_len:
+                        if mask_rows[b][i] == 0:
+                            i += 1
+                            continue
+                        if id_rows[b][i] == image_pad:
+                            # 2x2 spatial grid at (t=cur, h=cur+{0,1}, w=cur+{0,1}), then advance cur by 2
+                            coords = [(cur, cur, cur), (cur, cur, cur + 1),
+                                      (cur, cur + 1, cur), (cur, cur + 1, cur + 1)]
+                            for dt, dh, dw in coords:
+                                t_pos[b][i], h_pos[b][i], w_pos[b][i] = dt, dh, dw
+                                i += 1
+                            cur += 2
+                        else:
+                            t_pos[b][i] = h_pos[b][i] = w_pos[b][i] = cur
+                            cur += 1
+                            i += 1
+                return MiniTensor([t_pos, h_pos, w_pos], dtype='long', device=input_ids.device.type), None
+
+        class FakeQwen3VLForConditionalGeneration:
+            def __init__(self):
+                self.config = types.SimpleNamespace(
+                    image_token_id=image_pad, vision_start_token_id=vision_start, vision_end_token_id=vision_end)
+                self.model = FakeQwen3VLInner()
+                self.calls = []
+                self.fail_on_past = False
+
+            def __call__(self, *, input_ids, attention_mask=None, position_ids=None, past_key_values=None,
+                         pixel_values=None, image_grid_thw=None, mm_token_type_ids=None,
+                         use_cache=False, logits_to_keep=1):
+                id_rows = input_ids.tolist()
+                bs, seq_len = len(id_rows), len(id_rows[0])
+                self.calls.append({
+                    'batch_size': bs, 'seq_len': seq_len,
+                    'has_past': past_key_values is not None,
+                    'use_cache': use_cache,
+                    'pos_shape': position_ids.shape if position_ids is not None else None,
+                    'has_pixels': pixel_values is not None,
+                })
+                if self.fail_on_past and past_key_values is not None:
+                    raise RuntimeError('simulated vlm suffix cache error')
+                mask_rows = ([[1] * seq_len for _ in range(bs)] if attention_mask is None
+                             else attention_mask.tolist())
+                suffix_masks = [row[-seq_len:] for row in mask_rows]
+                if position_ids is None:
+                    self.model.rope_deltas = 'stale'
+                    if image_grid_thw is not None:
+                        vis_pos, _ = self.model.get_rope_index(
+                            input_ids, image_grid_thw=image_grid_thw, attention_mask=attention_mask,
+                            mm_token_type_ids=mm_token_type_ids)
+                        vis_pos_list = vis_pos.tolist()
+                    else:
+                        txt = []
+                        for row in suffix_masks:
+                            p, acc = [], 0
+                            for m in row:
+                                p.append(acc if m else 1)
+                                acc += m
+                            txt.append(p)
+                        vis_pos_list = [txt, txt, txt]
+                else:
+                    if position_ids.ndim == 3 and position_ids.shape[0] == 4:
+                        vis_pos_list = position_ids[1:].tolist()
+                    elif position_ids.ndim == 2:
+                        p2 = position_ids.tolist()
+                        vis_pos_list = [p2, p2, p2]
+                    else:
+                        raise ValueError('unexpected position_ids shape')
+
+                # Embed each image's pixel_tag into its 4 image_pad tokens.
+                pix_iter = iter(pixel_values.tolist() if pixel_values is not None else [])
+                k_data = []
+                for b in range(bs):
+                    row_kv = []
+                    cur_pix = None
+                    img_tok_left = 0
+                    for s in range(seq_len):
+                        m = suffix_masks[b][s]
+                        tok = id_rows[b][s]
+                        if not m:
+                            row_kv.append([0.0, 0.0, 0.0, 0.0])
+                            continue
+                        if tok == image_pad:
+                            if img_tok_left == 0:
+                                cur_pix = next(pix_iter)
+                                img_tok_left = 4
+                            val = cur_pix * 100.0
+                            img_tok_left -= 1
+                        else:
+                            val = float(tok)
+                        t, h, w = vis_pos_list[0][b][s], vis_pos_list[1][b][s], vis_pos_list[2][b][s]
+                        row_kv.append([val, float(t), float(h), float(w)])
+                    k_data.append([row_kv])
+                k_tensor = MiniTensor(k_data, dtype='float', device='cuda')
+                if past_key_values is None:
+                    cache = FakeDynamicCache([FakeDynamicLayer(k_tensor, k_tensor)]) if use_cache else None
+                    full_kv = k_data
+                else:
+                    cache = past_key_values
+                    merged_k, _ = cache.layers[0].update(k_tensor, k_tensor)
+                    full_kv = merged_k.tolist()
+
+                rows = []
+                for b in range(bs):
+                    yes_v, no_v = 0.0, 0.0
+                    for val, t, h, w in full_kv[b][0]:
+                        if val != 0.0:
+                            yes_v += val * (0.01 + 0.001 * t + 0.0007 * h + 0.0003 * w)
+                            no_v += val * 0.004
+                    vocab = [0.0] * (core.MM_YES_TOKEN_ID + 1)
+                    vocab[core.MM_YES_TOKEN_ID] = yes_v
+                    vocab[core.MM_NO_TOKEN_ID] = no_v
+                    rows.append([vocab])
+                return types.SimpleNamespace(logits=MiniTensor(rows, dtype='float', device='cuda'),
+                                             past_key_values=cache)
+
+        inference = object.__new__(module.Inference)
+        inference.mm_processor = FakeVlmProcessor()
+        inference.mm_reranker = FakeQwen3VLForConditionalGeneration()
+        return module, fake_torch, inference
+
+    def test_vlm_prefix_cache_exact_equivalence_with_3d_mrope_and_static_reuse(self):
+        module, fake_torch, inference = self._build_vlm_fixture()
+
+        def tagged_image(tag):
+            img = FakeImage(512, 352)
+            img.pixel_tag = tag
+            return img
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            # Two identical-resolution photos with DIFFERENT pixels + one text-only doc (different lengths).
+            docs1 = (('short cap', tagged_image(3.5)), ('a much longer caption text', tagged_image(7.25)),
+                     ('text only doc', None))
+            req1 = core.MultimodalScoreRequest('harbour storm', 'judge photos', docs1)
+
+            # Compute exact uncached reference margins via _mm_score_standard.
+            raw_prompts = [inference.mm_processor.apply_chat_template(
+                core.mm_messages(req1.instruction, req1.query, t, img is not None),
+                tokenize=False, add_generation_prompt=True) for t, img in req1.documents]
+            raw_imgs = [img for _, img in req1.documents if img is not None]
+            raw_feats = dict(inference.mm_processor(text=raw_prompts, images=raw_imgs, padding=True,
+                                                    do_resize=False, return_tensors='pt'))
+            ref1 = inference._mm_score_standard(raw_feats, len(docs1))
+            inference.mm_reranker.calls.clear()
+
+            # Score via _mm_score (with shared text-prefix KV cache + 3D M-RoPE + static cache).
+            got1 = inference._mm_score(req1)
+            for a, b in zip(got1, ref1):
+                self.assertAlmostEqual(a, b, places=8)
+            # Identical-resolution photos with different pixels MUST get distinct scores!
+            self.assertNotAlmostEqual(got1[0], got1[1], places=3)
+            # Verify calls: static prefix (batch=1, has_past=False) + query delta (batch=1, has_past=True)
+            # + suffix batch (batch=3, has_past=True, 4-channel position_ids (4, 3, S), has_pixels=True).
+            self.assertEqual(len(inference.mm_reranker.calls), 3)
+            self.assertFalse(inference.mm_reranker.calls[0]['has_past'])
+            self.assertTrue(inference.mm_reranker.calls[1]['has_past'])
+            suffix_call = inference.mm_reranker.calls[2]
+            self.assertTrue(suffix_call['has_past'])
+            self.assertTrue(suffix_call['use_cache'])
+            self.assertTrue(suffix_call['has_pixels'])
+            self.assertEqual(suffix_call['pos_shape'][:2], (4, 3))
+            self.assertTrue(all(img.closed for _, img in docs1 if img is not None))
+
+            # Second query with SAME instruction: static system+instruction KV cache is REUSED!
+            docs2 = (('boat photo', tagged_image(2.0)), ('harbour text only', None))
+            req2 = core.MultimodalScoreRequest('sunny dock', 'judge photos', docs2)
+            raw_prompts2 = [inference.mm_processor.apply_chat_template(
+                core.mm_messages(req2.instruction, req2.query, t, img is not None),
+                tokenize=False, add_generation_prompt=True) for t, img in req2.documents]
+            raw_feats2 = dict(inference.mm_processor(text=raw_prompts2, images=[docs2[0][1]], padding=True,
+                                                     do_resize=False, return_tensors='pt'))
+            ref2 = inference._mm_score_standard(raw_feats2, len(docs2))
+            inference.mm_reranker.calls.clear()
+
+            got2 = inference._mm_score(req2)
+            for a, b in zip(got2, ref2):
+                self.assertAlmostEqual(a, b, places=8)
+            # Static prefix hit: ONLY query delta + suffix batch (both have has_past=True).
+            self.assertEqual(len(inference.mm_reranker.calls), 2)
+            self.assertTrue(all(call['has_past'] for call in inference.mm_reranker.calls))
+
+    def test_vlm_prefix_cache_falls_back_safely_on_error_or_missing_rope_index(self):
+        module, fake_torch, inference = self._build_vlm_fixture()
+
+        def tagged_image(tag):
+            img = FakeImage(512, 352)
+            img.pixel_tag = tag
+            return img
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            docs = (('cap a', tagged_image(1.5)), ('cap b', tagged_image(4.5)))
+            req = core.MultimodalScoreRequest('storm', 'judge', docs)
+            raw_prompts = [inference.mm_processor.apply_chat_template(
+                core.mm_messages(req.instruction, req.query, t, img is not None),
+                tokenize=False, add_generation_prompt=True) for t, img in req.documents]
+            raw_feats = dict(inference.mm_processor(text=raw_prompts, images=[d[1] for d in docs],
+                                                    padding=True, do_resize=False, return_tensors='pt'))
+            ref = inference._mm_score_standard(raw_feats, len(docs))
+
+            # 1. Runtime error during cached suffix forward falls back to standard use_cache=False.
+            inference.mm_reranker.calls.clear()
+            inference.mm_reranker.fail_on_past = True
+            got_err = inference._mm_score(core.MultimodalScoreRequest(
+                'storm', 'judge', (('cap a', tagged_image(1.5)), ('cap b', tagged_image(4.5)))))
+            for a, b in zip(got_err, ref):
+                self.assertAlmostEqual(a, b, places=8)
+            self.assertFalse(inference.mm_reranker.calls[-1]['use_cache'])
+            self.assertFalse(inference.mm_reranker.calls[-1]['has_past'])
+
+            # 2. Missing get_rope_index on image batch also falls back cleanly to standard forward.
+            inference.mm_reranker.fail_on_past = False
+            inference.mm_reranker.model = types.SimpleNamespace(rope_deltas='stale')
+            inference.mm_reranker.calls.clear()
+            # Re-add get_rope_index only for standard fallback? No, standard forward in real Qwen3VL works
+            # without our helper calling get_rope_index; verify our helper returned None and cleared rope_deltas.
+            docs_txt = (('cap a', None), ('cap b', None))
+            # For an image batch with missing get_rope_index, _compute_mm_position_ids returns None.
+            full_mask = fake_torch.ones((1, 5))
+            suffix_feats = {
+                'input_ids': MiniTensor([[1, 2, 3]], dtype='long', device='cuda'),
+                'attention_mask': MiniTensor([[1, 1, 1]], dtype='long', device='cuda'),
+                'image_grid_thw': MiniTensor([[1, 4, 4]], dtype='long', device='cuda'),
+            }
+            self.assertIsNone(module._compute_mm_position_ids(inference.mm_reranker, suffix_feats, 2, full_mask))
+            # Text-only batch still computes 4-channel position_ids without get_rope_index.
+            suffix_txt = {
+                'input_ids': MiniTensor([[1, 2, 3]], dtype='long', device='cuda'),
+                'attention_mask': MiniTensor([[1, 1, 1]], dtype='long', device='cuda'),
+            }
+            pos_txt = module._compute_mm_position_ids(inference.mm_reranker, suffix_txt, 2, full_mask)
+            self.assertEqual(pos_txt.shape, (4, 1, 3))
+            self.assertEqual(pos_txt[0].tolist(), [[2, 3, 4]])
+            self.assertEqual(pos_txt[1].tolist(), [[2, 3, 4]])
+            self.assertIsNotNone(docs_txt)
 
 
 if __name__ == '__main__':

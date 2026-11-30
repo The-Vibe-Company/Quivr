@@ -10,14 +10,16 @@ import pathlib
 import sys
 import threading
 import unittest
+from unittest.mock import patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import inference_h100_core as core  # noqa: E402
+import reranker_api as rr  # noqa: E402
 from inference_h100_core import Lane  # noqa: E402
-from test_inference_h100 import FakeClock, load_entrypoint  # noqa: E402
+from test_inference_h100 import FakeClock, MiniTensor, fake_torch_module, load_entrypoint  # noqa: E402
 
 TIMEOUT_S = 3  # only reached when a regression would otherwise deadlock
 
@@ -669,6 +671,249 @@ class ModalWiringTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, 'other'):
             inference.embedder.preprocess = lambda payloads: (_ for _ in ()).throw(RuntimeError('other'))
             inference._preprocess_inline('text', ['x'])
+
+
+class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
+    def make_inference(self):
+        module, _ = load_entrypoint({'MM_RERANKER_MODEL': 'Qwen/Qwen3-VL-Reranker-2B'})
+        inference = object.__new__(module.Inference)
+        inference.embedder = None
+        inference.tokenizer = None
+        inference.mm_processor = None
+        inference.mm_reranker = None
+        inference._init_preprocess_worker()
+        inference.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
+        inference.frontend = None
+        self.addCleanup(inference.gpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.mm_cpu_thread.shutdown, wait=True)
+        return module, inference
+
+    async def test_4b_score_and_classify_preprocess_runs_on_score_cpu_thread_and_pins_tensors(self):
+        fake_torch = fake_torch_module()
+        module, inference = self.make_inference()
+        threads = {'tok': [], 'pad': [], 'gpu': []}
+
+        class Tokenizer:
+            def __init__(self):
+                self.truncation_side = 'right'
+
+            def __call__(self, texts, add_special_tokens=False, truncation=False, max_length=None, verbose=False):
+                threads['tok'].append(threading.current_thread().name)
+                ids = [[ord(c) for c in text] for text in texts]
+                return {'input_ids': [row[:max_length] if truncation else row for row in ids]}
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) for c in text]
+
+            def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+                return ''.join(map(chr, ids))
+
+            def pad(self, items, padding=True, return_tensors='pt'):
+                threads['pad'].append(threading.current_thread().name)
+                max_len = max(len(item['input_ids']) for item in items)
+                ids = [[0] * (max_len - len(it['input_ids'])) + list(it['input_ids']) for it in items]
+                masks = [[0] * (max_len - len(it['input_ids'])) + [1] * len(it['input_ids']) for it in items]
+                return {'input_ids': MiniTensor(ids, dtype='long', device='cpu'),
+                        'attention_mask': MiniTensor(masks, dtype='long', device='cpu')}
+
+        inference.tokenizer = Tokenizer()
+        inference.prefix = [1, 2, 3]
+        inference.suffix = [4, 5]
+        received_prepared = []
+
+        def run_slice(kind, key, payloads, prepared=None):
+            threads['gpu'].append(threading.current_thread().name)
+            for req in payloads:
+                received_prepared.append(req.prepared)
+            return [[float(i) for i in range(len(req.pairs))] for req in payloads]
+
+        inference._run_slice = run_slice
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            frontend = inference._frontend()
+            self.addCleanup(frontend.close)
+            rerank_req = rr.parse_request({'query': 'harbour', 'texts': ['doc alpha', 'doc beta longer']})
+            margins = await asyncio.wait_for(frontend.rerank(rerank_req), TIMEOUT_S)
+            self.assertEqual(margins, [0.0, 1.0])
+            classify_req = core.parse_classify_request({
+                'article': 'harbour storm warning', 'alerts': ['storm', 'strike'], 'role_order': 'article_first'})
+            cls_margins = await asyncio.wait_for(frontend.classify(classify_req), TIMEOUT_S)
+            self.assertEqual(cls_margins, [0.0, 1.0])
+
+            # Overflow request returns None on CPU without dispatching any GPU slice!
+            gpu_count_before = len(threads['gpu'])
+            with patch.object(module, 'RERANKER_MAX_TOKENS', 20):
+                overflow = await asyncio.wait_for(frontend.rerank(rerank_req), TIMEOUT_S)
+            self.assertIsNone(overflow)
+            self.assertEqual(len(threads['gpu']), gpu_count_before)
+
+        self.assertTrue(threads['tok'] and all(name.startswith('score_prep') for name in threads['tok']))
+        self.assertTrue(threads['pad'] and all(name.startswith('score_prep') for name in threads['pad']))
+        self.assertTrue(threads['gpu'] and all(name.startswith('cuda') for name in threads['gpu']))
+        # Host tensors were pinned on the CPU thread before reaching gpu_thread.
+        self.assertEqual(len(received_prepared), 2)
+        for prep in received_prepared:
+            self.assertIsNotNone(prep)
+            self.assertGreater(prep['prefix_len'], 0)
+            _, _, suffix_batch, _ = prep['batches'][0]
+            self.assertTrue(suffix_batch['input_ids'].is_pinned())
+            self.assertTrue(suffix_batch['attention_mask'].is_pinned())
+
+    async def test_mm_score_preprocess_runs_on_mm_cpu_thread_pins_tensors_and_closes_images(self):
+        fake_torch = fake_torch_module()
+        module, inference = self.make_inference()
+        overlap = threading.Barrier(2, timeout=TIMEOUT_S)  # proves mm_processor overlaps busy gpu_thread!
+        threads = {'mm_proc': [], 'gpu': []}
+        seen_prepared = []
+        opened = []
+
+        class Img:
+            def __init__(self, tag):
+                self.width, self.height = 512, 352
+                self.tag = tag
+                self.closes = 0
+
+            def close(self):
+                self.closes += 1
+
+        class MmProcessor:
+            def __init__(self):
+                self.tokenizer = None
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                return 'SYS<Query>:q<Doc>:' + str(len(messages[1]['content']))
+
+            def __call__(self, text, images=None, padding=True, do_resize=False, return_tensors='pt'):
+                threads['mm_proc'].append(threading.current_thread().name)
+                overlap.wait()  # opens ONLY while gpu_thread is simultaneously running another slice!
+                rows = [[10, 20, 30, 40 + i] for i in range(len(text))]
+                masks = [[1, 1, 1, 1] for _ in range(len(text))]
+                return {
+                    'input_ids': MiniTensor(rows, dtype='long', device='cpu'),
+                    'attention_mask': MiniTensor(masks, dtype='long', device='cpu'),
+                    'pixel_values': MiniTensor([1.0] * len(images or ()), dtype='float', device='cpu'),
+                }
+
+        inference.mm_processor = MmProcessor()
+        inference.mm_reranker = object()
+
+        def run_slice(kind, key, payloads, prepared=None):
+            threads['gpu'].append(threading.current_thread().name)
+            if kind == 'embed':
+                overlap.wait()
+                return [b'v'] * len(payloads)
+            req = payloads[0]
+            seen_prepared.append(req.prepared)
+            # Every PIL image was already closed on mm_prep thread before gpu_thread even saw the slice!
+            self.assertTrue(all(img is None for _, img in req.documents))
+            return [[0.5, 1.5]]
+
+        inference._run_slice = run_slice
+
+        def prepare_mm(data, edge):
+            img = Img(data)
+            opened.append(img)
+            return img
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            frontend = inference._frontend()
+            frontend._prepare_mm = prepare_mm
+            self.addCleanup(frontend.close)
+            busy_embed = asyncio.create_task(frontend.embed([{'type': 'text', 'text': 'bulk'}], Lane.L2))
+            mm_req = core.MultimodalRerankRequest('q', 'judge', (
+                core.MultimodalDocument('cap a', b'a'), core.MultimodalDocument('cap b', b'b')))
+            mm_task = asyncio.create_task(frontend.rerank_multimodal(mm_req))
+            _, margins = await asyncio.wait_for(asyncio.gather(busy_embed, mm_task), TIMEOUT_S)
+
+        self.assertEqual(margins, [0.5, 1.5])
+        self.assertEqual(len(threads['mm_proc']), 1)
+        self.assertTrue(threads['mm_proc'][0].startswith('mm_prep'))
+        self.assertTrue(all(name.startswith('cuda') for name in threads['gpu']))
+        self.assertEqual([img.closes for img in opened], [1, 1])
+        # Verify host tensors (both full fallback features and suffix features) were pinned on mm_prep thread.
+        (prep,) = seen_prepared
+        self.assertIsNotNone(prep)
+        _, full_feats, suffix_feats = prep['batches'][0]
+        self.assertTrue(full_feats['input_ids'].is_pinned())
+        self.assertTrue(full_feats['pixel_values'].is_pinned())
+        self.assertIsNotNone(suffix_feats)
+        self.assertTrue(suffix_feats['input_ids'].is_pinned())
+        self.assertTrue(suffix_feats['pixel_values'].is_pinned())
+
+    async def test_mm_score_cancellation_during_cpu_prep_closes_images_after_processor_finishes(self):
+        fake_torch = fake_torch_module()
+        _, inference = self.make_inference()
+        entered, release = threading.Event(), threading.Event()
+        all_closed = asyncio.Event()
+        closed_while_reading = []
+        opened = []
+
+        class Img:
+            def __init__(self):
+                self.width, self.height = 512, 352
+                self.closes = 0
+
+            def close(self):
+                self.closes += 1
+                if len(opened) == 2 and all(img.closes > 0 for img in opened):
+                    loop.call_soon_threadsafe(all_closed.set)
+
+        class BlockingMmProcessor:
+            tokenizer = None
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                return 'SYS<Query>:q<Doc>:x'
+
+            def __call__(self, text, images=None, padding=True, do_resize=False, return_tensors='pt'):
+                entered.set()
+                assert release.wait(TIMEOUT_S)
+                closed_while_reading.append(any(img.closes > 0 for img in opened))
+                return {'input_ids': MiniTensor([[1, 2]] * len(text)),
+                        'attention_mask': MiniTensor([[1, 1]] * len(text))}
+
+        inference.mm_processor = BlockingMmProcessor()
+        inference.mm_reranker = object()
+        inference._run_slice = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError('never reaches GPU'))
+        loop = asyncio.get_running_loop()
+
+        def prepare_mm(data, edge):
+            img = Img()
+            opened.append(img)
+            return img
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            frontend = inference._frontend()
+            frontend._prepare_mm = prepare_mm
+            self.addCleanup(frontend.close)
+            mm_req = core.MultimodalRerankRequest('q', 'judge', (
+                core.MultimodalDocument('a', b'a'), core.MultimodalDocument('b', b'b')))
+            task = asyncio.create_task(frontend.rerank_multimodal(mm_req))
+            await in_thread(entered)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertEqual([img.closes for img in opened], [0, 0])  # still under mm_processor
+            release.set()
+            await asyncio.wait_for(all_closed.wait(), TIMEOUT_S)
+
+        self.assertEqual(closed_while_reading, [False])
+        self.assertEqual([img.closes for img in opened], [1, 1])
+
+    def test_embed_prefetch_pins_cpu_tensors_before_handoff(self):
+        fake_torch = fake_torch_module()
+        module, inference = self.make_inference()
+
+        class Embedder:
+            def preprocess(self, payloads):
+                return {'input_ids': MiniTensor([[1, 2]], dtype='long', device='cpu'),
+                        'pixel_values': MiniTensor([[0.5]], dtype='float', device='cpu')}
+
+        inference.embedder = Embedder()
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            features = inference._prefetch_slice('text', ['hello'])
+        self.assertTrue(features['input_ids'].is_pinned())
+        self.assertTrue(features['pixel_values'].is_pinned())
 
 
 if __name__ == '__main__':
