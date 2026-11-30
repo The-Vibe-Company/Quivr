@@ -131,6 +131,8 @@ func NewWithTransport(endpoint, grpcAddress string, settings outbound.TLS, apiKe
 		conn, dialErr := grpc.NewClient(
 			target,
 			grpc.WithTransportCredentials(transport),
+			grpc.WithChainUnaryInterceptor(integrationUnary),
+			grpc.WithChainStreamInterceptor(integrationStream),
 			grpc.WithInitialWindowSize(grpcInitialWindowSize),
 			grpc.WithInitialConnWindowSize(grpcInitialConnWindowSize),
 			grpc.WithConnectParams(grpc.ConnectParams{
