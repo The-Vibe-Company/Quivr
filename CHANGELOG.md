@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.10.4](https://github.com/The-Vibe-Company/quivr/compare/v2.10.3...v2.10.4) (2026-11-30)
+
+
+### Bug Fixes
+
+* **api,explorer:** recover panics in record lookup workers and trim Explorer prefetch requests ([#4185](https://github.com/The-Vibe-Company/quivr/issues/4185)) ([c01848b](https://github.com/The-Vibe-Company/quivr/commit/c01848bfa2cd44c4007bf176ad2d046baf287621))
+* **modal:** prevent multi-slice PIL image close while CPU prefetch is active ([#4186](https://github.com/The-Vibe-Company/quivr/issues/4186)) ([5a47772](https://github.com/The-Vibe-Company/quivr/commit/5a477724b8c24bc144eeb613038aa6b4522a7598))
+* **weaviate:** treat confirmed-missing legacy collection as purged ([#4181](https://github.com/The-Vibe-Company/quivr/issues/4181)) ([0d11a1a](https://github.com/The-Vibe-Company/quivr/commit/0d11a1ab9e067fd9652ef34a5e4583646249a82c))
+
+
+### Performance Improvements
+
+* **facets:** merge snapshots when other corpora have empty buckets ([#4182](https://github.com/The-Vibe-Company/quivr/issues/4182)) ([e05a84c](https://github.com/The-Vibe-Company/quivr/commit/e05a84cd12f7dfa2ad21ed134e0a54ddf78e4292))
+* **modal:** enable torchvision image processor backend for EmbeddingGemma 2 ([#4180](https://github.com/The-Vibe-Company/quivr/issues/4180)) ([239179f](https://github.com/The-Vibe-Company/quivr/commit/239179fbcaa927772433944bc2ef30bf9efc5900))
+* **search:** parallelize cold hydration shards and overlap blob reads ([#4183](https://github.com/The-Vibe-Company/quivr/issues/4183)) ([a4d3a32](https://github.com/The-Vibe-Company/quivr/commit/a4d3a322e6799efad8cecbfe828c5bc2e3320cdc))
+
 ## [2.10.3](https://github.com/The-Vibe-Company/quivr/compare/v2.10.2...v2.10.3) (2026-11-30)
 
 
