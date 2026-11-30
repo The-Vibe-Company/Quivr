@@ -85,7 +85,7 @@ func (s MaterializationStore) commitIngestionGroup(ctx context.Context, entries 
 	if len(entries) == 0 {
 		return nil
 	}
-	if len(entries) > 16 {
+	if len(entries) > content.MaxIngestionCommitGroup {
 		return content.ErrInvalid
 	}
 	org := entries[0].Organization

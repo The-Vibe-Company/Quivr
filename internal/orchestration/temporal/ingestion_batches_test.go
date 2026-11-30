@@ -903,3 +903,93 @@ func (s *bulkLimiterSteps) Run(ctx context.Context, org, id string) error {
 }
 func (*bulkLimiterSteps) Normalize(context.Context, string, string) error { return nil }
 func (*bulkLimiterSteps) Enrich(context.Context, string, string) error    { return nil }
+
+type releaseAllPins struct {
+	unpinned
+	calls int
+	work  []WorkRef
+}
+
+func (p *releaseAllPins) ReleaseAll(_ context.Context, kind string, work []WorkRef) error {
+	if kind != workIngestion {
+		return fmt.Errorf("kind %q", kind)
+	}
+	p.calls++
+	p.work = append(p.work, work...)
+	return nil
+}
+
+type fanOutPins struct {
+	unpinned
+	active, peak, released atomic.Int32
+	gate                   chan struct{}
+}
+
+func (p *fanOutPins) Release(context.Context, string, string, string) error {
+	n := p.active.Add(1)
+	defer p.active.Add(-1)
+	for old := p.peak.Load(); n > old && !p.peak.CompareAndSwap(old, n); old = p.peak.Load() {
+	}
+	<-p.gate
+	p.released.Add(1)
+	return nil
+}
+
+// Completed receipts release in one round trip when the pinner batches, and
+// in a bounded fan-out otherwise; every receipt is released either way.
+func TestIngestionBatchReleaseBatchesPins(t *testing.T) {
+	receipts := make([]content.Dispatch, 32)
+	for i := range receipts {
+		receipts[i] = content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)}
+	}
+	batch := &releaseAllPins{}
+	if err := releaseReceipts(context.Background(), batch, receipts); err != nil {
+		t.Fatal(err)
+	}
+	if batch.calls != 1 || len(batch.work) != 32 || batch.work[31] != (WorkRef{Organization: "org_a", ID: "31"}) {
+		t.Fatalf("batched release %d calls for %d receipts", batch.calls, len(batch.work))
+	}
+	fan := &fanOutPins{gate: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- releaseReceipts(context.Background(), fan, receipts) }()
+	for fan.active.Load() < releaseFanOut {
+		runtime.Gosched()
+	}
+	close(fan.gate)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if fan.peak.Load() != releaseFanOut || fan.released.Load() != 32 {
+		t.Fatalf("fan-out peak %d released %d, want %d and 32", fan.peak.Load(), fan.released.Load(), releaseFanOut)
+	}
+}
+
+type latencyPins struct{ unpinned }
+
+func (latencyPins) Release(context.Context, string, string, string) error {
+	time.Sleep(200 * time.Microsecond) // one PostgreSQL round trip
+	return nil
+}
+
+// A full 32-receipt release: serial round trips (previous behavior) against
+// the bounded fan-out fallback.
+func BenchmarkIngestionBatchRelease(b *testing.B) {
+	receipts := make([]content.Dispatch, 32)
+	for i := range receipts {
+		receipts[i] = content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)}
+	}
+	b.Run("serial", func(b *testing.B) {
+		for b.Loop() {
+			for _, r := range receipts {
+				_ = latencyPins{}.Release(context.Background(), workIngestion, r.Organization, r.ReceiptID)
+			}
+		}
+	})
+	b.Run("fan-out", func(b *testing.B) {
+		for b.Loop() {
+			if err := releaseReceipts(context.Background(), latencyPins{}, receipts); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

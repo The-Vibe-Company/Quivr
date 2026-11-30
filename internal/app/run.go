@@ -1121,7 +1121,14 @@ func Run(command string, args ...string) error {
 		loops.Go(func(ctx context.Context) {
 			retrieval.Purger{Store: purges, Projection: projection, Grace: purgeGrace, RequestTimeout: purgeTimeout, Interval: time.Second, Batch: 4, Metrics: purgeMetrics}.Run(ctx)
 		})
+		// One bulk limiter bounds bulk documents across every bulk activity of
+		// this process; live work keeps priority over it.
+		bulkLimiter := workqueue.BulkLimiterFor(workerSettings.BulkLimiter)
+		if bounds := bulkLimiter.Stats(); command == "worker" && workerSettings.Serves(workqueue.Bulk) {
+			slog.Info("bulk limiter configured", "event", "quivr.worker.bulk_limiter", "min", bounds.Min, "initial", bounds.Limit, "max", bounds.Max)
+		}
 		loops.Go(func(ctx context.Context) {
+			ctx = workqueue.WithBulkLimiter(ctx, bulkLimiter)
 			for ctx.Err() == nil {
 				rt, err := orchestration.Start(ctx, cfg.TemporalAddress, processor, rebuilder, struct {
 					orchestration.ReceiptDispatchStore

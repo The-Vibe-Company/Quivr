@@ -504,6 +504,12 @@ For example, not run; this fragment selects a bulk worker:
 {"worker":{"queues":["bulk"],"slots":{"live":4,"bulk":2}}}
 ```
 
+`worker.bulk_limiter` bounds how many bulk documents one worker process runs at once, across all its bulk activities. It adapts between `min` and `max`: it starts at `initial`, adds `additive_step` after every `recovery_window` healthy completions, and halves on provider saturation (HTTP 429 or 503, rate limits, deadlines). Omitted or zero values keep the defaults: `min` 1, `initial` 8, `max` 32, `recovery_window` 16, `additive_step` 1. Each value accepts 0–1024; `min` above `initial` or `max`, or `initial` above `max`, refuses startup. Live documents always go first: while live work runs, new bulk documents wait, and under sustained live traffic bulk keeps `min` documents running so it never stops. Bulk documents share the worker's PostgreSQL pool, so raise `postgres.max_connections` with the ceiling. For example, not run; this fragment lets a bulk worker with fast providers scale to 128 documents:
+
+```json
+{"worker":{"queues":["bulk"],"bulk_limiter":{"min":4,"initial":32,"max":128,"recovery_window":8,"additive_step":4}}}
+```
+
 Each process has its own capacity. Multiple processes may serve the same queue: durable claims and stable Temporal workflow identities prevent duplicate dispatch. An ingestion activity processes up to sixteen documents concurrently within its slot; `backfill.concurrency` bounds preparation within a backfill slot. Optional ingestion evaluations retain their own `ingestion_evaluation_concurrency` slots per selected queue. Search requests run in API processes; alerts and webhook delivery run in live workers on their existing leased loops.
 
 Direct submissions and pushes use live. Scheduled connector acquisition defaults to live; set an instance's `work_queue` to `bulk` when creating an archive-scale source. The class is recorded on each run and accepted document, including serving publication and optional ingestion evaluation. Rebuilds, backfills and quarantine reprocessing use bulk. `backfill.rate` still paces background batches.
