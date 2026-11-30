@@ -107,8 +107,9 @@ func (s *Store) searchRouted(ctx context.Context, routes []retrieval.Route, scop
 		}
 		return rows, err
 	}
+	centerer := s.activeModalityCenterer(routes, q)
 	// Preserve the shared index ranking for requests that can still use it.
-	if !q.RankAcrossRoutes && !s.UsesRouteRankFusion(routes) {
+	if !q.RankAcrossRoutes && !s.UsesRouteRankFusion(routes) && centerer == nil {
 		return s.searchCollection(ctx, routes, scope, q)
 	}
 	group, work := errgroup.WithContext(ctx)
@@ -136,6 +137,9 @@ func (s *Store) searchRouted(ctx context.Context, routes []retrieval.Route, scop
 	}
 	limit := cmp.Or(q.K, retrieval.CandidateLimit)
 	if comparableSemanticScores(routes, q) {
+		if centerer != nil {
+			centerer.apply(ctx, s, routes, scope, q, results)
+		}
 		return mergeRouteScores(results, limit), nil
 	}
 	// Tenant-local BM25 and hybrid scores only rank their own candidate

@@ -184,6 +184,48 @@ class DynamicBatchingTest(unittest.TestCase):
         self.assertEqual(api.shared_token_prefix_len([[1, 2, 3], [1, 2, 3]]), 2)
         self.assertEqual(api.shared_token_prefix_len([[1, 2, 3], [9, 2, 3]]), 0)
 
+    def test_plan_packed_batches_packs_by_unpadded_token_sum_and_respects_caps(self):
+        # Lengths: idx0=100, idx1=10, idx2=50, idx3=10, idx4=300, idx5=40
+        items = [{'input_ids': [i] * length} for i, length in enumerate((100, 10, 50, 10, 300, 40))]
+        # Sorted ascending: (10,1), (10,3), (40,5), (50,2), (100,0), (300,4)
+        # With unpadded token sum <= 150 and max_batch_size=4:
+        # [1, 3, 5, 2] -> 10+10+40+50 = 110 <= 150 (4 items, hits max_batch_size=4; padded would be 4*50=200 > 150!)
+        # [0] -> 100 <= 150
+        # [4] -> 300 > 150 forms singleton
+        batches = api.plan_packed_batches(items, max_batch_tokens=150, max_batch_size=4)
+        self.assertEqual(batches, [[1, 3, 5, 2], [0], [4]])
+        self.assertEqual(api.plan_packed_batches([]), [])
+        for bad_kwargs in (
+            {'max_batch_tokens': 0}, {'max_batch_tokens': True},
+            {'max_batch_size': 0}, {'max_batch_size': 2.5},
+        ):
+            with self.assertRaises(ValueError):
+                api.plan_packed_batches([[1]], **bad_kwargs)
+
+    def test_pack_sequence_metadata_resets_positions_and_computes_cu_seqlens(self):
+        meta = api.pack_sequence_metadata([[10, 11, 12], [20], [30, 31, 32, 33]])
+        self.assertEqual(meta['input_ids'], [10, 11, 12, 20, 30, 31, 32, 33])
+        self.assertEqual(meta['position_ids'], [0, 1, 2, 0, 0, 1, 2, 3])
+        self.assertEqual(meta['cu_seqlens'], [0, 3, 4, 8])
+        self.assertEqual(meta['max_seqlen'], 4)
+        self.assertEqual(meta['last_token_indices'], [2, 3, 7])
+        with self.assertRaises(ValueError):
+            api.pack_sequence_metadata([])
+        with self.assertRaises(ValueError):
+            api.pack_sequence_metadata([[1, 2], []])
+
+    def test_should_use_prefix_kv_with_varlen_dispatches_by_prefix_dominance(self):
+        # No prefix -> always pack.
+        self.assertFalse(api.should_use_prefix_kv_with_varlen([500, 400, 600], 0))
+        # Single sequence -> zero padding, static prefix KV reuse wins.
+        self.assertTrue(api.should_use_prefix_kv_with_varlen([500], 60))
+        # Typical /rerank (50 docs of 200..600 tokens, short 60-token query prefix) -> pack varlen!
+        rerank_lengths = [200 + (i % 10) * 40 for i in range(50)]
+        self.assertFalse(api.should_use_prefix_kv_with_varlen(rerank_lengths, 60))
+        # /v1/classify article_first (64 alerts of 30 tokens sharing a 1,500-token article prefix) -> prefix-KV!
+        classify_lengths = [1500 + 20 + (i % 15) for i in range(64)]
+        self.assertTrue(api.should_use_prefix_kv_with_varlen(classify_lengths, 1500))
+
 
 def _load_modal_reranker(env):
     """Import deploy/modal/reranker.py with a lightweight in-memory Modal decorator recorder."""
