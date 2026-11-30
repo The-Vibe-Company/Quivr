@@ -801,6 +801,10 @@ type server struct {
 	mu     sync.Mutex
 	// hydrated caches the segments hydrated earlier in the search.
 	hydrated map[string]content.Hydrated
+	// absent caches the candidates an unenforced hydration found absent (not
+	// current or not readable), so no later wave, round or lead lookup of the
+	// search reads them again.
+	absent map[absentKey]bool
 	// vectors caches query encodings when no pin-aware encoder is configured.
 	vectors map[string][]float32
 	// keywordCandidates avoids querying the same fallback partition for every
@@ -875,6 +879,81 @@ func (sv *server) sharedKeywords(ctx context.Context, key string, search func() 
 		}
 		return res, nil
 	}
+}
+
+// keywordLeg is the keyword fallback request of one candidate request,
+// running beside its vector search.
+type keywordLeg struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+	res    []content.Candidate
+	err    error
+	// searchStart and searchDone bound this leg's own index query; both stay
+	// zero when another leg's identical request answered it.
+	searchStart, searchDone time.Time
+}
+
+// startKeywordFallback starts the keyword request that the vector request pq
+// sends, in its place, to the fallback routes, sharing it within the search
+// through sharedKeywords.
+func (sv *server) startKeywordFallback(ctx context.Context, k int, pq Request, fallback []Route) *keywordLeg {
+	kwCtx, cancel := context.WithCancel(ctx)
+	kw := &keywordLeg{cancel: cancel, done: make(chan struct{})}
+	keywords := pq
+	keywords.Mode, keywords.Space, keywords.Vector, keywords.Pending, keywords.Hybrid = "lexical", "", nil, nil, nil
+	keywords.K = fetchFor(k, fallback, keywords.Field)
+	keywords.CorpusIDs = nil
+	for _, route := range fallback {
+		keywords.CorpusIDs = append(keywords.CorpusIDs, route.CorpusID)
+	}
+	key, err := json.Marshal(keywords)
+	if err != nil {
+		kw.err = ErrUnsupported
+		close(kw.done)
+		return kw
+	}
+	kk := string(key)
+	if principals, enforced := visibility.Principals(ctx); enforced {
+		// The index filters these candidates by the caller's principals.
+		// They are shared only within this search (sv), under the same
+		// principals; hydration still rechecks each one, uncached.
+		who, err := json.Marshal(principals)
+		if err != nil {
+			kw.err = ErrUnsupported
+			close(kw.done)
+			return kw
+		}
+		kk = string(who) + "\x00" + kk
+	}
+	go func() {
+		defer close(kw.done)
+		kw.err = guard(kwCtx, "projection.keyword_fallback", func() (err error) {
+			kw.res, err = sv.sharedKeywords(kwCtx, kk, func() (found []content.Candidate, err error) {
+				kw.searchStart = time.Now()
+				defer func() { kw.searchDone = time.Now() }()
+				err = guard(kwCtx, "projection.search", func() (err error) {
+					found, err = sv.s.Projection.Search(kwCtx, fallback, sv.scope, keywords)
+					return err
+				})
+				return found, err
+			})
+			return err
+		})
+	}()
+	return kw
+}
+
+// wait returns the keyword candidates once the request ended.
+func (kw *keywordLeg) wait() ([]content.Candidate, error) {
+	<-kw.done
+	return kw.res, kw.err
+}
+
+// stop cancels a keyword request whose answer is no longer needed and waits
+// for it, so that it never outlives its candidate request.
+func (kw *keywordLeg) stop() {
+	kw.cancel()
+	<-kw.done
 }
 
 type fetchedCandidates struct {
@@ -1149,13 +1228,22 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 		})
 		return found, err
 	}
-	search := func(routes []Route, request Request) ([]content.Candidate, error) {
-		return searchIn(ctx, routes, request)
+	// The keyword fallback of the Corpora that do not serve the leg's space
+	// does not depend on the vector search: it runs beside it, so a mixed
+	// multi-Corpus search waits for the slower of the two instead of their
+	// sum. Its errors keep their precedence: an encoder or vector failure is
+	// returned first and stops the keyword request.
+	var kw *keywordLeg
+	if len(fallback) > 0 {
+		kw = sv.startKeywordFallback(ctx, c.K, pq, fallback)
+		defer kw.stop()
 	}
 	found := []content.Candidate{}
+	vectorDone := time.Now()
 	if len(routes) > 0 {
 		var err error
 		found, err = searchIn(searchCtx, routes, pq)
+		vectorDone = time.Now()
 		if enc != nil {
 			// The encoder's own failure is the error, as when it ran first;
 			// a search that failed first stops the encoder and waits for it.
@@ -1175,30 +1263,17 @@ func (sv *server) fetchCandidates(ctx context.Context, q Request, c plugins.Cand
 			fc.vectorRoutes = routes
 		}
 	}
-	if len(fallback) > 0 {
-		keywords := pq
-		keywords.Mode, keywords.Space, keywords.Vector, keywords.Pending, keywords.Hybrid = "lexical", "", nil, nil, nil
-		keywords.K = fetchFor(c.K, fallback, keywords.Field)
-		keywords.CorpusIDs = nil
-		for _, route := range fallback {
-			keywords.CorpusIDs = append(keywords.CorpusIDs, route.CorpusID)
-		}
-		key, err := json.Marshal(keywords)
-		if err != nil {
-			return fc, ErrUnsupported
-		}
-		k := string(key)
-		if principals, enforced := visibility.Principals(ctx); enforced {
-			// The index filters these candidates by the caller's principals.
-			// They are shared only within this search (sv), under the same
-			// principals; hydration still rechecks each one, uncached.
-			who, err := json.Marshal(principals)
-			if err != nil {
-				return fc, ErrUnsupported
+	if kw != nil {
+		more, err := kw.wait()
+		// Only the part of the keyword request that outlasted the vector
+		// search adds to the leg's index time.
+		if !kw.searchDone.IsZero() {
+			from := vectorDone
+			if kw.searchStart.After(from) {
+				from = kw.searchStart
 			}
-			k = string(who) + "\x00" + k
+			fc.phases.IndexQuery += max(0, kw.searchDone.Sub(from))
 		}
-		more, err := sv.sharedKeywords(ctx, k, func() ([]content.Candidate, error) { return search(fallback, keywords) })
 		if err != nil {
 			return fc, err
 		}
@@ -1462,9 +1537,21 @@ func fetchFor(k int, routes []Route, field string) int {
 	return fetch(k)
 }
 
+// absentKey identifies a candidate as content.Service.Hydrate locates it.
+type absentKey struct {
+	segmentID, generationID, versionID string
+	evaluationPlugin, evaluationSpace  string
+}
+
+func absentKeyOf(f content.Candidate) absentKey {
+	return absentKey{f.SegmentID, f.GenerationID, f.VersionID, f.EvaluationPlugin, f.EvaluationSpace}
+}
+
 // hydrate rechecks and reads candidates from canonical storage in one batch,
 // reusing segments hydrated earlier in the search. A candidate the caller may
-// not read, or that is no longer current, is absent.
+// not read, or that is no longer current, is absent; outside visibility
+// enforcement it stays absent for the rest of the search, as a hydrated
+// segment stays cached.
 func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[int]content.Hydrated, error) {
 	out := map[int]content.Hydrated{}
 	_, enforced := visibility.Principals(ctx)
@@ -1476,6 +1563,9 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 		// A hit hydrated without its lead is hydrated again when one is asked for.
 		if h, cached := sv.hydrated[f.SegmentID]; cached && !enforced && (!f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0) {
 			out[i] = h
+			continue
+		}
+		if !enforced && sv.absent[absentKeyOf(f)] {
 			continue
 		}
 		batch, at = append(batch, f), append(at, i)
@@ -1496,6 +1586,17 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 	for j, h := range hydrated {
 		out[at[j]] = h
 		sv.hydrated[h.Segment.ID] = h
+	}
+	if !enforced {
+		for j, f := range batch {
+			if _, ok := hydrated[j]; ok {
+				continue
+			}
+			if sv.absent == nil {
+				sv.absent = map[absentKey]bool{}
+			}
+			sv.absent[absentKeyOf(f)] = true
+		}
 	}
 	sv.mu.Unlock()
 	return out, nil
