@@ -1,27 +1,39 @@
 package plugin
 
 import (
+	"context"
 	"math"
 	"sort"
 	"strings"
 	"unicode"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
+)
+
+const (
+	visualProtectFused      = "fused"
+	visualProtectVisualOnly = "visual_only"
 )
 
 // blendInfo carries the per-document modality facts the visual-aware blend
-// needs: whether the Record is a photo and how long its caption is.
+// needs: whether the Record is a photo, how long its caption is, and (when
+// available) its pure-visual dense cosine score.
 type blendInfo struct {
-	IsPhoto      bool
-	CaptionRunes int
+	IsPhoto        bool
+	CaptionRunes   int
+	VisualScore    float64
+	HasVisualScore bool
 }
 
 // blendParams configures visualAwareBlend. With PhotoW, RichRunes, ProtectTau
 // and Protect all zero it reduces exactly to gatedZBlend.
 type blendParams struct {
-	W, PhotoW  float64 // text / photo reranker weights (PhotoW 0: use W)
-	Lo, Hi     float64 // confidence gate bounds (see confidenceGateWeight)
-	RichRunes  int     // caption length at which a photo gets its full weight (0: off)
-	ProtectTau float64 // Stage-1 z-score from which a photo is visually protected (0: off)
-	Protect    float64 // fraction of a negative reranker z-score removed when protected
+	W, PhotoW     float64 // text / photo reranker weights (PhotoW 0: use W)
+	Lo, Hi        float64 // confidence gate bounds (see confidenceGateWeight)
+	RichRunes     int     // caption length at which a photo gets its full weight (0: off)
+	ProtectTau    float64 // Stage-1 z-score from which a photo is visually protected (0: off)
+	Protect       float64 // fraction of a negative reranker z-score removed when protected
+	ProtectSource string  // "fused" (default) or "visual_only"
 }
 
 // visualAwareBlend is the modality-aware generalization of gatedZBlend.
@@ -34,10 +46,12 @@ type blendParams struct {
 //
 // so a captionless photo (w_i = 0) keeps its Stage-1 (visual) position instead
 // of being scored on an empty document. On top, a one-sided protection damps a
-// photo's negative reranker z-score by Protect when its Stage-1 z-score is at
-// least ProtectTau: strong visual evidence is not crushed by a generic caption,
-// while a positive text confirmation is never reduced. It returns the blended
-// scores and which documents were protected.
+// photo's negative reranker z-score by Protect when its protection z-score
+// (fused Stage-1 zb by default, or pure-visual cosine z-score when
+// ProtectSource is "visual_only") is at least ProtectTau: strong visual
+// evidence is not crushed by a generic caption, while a positive text
+// confirmation is never reduced. It returns the blended scores and which
+// documents were protected.
 func visualAwareBlend(rawLogits, base []float64, info []blendInfo, p blendParams) ([]float64, []bool) {
 	wq := confidenceGateWeight(rawLogits, p.W, p.Lo, p.Hi)
 	wPhoto := wq
@@ -45,6 +59,27 @@ func visualAwareBlend(rawLogits, base []float64, info []blendInfo, p blendParams
 		wPhoto = confidenceGateWeight(rawLogits, p.PhotoW, p.Lo, p.Hi)
 	}
 	zr, zb := zScores(rawLogits), zScores(base)
+	var zVis []float64
+	var hasZVis []bool
+	if p.ProtectSource == visualProtectVisualOnly && p.ProtectTau > 0 && p.Protect > 0 {
+		zVis = make([]float64, len(rawLogits))
+		hasZVis = make([]bool, len(rawLogits))
+		var visIdx []int
+		var visVals []float64
+		for i := range rawLogits {
+			if i < len(info) && info[i].IsPhoto && info[i].HasVisualScore {
+				visIdx = append(visIdx, i)
+				visVals = append(visVals, info[i].VisualScore)
+			}
+		}
+		if len(visVals) >= 2 {
+			zs := zScores(visVals)
+			for j, idx := range visIdx {
+				zVis[idx] = zs[j]
+				hasZVis[idx] = true
+			}
+		}
+	}
 	out := make([]float64, len(rawLogits))
 	protected := make([]bool, len(rawLogits))
 	for i := range out {
@@ -54,7 +89,16 @@ func visualAwareBlend(rawLogits, base []float64, info []blendInfo, p blendParams
 			if p.RichRunes > 0 {
 				w *= math.Min(1, float64(info[i].CaptionRunes)/float64(p.RichRunes))
 			}
-			if p.ProtectTau > 0 && p.Protect > 0 && zb[i] >= p.ProtectTau && r < 0 {
+			protectZ := zb[i]
+			canProtect := true
+			if p.ProtectSource == visualProtectVisualOnly {
+				if i < len(hasZVis) && hasZVis[i] {
+					protectZ = zVis[i]
+				} else {
+					canProtect = false
+				}
+			}
+			if p.ProtectTau > 0 && p.Protect > 0 && canProtect && protectZ >= p.ProtectTau && r < 0 {
 				r *= 1 - p.Protect
 				protected[i] = true
 			}
@@ -400,20 +444,29 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 	return pen
 }
 
-// applyRelevanceCutoff is the opt-in calibrated relevance floor. When the
-// reranker is confident about the top document (score >= relevance_cutoff_conf)
-// it drops reranked documents below relevance_floor (unless visually protected)
-// beyond the first relevance_cutoff_min_keep ranks, and once anything was
-// dropped also the never-reranked Stage-1 tail after the reranked head. A
-// broad query whose documents clear the floor is untouched, and the result is
+// applyRelevanceCutoff is the opt-in calibrated relevance floor and tail drop
+// gap cutoff. When the reranker is confident about the top document
+// (score >= relevance_cutoff_conf) it drops reranked documents beyond the first
+// relevance_cutoff_min_keep ranks that fall below relevance_floor or trail
+// top1Logit by more than tail_drop_gap (unless visually protected, neutral, or
+// rescued by a raw VLM margin >= rerank_multimodal_rescue_floor), and once
+// anything was dropped also drops the never-reranked Stage-1 tail. A broad
+// query whose documents clear the floor and gap is untouched, and the result is
 // emptied only when relevance_cutoff_min_keep is 0. Scores are in
 // rerank_score_space.
 func applyRelevanceCutoff(bundles []*recordBundle, cfg configuration) []*recordBundle {
-	if cfg.RelevanceFloor == nil || len(bundles) == 0 || !bundles[0].HasRerankScore || bundles[0].RerankScore < cfg.RelevanceCutoffConf {
+	return applyRelevanceCutoffWithVLM(bundles, cfg, nil)
+}
+
+func applyRelevanceCutoffWithVLM(bundles []*recordBundle, cfg configuration, rawVLM map[*recordBundle]float64) []*recordBundle {
+	hasFloor := cfg.RelevanceFloor != nil
+	hasGap := cfg.TailDropGap > 0
+	if (!hasFloor && !hasGap) || len(bundles) == 0 || !bundles[0].HasRerankScore || bundles[0].RerankScore < cfg.RelevanceCutoffConf {
 		return bundles
 	}
-	floor := *cfg.RelevanceFloor
+	top1Logit := bundles[0].RerankScore
 	minKeep := max(0, cfg.RelevanceCutoffMinKeep)
+	rescueFloor := cfg.RerankMultimodalRescueFloor
 	lastScored := -1
 	for i, b := range bundles {
 		if b.HasRerankScore {
@@ -423,15 +476,113 @@ func applyRelevanceCutoff(bundles []*recordBundle, cfg configuration) []*recordB
 	out := make([]*recordBundle, 0, len(bundles))
 	dropped := false
 	for i, b := range bundles {
-		switch {
-		case i < minKeep:
-		case b.HasRerankScore && b.RerankScore < floor && !b.VisualProtected && !b.RerankNeutral:
-			dropped = true
+		if i < minKeep {
+			out = append(out, b)
 			continue
-		case !b.HasRerankScore && i > lastScored && dropped:
+		}
+		if b.HasRerankScore {
+			rescued := rescueFloor > 0 && rawVLM != nil
+			if rescued {
+				m, ok := rawVLM[b]
+				rescued = ok && m >= rescueFloor
+			}
+			if !b.VisualProtected && !b.RerankNeutral && !rescued {
+				belowFloor := hasFloor && b.RerankScore < *cfg.RelevanceFloor
+				beyondGap := hasGap && (top1Logit-b.RerankScore) > cfg.TailDropGap
+				if belowFloor || beyondGap {
+					dropped = true
+					continue
+				}
+			}
+		} else if i > lastScored && dropped {
 			continue
 		}
 		out = append(out, b)
 	}
 	return out
+}
+
+// shouldAbstainWithVLM extends shouldAbstain with the opt-in raw VLM rescue
+// floor (rerank_multimodal_rescue_floor): when active and raw VLM margins exist,
+// a VLM-scored photo passes abstention iff its raw VLM margin >= rescue_floor
+// (so maxRawVLM < rescue_floor does not veto abstention even if bridged/mapped
+// scores drifted above abstention_logit_floor, while raw VLM >= rescue_floor
+// rescues a genuine visual match).
+func shouldAbstainWithVLM(bundles []*recordBundle, cfg configuration, rawVLM map[*recordBundle]float64) bool {
+	if cfg.AbstentionLogitFloor == nil || len(bundles) == 0 {
+		return false
+	}
+	if !(cfg.RerankMultimodalRescueFloor > 0) || len(rawVLM) == 0 {
+		return shouldAbstain(bundles, cfg)
+	}
+	floor := *cfg.AbstentionLogitFloor
+	rescue := cfg.RerankMultimodalRescueFloor
+	scored := 0
+	for _, b := range bundles {
+		if !b.HasRerankScore {
+			continue
+		}
+		scored++
+		if b.RerankNeutral {
+			return false
+		}
+		if m, ok := rawVLM[b]; ok && b.MultimodalScored {
+			if m >= rescue {
+				return false
+			}
+			continue
+		}
+		if m, ok := rawVLM[b]; ok && m >= rescue {
+			return false
+		}
+		if b.RerankScore >= floor {
+			return false
+		}
+	}
+	if scored == 0 {
+		return false
+	}
+	null := cfg.stage1CARZ(bundles)
+	for _, b := range bundles {
+		if !isPhotoBundle(b) || b.MultimodalScored || !isPureVisualBundle(b) {
+			continue
+		}
+		for key, h := range b.DenseByModality {
+			if baseModality(key) != "image" {
+				continue
+			}
+			if cz, ok := null[key]; ok && cz.z(h.Score) >= cfg.AbstentionCARZFloor {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// finalizeDeepCutoffsWithVLM applies zero-relevance abstention (including the
+// optional raw VLM rescue floor) and then the calibrated relevance floor / tail
+// drop gap cutoff. When both new knobs are 0 it delegates directly to
+// finalizeDeepCutoffs.
+func finalizeDeepCutoffsWithVLM(
+	ctx context.Context,
+	req *quivrplugin.SearchRequest,
+	cfg configuration,
+	bundles []*recordBundle,
+	rawVLM map[*recordBundle]float64,
+) []*recordBundle {
+	if !(cfg.TailDropGap > 0) && !(cfg.RerankMultimodalRescueFloor > 0) {
+		return finalizeDeepCutoffs(ctx, req, cfg, bundles)
+	}
+	if shouldAbstainWithVLM(bundles, cfg, rawVLM) {
+		if req != nil && req.Logger() != nil {
+			req.Logger().InfoContext(ctx, "newsroom zero-relevance abstention",
+				"component", "newsroom.retrieve",
+				"candidates", len(bundles),
+				"abstention_logit_floor", *cfg.AbstentionLogitFloor,
+				"abstention_carz_floor", cfg.AbstentionCARZFloor,
+				"rerank_multimodal_rescue_floor", cfg.RerankMultimodalRescueFloor)
+		}
+		return nil
+	}
+	return applyRelevanceCutoffWithVLM(bundles, cfg, rawVLM)
 }
