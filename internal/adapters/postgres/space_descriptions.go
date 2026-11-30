@@ -232,6 +232,7 @@ func spaceOwnerPresence(generations, generation, owner, space string) string {
  AND (
   SELECT any_pc.version_id FROM projection_coverage any_pc
   WHERE any_pc.organization=$1 AND any_pc.generation_id=` + generation + ` AND any_pc.plugin_id=` + owner + `
+  AND any_pc.generation_id<>''
   ORDER BY any_pc.version_id LIMIT 1
  ) IS NOT NULL
  AND r.organization=$1 AND r.corpus_id=$2 AND ` + eligibleVersionPointSQL + `)`
