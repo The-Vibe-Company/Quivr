@@ -809,6 +809,27 @@ func TestMultimodalManifestSchemaAndProtocolRoundTrip(t *testing.T) {
 	if recV2.Code != http.StatusOK {
 		t.Fatalf("expected HTTP 200 for fusion/CARZ configuration, got %d: %s", recV2.Code, recV2.Body.String())
 	}
+	for _, policy := range []string{"joint_15_20", "probe_cv"} {
+		rec := post(map[string]any{
+			"invocation_id":   "inv_gap_" + policy,
+			"contribution":    "retrieval",
+			"organization_id": "org_1",
+			"configuration": map[string]any{
+				"modality_calibration": "carz_moor_gap", "moor_delta_gap": 1.5, "rerank_depth_policy": policy,
+				"rerank_bimodal_div_lambda": 0.5, "rerank_bimodal_gap_logits": 6.5, "rerank_bimodal_floor_logits": -5.5,
+			},
+			"profile": "default",
+			"round":   1,
+			"query":   map[string]any{"text": "red lighthouse", "mode": "hybrid"},
+			"limit":   10,
+			"scope":   map[string]any{"corpus_ids": []string{"c1"}},
+			"spaces":  []map[string]any{mmSpace},
+			"served":  []any{},
+		})
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected HTTP 200 for carz_moor_gap / %s configuration, got %d: %s", policy, rec.Code, rec.Body.String())
+		}
+	}
 
 	// 3. Invalid multimodal config values rejected by manifest schema.
 	for name, badCfg := range map[string]map[string]any{
@@ -820,6 +841,10 @@ func TestMultimodalManifestSchemaAndProtocolRoundTrip(t *testing.T) {
 		"bad_visual_k":    {"visual_dense_k": 401},
 		"long_prefix":     {"visual_query_prefix": strings.Repeat("a", 65)},
 		"bad_depth":       {"rerank_depth_policy": "map_turbo"},
+		"delta_gap_high":  {"moor_delta_gap": 21},
+		"lambda_high":     {"rerank_bimodal_div_lambda": 6},
+		"gap_negative":    {"rerank_bimodal_gap_logits": -1},
+		"floor_high":      {"rerank_bimodal_floor_logits": 21},
 		"photo_chars_low": {"rerank_photo_max_chars": 199},
 	} {
 		recBad := post(map[string]any{

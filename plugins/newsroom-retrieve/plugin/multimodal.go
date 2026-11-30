@@ -211,10 +211,57 @@ const (
 	calibrationMinMax     = "minmax"
 	calibrationCARZStatic = "carz_static"
 	calibrationCARZMOOR   = "carz_moor"
+	// calibrationCARZMOORGap gates a modality only when it shows no peak of its
+	// own and another modality of the pool peaks clearly higher, so a pool where
+	// both modalities peak (a bimodal query) keeps both at full weight.
+	calibrationCARZMOORGap = "carz_moor_gap"
+	// moorGapSteepness is the logistic steepness of the cross-modal gap term, in
+	// null z-score units.
+	moorGapSteepness = 0.5
 )
 
 func isCARZMode(mode string) bool {
-	return mode == calibrationCARZStatic || mode == calibrationCARZMOOR
+	return mode == calibrationCARZStatic || mode == calibrationCARZMOOR || mode == calibrationCARZMOORGap
+}
+
+func sigmoid(x float64) float64 { return 1 / (1 + math.Exp(-x)) }
+
+// moorGapGate is the carz_moor_gap weight of a modality whose best hit has null
+// z-score zSelf while the best other modality of the pool peaks at zOther:
+//
+//	sSelf = sigmoid((zSelf - tau) / gamma)
+//	sGap  = sigmoid(((zOther - zSelf) - deltaGap) / 0.5)
+//	gate  = 1 - (1 - floor) * (1 - sSelf) * sGap
+//
+// The gate only drops toward floor when the modality has no peak (sSelf ~ 0)
+// and trails the other modality by more than deltaGap.
+func moorGapGate(zSelf, zOther, tau, gamma, floor, deltaGap float64) float64 {
+	sSelf := sigmoid((zSelf - tau) / gamma)
+	sGap := sigmoid(((zOther - zSelf) - deltaGap) / moorGapSteepness)
+	return 1 - (1-floor)*(1-sSelf)*sGap
+}
+
+// applyMOORGapGates sets the carz_moor_gap gate of every bucket from its own
+// peak and the highest peak of the other modalities. With fewer than two
+// modalities every gate stays 1, so single-modality ranking is unchanged.
+func (c configuration) applyMOORGapGates(buckets map[string]modalityBucket) {
+	if c.ModalityCalibration != calibrationCARZMOORGap || len(buckets) < 2 {
+		return
+	}
+	peaks := make(map[string]float64, len(buckets))
+	for mod, mb := range buckets {
+		peaks[mod] = mb.cz.Peak
+	}
+	for mod, mb := range buckets {
+		zOther := math.Inf(-1)
+		for other, p := range peaks {
+			if other != mod && p > zOther {
+				zOther = p
+			}
+		}
+		mb.cz.Gate = moorGapGate(mb.cz.Peak, zOther, c.MOORPeaknessTau, c.MOORPeaknessGamma, c.MOORGateFloor, c.MOORDeltaGap)
+		buckets[mod] = mb
+	}
 }
 
 const (
@@ -268,7 +315,8 @@ func (c configuration) carzPrior(mod string) (mu, sigma float64) {
 }
 
 // newModalityBucket builds the calibration bucket of one modality from its
-// candidates sorted by descending score.
+// candidates sorted by descending score. Under carz_moor_gap the gate needs the
+// other modalities' peaks; applyMOORGapGates sets it once every bucket exists.
 func (c configuration) newModalityBucket(mod string, desc []quivrplugin.Candidate) modalityBucket {
 	mb := modalityBucket{st: computeLegStats(desc)}
 	if !isCARZMode(c.ModalityCalibration) || len(desc) == 0 {
@@ -291,6 +339,30 @@ func (c configuration) newModalityBucket(mod string, desc []quivrplugin.Candidat
 	}
 	mb.cz = cz
 	return mb
+}
+
+// stage1CARZ returns the CARZ null model of every modality in the Stage-1 pool,
+// built from each Record's best dense hit per modality whatever
+// modality_calibration is, so the progressive depth policies read the same
+// peak z-scores on every calibration mode. Records without a dense hit are
+// ignored.
+func (c configuration) stage1CARZ(bundles []*recordBundle) map[string]carzBucket {
+	byMod := map[string][]quivrplugin.Candidate{}
+	for _, b := range bundles {
+		for mod, h := range b.DenseByModality {
+			cand := h.BestSeg
+			cand.Score = h.Score
+			byMod[mod] = append(byMod[mod], cand)
+		}
+	}
+	cc := c
+	cc.ModalityCalibration = calibrationCARZStatic
+	out := make(map[string]carzBucket, len(byMod))
+	for mod, cands := range byMod {
+		sort.SliceStable(cands, func(i, j int) bool { return cands[i].Score > cands[j].Score })
+		out[mod] = cc.newModalityBucket(mod, cands).cz
+	}
+	return out
 }
 
 // quantileSorted returns the linearly interpolated q-quantile of ascending vals.

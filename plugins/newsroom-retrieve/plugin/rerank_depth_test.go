@@ -24,18 +24,30 @@ func TestStage2ConfigDefaultsUseLiteralKeys(t *testing.T) {
 	const wantInstruction = "Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query"
 	if cfg.RerankInstruction != wantInstruction || cfg.RerankMaxDocChars != 2000 || cfg.RerankPhotoMaxChars != 400 ||
 		cfg.RerankConfidenceGateLo != -2.2 || cfg.RerankConfidenceGateHi != 2.2 ||
-		cfg.RerankDepthPolicy != "fixed" || cfg.RerankVisualMode != "rerank_all" {
+		cfg.RerankDepthPolicy != "fixed" || cfg.RerankVisualMode != "rerank_all" ||
+		cfg.RerankBimodalDivLambda != 0 || cfg.RerankBimodalGapLogits != 6.5 || cfg.RerankBimodalFloorLogits != -5.5 {
 		t.Fatalf("unexpected Stage-2 defaults: %+v", cfg)
 	}
-	override, err := readConfig(json.RawMessage(`{"rerank_visual_mode":"preserve_rank","rerank_photo_max_chars":600,"rerank_confidence_gate_lo":-1,"rerank_confidence_gate_hi":1,"rerank_depth_policy":"map_fast"}`))
+	override, err := readConfig(json.RawMessage(`{"rerank_visual_mode":"preserve_rank","rerank_photo_max_chars":600,"rerank_confidence_gate_lo":-1,"rerank_confidence_gate_hi":1,"rerank_depth_policy":"map_fast",
+		"rerank_bimodal_div_lambda":0.4,"rerank_bimodal_gap_logits":5,"rerank_bimodal_floor_logits":-3}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if override.RerankVisualMode != "preserve_rank" || override.RerankPhotoMaxChars != 600 ||
-		override.RerankConfidenceGateLo != -1 || override.RerankConfidenceGateHi != 1 || override.RerankDepthPolicy != "map_fast" {
+		override.RerankConfidenceGateLo != -1 || override.RerankConfidenceGateHi != 1 || override.RerankDepthPolicy != "map_fast" ||
+		override.RerankBimodalDivLambda != 0.4 || override.RerankBimodalGapLogits != 5 || override.RerankBimodalFloorLogits != -3 {
 		t.Fatalf("explicit overrides were not honored: %+v", override)
 	}
+	for _, policy := range []string{"joint_15_20", "probe_cv"} {
+		if got, err := readConfig(json.RawMessage(`{"rerank_depth_policy":"` + policy + `"}`)); err != nil || got.RerankDepthPolicy != policy {
+			t.Fatalf("rerank_depth_policy %q: got %q, err %v", policy, got.RerankDepthPolicy, err)
+		}
+	}
 	for name, raw := range map[string]string{
+		"lambda_hi":  `{"rerank_bimodal_div_lambda":5.5}`,
+		"lambda_lo":  `{"rerank_bimodal_div_lambda":-1}`,
+		"gap_hi":     `{"rerank_bimodal_gap_logits":31}`,
+		"floor_lo":   `{"rerank_bimodal_floor_logits":-31}`,
 		"depth":      `{"rerank_depth_policy":"map_turbo"}`,
 		"photo_low":  `{"rerank_photo_max_chars":199}`,
 		"photo_high": `{"rerank_photo_max_chars":4001}`,

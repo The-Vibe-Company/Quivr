@@ -81,31 +81,33 @@ func TestFusionV2ConfigKeysDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("unexpected asinh_rrf defaults: %+v", def)
 	}
 	if def.CARZTextMu != 0.52 || def.CARZTextSigma != 0.045 || def.CARZImageMu != 0.53 || def.CARZImageSigma != 0.032 ||
-		def.MOORPeaknessTau != 4.2 || def.MOORPeaknessGamma != 0.7 || def.MOORGateFloor != 0.70 {
+		def.MOORPeaknessTau != 4.2 || def.MOORPeaknessGamma != 0.7 || def.MOORGateFloor != 0.70 || def.MOORDeltaGap != 1.5 {
 		t.Fatalf("unexpected carz/moor defaults: %+v", def)
 	}
 
 	// Literal external keys: the manifest names are the contract.
 	got, err := readConfig(json.RawMessage(`{"fusion":"asinh_rrf","modality_calibration":"carz_moor","asinh_scale":2.5,
 		"asinh_score_weight":0.6,"photo_asinh_score_weight":0.4,"photo_rrf_k":10,"carz_text_mu":0.4,"carz_text_sigma":0.05,
-		"carz_image_mu":0.41,"carz_image_sigma":0.03,"moor_peakness_tau":3.9,"moor_peakness_gamma":0.5,"moor_gate_floor":0.8}`))
+		"carz_image_mu":0.41,"carz_image_sigma":0.03,"moor_peakness_tau":3.9,"moor_peakness_gamma":0.5,"moor_gate_floor":0.8,"moor_delta_gap":2.25}`))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Fusion != "asinh_rrf" || got.ModalityCalibration != "carz_moor" || got.AsinhScale != 2.5 || got.AsinhScoreWeight != 0.6 ||
 		got.PhotoAsinhScoreWeight != 0.4 || got.PhotoRRFK != 10 || got.CARZTextMu != 0.4 || got.CARZTextSigma != 0.05 ||
-		got.CARZImageMu != 0.41 || got.CARZImageSigma != 0.03 || got.MOORPeaknessTau != 3.9 || got.MOORPeaknessGamma != 0.5 || got.MOORGateFloor != 0.8 {
+		got.CARZImageMu != 0.41 || got.CARZImageSigma != 0.03 || got.MOORPeaknessTau != 3.9 || got.MOORPeaknessGamma != 0.5 || got.MOORGateFloor != 0.8 || got.MOORDeltaGap != 2.25 {
 		t.Fatalf("configuration keys not decoded: %+v", got)
 	}
 
 	for name, raw := range map[string]string{
-		"calibration": `{"modality_calibration":"carz"}`,
-		"asinh_scale": `{"asinh_scale":0}`,
-		"photo_rrf_k": `{"photo_rrf_k":0}`,
-		"text_sigma":  `{"carz_text_sigma":0}`,
-		"image_sigma": `{"carz_image_sigma":-0.1}`,
-		"gamma":       `{"moor_peakness_gamma":0}`,
-		"gate_floor":  `{"moor_gate_floor":1.5}`,
+		"calibration":  `{"modality_calibration":"carz"}`,
+		"asinh_scale":  `{"asinh_scale":0}`,
+		"photo_rrf_k":  `{"photo_rrf_k":0}`,
+		"text_sigma":   `{"carz_text_sigma":0}`,
+		"image_sigma":  `{"carz_image_sigma":-0.1}`,
+		"gamma":        `{"moor_peakness_gamma":0}`,
+		"gate_floor":   `{"moor_gate_floor":1.5}`,
+		"delta_gap_lo": `{"moor_delta_gap":-0.1}`,
+		"delta_gap_hi": `{"moor_delta_gap":20.5}`,
 	} {
 		if _, err := readConfig(json.RawMessage(raw)); err == nil {
 			t.Errorf("%s: expected invalid_configuration for %s", name, raw)
@@ -324,15 +326,32 @@ func TestCARZCalibrationIsMonotoneWithinModalityAndStopsWeakTextOutrankingStrong
 }
 
 func TestMOORGateDownweightsPeaklessModalityOnly(t *testing.T) {
-	text, photos := carzMixedPools()
-	score := func(cal, id string) float64 {
-		bs, _ := fusionV2Fuse(t, map[string]any{"modality_calibration": cal}, text, photos, nil)
-		return fusionV2ByRecord(bs)[id].Stage1Score
+	ratios := func(cal string, text, photos []quivrplugin.Candidate) (textRatio, photoRatio float64) {
+		score := func(cal, id string) float64 {
+			bs, _ := fusionV2Fuse(t, map[string]any{"modality_calibration": cal}, text, photos, nil)
+			return fusionV2ByRecord(bs)[id].Stage1Score
+		}
+		return score(cal, "rec_t1") / score("carz_static", "rec_t1"), score(cal, "rec_p1") / score("carz_static", "rec_p1")
 	}
-	textRatio := score("carz_moor", "rec_t1") / score("carz_static", "rec_t1")
-	photoRatio := score("carz_moor", "rec_p1") / score("carz_static", "rec_p1")
-	if textRatio > 0.78 || photoRatio < 0.95 || photoRatio > 1 {
-		t.Fatalf("gate should keep the peaked photo channel and shrink the peakless text one: text x%.3f photo x%.3f", textRatio, photoRatio)
+	// Peakless text (z 3.1) beside a peaked photo pool (z 5.9): both gates
+	// shrink the text channel and keep the photo one.
+	text, photos := carzMixedPools()
+	for _, cal := range []string{"carz_moor", "carz_moor_gap"} {
+		if tr, pr := ratios(cal, text, photos); tr > 0.78 || pr < 0.95 || pr > 1 {
+			t.Fatalf("%s should keep the peaked photo channel and shrink the peakless text one: text x%.3f photo x%.3f", cal, tr, pr)
+		}
+	}
+	// Both modalities peakless and level (z 3.1 each): carz_moor shrinks both,
+	// carz_moor_gap sees no gap and keeps both near full weight.
+	var level []quivrplugin.Candidate
+	for i, s := range []float64{0.63, 0.62, 0.61, 0.59, 0.57, 0.55} {
+		level = append(level, fusionV2Photo(fmt.Sprintf("p%d", i+1), s))
+	}
+	if tr, pr := ratios("carz_moor", text, level); tr > 0.78 || pr > 0.78 {
+		t.Fatalf("carz_moor should shrink both peakless channels: text x%.3f photo x%.3f", tr, pr)
+	}
+	if tr, pr := ratios("carz_moor_gap", text, level); tr < 0.97 || pr < 0.97 {
+		t.Fatalf("carz_moor_gap must not gate level modalities: text x%.3f photo x%.3f", tr, pr)
 	}
 }
 
@@ -393,7 +412,7 @@ func TestCARZLeavesSingleModalityRankingUnchanged(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			want := run("minmax")
-			for _, cal := range []string{"none", "carz_static", "carz_moor"} {
+			for _, cal := range []string{"none", "carz_static", "carz_moor", "carz_moor_gap"} {
 				got := run(cal)
 				if len(got) != len(want) {
 					t.Fatalf("%s: %d bundles, want %d", cal, len(got), len(want))

@@ -921,3 +921,55 @@ func sortBundlesDeterministic(bundles []*recordBundle) {
 		return bundles[i].BestSeg.SegmentID < bundles[j].BestSeg.SegmentID
 	})
 }
+
+// bimodalAlignSteepness is the logistic steepness, in logits, of both terms of
+// the bimodal probability.
+const bimodalAlignSteepness = 0.6
+
+// bimodalProbability is the probability that a query wants both text and photo
+// Records: high when the best text and best photo reranker scores are close
+// (within gapThresh) and both clear floorThresh.
+func bimodalProbability(maxText, maxPhoto, gapThresh, floorThresh float64) float64 {
+	return sigmoid((gapThresh-math.Abs(maxText-maxPhoto))/bimodalAlignSteepness) *
+		sigmoid((min(maxText, maxPhoto)-floorThresh)/bimodalAlignSteepness)
+}
+
+// applyBimodalAlign interleaves the reranked head of a mixed pool. With pBi the
+// bimodal probability of the head's reranker scores, each modality's blended
+// scores are lifted by pBi * (peakRef - peakM), so both modality peaks align at
+// the top, and the r-th Record (0-based) of a modality loses
+// lambda * pBi * log1p(r), a submodular decay that favours alternating
+// modalities. The caller re-sorts. It does nothing (and returns false) when
+// lambda is 0 or the head lacks a text or a photo Record, so the default
+// configuration is bit-identical to the plain blend.
+func applyBimodalAlign(head []*recordBundle, scores []float64, lambda, gapThresh, floorThresh float64) bool {
+	if !(lambda > 0) {
+		return false
+	}
+	byMod := map[bool][]*recordBundle{}
+	maxScore := map[bool]float64{}
+	for i, b := range head {
+		photo := isPhotoBundle(b)
+		if prev, ok := maxScore[photo]; !ok || scores[i] > prev {
+			maxScore[photo] = scores[i]
+		}
+		byMod[photo] = append(byMod[photo], b)
+	}
+	if len(byMod[false]) == 0 || len(byMod[true]) == 0 {
+		return false
+	}
+	pBi := bimodalProbability(maxScore[false], maxScore[true], gapThresh, floorThresh)
+	peak := map[bool]float64{}
+	for photo, bs := range byMod {
+		sortBundlesDeterministic(bs)
+		peak[photo] = bs[0].FinalScore
+	}
+	peakRef := max(peak[false], peak[true])
+	for photo, bs := range byMod {
+		lift := pBi * (peakRef - peak[photo])
+		for r, b := range bs {
+			b.FinalScore += lift - lambda*pBi*math.Log1p(float64(r))
+		}
+	}
+	return true
+}
