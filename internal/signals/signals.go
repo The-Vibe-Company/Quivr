@@ -23,7 +23,8 @@
 //   - Slot discrepancy: DetectDiscrepancies (discrepancy.go) compares two texts
 //     and reports aligned numeric and date mentions whose approximation-aware
 //     intervals are disjoint ("12" against "41", never "more than 20" against
-//     "23"). It states what differs, never which text is right.
+//     "23"). It states what differs, never which text is right. BuildReport
+//     runs it between the record and its event's lead record.
 //
 // Two optional layers sit on top. A Framer (framing.go) asks a /v1/classify
 // endpoint for the observable tone of the wording (supportive, critical,
@@ -226,6 +227,13 @@ type Config struct {
 	BurstWindowMinutes int
 
 	Noise NoiseConfig
+
+	// Discrepancies makes BuildReport compare the record's numeric and date
+	// slots with the event's lead record (see SignalReport.Discrepancies).
+	// Discrepancy tunes that comparison; its zero value selects
+	// DefaultDiscrepancyConfig. Evaluate ignores both.
+	Discrepancies bool
+	Discrepancy   DiscrepancyConfig
 }
 
 // DefaultConfig returns the reference configuration.
@@ -249,6 +257,8 @@ func DefaultConfig() Config {
 		BurstMinEmitters:      5,
 		BurstWindowMinutes:    60,
 		Noise:                 DefaultNoiseConfig(),
+		Discrepancies:         true,
+		Discrepancy:           DefaultDiscrepancyConfig(),
 	}
 }
 
