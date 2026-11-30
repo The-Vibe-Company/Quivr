@@ -174,6 +174,48 @@ func TestMixedPoolAffineBridgeSkipsTextPassForVLMPhotos(t *testing.T) {
 	}
 }
 
+// When the VLM fails and the late text call for the skipped photos fails too,
+// the articles keep their scores and the photos get neutral ones instead of
+// throwing the whole rerank away.
+func TestSkippedPhotosGetNeutralScoresWhenBothRerankersFail(t *testing.T) {
+	tei := newTEI(t, func(_ string, idx int) float64 { return float64(idx) })
+	tei.failFrom = 2 // the articles' call succeeds, the photos' late call fails
+	mm := newMMServer(t, func(int) float64 { return 9 })
+	mm.status = http.StatusServiceUnavailable
+	cfg := mmConfig(t, tei.srv.URL, mm.srv.URL, `,"rerank_multimodal_scale":0.5`)
+	photos := []*recordBundle{photoBundle(0, true, 0.9), photoBundle(1, true, 0.8)}
+	bundles := append(textBundles(3), photos...)
+	out, meta, err := retriever{client: newRerankHTTPClient()}.applyDeepRerank(context.Background(), deepReq("harbour storm"), cfg, time.Now(), bundles, cascadeTierFull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Fallback || meta.MultimodalFallback != "error" || meta.PartialReason != "photo_text_error" || tei.count() != 2 {
+		t.Fatalf("meta = %+v, text requests = %d", meta, tei.count())
+	}
+	for i, b := range bundles[:3] {
+		if b.RerankScore != float64(i) {
+			t.Fatalf("article %s lost its text score: %v", b.RecordID, b.RerankScore)
+		}
+	}
+	if photos[0].RerankScore != 1 || photos[1].RerankScore != 1 {
+		t.Fatalf("skipped photos must get the mean score 1: %v %v", photos[0].RerankScore, photos[1].RerankScore)
+	}
+	if !strings.Contains(out[0].Explanation, "fallback=photo_text_error") {
+		t.Fatalf("explanation %q must record the partial fallback", out[0].Explanation)
+	}
+
+	// Photo-only: nothing else was scored, so it is a full Stage-1 fallback.
+	tei2 := newTEI(t, func(string, int) float64 { return 0 })
+	tei2.failFrom = 1
+	ans, err := retriever{client: newRerankHTTPClient()}.Search(context.Background(), photoOnlyRequest(tei2.srv.URL, mm.srv.URL, "", 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rankIDs(ans); !slices.Equal(got, []string{"P000", "P001", "P002"}) || !strings.Contains(ans.Ranking[0].Explanation, "fallback=error") {
+		t.Fatalf("photo-only double failure must return the Stage-1 order: %v %q", got, ans.Ranking[0].Explanation)
+	}
+}
+
 // --- 3. Zero-relevance abstention ------------------------------------------
 
 func TestZeroRelevanceAbstentionThroughSearch(t *testing.T) {
@@ -347,12 +389,19 @@ func TestQueryFocusedSurrogateKeepsMatchedWindowAndMetadata(t *testing.T) {
 	if n := utf8.RuneCountInString(doc); n > 900 {
 		t.Fatalf("focused surrogate is %d runes, cap 900", n)
 	}
-	// Header only (no snippets): still within budget, the matched passage
-	// still present (cut at its end).
+	// Header only (no snippets): the legacy layout on the budget the header
+	// leaves, with the header line after [TITLE].
 	hdr, _ := readConfig(json.RawMessage(`{"rerank_metadata_header":true}`))
-	if doc := newSurrogateOpts(hdr, query).rerankDoc(b, 900, 800, false); !strings.Contains(doc, "[DATE] 2024-03-07") ||
-		!strings.Contains(doc, "[MATCHED DEEP PASSAGE]: ") || utf8.RuneCountInString(doc) > 900 {
-		t.Fatalf("header-only surrogate:\n%s", doc)
+	header := metadataHeader(b, 900/5)
+	doc = newSurrogateOpts(hdr, query).rerankDoc(b, 900, 800, false)
+	if utf8.RuneCountInString(doc) > 900 || !strings.Contains(doc, "\n\n"+header+"\n\n[LEAD]: ") ||
+		strings.Replace(doc, "\n\n"+header, "", 1) != buildRerankDoc(b, 900-utf8.RuneCountInString(header)-2, 800, false) {
+		t.Fatalf("header-only surrogate must be the legacy one plus the header:\n%s", doc)
+	}
+	noMeta := longArticle()
+	noMeta.CommonMetadata = nil
+	if got := newSurrogateOpts(hdr, query).rerankDoc(noMeta, 900, 800, false); got != buildRerankDoc(noMeta, 900, 800, false) {
+		t.Fatalf("header-only without metadata must equal the legacy document:\n%s", got)
 	}
 	// Band (title + lead) view gets the header within its own budget.
 	if band := opts.rerankDoc(b, 400, 800, true); !strings.Contains(band, "[DATE]") || !strings.Contains(band, "[LEAD]: ") || utf8.RuneCountInString(band) > 400 {
@@ -643,16 +692,65 @@ func TestNearDuplicateFoldingFreesRerankBudget(t *testing.T) {
 	}
 }
 
+// With the default Recall Band on, folded duplicates are parked past the band
+// so neither the window nor the band scores them, and they keep their tag.
+func TestNearDuplicateFoldingSkipsRecallBand(t *testing.T) {
+	for _, policy := range []string{"fixed", "map_safe"} {
+		t.Run(policy, func(t *testing.T) {
+			tei := newTEI(t, func(string, int) float64 { return 1 })
+			layout := strings.Repeat("T", 60)
+			req := poolRequest(tei.srv.URL, `,"near_dup_jaccard":0.9,"rerank_depth_policy":"`+policy+`"`, layout, nil, 60)
+			dup := &req.Served[0].Candidates[1]
+			dup.Title, dup.Text = req.Served[0].Candidates[0].Title, req.Served[0].Candidates[0].Text
+			ans, err := retriever{client: newRerankHTTPClient()}.Search(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent := 0
+			for n := 0; n < tei.count(); n++ {
+				for _, id := range tei.ids(n) {
+					sent++
+					if id == "T000" && sent > 1 {
+						t.Fatalf("the duplicate of T000 was sent to the reranker: %v", tei.requests)
+					}
+				}
+			}
+			if policy == "fixed" && sent != 59 {
+				t.Fatalf("the reranker must score the 59 distinct stories (window + band), got %d", sent)
+			}
+			got := rankIDs(ans)
+			if i := slices.Index(got, "T001"); i != 59 || !strings.Contains(ans.Ranking[i].Explanation, "near_dup") {
+				t.Fatalf("the folded duplicate must follow the band with its tag: rank %d, %q", i, ans.Ranking[max(0, i)].Explanation)
+			}
+		})
+	}
+}
+
+// Under preserve_rank the text Records are folded (pinned photos do not
+// count against the window).
+func TestNearDuplicateFoldingUnderPreserveRank(t *testing.T) {
+	tei := newTEI(t, func(string, int) float64 { return 1 })
+	req := poolRequest(tei.srv.URL, `,"near_dup_jaccard":0.9,"rerank_top_k":4,"rerank_band_end":0,"rerank_visual_mode":"preserve_rank"`, "TTPPTTTT", nil, 10)
+	dup := &req.Served[0].Candidates[1]
+	dup.Title, dup.Text = req.Served[0].Candidates[0].Title, req.Served[0].Candidates[0].Text
+	if _, err := (retriever{client: newRerankHTTPClient()}).Search(context.Background(), req); err != nil {
+		t.Fatal(err)
+	}
+	if tei.count() != 1 || !slices.Equal(tei.ids(0), []string{"T000", "T002", "T003", "T004"}) {
+		t.Fatalf("the text rerank window must hold four distinct stories: %v", tei.requests)
+	}
+}
+
 func TestFoldNearDuplicatesNeverFoldsPhotosOrShortTexts(t *testing.T) {
 	photos := []*recordBundle{photoWithCaption("P1", "Harbour cranes unloading containers at dusk in the port"), photoWithCaption("P2", "Harbour cranes unloading containers at dusk in the port")}
-	if got := foldNearDuplicates(photos, 1, 0.5, 250); got[0] != photos[0] || got[1] != photos[1] {
+	if got := foldNearDuplicates(photos, 1, 1, 0.5, 250); got[0] != photos[0] || got[1] != photos[1] {
 		t.Fatal("photos must never be folded")
 	}
 	short := []*recordBundle{textDoc("A", "Storm"), textDoc("B", "Storm")}
-	if got := foldNearDuplicates(short, 1, 0.5, 250); got[0] != short[0] || got[1] != short[1] {
+	if got := foldNearDuplicates(short, 1, 1, 0.5, 250); got[0] != short[0] || got[1] != short[1] {
 		t.Fatal("too-short texts must never be folded")
 	}
-	if got := foldNearDuplicates(short, 1, 0, 250); got[1] != short[1] {
+	if got := foldNearDuplicates(short, 1, 1, 0, 250); got[1] != short[1] {
 		t.Fatal("tau 0 disables folding")
 	}
 }

@@ -521,7 +521,7 @@ configuration:
         minimum: 0
         maximum: 1
         default: 0
-        description: Opt-in pre-rerank near-duplicate folding. A text Record whose title+lead token set has at least this Jaccard similarity with a higher-ranked Record of the rerank window moves just after the window, so the reranker scores distinct stories; folded Records stay in the result. Photos are never folded. 0 disables it.
+        description: Opt-in pre-rerank near-duplicate folding. A text Record whose title+lead token set has at least this Jaccard similarity with a higher-ranked Record of the rerank window moves past everything the reranker scores (the rerank window and, on the full tier, the Recall Band), so the reranker scores distinct stories; folded Records stay in the result. Photos are never folded. 0 disables it.
       rerank_visual_mode:
         type: string
         enum: [preserve_rank, rerank_all, skip_rerank]

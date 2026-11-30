@@ -103,13 +103,14 @@ func (c configuration) softAndMatch(query string) *quivrplugin.KeywordMatch {
 // foldNearDuplicates is the opt-in pre-rerank near-duplicate folding. Walking
 // the Stage-1 order, a text Record whose title+lead token set has Jaccard
 // similarity of at least tau with an earlier kept Record of the rerank window
-// is folded: it moves to just after the window, which instead takes the next
-// distinct Record, so the reranker budget is spent on distinct stories. Folded
-// Records keep their relative order and stay in the result (ahead of the rest
-// of the Stage-1 tail), with their scores capped at the window's last kept
-// score so the order stays score-monotone. Photos are never folded: a series of
+// is folded: the window instead takes the next distinct Record, so the
+// reranker budget is spent on distinct stories, and the folded Record moves to
+// position horizon (at least window: the end of everything the reranker may
+// score, such as the Recall Band). Folded Records keep their relative order
+// and stay in the result, with their scores capped at their new predecessor's
+// so the order stays score-monotone. Photos are never folded: a series of
 // photos legitimately shares one caption. tau 0 disables folding.
-func foldNearDuplicates(bundles []*recordBundle, window int, tau float64, leadChars int) []*recordBundle {
+func foldNearDuplicates(bundles []*recordBundle, window, horizon int, tau float64, leadChars int) []*recordBundle {
 	if !(tau > 0) || window <= 0 || len(bundles) < 2 {
 		return bundles
 	}
@@ -143,15 +144,29 @@ func foldNearDuplicates(bundles []*recordBundle, window int, tau float64, leadCh
 	if len(folded) == 0 {
 		return bundles
 	}
-	ceiling := kept[len(kept)-1].FinalScore
+	rest := bundles[i:]
+	split := min(len(rest), max(0, horizon-len(kept)))
 	out := make([]*recordBundle, 0, len(bundles))
 	out = append(out, kept...)
+	out = append(out, rest[:split]...)
+	ceiling := out[len(out)-1].FinalScore
 	for _, b := range folded {
 		b.FinalScore = math.Min(b.FinalScore, ceiling)
+		b.NearDup = true
 		appendExplanationTag(b, "near_dup")
 		out = append(out, b)
 	}
-	return append(out, bundles[i:]...)
+	return append(out, rest[split:]...)
+}
+
+// bandTailLen is the part of tail the Recall Band may reach: near-duplicates
+// folded to the end of a pool shorter than the band are never band-scored.
+func bandTailLen(tail []*recordBundle) int {
+	n := len(tail)
+	for n > 0 && tail[n-1].NearDup {
+		n--
+	}
+	return n
 }
 
 func jaccard(a, b map[string]bool) float64 {

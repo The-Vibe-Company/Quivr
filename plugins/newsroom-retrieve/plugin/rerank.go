@@ -194,6 +194,10 @@ type fixedScores struct {
 	docsSent, requests, textSkipped int
 	// mm is the multimodal result when scoreFixedWindow had to wait for it.
 	mm *multimodalResult
+	// neutralReason is set when both the multimodal call and the text
+	// fallback for the skipped photos failed: those photos got the mean of
+	// the other documents' scores (neutral reranker evidence).
+	neutralReason string
 }
 
 // scoreFixedWindow scores the fixed-depth window docs with the text reranker,
@@ -201,7 +205,11 @@ type fixedScores struct {
 // replace the text ones (see textSkipMask). Their slots are left for
 // applyMultimodalMargins; when the multimodal call fails they are text-scored
 // after all, so the outcome matches scoring every document with the text
-// reranker up front.
+// reranker up front. If that late text call fails too (typically because the
+// VLM timeout consumed the deadline), the other documents keep their valid
+// scores and the skipped photos get their mean, so the blend falls back to
+// Stage-1 evidence for them; with no other document scored, the error is
+// returned (a full Stage-1 fallback).
 func (r retriever) scoreFixedWindow(ctx context.Context, cfg configuration, query string, docs []string, skip []bool, mmCh <-chan multimodalResult) (fixedScores, error) {
 	out := fixedScores{scores: make([]float64, len(docs))}
 	var textIdx, skipIdx []int
@@ -239,10 +247,29 @@ func (r retriever) scoreFixedWindow(ctx context.Context, cfg configuration, quer
 	}
 	res := <-mmCh
 	out.mm = &res
-	if res.err != nil {
-		return out, score(skipIdx)
+	if res.err == nil {
+		out.textSkipped = len(skipIdx)
+		return out, nil
 	}
-	out.textSkipped = len(skipIdx)
+	err := score(skipIdx)
+	if err == nil {
+		return out, nil
+	}
+	if len(textIdx) == 0 {
+		return out, err
+	}
+	mean := 0.0
+	for _, i := range textIdx {
+		mean += out.scores[i]
+	}
+	mean /= float64(len(textIdx))
+	for _, i := range skipIdx {
+		out.scores[i] = mean
+	}
+	out.neutralReason = "photo_text_error"
+	if errors.Is(err, errRerankTimeout) {
+		out.neutralReason = "photo_text_timeout"
+	}
 	return out, nil
 }
 
@@ -761,7 +788,7 @@ func (r retriever) scoreProgressive(
 		return head, tail
 	}
 	head, tail := partition(want)
-	res.bs, res.tailOffset, res.bandN, res.bandGated = recallBandWindow(tier, cfg, req.Limit, len(head), len(tail))
+	res.bs, res.tailOffset, res.bandN, res.bandGated = recallBandWindow(tier, cfg, req.Limit, len(head), bandTailLen(tail))
 
 	extDocs := docsOf(extra)
 	for i := 0; i < res.bandN; i++ {

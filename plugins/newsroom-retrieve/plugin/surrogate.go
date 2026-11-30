@@ -44,8 +44,34 @@ func (o surrogateOpts) rerankDoc(b *recordBundle, maxChars, photoMaxChars int, l
 	if !b.HasBestSeg || maxChars <= 0 {
 		return ""
 	}
+	if !o.snippets {
+		return withMetadataHeader(b, maxChars, photoMaxChars, lead)
+	}
 	title, titleCap, zones := textSurrogateZones(b, maxChars, lead)
 	return o.assemble(b, maxChars, title, titleCap, zones)
+}
+
+// withMetadataHeader is the header-only document: the unchanged legacy text
+// surrogate built on the budget the header leaves, with the header line
+// inserted after its [TITLE] line (or first when it has none).
+func withMetadataHeader(b *recordBundle, maxChars, photoMaxChars int, lead bool) string {
+	const sep = "\n\n"
+	h := metadataHeader(b, max(48, maxChars/5))
+	budget := maxChars - utf8.RuneCountInString(h) - utf8.RuneCountInString(sep)
+	if h == "" || budget <= 0 {
+		return buildRerankDoc(b, maxChars, photoMaxChars, lead)
+	}
+	doc := buildRerankDoc(b, budget, photoMaxChars, lead)
+	if doc == "" {
+		return h
+	}
+	if strings.HasPrefix(doc, "[TITLE]: ") {
+		if i := strings.Index(doc, sep); i >= 0 {
+			return doc[:i] + sep + h + doc[i:]
+		}
+		return doc + sep + h
+	}
+	return h + sep + doc
 }
 
 // surrogateZone is one labelled body zone of a text surrogate. capRunes 0

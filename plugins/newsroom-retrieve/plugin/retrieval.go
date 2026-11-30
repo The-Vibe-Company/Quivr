@@ -494,7 +494,6 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	if deepRerankActive(req, cfg) {
-		bundles = foldNearDuplicates(bundles, cfg.RerankTopK, cfg.NearDupJaccard, cfg.LeadChars)
 		if cfg.RerankVisualMode == "preserve_rank" {
 			isPinned, textBundles, pinnedCount := partitionPureVisual(bundles)
 			if pinnedCount > 0 {
@@ -1555,10 +1554,19 @@ func (r retriever) applyDeepRerank(
 	if topK <= 0 {
 		return bundles, rerankExecMeta{}, nil
 	}
+	// Near-duplicate folding works on exactly the list being reranked (the
+	// text Records under preserve_rank) and parks duplicates past every
+	// document this tier may score: the window and, on the full tier, the
+	// Recall Band.
+	horizon := topK
+	if tier == cascadeTierFull {
+		horizon = max(horizon, cfg.RerankBandEnd)
+	}
+	bundles = foldNearDuplicates(bundles, topK, horizon, cfg.NearDupJaccard, cfg.LeadChars)
 	head := bundles[:topK]
 	tail := bundles[topK:]
 
-	bs, tailOffset, bandN, bandGated := recallBandWindow(tier, cfg, req.Limit, topK, len(tail))
+	bs, tailOffset, bandN, bandGated := recallBandWindow(tier, cfg, req.Limit, topK, bandTailLen(tail))
 	meta := rerankExecMeta{
 		HeadDocs:         len(head),
 		BandDocs:         bandN,
@@ -1584,7 +1592,8 @@ func (r retriever) applyDeepRerank(
 	}
 
 	// The multimodal call runs concurrently with the text reranker, under the
-	// same deadline; it only ever replaces scores the text call produced.
+	// same deadline. It replaces the text scores of its photos, or fills the
+	// slots of photos left out of the text call (see textSkipMask).
 	mmPhotos := multimodalCandidates(req, cfg, bundles[:topK])
 	mmCh := r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos)
 	var mmRes *multimodalResult
@@ -1618,6 +1627,10 @@ func (r retriever) applyDeepRerank(
 		fs, err = r.scoreFixedWindow(callCtx, cfg, req.Query.Text, docs, textSkipMask(cfg, scoredSet, mmPhotos), mmCh)
 		all, mmRes = fs.scores, fs.mm
 		meta.DocsSent, meta.Requests, meta.TextSkipped = fs.docsSent, fs.requests, fs.textSkipped
+		if fs.neutralReason != "" {
+			partialReason = fs.neutralReason
+			meta.PartialReason = partialReason
+		}
 	}
 	if err != nil {
 		reason := "error"

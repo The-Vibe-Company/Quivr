@@ -51,8 +51,10 @@ type recordBundle struct {
 	// MultimodalScored marks photos whose reranker score came from the
 	// multimodal (pixels + caption) reranker.
 	MultimodalScored bool
-	LegsMatched      int
-	Explanation      string
+	// NearDup marks a Record folded as a near-duplicate before reranking.
+	NearDup     bool
+	LegsMatched int
+	Explanation string
 	// Thumbnail is the photo's stored thumbnail when a photo leg asked the
 	// core for it (multimodal reranking only).
 	Thumbnail *quivrplugin.CandidateThumbnail
