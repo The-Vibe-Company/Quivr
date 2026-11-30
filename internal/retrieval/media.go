@@ -36,8 +36,9 @@ type ThumbnailReader interface {
 	ReadThumbnail(ctx context.Context, objectKey string, maxBytes int64) ([]byte, error)
 }
 
-// thumbnailReadConcurrency bounds the parallel object reads of one request.
-const thumbnailReadConcurrency = 8
+// thumbnailReadConcurrency bounds the parallel object reads of one request:
+// every thumbnail a request may attach is read in a single wave.
+const thumbnailReadConcurrency = plugins.MaxCandidateThumbnails
 
 // attachThumbnails sets the thumbnail of at most limit image candidates of
 // out, best first, from the thumbnail derivatives their hydration located.
@@ -45,7 +46,10 @@ const thumbnailReadConcurrency = 8
 // The reads run in parallel under thumbnailReadConcurrency, each bounded to
 // plugins.MaxCandidateThumbnailBytes, and are best effort: a missing,
 // oversized or unreadable thumbnail is skipped, never failing the search.
-// It returns the time spent.
+// Thumbnails are immutable and content addressed: they are read through the
+// hydration BlobCache, which admits only bytes matching their key's digest,
+// so a repeated search reads no thumbnail object again. It returns the time
+// spent.
 func (s Service) attachThumbnails(ctx context.Context, out []plugins.Candidate, hydrated []content.Hydrated, limit int) time.Duration {
 	if s.ThumbnailBytes == nil || len(out) != len(hydrated) {
 		return 0
@@ -78,7 +82,9 @@ func (s Service) attachThumbnails(ctx context.Context, out []plugins.Candidate, 
 			}
 			defer func() { <-sem }()
 			defer func() { _ = recover() }() // a faulty reader must never fail the search
-			data, err := s.ThumbnailBytes.ReadThumbnail(ctx, key, plugins.MaxCandidateThumbnailBytes)
+			data, err := s.Content.BlobCache.ReadDerivative(ctx, key, func(ctx context.Context) ([]byte, error) {
+				return s.ThumbnailBytes.ReadThumbnail(ctx, key, plugins.MaxCandidateThumbnailBytes)
+			})
 			if err != nil || len(data) == 0 || len(data) > plugins.MaxCandidateThumbnailBytes {
 				return
 			}

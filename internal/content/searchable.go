@@ -592,9 +592,15 @@ type blobCacheKey struct {
 	key          string
 	sha256       string
 	size         int64
+	// derivative keys a derivative object (ReadDerivative) apart from every
+	// canonical text blob: its bytes are never cut as text.
+	derivative bool
 }
 
 func (k blobCacheKey) cacheable() bool {
+	if k.derivative {
+		return k.key != "" && k.sha256 != ""
+	}
 	return k.organization != "" && k.key != "" && k.sha256 != "" && k.size >= 0
 }
 
@@ -785,6 +791,84 @@ func (c *HydrationBlobCache) resident(key blobCacheKey) *blobCacheEntry {
 		c.moveToFront(e)
 	}
 	return e
+}
+
+// get returns the cached entry for key, counting the lookup, or nil when key
+// is not resident or not cacheable.
+func (c *HydrationBlobCache) get(key blobCacheKey) *blobCacheEntry {
+	if c == nil || !key.cacheable() {
+		return nil
+	}
+	e := c.resident(key)
+	if e != nil {
+		c.lookups.Add(1, "hit")
+	} else {
+		c.lookups.Add(1, "miss")
+	}
+	return e
+}
+
+// derivativeDigestMarker separates a content-addressed object key's
+// Organization prefix from the hex SHA-256 of its bytes, as Blobs.Put names
+// every object it stores.
+const derivativeDigestMarker = "/sha256/"
+
+// derivativeDigest returns the SHA-256 a content-addressed object key names,
+// or false for any other key.
+func derivativeDigest(objectKey string) (string, bool) {
+	i := strings.LastIndex(objectKey, derivativeDigestMarker)
+	if i <= 0 {
+		return "", false
+	}
+	digest := objectKey[i+len(derivativeDigestMarker):]
+	if len(digest) != sha256.Size*2 {
+		return "", false
+	}
+	for _, c := range digest {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", false
+		}
+	}
+	return digest, true
+}
+
+// ReadDerivative returns the bytes of the immutable derivative object
+// objectKey names, such as a thumbnail, calling read on a miss. A
+// content-addressed key ("<prefix>/sha256/<hex digest>") is cached, and
+// concurrent misses of it share one read, but only once its bytes hash to
+// that digest: other bytes are returned uncached, and any other key is read
+// every time. The key's prefix binds it to one Organization, so a cached
+// object answers only callers that hydrated that exact key. Derivatives share
+// the cache's byte budget with canonical text, but never its entries. The
+// caller owns the returned bytes. A nil cache always calls read.
+func (c *HydrationBlobCache) ReadDerivative(ctx context.Context, objectKey string, read func(context.Context) ([]byte, error)) ([]byte, error) {
+	digest, ok := derivativeDigest(objectKey)
+	if c == nil || !ok {
+		return read(ctx)
+	}
+	key := blobCacheKey{key: objectKey, sha256: digest, derivative: true}
+	if e := c.get(key); e != nil {
+		return []byte(e.text), nil
+	}
+	e, err := c.flights.do(ctx, key, func(ctx context.Context) (*blobCacheEntry, error) {
+		// An earlier flight may have admitted the object since this miss.
+		if e := c.resident(key); e != nil {
+			return e, nil
+		}
+		data, err := read(ctx)
+		if err != nil {
+			return nil, err
+		}
+		e := &blobCacheEntry{key: key, text: string(data)}
+		if Hash(data) == digest {
+			e = c.put(e)
+		}
+		return e, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return []byte(e.text), nil
 }
 
 // put admits a new, unshared entry and returns the resident entry for its
