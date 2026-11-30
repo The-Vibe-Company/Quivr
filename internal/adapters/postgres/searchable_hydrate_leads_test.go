@@ -577,3 +577,63 @@ func BenchmarkHydrateWarmLeads(b *testing.B) {
 		})
 	}
 }
+
+// TestHydrationStreamsShardsAsTheyComplete owns HydrateStreaming: a search
+// page on a pool of 64 shards twelve ways, each shard reports its hits at
+// their batch indexes exactly as the result holds them, and Service.Hydrate
+// still rechecks after cold prefetched reads but not when every blob is warm.
+func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	f := newLeadFixture(t, ctx, pool, 61)
+	counted, statements := leadCountedPool(t, ctx, pool)
+	cfg := counted.Config().Copy()
+	cfg.MaxConns = 64
+	wide, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wide.Close()
+	store := postgres.ProjectionStore{Pool: wide}
+	batch := f.candidates(true)
+	var mu sync.Mutex
+	streamed := map[int]content.Located{}
+	parts := 0
+	statements.reset()
+	found, err := store.HydrateStreaming(ctx, f.scope, batch, func(part map[int]content.Located) {
+		mu.Lock()
+		defer mu.Unlock()
+		parts++
+		for i, l := range part {
+			if _, dup := streamed[i]; dup {
+				t.Errorf("candidate %d streamed twice", i)
+			}
+			streamed[i] = l
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := statements.lookups.Load(); l != 12 || parts != 12 {
+		t.Fatalf("%d lookups streamed in %d parts, want twelve shards", l, parts)
+	}
+	if len(found) != len(batch) || !reflect.DeepEqual(streamed, found) {
+		t.Fatalf("streamed %d candidates, hydrated %d of %d; want every candidate streamed as hydrated", len(streamed), len(found), len(batch))
+	}
+
+	reader := content.Service{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
+	for _, run := range []struct {
+		name     string
+		rechecks int64
+	}{{"cold", 1}, {"warm", 0}} {
+		statements.reset()
+		hits, err := reader.Hydrate(ctx, f.scope, batch)
+		if err != nil || len(hits) != len(batch) {
+			t.Fatalf("%s: hydrated %d of %d: %v", run.name, len(hits), len(batch), err)
+		}
+		if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 12 || r != run.rechecks {
+			t.Fatalf("%s hydration sent %d lookups and %d rechecks, want twelve shards and %d", run.name, l, r, run.rechecks)
+		}
+	}
+}
