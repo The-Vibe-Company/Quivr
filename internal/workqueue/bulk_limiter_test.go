@@ -589,3 +589,90 @@ func TestBulkLimiterPreventsStarvationUnderContinuousLiveTraffic(t *testing.T) {
 		})
 	})
 }
+
+// A configured high ceiling ramps past the default 32 in AdditiveStep
+// increments and still yields every new bulk admission to live work.
+func TestBulkLimiterHighCeilingKeepsLivePriority(t *testing.T) {
+	lim := BulkLimiterFor(AIMDConfig{Min: 4, Initial: 32, Max: 128, RecoveryWindow: 8, AdditiveStep: 4})
+	if lim == DefaultBulkLimiter() {
+		t.Fatal("configured bounds returned the shared default limiter")
+	}
+	if BulkLimiterFor(AIMDConfig{}) != DefaultBulkLimiter() {
+		t.Fatal("empty bounds must keep the shared default limiter")
+	}
+	if s := DefaultBulkLimiter().Stats(); s.Min != 1 || s.Limit != 8 || s.Max != 32 {
+		t.Fatalf("default bounds changed: %+v", s)
+	}
+	bulkCtx := WithClass(context.Background(), Bulk)
+	for round := 0; lim.Limit() < 128; round++ {
+		if round > 1000 {
+			t.Fatalf("limit stuck at %d", lim.Limit())
+		}
+		held := make([]func(error), lim.Limit())
+		for i := range held {
+			rel, err := lim.Acquire(bulkCtx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			held[i] = rel
+		}
+		if got := lim.Stats().BulkInUse; got != lim.Limit() {
+			t.Fatalf("admitted %d of limit %d", got, lim.Limit())
+		}
+		before := lim.Limit()
+		for _, rel := range held {
+			rel(nil)
+		}
+		// Each window of 8 healthy completions adds 4, clamped at Max.
+		if after := lim.Limit(); after <= before || (after != 128 && (after-before)%4 != 0) {
+			t.Fatalf("limit %d -> %d, want +4 steps up to 128", before, after)
+		}
+	}
+	lim.EnterLive()
+	ctx, cancel := context.WithCancel(bulkCtx)
+	acquired := make(chan error, 1)
+	go func() {
+		rel, err := lim.Acquire(ctx)
+		if rel != nil {
+			rel(nil)
+		}
+		acquired <- err
+	}()
+	waitUntil(t, time.Second, "bulk waiter", func() bool { return lim.Stats().BulkWaiting == 1 })
+	select {
+	case err := <-acquired:
+		t.Fatalf("bulk admitted during live burst at ceiling 128: %v", err)
+	default:
+	}
+	cancel()
+	if err := <-acquired; !errors.Is(err, context.Canceled) {
+		t.Fatalf("waiting bulk err = %v, want canceled", err)
+	}
+	lim.LeaveLive()
+	if s := lim.Stats(); s.BulkInUse != 0 || s.BulkWaiting != 0 {
+		t.Fatalf("leaked slots: %+v", s)
+	}
+}
+
+// Contended bulk admission at the default ceiling and a 128 ceiling; the
+// wider ceiling admits more concurrent slow bulk work per process.
+func BenchmarkBulkLimiterThroughput(b *testing.B) {
+	for _, cfg := range []AIMDConfig{{}, {Min: 4, Initial: 128, Max: 128, RecoveryWindow: 8, AdditiveStep: 4}} {
+		lim := NewBulkLimiter(cfg)
+		b.Run(fmt.Sprintf("max=%d", lim.Stats().Max), func(b *testing.B) {
+			ctx := WithClass(context.Background(), Bulk)
+			b.SetParallelism(256 / max(1, runtime.GOMAXPROCS(0)))
+			b.RunParallel(func(pb *testing.PB) {
+				for pb.Next() {
+					rel, err := lim.Acquire(ctx)
+					if err != nil {
+						b.Error(err)
+						return
+					}
+					time.Sleep(50 * time.Microsecond) // a downstream call
+					rel(nil)
+				}
+			})
+		})
+	}
+}

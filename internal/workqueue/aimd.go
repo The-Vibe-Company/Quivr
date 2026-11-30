@@ -3,6 +3,7 @@ package workqueue
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 )
 
@@ -12,23 +13,54 @@ const (
 	defaultAIMDMax            = 32
 	defaultAIMDRecoveryWindow = 16
 	defaultAIMDAdditiveStep   = 1
+
+	// MaxAIMDBound caps every configurable AIMD bound, matching the worker
+	// slot ceiling.
+	MaxAIMDBound = 1024
 )
 
 // AIMDConfig bounds additive-increase / multiplicative-decrease concurrency
 // adaptation for bulk workloads.
+//
+// Zero fields select their defaults. The JSON keys are the deployment
+// contract of worker.bulk_limiter.
 type AIMDConfig struct {
-	// Min is the concurrency floor (>= 1; default 1).
-	Min int
+	// Min is the concurrency floor (>= 1; default 1). It is also the bulk
+	// concurrency kept under sustained live traffic.
+	Min int `json:"min"`
 	// Initial is the starting concurrency (default 8, clamped to [Min, Max]).
-	Initial int
+	Initial int `json:"initial"`
 	// Max is the concurrency ceiling (>= Min; default 32).
-	Max int
+	Max int `json:"max"`
 	// RecoveryWindow is the number of consecutive healthy completions required
 	// before increasing concurrency by AdditiveStep (default 16).
-	RecoveryWindow int
+	RecoveryWindow int `json:"recovery_window"`
 	// AdditiveStep is the additive concurrency increase per RecoveryWindow
 	// (default 1).
-	AdditiveStep int
+	AdditiveStep int `json:"additive_step"`
+}
+
+// Validate refuses negative or oversized bounds and explicit bounds that
+// contradict each other. Zero fields are valid and select defaults.
+func (c AIMDConfig) Validate() error {
+	for _, f := range []struct {
+		name string
+		n    int
+	}{{"min", c.Min}, {"initial", c.Initial}, {"max", c.Max}, {"recovery_window", c.RecoveryWindow}, {"additive_step", c.AdditiveStep}} {
+		if f.n < 0 || f.n > MaxAIMDBound {
+			return fmt.Errorf("worker.bulk_limiter.%s must be between 0 and %d (zero selects the default)", f.name, MaxAIMDBound)
+		}
+	}
+	if c.Max > 0 && c.Min > c.Max {
+		return fmt.Errorf("worker.bulk_limiter.min must not exceed max")
+	}
+	if c.Max > 0 && c.Initial > c.Max {
+		return fmt.Errorf("worker.bulk_limiter.initial must not exceed max")
+	}
+	if c.Initial > 0 && c.Min > c.Initial {
+		return fmt.Errorf("worker.bulk_limiter.min must not exceed initial")
+	}
+	return nil
 }
 
 // Resolve returns a normalized AIMDConfig with all bounds clamped to safe

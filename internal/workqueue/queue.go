@@ -21,6 +21,10 @@ type Slots struct {
 type Config struct {
 	Queues []string `json:"queues"`
 	Slots  Slots    `json:"slots"`
+	// BulkLimiter bounds the process-wide adaptive concurrency of bulk
+	// documents across all bulk activities. Omitted fields keep the
+	// DefaultBulkLimiter bounds.
+	BulkLimiter AIMDConfig `json:"bulk_limiter"`
 }
 
 func (c Config) Resolve() (Config, error) {
@@ -41,6 +45,9 @@ func (c Config) Resolve() (Config, error) {
 		if n < 0 || n > 1024 {
 			return c, fmt.Errorf("worker.slots must be between 1 and 1024 (zero selects four)")
 		}
+	}
+	if err := c.BulkLimiter.Validate(); err != nil {
+		return c, err
 	}
 	if c.Slots.Live == 0 {
 		c.Slots.Live = 4

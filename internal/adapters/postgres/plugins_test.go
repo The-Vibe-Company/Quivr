@@ -598,7 +598,9 @@ func TestPinnedWorkDrainsTheRegistrationItNames(t *testing.T) {
 	if s, n := state(next.ID); s != registry.StateActive || n != 1 {
 		t.Fatalf("0.2.0 after the activation: %s with %d pinned, want active with 1", s, n)
 	}
-	if err = store.ReleaseWork(ctx, plugins.WorkIngestion, "org_a", "receipt_old"); err != nil {
+	// A batched release forgets its work in one statement; already released
+	// or unknown work is ignored.
+	if err = store.ReleaseWorks(ctx, plugins.WorkIngestion, []string{"org_a", "org_a"}, []string{"receipt_old", "receipt_unknown"}); err != nil {
 		t.Fatal(err)
 	}
 	if s, n := state(old); s != registry.StateInactive || n != 0 {

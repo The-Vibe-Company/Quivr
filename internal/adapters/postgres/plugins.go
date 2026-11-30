@@ -400,6 +400,19 @@ func (s PluginStore) ReleaseWork(ctx context.Context, kind, org, id string) erro
 	return err
 }
 
+// ReleaseWorks forgets many pieces of work of one kind in one statement;
+// orgs and ids are parallel. Like ReleaseWork, it is idempotent.
+func (s PluginStore) ReleaseWorks(ctx context.Context, kind string, orgs, ids []string) error {
+	if len(orgs) != len(ids) {
+		return fmt.Errorf("release works: %d organizations for %d ids", len(orgs), len(ids))
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	_, err := database(ctx, s.Pool).Exec(ctx, `DELETE FROM pipeline_plan_work w USING unnest($2::text[],$3::text[]) AS r(organization,work_id) WHERE w.kind=$1 AND w.organization=r.organization AND w.work_id=r.work_id`, kind, orgs, ids)
+	return err
+}
+
 // CountUnavailable counts one attempt of a piece of work that found a plugin
 // of its plan unreachable, and returns the work's count.
 func (s PluginStore) CountUnavailable(ctx context.Context, kind, org, id string) (int, error) {

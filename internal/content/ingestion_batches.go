@@ -35,6 +35,15 @@ type IngestionCommit struct {
 	Generation             Generation
 	Artifacts              []Embedding
 }
+
+// MaxIngestionCommitGroup bounds the canonical commits one shared transaction
+// carries. Stores refuse larger groups.
+const MaxIngestionCommitGroup = 64
+
+// ingestionCommitWait is the longest a ready commit waits for siblings before
+// a partial group flushes.
+const ingestionCommitWait = 2 * time.Millisecond
+
 type IngestionCommitStore interface {
 	CommitIngestion(context.Context, []IngestionCommit) []error
 }
@@ -53,14 +62,15 @@ type ingestionBatch struct {
 
 // BeginIngestionBatch shares only ready canonical commits, so a slow provider
 // never prevents ready siblings from publishing. The scope belongs to one
-// activity and bounds groups at sixteen, with a two-millisecond partial flush.
+// activity and bounds groups at MaxIngestionCommitGroup, with a
+// two-millisecond partial flush.
 func (s Service) BeginIngestionBatch(ctx context.Context) (context.Context, func()) {
 	store, ok := s.Materialization.(IngestionCommitStore)
 	if !ok {
 		return ctx, func() {}
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	b := &ingestionBatch{requests: make(chan ingestionRequest, 16), store: store, ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	b := &ingestionBatch{requests: make(chan ingestionRequest, MaxIngestionCommitGroup), store: store, ctx: ctx, cancel: cancel, done: make(chan struct{})}
 	go b.run()
 	var once sync.Once
 	return context.WithValue(ctx, ingestionBatchKey{}, b), func() { once.Do(func() { cancel(); <-b.done }) }
@@ -104,9 +114,9 @@ func (b *ingestionBatch) run() {
 			return
 		}
 		requests := []ingestionRequest{first}
-		timer := time.NewTimer(2 * time.Millisecond)
+		timer := time.NewTimer(ingestionCommitWait)
 	collect:
-		for len(requests) < 16 {
+		for len(requests) < MaxIngestionCommitGroup {
 			select {
 			case r := <-b.requests:
 				requests = append(requests, r)

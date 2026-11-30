@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/connectors"
+	orchestration "github.com/The-Vibe-Company/quivr/internal/orchestration/temporal"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/plugins/registry"
 )
@@ -130,6 +131,29 @@ func (p workPins) Pin(ctx context.Context, kind, org, id string) (context.Contex
 
 func (p workPins) Release(ctx context.Context, kind, org, id string) error {
 	return p.store.ReleaseWork(ctx, kind, org, id)
+}
+
+// batchWorkStore releases many pieces of work of one kind in one statement.
+type batchWorkStore interface {
+	ReleaseWorks(ctx context.Context, kind string, orgs, ids []string) error
+}
+
+// ReleaseAll forgets finished work in one round trip when the store supports
+// it, and one piece at a time otherwise.
+func (p workPins) ReleaseAll(ctx context.Context, kind string, work []orchestration.WorkRef) error {
+	if store, ok := p.store.(batchWorkStore); ok {
+		orgs, ids := make([]string, len(work)), make([]string, len(work))
+		for i, w := range work {
+			orgs[i], ids[i] = w.Organization, w.ID
+		}
+		return store.ReleaseWorks(ctx, kind, orgs, ids)
+	}
+	for _, w := range work {
+		if err := p.store.ReleaseWork(ctx, kind, w.Organization, w.ID); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // planKinds resolves the connector kinds of the plan a connector run is

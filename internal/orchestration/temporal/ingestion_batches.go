@@ -102,6 +102,10 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 				done[i] = true
 			}
 		}
+		// Completions only mark progress; the ticker records it, so a large
+		// batch costs one heartbeat per period instead of one per receipt.
+		// Progress since the last tick is recorded before a failed attempt
+		// returns, and a lost tick only replays receipts with the same plan.
 		beat := func() { mu.Lock(); defer mu.Unlock(); activity.RecordHeartbeat(ctx, append([]int(nil), completed...)) }
 		beat()
 		finished := make(chan struct{})
@@ -183,7 +187,6 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 					failures = append(failures, err)
 				}
 				mu.Unlock()
-				beat()
 			})
 		}
 		wg.Wait()
@@ -196,20 +199,62 @@ func registerIngestionBatches(w worker.Registry, steps Steps, pins Pinner) {
 			}
 			return result, nil
 		}
+		// Retries resume from the last recorded details; record completions
+		// the ticker has not reported yet.
+		beat()
 		return ingestionBatchResult{}, errors.Join(append(failures, ctx.Err())...)
 	}, activity.RegisterOptions{Name: ingestionBatchActivity})
 	w.RegisterActivityWithOptions(func(ctx context.Context, in content.DispatchBatch) error {
 		return heartbeating(ctx, stepHeartbeatTimeout/3, func() error {
-			for _, receipt := range in.Receipts {
-				// Release is idempotent: a crash or dependency failure can retry
-				// already released receipts without replaying their processing.
-				if err := pins.Release(telemetry.Restore(ctx, receipt.TraceContext), workIngestion, receipt.Organization, receipt.ReceiptID); err != nil {
-					return err
-				}
-			}
-			return nil
+			return releaseReceipts(ctx, pins, in.Receipts)
 		})
 	}, activity.RegisterOptions{Name: ingestionBatchReleaseActivity})
+}
+
+// WorkRef names one piece of pinned work of a known kind.
+type WorkRef struct{ Organization, ID string }
+
+// BatchReleaser is an optional Pinner extension that releases many pieces of
+// work of one kind in one round trip.
+type BatchReleaser interface {
+	ReleaseAll(ctx context.Context, kind string, work []WorkRef) error
+}
+
+// releaseFanOut bounds concurrent Release calls for a Pinner without
+// BatchReleaser.
+const releaseFanOut = 8
+
+// releaseReceipts forgets the pins of completed receipts. Release is
+// idempotent: a crash or dependency failure can retry already released
+// receipts without replaying their processing.
+func releaseReceipts(ctx context.Context, pins Pinner, receipts []content.Dispatch) error {
+	if len(receipts) == 0 {
+		return nil
+	}
+	if batch, ok := pins.(BatchReleaser); ok {
+		work := make([]WorkRef, len(receipts))
+		for i, receipt := range receipts {
+			work[i] = WorkRef{Organization: receipt.Organization, ID: receipt.ReceiptID}
+		}
+		return batch.ReleaseAll(ctx, workIngestion, work)
+	}
+	slots := make(chan struct{}, releaseFanOut)
+	errs := make([]error, len(receipts))
+	var wg sync.WaitGroup
+	for i, receipt := range receipts {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+			wg.Wait()
+			return errors.Join(append(errs, ctx.Err())...)
+		}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			errs[i] = pins.Release(telemetry.Restore(ctx, receipt.TraceContext), workIngestion, receipt.Organization, receipt.ReceiptID)
+		})
+	}
+	wg.Wait()
+	return errors.Join(errs...)
 }
 
 // receiptLanes moves one receipt from Stage 1 to Stage 2.

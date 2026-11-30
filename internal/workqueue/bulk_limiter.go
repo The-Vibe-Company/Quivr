@@ -56,9 +56,20 @@ func NewBulkLimiter(cfg AIMDConfig) *BulkLimiter {
 var defaultBulkLimiter = NewBulkLimiter(AIMDConfig{})
 
 // DefaultBulkLimiter returns the process-wide BulkLimiter shared across bulk
-// ingestion and backfill workers.
+// ingestion and backfill workers. Its bounds are the AIMDConfig defaults
+// (Min 1, Initial 8, Max 32).
 func DefaultBulkLimiter() *BulkLimiter {
 	return defaultBulkLimiter
+}
+
+// BulkLimiterFor returns the process-wide limiter for configured bounds: the
+// shared DefaultBulkLimiter when cfg is empty, otherwise a new limiter that
+// callers attach with WithBulkLimiter.
+func BulkLimiterFor(cfg AIMDConfig) *BulkLimiter {
+	if cfg == (AIMDConfig{}) {
+		return DefaultBulkLimiter()
+	}
+	return NewBulkLimiter(cfg)
 }
 
 type bulkLimiterKey struct{}

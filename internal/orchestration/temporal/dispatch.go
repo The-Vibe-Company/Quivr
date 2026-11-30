@@ -35,6 +35,15 @@ type intentSource func(context.Context) ([]Intent, error)
 
 func (s intentSource) Claim(ctx context.Context) ([]Intent, error) { return s(ctx) }
 
+// batchSource is a source whose claims return at most limit intents. A claim
+// that fills the limit signals a backlog, so its lane claims again at once.
+type batchSource struct {
+	intentSource
+	limit int
+}
+
+func (s batchSource) ClaimLimit() int { return s.limit }
+
 type dispatchIntent struct {
 	traceContext    string
 	options         client.StartWorkflowOptions
@@ -93,6 +102,9 @@ func (r *Runtime) dispatch(ctx context.Context) {
 	lanes.Wait()
 }
 
+// pollIntents claims once per period. A claim that filled its source's batch
+// and settled every start claims again without waiting for the ticker, so a
+// backlog drains at start speed; a partial, failed or expired batch waits.
 func (r *Runtime) pollIntents(ctx context.Context, period time.Duration, source IntentSource, starts int) {
 	ticker := time.NewTicker(period)
 	defer ticker.Stop()
@@ -101,8 +113,11 @@ func (r *Runtime) pollIntents(ctx context.Context, period time.Duration, source 
 			return
 		}
 		attempt, cancel := context.WithTimeout(lifecycle.WorkContext(ctx), dispatchAttempt)
-		r.dispatchBatch(attempt, source, starts)
+		full := r.dispatchBatch(attempt, source, starts)
 		cancel()
+		if full {
+			continue
+		}
 		select {
 		case <-ctx.Done():
 			return
@@ -115,20 +130,26 @@ func (r *Runtime) pollIntents(ctx context.Context, period time.Duration, source 
 // dispatchBatch starts only the claimed arrival-ordered batch, with bounded
 // parallelism. It joins all attempts before another claim; an expired attempt
 // leaves unstarted receipts leased for recovery under the same workflow IDs.
-func (r *Runtime) dispatchBatch(ctx context.Context, source IntentSource, starts int) {
+// It reports whether the claim filled the source's limit and every start was
+// acknowledged, so more work is likely waiting.
+func (r *Runtime) dispatchBatch(ctx context.Context, source IntentSource, starts int) bool {
 	batch, err := source.Claim(ctx)
 	if err != nil {
 		slog.Warn("background intents temporarily unavailable")
-		return
+		return false
 	}
+	limited, ok := source.(interface{ ClaimLimit() int })
+	full := ok && len(batch) > 0 && len(batch) >= limited.ClaimLimit()
 	if starts == 1 {
 		for _, intent := range batch {
 			if ctx.Err() != nil {
-				return
+				return false
 			}
-			r.dispatchIntent(ctx, intent)
+			if !r.dispatchIntent(ctx, intent) {
+				full = false
+			}
 		}
-		return
+		return full && ctx.Err() == nil
 	}
 	pending := make(chan Intent, len(batch))
 	for _, intent := range batch {
@@ -136,24 +157,33 @@ func (r *Runtime) dispatchBatch(ctx context.Context, source IntentSource, starts
 	}
 	close(pending)
 	var running sync.WaitGroup
+	var settled sync.Mutex
 	for i := 0; i < min(starts, len(batch)); i++ {
 		running.Go(func() {
 			for intent := range pending {
 				if ctx.Err() != nil {
+					settled.Lock()
+					full = false
+					settled.Unlock()
 					return
 				}
-				r.dispatchIntent(ctx, intent)
+				if !r.dispatchIntent(ctx, intent) {
+					settled.Lock()
+					full = false
+					settled.Unlock()
+				}
 			}
 		})
 	}
 	running.Wait()
+	return full && ctx.Err() == nil
 }
 
 // dispatchIntent settles every start with its source. An accepted start is
 // acknowledged even when the attempt expires before or during that write, and
 // a failed start or acknowledgement always reaches Retry on a live, bounded
-// context.
-func (r *Runtime) dispatchIntent(ctx context.Context, intent Intent) {
+// context. It reports whether the start was acknowledged.
+func (r *Runtime) dispatchIntent(ctx context.Context, intent Intent) bool {
 	options, name, input := intent.Start()
 	ctx = intent.Context(ctx)
 	_, err := r.Client.ExecuteWorkflow(ctx, options, name, input)
@@ -164,7 +194,9 @@ func (r *Runtime) dispatchIntent(ctx context.Context, intent Intent) {
 	if err != nil {
 		_ = settle(ctx, intent.Retry)
 		slog.WarnContext(ctx, "background dispatch pending", "workflow_id", options.ID)
+		return false
 	}
+	return true
 }
 
 // acknowledge records an accepted start with its source. The hot path writes
@@ -198,7 +230,7 @@ func settle(ctx context.Context, write func(context.Context) error) error {
 }
 
 func (r *Runtime) ingestionIntents(classes ...string) IntentSource {
-	return intentSource(func(ctx context.Context) ([]Intent, error) {
+	return batchSource{limit: ingestionDispatchBatch, intentSource: func(ctx context.Context) ([]Intent, error) {
 		if len(classes) > 0 {
 			ctx = workqueue.WithClass(ctx, classes[0])
 		}
@@ -226,11 +258,11 @@ func (r *Runtime) ingestionIntents(classes ...string) IntentSource {
 			})
 		}
 		return intents, nil
-	})
+	}}
 }
 
 func (r *Runtime) operationIntents() IntentSource {
-	return intentSource(func(ctx context.Context) ([]Intent, error) {
+	return batchSource{limit: operationDispatchBatch, intentSource: func(ctx context.Context) ([]Intent, error) {
 		batch, err := r.Store.ClaimOperations(ctx, operationDispatchBatch)
 		if err != nil {
 			return nil, err
@@ -256,7 +288,7 @@ func (r *Runtime) operationIntents() IntentSource {
 			})
 		}
 		return intents, nil
-	})
+	}}
 }
 
 func (r *Runtime) connectorIntents(classes ...string) IntentSource {

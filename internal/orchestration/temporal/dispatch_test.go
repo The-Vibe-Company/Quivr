@@ -399,3 +399,99 @@ func TestServingDispatchRoutesJobsToTheirQueueAndPreservesIdentity(t *testing.T)
 		})
 	}
 }
+
+// fakeIntent settles against counters; startErr fails its workflow start.
+type fakeIntent struct {
+	startErr error
+	acked    *atomic.Int32
+}
+
+func (i fakeIntent) Start() (client.StartWorkflowOptions, string, interface{}) {
+	return client.StartWorkflowOptions{ID: "w"}, "wf", i.startErr
+}
+func (i fakeIntent) Complete(context.Context) error              { i.acked.Add(1); return nil }
+func (i fakeIntent) Retry(context.Context) error                 { return nil }
+func (i fakeIntent) Context(ctx context.Context) context.Context { return ctx }
+
+// A claim that fills its batch and settles every start claims again at once;
+// a partial batch or a failed start waits for the next period. The period is
+// an hour, so any claim after the drain would be a wall-clock poll.
+func TestDispatchDrainsFullBatchesWithoutWaitingForTheTicker(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		claims [][]error // start error per intent, per claim
+		want   int32
+	}{
+		{"full batches drain until a partial batch", [][]error{make([]error, 4), make([]error, 4), make([]error, 1), make([]error, 4)}, 3},
+		{"a failed start waits for the ticker", [][]error{{nil, nil, errors.New("temporal unavailable"), nil}, make([]error, 4)}, 1},
+		{"an empty claim waits for the ticker", [][]error{{}, make([]error, 4)}, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var claims, acked atomic.Int32
+			waited := make(chan struct{})
+			source := batchSource{limit: 4, intentSource: func(context.Context) ([]Intent, error) {
+				n := claims.Add(1)
+				if n == tc.want {
+					defer close(waited)
+				}
+				if int(n) > len(tc.claims) {
+					return nil, nil
+				}
+				var out []Intent
+				for _, err := range tc.claims[n-1] {
+					out = append(out, fakeIntent{startErr: err, acked: &acked})
+				}
+				return out, nil
+			}}
+			r := Runtime{Client: &intentStartClient{}}
+			done := make(chan struct{})
+			go func() { r.pollIntents(ctx, time.Hour, source, 2); close(done) }()
+			select {
+			case <-waited:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("claimed %d times, want %d without the ticker", claims.Load(), tc.want)
+			}
+			// The lane is now parked on the hour ticker; shutdown must end it.
+			cancel()
+			<-done
+			if got := claims.Load(); got != tc.want {
+				t.Fatalf("claimed %d times, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// intentStartClient fails a start whose input is an error.
+type intentStartClient struct{ client.Client }
+
+func (intentStartClient) ExecuteWorkflow(_ context.Context, _ client.StartWorkflowOptions, _ interface{}, args ...interface{}) (client.WorkflowRun, error) {
+	if err, _ := args[0].(error); err != nil {
+		return nil, err
+	}
+	return nil, nil
+}
+
+// One full dispatch lane with a backlog: the ticker-paced loop claims once per
+// period while the draining loop claims back to back.
+func BenchmarkDispatchBacklogDrain(b *testing.B) {
+	var acked atomic.Int32
+	batch := make([]Intent, ingestionDispatchBatch)
+	for i := range batch {
+		batch[i] = fakeIntent{acked: &acked}
+	}
+	r := Runtime{Client: &intentStartClient{}}
+	source := batchSource{limit: ingestionDispatchBatch, intentSource: func(context.Context) ([]Intent, error) { return batch, nil }}
+	b.ResetTimer()
+	for b.Loop() {
+		// 32 full batches: the previous loop slept 200ms between each.
+		for range 32 {
+			if !r.dispatchBatch(context.Background(), source, ingestionStartConcurrency) {
+				b.Fatal("full batch not reported")
+			}
+		}
+	}
+	b.ReportMetric(float64(32*ingestionDispatchBatch)*float64(b.N)/b.Elapsed().Seconds(), "starts/s")
+	b.ReportMetric(float64(32*ingestionDispatchBatch)/(32*0.2), "ticker-paced-starts/s")
+}
