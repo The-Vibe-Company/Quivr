@@ -31,9 +31,11 @@ type LiveIngestor struct {
 }
 
 var (
-	_ processing.IngestionPlugin = LiveIngestor{}
-	_ processing.Routed          = LiveIngestor{}
-	_ retrieval.QueryEncoder     = LiveIngestor{}
+	_ processing.IngestionPlugin     = LiveIngestor{}
+	_ processing.Routed              = LiveIngestor{}
+	_ retrieval.QueryEncoder         = LiveIngestor{}
+	_ retrieval.TargetedQueryEncoder = LiveIngestor{}
+	_ retrieval.TargetedQueryEncoder = Ingestor{}
 )
 
 func (l LiveIngestor) now() Ingestor {
@@ -89,6 +91,19 @@ func (l LiveIngestor) EncodeQuery(ctx context.Context, org, space, query string)
 		return nil, ErrUnavailable
 	}
 	return l.bound(pin).EncodeQuery(ctx, org, space, query)
+}
+
+// EncodeTargetedQuery encodes a text query for target segment modalities
+// with the owner of space, including a retained registry owner.
+func (l LiveIngestor) EncodeTargetedQuery(ctx context.Context, org, space, query string, targets []string) ([]float32, error) {
+	pin, err := l.queryOwner(ctx, space)
+	if err != nil {
+		return nil, err
+	}
+	if pin == nil {
+		return nil, ErrUnavailable
+	}
+	return l.bound(pin).EncodeTargetedQuery(ctx, org, space, query, targets)
 }
 
 // EncodeImageQuery encodes an image query with the owner of space, including

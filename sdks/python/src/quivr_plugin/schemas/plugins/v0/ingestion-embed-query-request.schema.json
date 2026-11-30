@@ -56,6 +56,16 @@
         "blob": {
           "$ref": "normalizer-request.schema.json#/properties/input",
           "description": "image queries, since Plugin API 0.23: the verified query Blob of the caller's Organization with a short-lived read reference; its bytes are never inline."
+        },
+        "target_modalities": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "items": {
+            "$ref": "plugin-manifest.schema.json#/$defs/SegmentModality"
+          },
+          "description": "Since Plugin API 0.24, text queries only, and only to a plugin whose range admits only 0.24 or later. The segment modalities the query vector will rank, when the candidate request filters on modalities; a plugin may encode a query for image segments differently from one for text. Absent, the query targets every modality."
         }
       },
       "allOf": [
@@ -93,6 +103,22 @@
             "not": {
               "required": [
                 "text"
+              ]
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "modality": {
+                "const": "image"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "target_modalities"
               ]
             }
           }

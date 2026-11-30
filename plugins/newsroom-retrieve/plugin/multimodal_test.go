@@ -177,8 +177,8 @@ func TestImageToImagePathUsesQueryBlobIDSkipsBM25AndRerank(t *testing.T) {
 	if cr.Primitive != quivrplugin.PrimitiveNearVector || cr.Space != "sp_served_mm" || cr.QueryBlobID != "blob_img_42" || cr.QueryText != "" {
 		t.Fatalf("unexpected image->image request: %+v", cr)
 	}
-	if cr.Filter == nil || !slices.Equal(cr.Filter.Modalities, []string{"image"}) {
-		t.Fatalf("expected filter.modalities=[image], got %+v", cr.Filter)
+	if cr.Filter == nil || !slices.Equal(cr.Filter.Modalities, []string{"image"}) || cr.Filter.ExcludeRegionLabels != nil {
+		t.Fatalf("expected filter.modalities=[image] keeping crops for image->image, got %+v", cr.Filter)
 	}
 
 	// Scope restricting away from image (e.g. image->text) must not emit invalid filter.modalities=[image].
@@ -306,8 +306,9 @@ func TestTextToImagePathAppliesPrefixWithoutDoublePrefixingAndSupportsSkipRerank
 	}
 	if ans1.Requests[0].Primitive != quivrplugin.PrimitiveNearVector ||
 		ans1.Requests[0].QueryText != "photo of golden bridge at sunset" ||
-		ans1.Requests[0].Filter == nil || !slices.Equal(ans1.Requests[0].Filter.Modalities, []string{"image"}) {
-		t.Fatalf("unexpected visual near_vector leg: %+v", ans1.Requests[0])
+		ans1.Requests[0].Filter == nil || !slices.Equal(ans1.Requests[0].Filter.Modalities, []string{"image"}) ||
+		!slices.Equal(ans1.Requests[0].Filter.ExcludeRegionLabels, []string{"visual_crop_tl", "visual_crop_tr", "visual_crop_bl", "visual_crop_br"}) {
+		t.Fatalf("unexpected visual near_vector leg (want image filter excluding crop regions): %+v", ans1.Requests[0])
 	}
 	if ans1.Requests[1].Primitive != quivrplugin.PrimitiveBM25 || strings.HasPrefix(ans1.Requests[1].QueryText, "photo of") {
 		t.Fatalf("expected unprefixed BM25 leg for captions/EXIF, got %+v", ans1.Requests[1])

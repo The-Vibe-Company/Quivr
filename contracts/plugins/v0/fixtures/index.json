@@ -2113,6 +2113,52 @@
       "description": "query_blob_id and modality filters require a plugin_api range admitting only Plugin API 0.23 or later."
     },
     {
+      "file": "responses/retrieval/region-filter-keyword-match.json",
+      "schema": "retrieval-search-response.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "manifest": "manifests/valid/retrieval-region-filters.yaml",
+      "request": "requests/retrieval/search-image-query.json",
+      "description": "Plugin API 0.24: a visual leg excludes crop regions, a keyword leg keeps whole images and asks for at least two matching tokens."
+    },
+    {
+      "file": "responses/retrieval/region-filter-old-api.json",
+      "schema": "retrieval-search-response.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "incompatible_plugin_api"
+      ],
+      "manifest": "manifests/valid/retrieval-multimodal.yaml",
+      "request": "requests/retrieval/search-image-query.json",
+      "description": "Region label filters and keyword_match need a plugin_api range admitting only 0.24 or later."
+    },
+    {
+      "file": "responses/retrieval/keyword-match-and-with-minimum.json",
+      "schema": "retrieval-search-response.schema.json",
+      "valid": false,
+      "schema_valid": false,
+      "errors": [
+        "schema_violation"
+      ],
+      "manifest": "manifests/valid/retrieval-region-filters.yaml",
+      "request": "requests/retrieval/search-image-query.json",
+      "description": "keyword_match and takes no minimum_or_tokens_match."
+    },
+    {
+      "file": "responses/retrieval/near-vector-keyword-match.json",
+      "schema": "retrieval-search-response.schema.json",
+      "valid": false,
+      "schema_valid": false,
+      "errors": [
+        "schema_violation"
+      ],
+      "manifest": "manifests/valid/retrieval-region-filters.yaml",
+      "request": "requests/retrieval/search-image-query.json",
+      "description": "keyword_match applies to bm25 and hybrid only."
+    },
+    {
       "file": "responses/retrieval/query-blob-unknown.json",
       "schema": "retrieval-search-response.schema.json",
       "valid": false,

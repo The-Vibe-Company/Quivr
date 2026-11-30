@@ -2168,3 +2168,47 @@ func TestItemDenseUnfilteredMultiTenantOmitsWhereAndMetadataSchemaCheck(t *testi
 		t.Fatalf("nearVector with evaluation space must still omit itemKind OR filter, got: %s", graphqlQueries[0])
 	}
 }
+
+// Item keyword search carries the request's keyword match on every BM25
+// branch it sends (raw and analyzed), as the GraphQL search operator when
+// gRPC is not configured; without a match the query has no operator.
+func TestItemSearchSendsKeywordMatchOnEveryBM25Branch(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		match *retrieval.KeywordMatch
+		want  string
+	}{
+		{name: "default", match: nil, want: ""},
+		{name: "and", match: &retrieval.KeywordMatch{Operator: retrieval.KeywordOperatorAnd}, want: `searchOperator:{operator:And}`},
+		{name: "or with minimum", match: &retrieval.KeywordMatch{Operator: retrieval.KeywordOperatorOr, MinimumOrTokensMatch: 2}, want: `searchOperator:{operator:Or,minimumOrTokensMatch:2}`},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var bm25 []string
+			transport := itemSearchTransport(func(_ context.Context, query string) ([]byte, error) {
+				if strings.Contains(query, "bm25:") {
+					mu.Lock()
+					bm25 = append(bm25, query)
+					mu.Unlock()
+				}
+				return itemSearchResponse(nil), nil
+			})
+			if _, err := runItemSearch(t.Context(), transport, retrieval.Request{
+				Query: "harbour ferry timetable", Mode: "lexical", GroupBy: "record", K: 10, KeywordMatch: c.match,
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if len(bm25) == 0 {
+				t.Fatal("item search sent no BM25 query")
+			}
+			for _, query := range bm25 {
+				if c.want == "" && strings.Contains(query, "searchOperator") {
+					t.Fatalf("default BM25 query carries an operator: %s", query)
+				}
+				if c.want != "" && !strings.Contains(query, c.want) {
+					t.Fatalf("BM25 query lacks %s: %s", c.want, query)
+				}
+			}
+		})
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -194,7 +195,7 @@ func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest
 	if req.Query.Modality == "image" {
 		return i.embedImageQuery(ctx, req)
 	}
-	input := c.queryInput(req.Query.Text)
+	input := c.queryInputFor(req.Query.Text, req.Query.TargetModalities)
 	if req.Query.Modality != "text" || !utf8.ValidString(input) || strings.ContainsRune(input, 0) || strings.TrimSpace(req.Query.Text) == "" {
 		return nil, quivrplugin.TerminalIngestError("invalid_query", "query must contain valid text")
 	}
@@ -232,5 +233,16 @@ func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest
 }
 
 func (c configuration) queryInput(query string) string {
-	return strings.NewReplacer("{prefix}", c.QueryPrefix, "{query}", query).Replace(c.QueryTemplate)
+	return c.queryInputFor(query, nil)
+}
+
+// queryInputFor renders a text query for the segment modalities it targets:
+// query_template_visual, when set, for a query that targets only image
+// segments; query_template otherwise, including for no targets.
+func (c configuration) queryInputFor(query string, targets []string) string {
+	template := c.QueryTemplate
+	if c.QueryTemplateVisual != "" && len(targets) > 0 && !slices.ContainsFunc(targets, func(m string) bool { return m != "image" }) {
+		template = c.QueryTemplateVisual
+	}
+	return strings.NewReplacer("{prefix}", c.QueryPrefix, "{query}", query).Replace(template)
 }

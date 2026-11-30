@@ -257,6 +257,10 @@ func (s *Store) grpcSendBatch(ctx context.Context, objects []*pb.BatchObject) ([
 }
 
 func searchRequest(collection string, branch searchBranch, where filter, order searchOrder, limit int, fields []string) (*pb.SearchRequest, error) {
+	operator, err := keywordOperator(branch.match)
+	if err != nil {
+		return nil, err
+	}
 	request := &pb.SearchRequest{
 		Collection: collection, Limit: uint32(limit), Filters: where.proto(), Uses_127Api: true,
 		Properties: &pb.PropertiesRequest{NonRefProperties: fields},
@@ -267,7 +271,7 @@ func searchRequest(collection string, branch searchBranch, where filter, order s
 	}
 	if branch.mode == "lexical" {
 		request.Metadata.Score = true
-		request.Bm25Search = &pb.BM25{Query: branch.query, Properties: branch.properties}
+		request.Bm25Search = &pb.BM25{Query: branch.query, Properties: branch.properties, SearchOperator: operator}
 	}
 	if branch.mode == "semantic" || branch.mode == "hybrid" {
 		vector, err := vectorMessage("", branch.vector)
@@ -288,7 +292,7 @@ func searchRequest(collection string, branch searchBranch, where filter, order s
 			request.Metadata.Score = true
 			request.HybridSearch = &pb.Hybrid{
 				Query: branch.query, Properties: branch.properties, Vectors: vectors, Targets: targets,
-				FusionType: fusion, AlphaParam: &alpha, UseAlphaParam: true,
+				FusionType: fusion, AlphaParam: &alpha, UseAlphaParam: true, Bm25SearchOperator: operator,
 			}
 		}
 	}

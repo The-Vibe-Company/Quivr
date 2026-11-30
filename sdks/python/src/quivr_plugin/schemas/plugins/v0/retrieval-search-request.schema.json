@@ -399,6 +399,42 @@
           "default": "relative_score",
           "description": "hybrid: how the index fuses the two sides."
         },
+        "keyword_match": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "operator"
+          ],
+          "description": "Since Plugin API 0.24, bm25 and hybrid only. Opt-in keyword operator for this request: and requires every query token; or with minimum_or_tokens_match requires at least that many tokens in one keyword property. Omitted, tokens combine with or as before.",
+          "properties": {
+            "operator": {
+              "enum": [
+                "and",
+                "or"
+              ]
+            },
+            "minimum_or_tokens_match": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 64,
+              "description": "or only: the least number of query tokens a keyword property must match."
+            }
+          },
+          "if": {
+            "properties": {
+              "operator": {
+                "const": "and"
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "minimum_or_tokens_match"
+              ]
+            }
+          }
+        },
         "k": {
           "type": "integer",
           "minimum": 1,
@@ -432,6 +468,30 @@
                 "$ref": "plugin-manifest.schema.json#/$defs/SegmentModality"
               },
               "description": "Since Plugin API 0.23. Keep only segments of these modalities, each one the search's scope admits."
+            },
+            "region_labels": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "description": "Since Plugin API 0.24. Keep only segments whose image region label is one of these; segments without a label are dropped."
+            },
+            "exclude_region_labels": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "description": "Since Plugin API 0.24. Drop segments whose image region label is one of these; segments without a label, including those projected before region labels, are kept. A visual leg names localized crop labels here to rank whole images without crops crowding them out."
             }
           }
         },
@@ -692,6 +752,25 @@
               ]
             }
           }
+        },
+        {
+          "if": {
+            "properties": {
+              "primitive": {
+                "enum": [
+                  "near_vector",
+                  "profile"
+                ]
+              }
+            }
+          },
+          "then": {
+            "not": {
+              "required": [
+                "keyword_match"
+              ]
+            }
+          }
         }
       ]
     },
@@ -886,6 +965,30 @@
             "$ref": "plugin-manifest.schema.json#/$defs/SegmentModality"
           },
           "description": "Since Plugin API 0.23. Keep only segments of these modalities, each one the search's scope admits."
+        },
+        "region_labels": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "description": "Since Plugin API 0.24. Keep only segments whose image region label is one of these; segments without a label are dropped."
+        },
+        "exclude_region_labels": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "description": "Since Plugin API 0.24. Drop segments whose image region label is one of these; segments without a label, including those projected before region labels, are kept. A visual leg names localized crop labels here to rank whole images without crops crowding them out."
         }
       }
     }

@@ -123,7 +123,7 @@ func splitQueryClauses(query string) (string, string, bool) {
 }
 
 // foldWithOffsets folds raw once into a lowercase, diacritic-free string (with
-// curly apostrophes normalized to '\'') and returns byteEnd[i] = byte offset in
+// curly apostrophes normalized to '\”) and returns byteEnd[i] = byte offset in
 // raw immediately after the character that emitted folded byte i. NFD-safe.
 func foldWithOffsets(raw string) (string, []int) {
 	var b strings.Builder

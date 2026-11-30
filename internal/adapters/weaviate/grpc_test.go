@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -23,6 +24,7 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/weaviate"
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -636,5 +638,91 @@ func TestGRPCPoolCloseReleasesGoroutines(t *testing.T) {
 			t.Fatalf("goroutine leak after closeFn: baseline=%d current=%d (want <= %d)", baseline, runtime.NumGoroutine(), baseline+2)
 		}
 		runtime.Gosched()
+	}
+}
+
+type grpcSearchCapture struct {
+	pb.UnimplementedWeaviateServer
+	mu       sync.Mutex
+	requests []*pb.SearchRequest
+}
+
+func (f *grpcSearchCapture) Search(_ context.Context, request *pb.SearchRequest) (*pb.SearchReply, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.requests = append(f.requests, request)
+	return searchFixtureReply(), nil
+}
+
+// A request's keyword match reaches Weaviate as the BM25 search operator of
+// a keyword or hybrid search. Weaviate applies the minimum per keyword
+// property, so a request without one sends no operator at all, and a match
+// Weaviate cannot apply as asked fails before any call.
+func TestSearchSendsKeywordMatchAsBM25Operator(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture := &grpcSearchCapture{}
+	server := grpc.NewServer()
+	pb.RegisterWeaviateServer(server, fixture)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	store, closeStore, err := weaviate.NewWithTransport("http://weaviate.test", listener.Addr().String(), outbound.TLS{}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(closeStore)
+	routes := []retrieval.Route{{CorpusID: "corpus", Generation: content.Generation{ID: "generation", Collection: "Example"}}}
+
+	two := int32(2)
+	overInt32 := math.MaxInt32
+	overInt32++
+	cases := []struct {
+		name  string
+		match *retrieval.KeywordMatch
+		want  *pb.SearchOperatorOptions
+		fails bool
+	}{
+		{name: "default", match: nil, want: nil},
+		{name: "and", match: &retrieval.KeywordMatch{Operator: retrieval.KeywordOperatorAnd}, want: &pb.SearchOperatorOptions{Operator: pb.SearchOperatorOptions_OPERATOR_AND}},
+		{name: "or with minimum", match: &retrieval.KeywordMatch{Operator: retrieval.KeywordOperatorOr, MinimumOrTokensMatch: 2}, want: &pb.SearchOperatorOptions{Operator: pb.SearchOperatorOptions_OPERATOR_OR, MinimumOrTokensMatch: &two}},
+		{name: "unknown operator", match: &retrieval.KeywordMatch{Operator: "xor"}, fails: true},
+		{name: "negative minimum", match: &retrieval.KeywordMatch{Operator: retrieval.KeywordOperatorOr, MinimumOrTokensMatch: -1}, fails: true},
+		{name: "and with minimum", match: &retrieval.KeywordMatch{Operator: retrieval.KeywordOperatorAnd, MinimumOrTokensMatch: 2}, fails: true},
+		{name: "minimum over int32", match: &retrieval.KeywordMatch{Operator: retrieval.KeywordOperatorOr, MinimumOrTokensMatch: overInt32}, fails: true},
+	}
+	for _, c := range cases {
+		for _, mode := range []string{"lexical", "hybrid"} {
+			t.Run(c.name+"/"+mode, func(t *testing.T) {
+				q := retrieval.Request{Mode: mode, Query: "harbour ferry timetable", KeywordMatch: c.match}
+				if mode == "hybrid" {
+					q.Vector = []float32{1, 0}
+				}
+				fixture.mu.Lock()
+				before := len(fixture.requests)
+				fixture.mu.Unlock()
+				_, err := store.Search(t.Context(), routes, corpus.Scope{Organization: "organization"}, q)
+				fixture.mu.Lock()
+				sent := fixture.requests[before:]
+				fixture.mu.Unlock()
+				if c.fails {
+					if err == nil || len(sent) != 0 {
+						t.Fatalf("match %+v: err = %v after %d requests, want an error before any request", *c.match, err, len(sent))
+					}
+					return
+				}
+				if err != nil || len(sent) != 1 {
+					t.Fatalf("match %+v: err = %v after %d requests, want one request", c.match, err, len(sent))
+				}
+				got := sent[0].GetBm25Search().GetSearchOperator()
+				if mode == "hybrid" {
+					got = sent[0].GetHybridSearch().GetBm25SearchOperator()
+				}
+				if !proto.Equal(got, c.want) {
+					t.Fatalf("%s operator = %v, want %v", mode, got, c.want)
+				}
+			})
+		}
 	}
 }

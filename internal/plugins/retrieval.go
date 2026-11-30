@@ -162,19 +162,21 @@ func retrievalMaxCandidates(m *Manifest) int {
 
 // CandidateRequest is one request for candidates.
 type CandidateRequest struct {
-	Primitive   string             `json:"primitive"`
-	QueryText   string             `json:"query_text,omitempty"`
-	Vector      []float64          `json:"vector,omitempty"`
-	QueryBlobID string             `json:"query_blob_id,omitempty"`
-	Space       string             `json:"space,omitempty"`
-	Field       string             `json:"field,omitempty"`
-	Alpha       *float64           `json:"alpha,omitempty"`
-	Fusion      string             `json:"fusion,omitempty"`
-	K           int                `json:"k,omitempty"`
-	Profile     *ProfileCandidates `json:"profile,omitempty"`
-	Filter      *CandidateFilter   `json:"filter,omitempty"`
-	GroupBy     string             `json:"group_by,omitempty"`
-	IncludeLead bool               `json:"include_lead,omitempty"`
+	Primitive   string    `json:"primitive"`
+	QueryText   string    `json:"query_text,omitempty"`
+	Vector      []float64 `json:"vector,omitempty"`
+	QueryBlobID string    `json:"query_blob_id,omitempty"`
+	Space       string    `json:"space,omitempty"`
+	Field       string    `json:"field,omitempty"`
+	Alpha       *float64  `json:"alpha,omitempty"`
+	Fusion      string    `json:"fusion,omitempty"`
+	// KeywordMatch is an opt-in bm25/hybrid token operator (Plugin API 0.24).
+	KeywordMatch *KeywordMatch      `json:"keyword_match,omitempty"`
+	K            int                `json:"k,omitempty"`
+	Profile      *ProfileCandidates `json:"profile,omitempty"`
+	Filter       *CandidateFilter   `json:"filter,omitempty"`
+	GroupBy      string             `json:"group_by,omitempty"`
+	IncludeLead  bool               `json:"include_lead,omitempty"`
 	// Thumbnails asks the core to attach the stored thumbnail bytes of at most
 	// this many image candidates of the request, best first (Plugin API 0.24).
 	// Zero, the default, attaches none.
@@ -215,6 +217,19 @@ type CandidateFilter struct {
 	SourceNamespaces []string `json:"source_namespaces,omitempty"`
 	// Modalities keeps segments of these modalities (Plugin API 0.23).
 	Modalities []string `json:"modalities,omitempty"`
+	// RegionLabels keeps segments with one of these image region labels;
+	// ExcludeRegionLabels drops them and keeps unlabelled segments (Plugin
+	// API 0.24).
+	RegionLabels        []string `json:"region_labels,omitempty"`
+	ExcludeRegionLabels []string `json:"exclude_region_labels,omitempty"`
+}
+
+// KeywordMatch tightens how a bm25 or hybrid request combines query tokens:
+// Operator "and" requires every token; "or" with MinimumOrTokensMatch
+// requires at least that many in one keyword property.
+type KeywordMatch struct {
+	Operator             string `json:"operator"`
+	MinimumOrTokensMatch int    `json:"minimum_or_tokens_match,omitempty"`
 }
 
 // EffectiveField is the request's field, source by default.
@@ -711,6 +726,14 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 			}
 			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/" + field,
 				Message: fmt.Sprintf("%s requires a plugin_api range admitting only Plugin API %s or later", field, FeatureSince(FeatureMultimodalRetrieval))})
+		}
+		if c.Filter != nil && (len(c.Filter.RegionLabels) > 0 || len(c.Filter.ExcludeRegionLabels) > 0) && !m.SupportsRegionFilters() {
+			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/filter",
+				Message: fmt.Sprintf("region_labels and exclude_region_labels require a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureRegionFilters))})
+		}
+		if c.KeywordMatch != nil && !m.SupportsKeywordMatch() {
+			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/keyword_match",
+				Message: fmt.Sprintf("keyword_match requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureKeywordMatch))})
 		}
 		if c.QueryBlobID != "" && (request.Query.Modality != QueryModalityImage || c.QueryBlobID != request.Query.BlobID) {
 			issues = append(issues, Issue{Code: CodeUnknownQueryBlob, Path: path + "/query_blob_id",

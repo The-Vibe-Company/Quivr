@@ -106,6 +106,7 @@ off and the manifest, schema and space id stay exactly the text-only ones.
 | --- | --- | --- |
 | `enable_images` | `false` | Declare Plugin API 0.23.0 and `indexes`/`query_modalities` `["text", "image"]` in a new space |
 | `image_max_edge` | `512` | Long edge, in pixels, the model resizes an image to, 64–1024; only with `enable_images`; another value is another space |
+| `query_template_visual` | absent | Prompt for a text query aimed only at image segments; only with `enable_images`; set, it is another space and the manifest declares Plugin API 0.24.0 |
 
 - Caption and metadata Parts are indexed as body text (`modality: "text"`).
   Each JPEG, PNG or WebP Blob Part of at most 4 MiB gets one full-frame
@@ -125,6 +126,16 @@ off and the manifest, schema and space id stay exactly the text-only ones.
   combined; image-only and joint image+text inputs never share a request.
 - Image queries go to `base_url` too, never to a local CPU query encoder,
   which is text-only.
+- Text passages and images share one space, so a text query cannot tell by
+  itself whether it ranks passages or images. When a retrieval plugin's
+  candidate request filters on modality `image`, the engine names that target
+  in `embed_query` (`target_modalities`, Plugin API 0.24.0). With
+  `query_template_visual` set, a text query whose targets are only `image`
+  renders with it instead of `query_template`; other text queries, including
+  those with no targets, keep `query_template`. It must contain `{query}` and
+  may omit `{prefix}`, so `"{query}"` sends the raw query text. Engines that
+  speak only Plugin API 0.23.0 or older refuse a manifest generated with it;
+  omit it to stay on 0.23.0.
 
 ## Generate and pin a package
 

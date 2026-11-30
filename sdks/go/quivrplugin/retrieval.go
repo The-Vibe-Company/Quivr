@@ -36,16 +36,19 @@ type CandidateRequest struct {
 	Vector    []float32 `json:"vector,omitempty"`
 	// QueryBlobID ranks near_vector by the search's query Blob (Plugin API
 	// 0.23): it must be req.Query.BlobID of an image query.
-	QueryBlobID string             `json:"query_blob_id,omitempty"`
-	Space       string             `json:"space,omitempty"`
-	Field       string             `json:"field,omitempty"`
-	Alpha       *float64           `json:"alpha,omitempty"`
-	Fusion      string             `json:"fusion,omitempty"`
-	K           int                `json:"k,omitempty"`
-	Profile     *ProfileCandidates `json:"profile,omitempty"`
-	Filter      *CandidateFilter   `json:"filter,omitempty"`
-	GroupBy     string             `json:"group_by,omitempty"`
-	IncludeLead bool               `json:"include_lead,omitempty"`
+	QueryBlobID string   `json:"query_blob_id,omitempty"`
+	Space       string   `json:"space,omitempty"`
+	Field       string   `json:"field,omitempty"`
+	Alpha       *float64 `json:"alpha,omitempty"`
+	Fusion      string   `json:"fusion,omitempty"`
+	// KeywordMatch tightens how a bm25 or hybrid request combines query
+	// tokens (Plugin API 0.24); nil keeps or.
+	KeywordMatch *KeywordMatch      `json:"keyword_match,omitempty"`
+	K            int                `json:"k,omitempty"`
+	Profile      *ProfileCandidates `json:"profile,omitempty"`
+	Filter       *CandidateFilter   `json:"filter,omitempty"`
+	GroupBy      string             `json:"group_by,omitempty"`
+	IncludeLead  bool               `json:"include_lead,omitempty"`
 	// Thumbnails asks the core to attach the stored thumbnail of at most this
 	// many image candidates of the request, best first (Plugin API 0.24, at
 	// most MaxCandidateThumbnails). Zero attaches none.
@@ -85,6 +88,19 @@ type CandidateFilter struct {
 	SourceNamespaces []string `json:"source_namespaces,omitempty"`
 	// Modalities keeps segments of these modalities (Plugin API 0.23).
 	Modalities []string `json:"modalities,omitempty"`
+	// RegionLabels keeps segments with one of these image region labels;
+	// ExcludeRegionLabels drops them and keeps unlabelled segments (Plugin
+	// API 0.24).
+	RegionLabels        []string `json:"region_labels,omitempty"`
+	ExcludeRegionLabels []string `json:"exclude_region_labels,omitempty"`
+}
+
+// KeywordMatch is an opt-in keyword operator (Plugin API 0.24): Operator
+// "and" requires every query token; "or" with MinimumOrTokensMatch requires
+// at least that many tokens in one keyword property.
+type KeywordMatch struct {
+	Operator             string `json:"operator"`
+	MinimumOrTokensMatch int    `json:"minimum_or_tokens_match,omitempty"`
 }
 
 // Candidate is a segment the core served: authorized, current, hydrated.

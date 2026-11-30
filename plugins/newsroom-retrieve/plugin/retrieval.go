@@ -636,7 +636,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 						QueryText:  visQuery,
 						Space:      sp.ID,
 						K:          denseK,
-						Filter:     &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+						Filter:     textToImageFilter(),
 						Thumbnails: cfg.thumbnailsFor(),
 					},
 				})
@@ -748,7 +748,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 					QueryText:  visQuery,
 					Space:      sp.ID,
 					K:          visK,
-					Filter:     &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+					Filter:     textToImageFilter(),
 					Thumbnails: cfg.thumbnailsFor(),
 				},
 			})

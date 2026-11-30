@@ -39,6 +39,9 @@ var FeatureSince = map[string]string{
 	"multimodal_query":                 "0.23.0",
 	"multimodal_retrieval":             "0.23.0",
 	"candidate_thumbnails":             "0.24.0",
+	"region_filters":                   "0.24.0",
+	"keyword_match":                    "0.24.0",
+	"query_target_modalities":          "0.24.0",
 }
 
 // apiFeatures resolves admission once per loaded plugin manifest.

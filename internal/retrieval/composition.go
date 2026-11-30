@@ -220,6 +220,10 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 		}
 		q.Modalities = c.Filter.Modalities
 	}
+	origRegions, origExcluded := q.RegionLabels, q.ExcludeRegionLabels
+	if c.Filter != nil && (len(c.Filter.RegionLabels) > 0 || len(c.Filter.ExcludeRegionLabels) > 0) {
+		q.RegionLabels, q.ExcludeRegionLabels = c.Filter.RegionLabels, c.Filter.ExcludeRegionLabels
+	}
 	if len(q.Modalities) > 0 {
 		for _, route := range sv.routes {
 			if !route.Generation.ModalityProjected {
@@ -249,7 +253,8 @@ func (sv *server) serveProfile(ctx context.Context, q Request, c plugins.Candida
 	sameMode := c.Profile.Mode == "" || c.Profile.Mode == origMode || c.Profile.Mode == "hybrid"
 	enoughLimit := c.Profile.Limit >= origLimit
 	sameNamespaces := c.Filter == nil || (len(c.Filter.SourceNamespaces) == 0 || slices.Equal(c.Filter.SourceNamespaces, origNamespaces)) &&
-		(len(c.Filter.Modalities) == 0 || slices.Equal(c.Filter.Modalities, origModalities))
+		(len(c.Filter.Modalities) == 0 || slices.Equal(c.Filter.Modalities, origModalities)) &&
+		slices.Equal(q.RegionLabels, origRegions) && slices.Equal(q.ExcludeRegionLabels, origExcluded)
 	if hasDefault && len(sv.frames) == 1 && sv.canFallback &&
 		sameQuery && sameMode && enoughLimit && sameNamespaces &&
 		ranker.Manifest().ID == defaultRanker.Manifest().ID && ranker.Manifest().Version == defaultRanker.Manifest().Version && local == defaultLocal {

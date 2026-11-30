@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -817,4 +818,114 @@ func imageItemsByKind(t *testing.T, p *imageProvider) (pure, joint []map[string]
 		}
 	}
 	return pure, joint
+}
+
+// query_template_visual as operators write it: omitted, the image space and
+// its Plugin API 0.23 manifest are the released ones; set, a text query whose
+// embed_query target_modalities are only image renders with it, every other
+// text query with query_template, and the manifest admits only Plugin API
+// 0.24, the first range the engine sends target modalities to.
+func TestQueryTemplateVisualKeys(t *testing.T) {
+	var mu sync.Mutex
+	var inputs []string
+	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input []string `json:"input"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.Input) != 1 {
+			w.WriteHeader(400)
+			return
+		}
+		mu.Lock()
+		inputs = append(inputs, body.Input[0])
+		mu.Unlock()
+		_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}]}`))
+	}))
+	defer provider.Close()
+	base := `{"format":"openai","base_url":"` + provider.URL + `","auth":"bearer","model":"test-model","dimensions":8,"enable_images":true,"query_prefix":"query: "`
+	parse := func(extra string) (configuration, error) { return parseConfiguration([]byte(base + extra + "}")) }
+	pluginAPI := func(t *testing.T, c configuration) (string, map[string]any) {
+		t.Helper()
+		raw, err := c.manifest([]string{"text-embed"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m struct {
+			Compatibility struct {
+				PluginAPI string `json:"plugin_api"`
+			} `json:"compatibility"`
+			Configuration struct {
+				Schema struct {
+					Properties map[string]any `json:"properties"`
+				} `json:"schema"`
+			} `json:"configuration"`
+		}
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m.Compatibility.PluginAPI, m.Configuration.Schema.Properties
+	}
+
+	omitted, err := parse("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The released identity of this image configuration; it must never move.
+	if got := omitted.spaceID(); got != "text.embed.test-model-8-c5491520ea9d266f" {
+		t.Fatalf("omitted query_template_visual moved the image space to %s", got)
+	}
+	if api, props := pluginAPI(t, omitted); api != ">=0.23.0 <0.24.0" || props["query_template_visual"] != nil {
+		t.Fatalf("omitted query_template_visual manifest %s declares %v", api, props["query_template_visual"])
+	}
+
+	visual, err := parse(`,"query_template_visual":"{query}"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if visual.spaceID() == omitted.spaceID() {
+		t.Fatal("query_template_visual kept the space of the default query rendering")
+	}
+	if api, props := pluginAPI(t, visual); api != ">=0.24.0 <0.25.0" || fmt.Sprint(props["query_template_visual"]) != "map[const:{query}]" {
+		t.Fatalf("query_template_visual manifest %s declares %v", api, props["query_template_visual"])
+	}
+	h := imageHandler(t, visual, nil)
+	for _, tc := range []struct {
+		targets []string
+		want    string
+	}{
+		{nil, "query: red boat"},
+		{[]string{"text"}, "query: red boat"},
+		{[]string{"image", "text"}, "query: red boat"},
+		{[]string{"image"}, "red boat"},
+	} {
+		query := map[string]any{"modality": "text", "text": "red boat"}
+		if tc.targets != nil {
+			query["target_modalities"] = tc.targets
+		}
+		raw, _ := json.Marshal(visual)
+		request := map[string]any{"invocation_id": "query", "contribution": "ingestion", "organization_id": "org", "configuration": json.RawMessage(raw), "space": visual.spaceID(), "query": query}
+		mu.Lock()
+		inputs = nil
+		mu.Unlock()
+		if got := invokeIngestion(t, h, visual, "embed_query", request); got.Code != 200 {
+			t.Fatalf("targets %v: %d %s", tc.targets, got.Code, got.Body)
+		}
+		mu.Lock()
+		got := slices.Clone(inputs)
+		mu.Unlock()
+		if !slices.Equal(got, []string{tc.want}) {
+			t.Fatalf("targets %v sent %q, want %q", tc.targets, got, tc.want)
+		}
+	}
+
+	for _, bad := range []string{
+		`,"query_template_visual":"{prefix}"`,
+		`,"query_template_visual":"{query} {title}"`,
+		`,"query_template_visual":"{query}\u0000"`,
+		`,"enable_images":false,"query_template_visual":"{query}"`,
+	} {
+		if _, err := parse(bad); err == nil || !strings.Contains(err.Error(), "query_template_visual") {
+			t.Errorf("%s: error %v, want a query_template_visual refusal", bad, err)
+		}
+	}
 }

@@ -1106,6 +1106,7 @@ class EmbedQueryRequestQuery(Model):
     modality: Literal["text", "image"]
     text: str | None = None
     blob: InputBlob | None = None
+    target_modalities: list[Literal["text", "image", "video", "audio"]] | None = None
 
 
 @dataclass(kw_only=True)
@@ -1215,11 +1216,21 @@ class SearchRequestSpacesItem(Model):
 
 
 @dataclass(kw_only=True)
+class CandidateRequestKeywordMatch(Model):
+    "Since Plugin API 0.24, bm25 and hybrid only. Opt-in keyword operator for this request: and requires every query token; or with minimum_or_tokens_match requires at least that many tokens in one keyword property. Omitted, tokens combine with or as before."
+
+    operator: Literal["and", "or"]
+    minimum_or_tokens_match: int | None = None
+
+
+@dataclass(kw_only=True)
 class CandidateRequestFilter(Model):
     "Narrows the search's scope for this request; it never widens it."
 
     source_namespaces: list[str] | None = None
     modalities: list[Literal["text", "image", "video", "audio"]] | None = None
+    region_labels: list[str] | None = None
+    exclude_region_labels: list[str] | None = None
 
 
 @dataclass(kw_only=True)
@@ -1242,6 +1253,7 @@ class CandidateRequest(Model):
     field: Literal["source", "lexical"] | None = None
     alpha: float | None = None
     fusion: Literal["relative_score", "ranked"] | None = None
+    keyword_match: CandidateRequestKeywordMatch | None = None
     k: int | None = None
     filter: CandidateRequestFilter | None = None
     group_by: Literal["record"] | None = None
@@ -1432,6 +1444,7 @@ __all__ = [
     "Candidate",
     "CandidateRequest",
     "CandidateRequestFilter",
+    "CandidateRequestKeywordMatch",
     "CandidateRequestProfile",
     "CandidateThumbnail",
     "CommonMetadata",
