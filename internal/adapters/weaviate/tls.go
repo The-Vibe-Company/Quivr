@@ -114,7 +114,7 @@ func NewWithTransport(endpoint, grpcAddress string, settings outbound.TLS, apiKe
 	store := newStore(endpoint, outbound.Transport(config), apiKey)
 	store.Client.CheckRedirect = outbound.CheckRedirect
 	if grpcAddress == "" {
-		return store, func() {}, nil
+		return store, store.Close, nil
 	}
 	host, port, err := net.SplitHostPort(grpcAddress)
 	portNumber, portErr := strconv.ParseUint(port, 10, 16)
@@ -169,5 +169,5 @@ func NewWithTransport(endpoint, grpcAddress string, settings outbound.TLS, apiKe
 		authMD:         authMD,
 	}
 	store.grpc = client
-	return store, client.close, nil
+	return store, func() { store.Close(); client.close() }, nil
 }
