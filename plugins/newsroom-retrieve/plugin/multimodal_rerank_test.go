@@ -498,12 +498,11 @@ func TestMultimodalBridgeIsTheSameScaleForPhotoOnlyAndMixedPools(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		// Affine in both spaces: the bridge is calibrated onto the configured text
+		// scale, and "prob" also carries endpoints returning raw logits in score.
 		want := make([]float64, len(vlm))
 		for i, m := range vlm {
 			want[i] = scale*m + bias
-			if space == "prob" {
-				want[i] = 1 / (1 + math.Exp(-want[i]))
-			}
 		}
 		photos := []*recordBundle{photoBundle(0, true, 1), photoBundle(1, true, 1), photoBundle(2, true, 1)}
 		margins := map[*recordBundle]float64{photos[0]: vlm[0], photos[1]: vlm[1], photos[2]: vlm[2]}
@@ -532,9 +531,6 @@ func TestMultimodalBridgeIsTheSameScaleForPhotoOnlyAndMixedPools(t *testing.T) {
 				for j, i := range pool.photo {
 					if math.Abs(scores[i]-want[j]) > 1e-12 {
 						t.Fatalf("photo %d = %v, want bridged %v (scores %v)", j, scores[i], want[j], scores)
-					}
-					if space == "prob" && !(scores[i] > 0 && scores[i] < 1) {
-						t.Fatalf("probability-space photo score %v outside (0, 1)", scores[i])
 					}
 				}
 				for j, i := range pool.text {
