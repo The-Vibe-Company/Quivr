@@ -17,6 +17,10 @@
 //   - Corroboration: the number of distinct emitters in the event, the earliest
 //     record, and a burst flag for many distinct emitters inside a short span.
 //   - Editorial noise: a structural classifier (see noise.go).
+//   - Slot discrepancy: DetectDiscrepancies (discrepancy.go) compares two texts
+//     and reports aligned numeric and date mentions whose approximation-aware
+//     intervals are disjoint ("12" against "41", never "more than 20" against
+//     "23"). It states what differs, never which text is right.
 //
 // Two optional layers sit on top. A Framer (framing.go) asks a /v1/classify
 // endpoint for the observable tone of the wording (supportive, critical,
