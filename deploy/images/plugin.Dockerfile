@@ -2,7 +2,10 @@
 # Select a runtime using the release inventory.
 FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS go-build
 WORKDIR /src
-RUN mkdir -p /out/runtime/tmp && chmod 1777 /out/runtime/tmp
+# Satisfy test-only replace directives to ../../tests/fakes without downloading test deps.
+RUN mkdir -p /out/runtime/tmp /src/tests/fakes \
+ && chmod 1777 /out/runtime/tmp \
+ && printf 'module github.com/The-Vibe-Company/quivr/tests/fakes\n\ngo 1.26.0\n' > /src/tests/fakes/go.mod
 ARG PLUGIN
 COPY sdks/go/go.mod sdks/go/go.sum ./sdks/go/
 COPY plugins/${PLUGIN}/go.mod plugins/${PLUGIN}/go.sum ./plugins/${PLUGIN}/
