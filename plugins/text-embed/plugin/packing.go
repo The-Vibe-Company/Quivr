@@ -68,6 +68,9 @@ func (c configuration) documentInput(title, body string) string {
 	return strings.NewReplacer("{prefix}", c.DocumentPrefix, "{title}", title, "{text}", body).Replace(c.DocumentTemplate)
 }
 
+// noOffsetsJSONSize is the length of `,"no_offsets":true`.
+const noOffsetsJSONSize = 18
+
 // tokenInputJSONSize returns the exact UTF-8 byte length that encoding/json
 // produces for one tokenInput row without allocating or marshaling.
 func tokenInputJSONSize(in tokenInput) int {
@@ -75,6 +78,9 @@ func tokenInputJSONSize(in tokenInput) int {
 	n := 27
 	if in.Special {
 		n = 26
+	}
+	if in.NoOffsets {
+		n += noOffsetsJSONSize
 	}
 	s := in.Text
 	for i := 0; i < len(s); {
@@ -118,7 +124,7 @@ func encodeBatch(ctx context.Context, t tokenCounter, inputs []tokenInput) ([]to
 		limit := min(len(inputs), start+maxTokenizerRows)
 		worstCase := 2 // '[' and ']'
 		for i := start; i < limit; i++ {
-			worstCase += len(inputs[i].Text)*6 + 28
+			worstCase += len(inputs[i].Text)*6 + 28 + noOffsetsJSONSize
 		}
 		end := limit
 		if worstCase > maxTokenizerLineBytes {
@@ -148,7 +154,7 @@ func encodeBatch(ctx context.Context, t tokenCounter, inputs []tokenInput) ([]to
 			if e.Tokens < 0 {
 				return nil, quivrplugin.RetryableIngestError("tokenizer_unavailable", "invalid token count")
 			}
-			if !chunk[idx].Special {
+			if !chunk[idx].Special && !chunk[idx].NoOffsets {
 				previous := 0
 				n := utf8.RuneCountInString(chunk[idx].Text)
 				if len(e.Offsets) != e.Tokens {
@@ -298,7 +304,7 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 		if !groupBounded(group, text) {
 			return false, 0, nil
 		}
-		bodyKey := tokenInput{Text: modelBody(text), Special: false}
+		bodyKey := tokenInput{Text: modelBody(text), NoOffsets: true}
 		fullKey := tokenInput{Text: inputForBody(text, isLeadChunk), Special: true}
 		if err := prefetch([]tokenInput{bodyKey, fullKey}); err != nil {
 			return false, 0, err
@@ -384,7 +390,7 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 	for idx, raw := range raws {
 		isFirst := idx == 0 && !titleOnly
 		initialKeys = append(initialKeys,
-			tokenInput{Text: modelBody(raw.text), Special: false},
+			tokenInput{Text: modelBody(raw.text), NoOffsets: true},
 			tokenInput{Text: inputForBody(raw.text, isFirst), Special: true},
 		)
 	}
@@ -510,7 +516,7 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 	// in a single batch exchange so the greedy grouping loop hits encCache.
 	if len(units) > 1 {
 		unitBodyTokens := func(u paragraph) int {
-			return encCache[tokenInput{Text: modelBody(u.text), Special: false}].Tokens
+			return encCache[tokenInput{Text: modelBody(u.text), NoOffsets: true}].Tokens
 		}
 		unitOverhead := func(u paragraph, isLead bool) int {
 			bodyTok := unitBodyTokens(u)
@@ -548,7 +554,7 @@ func (c configuration) packedSegments(ctx context.Context, parts []quivrplugin.I
 				continue
 			}
 			groupPrefetch = append(groupPrefetch,
-				tokenInput{Text: modelBody(candText), Special: false},
+				tokenInput{Text: modelBody(candText), NoOffsets: true},
 				tokenInput{Text: inputForBody(candText, isLead), Special: true},
 			)
 			uTokens := unitBodyTokens(u)

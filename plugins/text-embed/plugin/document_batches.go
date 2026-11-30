@@ -46,7 +46,9 @@ const (
 	// call to finish idles callers without filling a batch: 16 callers with two
 	// passages each can never form more than one 32-input batch, and making
 	// them wait for each other cut throughput by a third in simulation. Above
-	// it, a full batch is always reachable and holding fills it.
+	// it, a full batch is always reachable and holding fills it. A demand of
+	// one fills more at 32 callers but loses a fifth of network-bound
+	// throughput there, and changes nothing at 16, 64 or 128.
 	// See TestDocumentBatchCoalescePolicies.
 	defaultCoalesceDemand = 2
 )
@@ -87,9 +89,12 @@ type demand struct{ items, tokens int }
 
 func newDocumentBatcher(p provider) *documentBatcher {
 	c := p.config
+	// A slot is one queued request, typically a few passages. Too few slots
+	// stall callers before a batch can fill; each holds only text its caller
+	// already owns.
 	return &documentBatcher{
 		provider:    p,
-		slots:       make(chan struct{}, min(256, c.MaxConcurrentRequests*c.BatchSize)),
+		slots:       make(chan struct{}, max(1024, c.MaxConcurrentRequests*c.BatchSize)),
 		holdDepth:   defaultCoalesceDepth,
 		holdDemand:  defaultCoalesceDemand,
 		pending:     map[string]*documentBatch{},

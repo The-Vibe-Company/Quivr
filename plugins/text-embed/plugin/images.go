@@ -310,8 +310,10 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 }
 
 // embedImageSpecs returns one vector per image segment spec, reading each
-// uncached Blob Part at most once and sending at most maxImagesPerRequest
-// images and maxImageRequestBytes of image bytes per provider call.
+// uncached Blob Part at most once. Pure image and joint image+text inputs are
+// cut into separate requests of at most maxImagesPerRequest images and
+// maxImageRequestBytes of image bytes, which the image batcher combines with
+// other Versions of the Organization unless BatchWaitMS is 0.
 func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestRequest, specs []imageSegmentSpec) ([][]float32, error) {
 	vectors := make([][]float32, len(specs))
 	keys := make([][32]byte, len(specs))
@@ -359,51 +361,99 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		return imageInput{mediaType: mediaType, data: data, text: spec.text}, nil
 	}
 
-	var pending *imageInput
-	pendingIdx := -1
-	for start := 0; start < len(missing); {
-		var batch []imageInput
-		end, batchBytes := start, int64(0)
-		for end < len(missing) && end-start < maxImagesPerRequest {
-			idx := missing[end]
-			var item imageInput
-			if pending != nil && pendingIdx == idx {
-				item = *pending
-				pending = nil
-				pendingIdx = -1
-			} else {
-				var err error
-				item, err = prepareInput(specs[idx])
-				if err != nil {
-					return nil, err
-				}
-			}
-			if end > start && batchBytes+int64(len(item.data)) > maxImageRequestBytes {
-				cp := item
-				pending = &cp
-				pendingIdx = idx
+	// One open request per kind. A request is sent as soon as it is full, so
+	// the provider embeds while later Blob Parts are still being read.
+	type imageCall struct {
+		indexes []int
+		inputs  []imageInput
+		bytes   int64
+		result  <-chan imageResult // batched; nil when sent directly
+		vectors [][]float32        // sent directly
+		err     error
+	}
+	var calls []*imageCall
+	open := map[bool]*imageCall{}
+	var readErr error
+	stop := false
+	send := func(joint bool) {
+		call := open[joint]
+		delete(open, joint)
+		calls = append(calls, call)
+		if i.config.BatchWaitMS > 0 {
+			call.result, call.err = i.images.submit(ctx, req.OrganizationID, joint, call.inputs, req.InvocationID)
+		} else {
+			// Batching disabled: this Version's requests, one at a time.
+			call.vectors, call.err = i.provider.requestImages(ctx, call.inputs, "document", []string{req.InvocationID}, false)
+		}
+		stop = call.err != nil
+	}
+	for _, idx := range missing {
+		item, err := prepareInput(specs[idx])
+		if err != nil {
+			readErr, stop = err, true
+			break
+		}
+		joint := item.text != ""
+		if call := open[joint]; call != nil && call.bytes+int64(len(item.data)) > maxImageRequestBytes {
+			if send(joint); stop {
 				break
 			}
-			batchBytes += int64(len(item.data))
-			batch = append(batch, item)
-			end++
 		}
-		v, err := i.provider.requestImages(ctx, batch, "document", []string{req.InvocationID})
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				err = quivrplugin.RetryableIngestError("provider_unavailable", "image embedding cancelled")
+		call := open[joint]
+		if call == nil {
+			call = &imageCall{}
+			open[joint] = call
+		}
+		call.indexes = append(call.indexes, idx)
+		call.inputs = append(call.inputs, item)
+		call.bytes += int64(len(item.data))
+		if len(call.inputs) == maxImagesPerRequest {
+			if send(joint); stop {
+				break
 			}
-			var e *quivrplugin.IngestError
-			if errors.As(err, &e) && e.Retryable {
-				return nil, quivrplugin.RetryableIngestError("embedding_incomplete", "image embedding is incomplete; completed batches are kept for retry")
+		}
+	}
+	for _, joint := range []bool{false, true} {
+		if open[joint] != nil && !stop {
+			send(joint)
+		}
+	}
+
+	// Keep every completed request for a retry, then report the first failure.
+	var firstErr error
+	for _, call := range calls {
+		err := call.err
+		if err == nil && call.result != nil {
+			select {
+			case out := <-call.result:
+				call.vectors, err = out.vectors, out.err
+			case <-ctx.Done():
+				err = ctx.Err()
 			}
-			return nil, err
 		}
-		for n, k := range missing[start:end] {
-			vectors[k] = v[n]
-			i.put(keys[k], v[n])
+		if err == nil {
+			for n, k := range call.indexes {
+				vectors[k] = call.vectors[n]
+				i.put(keys[k], call.vectors[n])
+			}
 		}
-		start = end
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	if readErr != nil {
+		return nil, readErr
+	}
+	if firstErr != nil {
+		err := firstErr
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			err = quivrplugin.RetryableIngestError("provider_unavailable", "image embedding cancelled")
+		}
+		var e *quivrplugin.IngestError
+		if errors.As(err, &e) && e.Retryable {
+			return nil, quivrplugin.RetryableIngestError("embedding_incomplete", "image embedding is incomplete; completed batches are kept for retry")
+		}
+		return nil, err
 	}
 	return vectors, nil
 }
@@ -419,7 +469,7 @@ func (i *ingester) embedImageQuery(ctx context.Context, req *quivrplugin.QueryRe
 	if err != nil {
 		return nil, err
 	}
-	vectors, err := i.provider.requestImages(ctx, []imageInput{{mediaType: blob.MediaType, data: data}}, "query", []string{req.InvocationID})
+	vectors, err := i.provider.requestImages(ctx, []imageInput{{mediaType: blob.MediaType, data: data}}, "query", []string{req.InvocationID}, false)
 	if err != nil {
 		return nil, err
 	}

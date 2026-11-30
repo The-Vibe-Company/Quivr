@@ -205,3 +205,50 @@ func TestEncodingFormatManifestAcceptsEverySpelling(t *testing.T) {
 		}
 	}
 }
+
+// Owns decoding of production-size base64 vectors, which span several decode
+// chunks: bit-exact values, JSON-escaped slashes, and padding at a chunk
+// boundary refused.
+func TestDecodeEmbeddingAcrossChunks(t *testing.T) {
+	vector := make([]float32, 768)
+	for n := range vector {
+		vector[n] = float32(n-384) / 97
+	}
+	vector[1] = math.SmallestNonzeroFloat32
+	packed := base64Vector(vector)
+	if !strings.Contains(packed, "/") {
+		t.Fatal("fixture has no slash to escape")
+	}
+	for name, raw := range map[string]string{
+		"plain":           `"` + packed + `"`,
+		"escaped slashes": `"` + strings.ReplaceAll(packed, "/", `\/`) + `"`,
+	} {
+		got, ok := decodeEmbedding(json.RawMessage(raw), len(vector))
+		if !ok || len(got) != len(vector) {
+			t.Fatalf("%s: refused a valid vector", name)
+		}
+		for n := range got {
+			if math.Float32bits(got[n]) != math.Float32bits(vector[n]) {
+				t.Fatalf("%s: component %d = %v, want bit-exact %v", name, n, got[n], vector[n])
+			}
+		}
+	}
+	early := packed[:1022] + "==" + packed[1024:] // padding closing the first chunk
+	if _, ok := decodeEmbedding(json.RawMessage(`"`+early+`"`), len(vector)); ok {
+		t.Fatal("accepted padding before the end of the vector")
+	}
+}
+
+func BenchmarkDecodeEmbedding(b *testing.B) {
+	vector := make([]float32, 768)
+	for n := range vector {
+		vector[n] = float32(n) / 768
+	}
+	raw := json.RawMessage(`"` + base64Vector(vector) + `"`)
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, ok := decodeEmbedding(raw, len(vector)); !ok {
+			b.Fatal("refused")
+		}
+	}
+}

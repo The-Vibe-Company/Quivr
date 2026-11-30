@@ -24,9 +24,14 @@ type tokenizerConfiguration struct {
 	Model  string `json:"model"`
 	SHA256 string `json:"sha256"`
 }
+
+// tokenInput is one tokenizer row. NoOffsets asks for the count alone: the
+// offsets of a long body dominate the helper's answer, and only a split
+// needs them. Special rows never carry offsets.
 type tokenInput struct {
-	Text    string `json:"text"`
-	Special bool   `json:"special"`
+	Text      string `json:"text"`
+	Special   bool   `json:"special"`
+	NoOffsets bool   `json:"no_offsets,omitempty"`
 }
 type tokenEncoding struct {
 	Tokens  int      `json:"tokens"`
@@ -45,6 +50,12 @@ func (byteCounter) Encode(_ context.Context, inputs []tokenInput) ([]tokenEncodi
 	for i, in := range inputs {
 		if in.Special {
 			out[i].Tokens = len(in.Text) + specialTokens
+			continue
+		}
+		if in.NoOffsets {
+			for _, r := range in.Text {
+				out[i].Tokens += utf8.RuneLen(r)
+			}
 			continue
 		}
 		offsets := make([][2]int, 0, len(in.Text))
@@ -176,7 +187,7 @@ for line in sys.stdin.buffer:
         result=[]
         for row in rows:
             e=t.encode(row['text'],add_special_tokens=row['special'])
-            if row['special']:
+            if row['special'] or row.get('no_offsets'):
                 result.append({'tokens':len(e.ids)})
             else:
                 result.append({'tokens':len(e.ids),'offsets':e.offsets})

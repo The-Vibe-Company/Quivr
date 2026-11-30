@@ -50,7 +50,8 @@ Local TEI (`examples/tei.json`):
 ```
 
 The OpenAI format appends `/embeddings`, sends `model` and `input`, and reads
-`data` by its `index`. `dimensions` is required to declare the space. Set
+`data` by its `index`. It names the scheduling lane in an `X-Quivr-Priority`
+header, never in the body: `live` for queries, `bulk` for documents and images. `dimensions` is required to declare the space. Set
 `send_dimensions: false` for servers using their fixed output dimension;
 returned vectors must still match the declared size. Cohere normally receives
 `output_dimension` instead. For an instruction model, use a `query_prefix`
@@ -114,7 +115,9 @@ off and the manifest, schema and space id stay exactly the text-only ones.
 - An embedding call reads each image from its reference: the engine sends the
   thumbnail, or the preview when there is no thumbnail, or else the original. It sends
   `{"type": "image_base64", "media_type", "data", "max_edge"}` inputs, at most
-  8 images and 8 MiB of images per request, to `base_url`.
+  8 images and 8 MiB of images per request, to `base_url`. Within
+  `batch_wait_ms`, requests of concurrent Versions of one Organization are
+  combined; image-only and joint image+text inputs never share a request.
 - Image queries go to `base_url` too, never to a local CPU query encoder,
   which is text-only.
 
@@ -225,7 +228,7 @@ until its pinned work drains; Quivr cannot substitute a different output identit
 | `tokenizer` | absent | Local `python`, `model` path and `sha256` for pinned tokenizers 0.23.2 |
 | `tokenizer_processes` | `0` (auto) | Persistent local tokenizer helpers per plugin process, 0–32; auto uses `min(GOMAXPROCS, 4)` |
 | `batch_size` | `16` | Most document inputs per provider request, across Versions, 1–128 (1–96 for `cohere`) |
-| `batch_wait_ms` | `25` | Document collection window, 0–100 ms and less than `call_budget_ms`; 0 disables cross-Version batching. While an Organization has a call in flight and more than two full batches of inputs outstanding, a batch keeps collecting until full, a call completes, or `min(call_budget_ms/4, max(4 × window, 150 ms))` |
+| `batch_wait_ms` | `25` | Document collection window, 0–100 ms and less than `call_budget_ms`; 0 disables cross-Version batching of text and images. While an Organization has a call in flight and more than two full batches of inputs outstanding, a batch keeps collecting until full, a call completes, or `min(call_budget_ms/4, max(4 × window, 150 ms))` |
 | `max_batch_tokens` | `8192` | Maximum summed input estimate per request; at least the segment limit |
 | `request_timeout_ms` | `4000` | Per-request timeout, 100–30000 ms |
 | `call_budget_ms` | `30000` | Document invocation budget, 100–90000 ms |

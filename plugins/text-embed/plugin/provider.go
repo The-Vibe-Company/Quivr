@@ -126,6 +126,17 @@ func (i *ingester) localQueries(ctx context.Context, endpoint string) error {
 	return nil
 }
 
+// priorityHeader names the scheduling lane of an OpenAI-format call: live for
+// a search query, bulk for document ingestion.
+const priorityHeader = "X-Quivr-Priority"
+
+func priorityFor(mode string) string {
+	if mode == "query" {
+		return "live"
+	}
+	return "bulk"
+}
+
 // inputRefusal retains the failure class internally while preserving the
 // public ingestion error. Authentication and endpoint failures affect the whole
 // request; only input validation/size statuses can justify isolating members.
@@ -201,9 +212,13 @@ const imageTokenEstimate = 256
 
 // requestImages embeds images (at most maxImagesPerRequest) in one OpenAI
 // /embeddings call with image_base64 inputs resized to image_max_edge.
-func (p provider) requestImages(ctx context.Context, images []imageInput, mode string, invocations []string) ([][]float32, error) {
+// admitted means the caller already holds a gate slot.
+func (p provider) requestImages(ctx context.Context, images []imageInput, mode string, invocations []string, admitted bool) ([][]float32, error) {
 	c := p.config
 	if c.Auth != "none" && p.key == "" {
+		if admitted {
+			p.gate.release()
+		}
 		if mode == "document" {
 			return nil, quivrplugin.RetryableIngestError("provider_credentials", "provider credentials unavailable")
 		}
@@ -224,7 +239,7 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 	if c.EncodingFormat != "" {
 		body["encoding_format"] = c.EncodingFormat
 	}
-	return p.send(ctx, body, "/embeddings", len(images), mode, invocations, false, imageTokenEstimate*len(images))
+	return p.send(ctx, body, "/embeddings", len(images), mode, invocations, admitted, imageTokenEstimate*len(images))
 }
 
 // send posts one embedding request with bounded retries and returns count
@@ -252,6 +267,12 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 			return nil, quivrplugin.TerminalIngestError("invalid_configuration", "invalid provider URL")
 		}
 		req.Header.Set("Content-Type", "application/json")
+		if c.Format == "openai" {
+			// The lane travels as a header: the request body is the provider's
+			// schema, and a service that schedules by size alone would treat
+			// a small bulk call, such as one photo, as a live query.
+			req.Header.Set(priorityHeader, priorityFor(mode))
+		}
 		if p.local {
 			remaining := time.Duration(c.RequestTimeoutMS) * time.Millisecond
 			if deadline, ok := ctx.Deadline(); ok {
@@ -533,17 +554,41 @@ func decodeEmbedding(raw json.RawMessage, dimensions int) ([]float32, bool) {
 		var vector []float32
 		return vector, json.Unmarshal(raw, &vector) == nil && vector != nil
 	}
-	var text string
-	if json.Unmarshal(raw, &text) != nil || len(text) != base64.StdEncoding.EncodedLen(4*dimensions) {
+	// Base64 never needs JSON escapes, so an unescaped string is decoded in
+	// place; only a string with escapes (such as "\/") is unquoted first.
+	text := raw[1:]
+	if len(text) == 0 || text[len(text)-1] != '"' || bytes.IndexByte(text[:len(text)-1], '\\') >= 0 {
+		var unquoted string
+		if json.Unmarshal(raw, &unquoted) != nil {
+			return nil, false
+		}
+		text = []byte(unquoted + `"`)
+	}
+	text = text[:len(text)-1]
+	if len(text) != base64.StdEncoding.EncodedLen(4*dimensions) {
 		return nil, false
 	}
-	packed, err := base64.StdEncoding.DecodeString(text)
-	if err != nil || len(packed) != 4*dimensions {
-		return nil, false
-	}
+	// Decode aligned chunks through a fixed buffer straight into the vector:
+	// one allocation per embedding instead of three.
 	vector := make([]float32, dimensions)
-	for i := range vector {
-		vector[i] = math.Float32frombits(binary.LittleEndian.Uint32(packed[4*i:]))
+	var chunk [3 * 256]byte
+	at := 0
+	for len(text) > 0 {
+		n := min(len(text), 4*256)
+		got, err := base64.StdEncoding.Decode(chunk[:], text[:n])
+		// A full chunk is 768 bytes, whole floats; padding anywhere but the
+		// end leaves a partial float or too few of them.
+		if err != nil || got%4 != 0 || at+got/4 > dimensions {
+			return nil, false
+		}
+		for k := 0; k+4 <= got; k += 4 {
+			vector[at] = math.Float32frombits(binary.LittleEndian.Uint32(chunk[k:]))
+			at++
+		}
+		text = text[n:]
+	}
+	if at != dimensions {
+		return nil, false
 	}
 	return vector, true
 }

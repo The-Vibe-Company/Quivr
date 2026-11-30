@@ -34,7 +34,11 @@ func TestProviderModesAndUsage(t *testing.T) {
 	for _, format := range []string{"openai", "cohere"} {
 		t.Run(format, func(t *testing.T) {
 			fake := embedding.New()
-			server := httptest.NewServer(fake)
+			var priorities []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				priorities = append(priorities, r.Header.Get("X-Quivr-Priority"))
+				fake.ServeHTTP(w, r)
+			}))
 			defer server.Close()
 			c := testConfig(format, server.URL+"/")
 			if format == "cohere" {
@@ -58,6 +62,14 @@ func TestProviderModesAndUsage(t *testing.T) {
 			}
 			if format == "cohere" && (calls[0].InputType != "search_document" || calls[1].InputType != "search_query") {
 				t.Fatalf("wrong modes: %+v", calls)
+			}
+			// OpenAI-format calls name their lane in a header, never in the body.
+			wantPriorities := []string{"bulk", "live"}
+			if format == "cohere" {
+				wantPriorities = []string{"", ""}
+			}
+			if !slices.Equal(priorities, wantPriorities) {
+				t.Fatalf("priority headers %q, want %q", priorities, wantPriorities)
 			}
 			if calls[0].Model != "test-model" || calls[0].Dimensions != 8 || calls[0].Auth != c.Auth || calls[1].Auth != c.Auth {
 				t.Fatalf("wrong model/dimension: %+v", calls)

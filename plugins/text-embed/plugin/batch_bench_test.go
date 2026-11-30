@@ -2,11 +2,15 @@ package plugin
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -187,4 +191,63 @@ func BenchmarkDocumentBatcherFill(b *testing.B) {
 	b.ReportMetric(float64(providerCalls.Load())/float64(b.N), "provider_calls/op")
 	b.ReportMetric(float64(counter.calls.Load())/float64(b.N), "tok_calls/op")
 	b.ReportMetric(float64(counter.rows.Load())/float64(b.N), "tok_rows/op")
+}
+
+// BenchmarkImageVersionsFill embeds 16 concurrent single-photo Versions of one
+// Organization and reports image provider calls per round.
+func BenchmarkImageVersionsFill(b *testing.B) {
+	var calls atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Input []json.RawMessage `json:"input"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		calls.Add(1)
+		data := make([]map[string]any, len(body.Input))
+		for n := range data {
+			vector := make([]float32, 8)
+			vector[n%8] = 1
+			data[n] = map[string]any{"index": n, "embedding": vector}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+	}))
+	defer server.Close()
+	c, err := parseConfiguration([]byte(`{"format":"openai","base_url":"` + server.URL + `","auth":"bearer","model":"m","dimensions":8,"enable_images":true}`))
+	if err != nil {
+		b.Fatal(err)
+	}
+	ing := newIngester(c, "key", slog.New(slog.DiscardHandler))
+	dir := b.TempDir()
+	reqs := make([]*quivrplugin.IngestRequest, 16)
+	for k := range reqs {
+		data := []byte(fmt.Sprintf("jpeg photo %02d", k))
+		path := filepath.Join(dir, fmt.Sprint(k))
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			b.Fatal(err)
+		}
+		sum := sha256.Sum256(data)
+		req := ingestRequest(c, "", true)
+		req.Parts, req.InvocationID = nil, fmt.Sprint(k)
+		req.BlobParts = []quivrplugin.IngestBlobPart{{Key: "photo", Role: "image", BlobID: "blob", MediaType: "image/jpeg", SizeBytes: int64(len(data)), SHA256: hex.EncodeToString(sum[:]), Reference: quivrplugin.BlobReference{Kind: "file", URL: "file://" + path}}}
+		reqs[k] = req
+	}
+	calls.Store(0)
+	rounds := 0
+	for b.Loop() {
+		// A new Organization each round keeps the vector cache cold.
+		org := fmt.Sprint("org-", rounds)
+		rounds++
+		var wg sync.WaitGroup
+		for _, req := range reqs {
+			req.OrganizationID = org
+			r := *req
+			wg.Go(func() {
+				if _, err := ing.SegmentAndEmbed(context.Background(), &r); err != nil {
+					b.Error(err)
+				}
+			})
+		}
+		wg.Wait()
+	}
+	b.ReportMetric(float64(calls.Load())/float64(rounds), "provider_calls/op")
 }
