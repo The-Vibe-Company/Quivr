@@ -32,7 +32,10 @@ requests pool into length buckets (64/128/256/384/512/640) under `bulk_token_bud
 closed loop halves when L0's p95 queue wait passes 10 ms and regrows by 10%. A full bulk queue
 returns HTTP 429 with Retry-After. Image and joint text+image slices keep their own throughput
 estimate, a 4,096-token floor and at most 16 items. Aging keeps L0 bursts from starving the others: an L1 head
-queued for 500 ms (L2: 2 s) runs ahead of L0, one slice at a time, never two in a row. Slice timing targets (15-20 ms) and the VRAM footprint are
+queued for 500 ms (L2: 2 s) runs ahead of L0, one slice at a time, never two in a row. While the
+GPU thread runs one embed slice, a single CPU thread tokenizes / patch-preprocesses the next queued
+embed slice (1-deep prefetch). That held slice keeps its place as the head of its lane: an L0
+arrival still goes first and preprocesses inline, never waiting for the held slice's CPU work. Slice timing targets (15-20 ms) and the VRAM footprint are
 design targets that have NOT been measured on a live H100; confirm them at rollout.
 
 Settings (environment at deploy time): INFERENCE_MIN_CONTAINERS (default 1),
@@ -186,7 +189,15 @@ class Inference:
                       filter_fn=lambda module, name: isinstance(module, torch.nn.Linear) and 'lm_head' not in name)
         self.embed_tokenizer = getattr(self.embedder, 'tokenizer', None)
         self.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
+        self._init_preprocess_worker()
         self.frontend = None
+
+    def _init_preprocess_worker(self):
+        """One CPU thread that tokenizes / patch-preprocesses slice N+1 while the GPU runs slice N."""
+        import concurrent.futures
+        import threading
+        self.cpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='preprocess')
+        self.preprocess_lock = threading.Lock()  # held by the CPU prefetch while it preprocesses
 
     def _frontend(self):
         import asyncio
@@ -195,53 +206,34 @@ class Inference:
 
             async def execute(piece):
                 return await loop.run_in_executor(self.gpu_thread, self._run_slice, piece.kind, piece.key,
+                                                  piece.payloads, piece.prepared)
+
+            async def prefetch(piece):
+                return await loop.run_in_executor(self.cpu_thread, self._prefetch_slice, piece.key[0],
                                                   piece.payloads)
 
-            self.frontend = core.InferenceFrontend(execute, estimate_tokens=core.estimate_tokens_by_bytes)
+            self.frontend = core.InferenceFrontend(execute, estimate_tokens=core.estimate_tokens_by_bytes,
+                                                   prefetch=prefetch)
         return self.frontend
 
     def _estimate_tokens(self, texts):
         return core.estimate_tokens_by_bytes(texts)
 
-    # ---- GPU thread only: everything below runs inside the single CUDA thread -----------------
+    # ---- CPU preprocess thread: tokenization and image patching, never CUDA -----------------
 
-    def _run_slice(self, kind, key, payloads):
-        import torch
-        with torch.inference_mode():
-            if kind == 'embed':
-                return self._embed_slice(key[0], payloads)
-            return [self._score(request) for request in payloads]
-
-    def _embed_slice(self, modality, payloads):
-        import numpy as np
+    @staticmethod
+    def _embed_payloads(modality, payloads):
         if modality == 'joint':
             # `text` strictly before `image`: the prompt tokens follow <bos> (the legacy contract).
-            payloads = [{'text': payload['text'], 'image': payload['image']} for payload in payloads]
-        vectors = self._forward_bf16(modality, payloads)
-        if vectors is None:
-            vectors = self.embedder.encode(payloads, prompt='', batch_size=len(payloads), show_progress_bar=False,
-                                           convert_to_numpy=True, normalize_embeddings=True)
-            if vectors.shape != (len(payloads), core.emb.DIMENSIONS):
-                raise RuntimeError('unexpected embedding shape')
-            # float32 and row-wise L2 re-normalization remove bfloat16 norm jitter.
-            vectors = np.ascontiguousarray(vectors, dtype='<f4')
-            vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
-        if not np.isfinite(vectors).all():
-            raise RuntimeError('non-finite embeddings')
-        return [row.tobytes() for row in vectors]
+            return [{'text': payload['text'], 'image': payload['image']} for payload in payloads]
+        return payloads
 
-    def _forward_bf16(self, modality, payloads):
-        """One direct BF16 forward pass: preprocess, move to CUDA, L2-normalize on the GPU.
+    def _preprocess(self, modality, payloads):
+        """CPU features (a mapping of tensors) for the embedder, or None to fall back to `encode`.
 
-        Text, image and joint slices skip SentenceTransformer.encode's per-call overhead. Floating
-        point inputs such as `pixel_values` are cast to bfloat16 to match the weights. Returns
-        float32 rows, or None when this sentence-transformers build cannot preprocess the
-        multimodal payloads, in which case the caller falls back to `encode`.
+        Runs on the CPU prefetch thread or inline on the GPU thread; it never touches CUDA.
         """
         import collections.abc
-
-        import numpy as np
-        import torch
         preprocess = getattr(self.embedder, 'preprocess', None)
         if modality == 'text' and preprocess is None:
             preprocess = self.embedder.tokenize
@@ -256,6 +248,76 @@ class Inference:
         if not isinstance(features, collections.abc.Mapping):
             if modality == 'text':
                 raise RuntimeError('unexpected text features')
+            return None
+        return features
+
+    def _prefetch_slice(self, modality, payloads):
+        """CPU thread: preprocess a queued slice while the GPU thread runs the previous one.
+
+        Any failure (including a fast-tokenizer 'Already borrowed' clash with the GPU thread) only
+        drops the prefetch: the slice is then preprocessed inline, exactly as without prefetch, so
+        errors still reach the request from the same place. `None` features are kept as a miss.
+        """
+        with self.preprocess_lock:
+            features = self._preprocess(modality, self._embed_payloads(modality, payloads))
+        if features is None:
+            raise LookupError('no prefetched features')  # inline path decides: encode() fallback
+        return features
+
+    def _preprocess_inline(self, modality, payloads):
+        """GPU thread: preprocess without waiting on the CPU prefetch, unless the tokenizer clashes.
+
+        The first attempt takes no lock, so a live (L0) slice never waits for an in-flight bulk
+        prefetch. Only when the shared fast tokenizer reports a concurrent mutation does it retry
+        once under the prefetch lock.
+        """
+        try:
+            return self._preprocess(modality, payloads)
+        except RuntimeError as error:
+            if 'Already borrowed' not in str(error):
+                raise
+        with self.preprocess_lock:
+            return self._preprocess(modality, payloads)
+
+    # ---- GPU thread only: everything below runs inside the single CUDA thread -----------------
+
+    def _run_slice(self, kind, key, payloads, prepared=None):
+        import torch
+        with torch.inference_mode():
+            if kind == 'embed':
+                return self._embed_slice(key[0], payloads, prepared)
+            return [self._score(request) for request in payloads]
+
+    def _embed_slice(self, modality, payloads, prepared=None):
+        import numpy as np
+        payloads = self._embed_payloads(modality, payloads)
+        vectors = self._forward_bf16(modality, payloads, prepared)
+        if vectors is None:
+            vectors = self.embedder.encode(payloads, prompt='', batch_size=len(payloads), show_progress_bar=False,
+                                           convert_to_numpy=True, normalize_embeddings=True)
+            if vectors.shape != (len(payloads), core.emb.DIMENSIONS):
+                raise RuntimeError('unexpected embedding shape')
+            # float32 and row-wise L2 re-normalization remove bfloat16 norm jitter.
+            vectors = np.ascontiguousarray(vectors, dtype='<f4')
+            vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+        if not np.isfinite(vectors).all():
+            raise RuntimeError('non-finite embeddings')
+        return [row.tobytes() for row in vectors]
+
+    def _forward_bf16(self, modality, payloads, prepared=None):
+        """One direct BF16 forward pass: preprocess, move to CUDA, L2-normalize on the GPU.
+
+        Text, image and joint slices skip SentenceTransformer.encode's per-call overhead.
+        `prepared` holds CPU features already computed by the prefetch thread; otherwise the
+        payloads are preprocessed here. Floating point inputs such as `pixel_values` keep their
+        float32 dtype on H2D (see `_to_cuda_bf16`). Returns float32 rows, or None when this
+        sentence-transformers build cannot preprocess the multimodal payloads, in which case the
+        caller falls back to `encode`.
+        """
+        import numpy as np
+        import torch
+        features = prepared if prepared is not None else self._preprocess_inline(modality, payloads)
+        if features is None:
             return None
         features = _to_cuda_bf16(features)
         embeddings = self.embedder(features)['sentence_embedding']

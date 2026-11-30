@@ -232,10 +232,58 @@ class Slice:
     units: list
     padded_tokens: int
     budget: int
+    # CPU-prefetch state (only with `PriorityScheduler(prefetch=...)`): `prefetch` is the future of
+    # the CPU preprocessing started while the GPU ran the previous slice; `prepared` is its result
+    # handed to `execute`, or None when the slice was not prefetched or the prefetch failed (the
+    # executor then preprocesses inline, exactly as without prefetch).
+    prefetch: object = dataclasses.field(default=None, repr=False, compare=False)
+    prepared: object = dataclasses.field(default=None, repr=False, compare=False)
 
     @property
     def payloads(self):
         return [unit.payload for unit in self.units]
+
+
+def _unit_images(unit):
+    """PIL-like images a unit's payload owns: an image item, or the image of a joint item."""
+    payload = unit.payload
+    if isinstance(payload, dict):
+        payload = payload.get('image')
+    return [payload] if callable(getattr(payload, 'close', None)) else []
+
+
+def _close_abandoned(units):
+    """Close the images of units whose request was cancelled.
+
+    A cancelled `InferenceFrontend.embed` drops its image list without closing it because a slice
+    may still be reading the pixels; whoever releases the last such reference closes them here, so
+    abandoned images never wait for the garbage collector. Images of live requests are left alone:
+    their request closes them once it has its result.
+    """
+    for unit in units:
+        if unit.job.future.cancelled():
+            for image in _unit_images(unit):
+                try:
+                    image.close()
+                except Exception:  # noqa: BLE001 - closing is best effort and must never fail a slice
+                    pass
+
+
+def _prefetch_result(future):
+    """The prefetched features, or None (inline preprocessing) when the prefetch failed."""
+    if future.cancelled() or future.exception() is not None:
+        return None
+    return future.result()
+
+
+def _discard_prefetch(future, units):
+    """Release a prefetch whose slice will never use it, closing abandoned images when CPU work ends."""
+    def done(fut):
+        if not fut.cancelled():
+            fut.exception()  # mark retrieved: a failed, unused prefetch is not an error
+        _close_abandoned(units)
+
+    future.add_done_callback(done)
 
 
 _IMAGE_BUDGET_FLOOR_MAX = 4096
@@ -252,11 +300,18 @@ class PriorityScheduler:
     Slices are never preempted, so an L0 request waits at most for the slice in flight; the AIMD
     throttle keeps bulk slices short enough that this stays near the L0 wait target.
     `next_slice`/`finish_slice` are synchronous and deterministic; `run` is the asyncio worker.
+
+    With `prefetch` (an async callable taking a `Slice`), `run` overlaps CPU preprocessing with
+    the GPU: while slice N executes, the head embed slice of the highest non-empty lane (N+1) is
+    taken from its queue and `prefetch` runs on it, at most one at a time. That held slice stays
+    the head of its lane, so priorities and aging are unchanged: L0 work that arrives meanwhile
+    is dispatched first, inline, never behind the held slice or its unfinished preprocessing.
     """
 
-    def __init__(self, execute=None, *, clock=time.monotonic, config=None):
+    def __init__(self, execute=None, *, clock=time.monotonic, config=None, prefetch=None):
         self.config = config or SchedulerConfig()
         self._execute = execute
+        self._prefetch = prefetch
         self._clock = clock
         cfg = self.config
         self.aimd = AimdThrottle(initial=cfg.bulk_token_budget_initial, floor=cfg.bulk_token_budget_min,
@@ -272,6 +327,7 @@ class PriorityScheduler:
         self.backpressure_429_total = 0
         self._wake = asyncio.Event()
         self._closed = False
+        self._held = None  # the prefetched slice waiting for its turn (see `run`)
 
     # -- submission ---------------------------------------------------------------------------
 
@@ -282,6 +338,7 @@ class PriorityScheduler:
         queue = self._queues[lane]
         if any(unit.job.future.done() for unit in queue):
             self._queues[lane] = collections.deque(u for u in queue if not u.job.future.done())
+            _close_abandoned([u for u in queue if u.job.future.done()])
 
     def submit_embed(self, lane, items):
         """Queue `(modality, payload, tokens)` items; the future resolves to vectors in order."""
@@ -340,79 +397,128 @@ class PriorityScheduler:
         """Hard per-slice item cap: images and joint items never exceed `bulk_image_max_units`."""
         return None if _cost_class(modality) == 'text' else max(1, self.config.bulk_image_max_units)
 
-    def _aged_lane(self):
-        """The lane whose head has waited past its starvation bound, L1 before L2; else None."""
+    def _aged_lane(self, held=None):
+        """The lane whose head has waited past its starvation bound, L1 before L2; else None.
+
+        A `held` (prefetched) slice was taken from the front of its lane, so it counts as that
+        lane's head.
+        """
         now = self._clock()
         for lane, limit_ms in ((Lane.L1, self.config.l1_starvation_ms), (Lane.L2, self.config.l2_starvation_ms)):
             self._purge(lane)
             queue = self._queues[lane]
-            if queue and (now - queue[0].enqueued) * 1000.0 >= limit_ms:
+            heads = [queue[0].enqueued] if queue else []
+            if held is not None and held.lane is lane:
+                heads.append(min(unit.enqueued for unit in held.units))
+            if heads and (now - min(heads)) * 1000.0 >= limit_ms:
                 return lane
         return None
 
-    def next_slice(self):
+    def _lane_order(self, aged):
+        return (aged, *(ln for ln in Lane if ln is not aged)) if aged is not None else tuple(Lane)
+
+    def next_slice(self, held=None):
         """Strict L0 > L1 > L2, except one aged L1 or L2 slice may go first.
 
         Without aging, continuous live search traffic would starve live alerting and rebuilds
         forever. Aging promotes exactly one slice per call, so L0 still gets every other slice and
         waits behind at most one extra bounded slice: a promotion is never followed by another.
+        `held` is a slice already taken by `take_prefetch_slice`: it is the head of its lane and
+        is returned (as is) when that lane's turn comes.
         """
-        aged = None if self._just_promoted else self._aged_lane()
+        aged = None if self._just_promoted else self._aged_lane(held)
         self._just_promoted = aged is not None
-        for lane in ((aged, *(ln for ln in Lane if ln is not aged)) if aged is not None else Lane):
+        for lane in self._lane_order(aged):
+            if held is not None and held.lane is lane:
+                self._record_dispatch(held)
+                return held
+            piece = self._take(lane)
+            if piece is not None:
+                self._record_dispatch(piece)
+                return piece
+        return None
+
+    def held_runs_next(self, held):
+        """True when `next_slice(held)` would return `held` now (no state changes)."""
+        aged = None if self._just_promoted else self._aged_lane(held)
+        for lane in self._lane_order(aged):
+            if lane is held.lane:
+                return True
+            self._purge(lane)
+            if self._queues[lane]:
+                return False
+        return True
+
+    def take_prefetch_slice(self):
+        """Take the next embed slice of the highest non-empty lane for CPU prefetch, or None.
+
+        The slice leaves its queue but is not dispatched (no wait sample, no aging decision):
+        `next_slice(held=...)` dispatches it later in priority order. Scoring work is never
+        prefetched.
+        """
+        for lane in Lane:
             self._purge(lane)
             queue = self._queues[lane]
-            if not queue:
-                continue
-            if lane is Lane.L2:
-                self.aimd.update()
-            head = queue[0]
-            if head.key is None:
-                chosen, budget = [queue.popleft()], 0
-                padded = head.tokens
-            else:
-                modality, bucket = head.key
-                budget = self._budget(lane, modality)
-                max_units = self._max_units(modality)
-                chosen = []
-                max_bucket = bucket
-                for unit in queue:
-                    if unit.key != head.key:
-                        continue
-                    if chosen and ((len(chosen) + 1) * max_bucket > budget
-                                   or (max_units is not None and len(chosen) >= max_units)):
-                        break
-                    chosen.append(unit)
-                if lane is Lane.L2:
-                    taken = {id(unit) for unit in chosen}
-                    # Top up sparse L2 slices with nearby same-modality buckets within budget so
-                    # mixed-length requests never shatter into tiny GPU calls, while capping
-                    # bucket widening once a slice already has >= 16 items to avoid padding waste.
-                    nearby = [u for u in queue if id(u) not in taken and u.key is not None and u.key[0] == modality]
-                    nearby.sort(key=lambda u: abs(u.key[1] - bucket))
-                    for unit in nearby:
-                        if max_units is not None and len(chosen) >= max_units:
-                            break
-                        next_bucket = max(max_bucket, unit.key[1])
-                        if len(chosen) >= 16 and next_bucket > 2 * bucket:
-                            continue
-                        if (len(chosen) + 1) * next_bucket > budget:
-                            continue
-                        chosen.append(unit)
-                        max_bucket = next_bucket
-                taken = {id(unit) for unit in chosen}
-                self._queues[lane] = collections.deque(u for u in queue if id(u) not in taken)
-                chosen.sort(key=lambda unit: unit.tokens)
-                padded = len(chosen) * max_bucket
-            now = self._clock()
-            wait_ms = max((now - unit.enqueued) * 1000.0 for unit in chosen)
-            self._waits[lane].append(wait_ms)
-            if lane is Lane.L0 and (self._last_slice_lane is None or self._last_slice_lane is Lane.L2):
-                self.aimd.observe(wait_ms)
-            self._last_slice_lane = lane
-            return Slice(lane, 'embed' if head.key is not None else 'score',
-                         head.key, chosen, padded, budget)
+            if queue:
+                return self._take(lane) if queue[0].key is not None else None
         return None
+
+    def _take(self, lane):
+        """Remove and return the next slice of `lane`, or None when the lane is empty."""
+        self._purge(lane)
+        queue = self._queues[lane]
+        if not queue:
+            return None
+        if lane is Lane.L2:
+            self.aimd.update()
+        head = queue[0]
+        if head.key is None:
+            chosen, budget = [queue.popleft()], 0
+            padded = head.tokens
+        else:
+            modality, bucket = head.key
+            budget = self._budget(lane, modality)
+            max_units = self._max_units(modality)
+            chosen = []
+            max_bucket = bucket
+            for unit in queue:
+                if unit.key != head.key:
+                    continue
+                if chosen and ((len(chosen) + 1) * max_bucket > budget
+                               or (max_units is not None and len(chosen) >= max_units)):
+                    break
+                chosen.append(unit)
+            if lane is Lane.L2:
+                taken = {id(unit) for unit in chosen}
+                # Top up sparse L2 slices with nearby same-modality buckets within budget so
+                # mixed-length requests never shatter into tiny GPU calls, while capping
+                # bucket widening once a slice already has >= 16 items to avoid padding waste.
+                nearby = [u for u in queue if id(u) not in taken and u.key is not None and u.key[0] == modality]
+                nearby.sort(key=lambda u: abs(u.key[1] - bucket))
+                for unit in nearby:
+                    if max_units is not None and len(chosen) >= max_units:
+                        break
+                    next_bucket = max(max_bucket, unit.key[1])
+                    if len(chosen) >= 16 and next_bucket > 2 * bucket:
+                        continue
+                    if (len(chosen) + 1) * next_bucket > budget:
+                        continue
+                    chosen.append(unit)
+                    max_bucket = next_bucket
+            taken = {id(unit) for unit in chosen}
+            self._queues[lane] = collections.deque(u for u in queue if id(u) not in taken)
+            chosen.sort(key=lambda unit: unit.tokens)
+            padded = len(chosen) * max_bucket
+        return Slice(lane, 'embed' if head.key is not None else 'score', head.key, chosen, padded, budget)
+
+    def _record_dispatch(self, piece):
+        """Account a slice that goes to the GPU now: its queue wait and the L0 AIMD signal."""
+        lane = piece.lane
+        wait_ms = max((self._clock() - unit.enqueued) * 1000.0 for unit in piece.units)
+        self._waits[lane].append(wait_ms)
+        if lane is Lane.L0 and (self._last_slice_lane is None or self._last_slice_lane is Lane.L2):
+            self.aimd.observe(wait_ms)
+        self._last_slice_lane = lane
 
     def finish_slice(self, piece, results, duration_s):
         if len(results) != len(piece.units):
@@ -447,21 +553,77 @@ class PriorityScheduler:
                 unit.job.future.set_exception(error)
 
     async def run(self):
-        """Worker loop: always dispatch the highest-priority bounded slice next."""
-        while not self._closed:
-            piece = self.next_slice()
-            if piece is None:
-                self._wake.clear()
-                await self._wake.wait()
-                continue
-            started = self._clock()
+        """Worker loop: always dispatch the highest-priority bounded slice next.
+
+        With `prefetch`, at most one slice is held (taken from its queue, CPU preprocessing in
+        flight or done) while another executes. The held slice is dispatched only when it is the
+        head of the highest-priority lane with work and its preprocessing has finished; until
+        then new arrivals are re-checked, so an L0 request never waits behind it.
+        """
+        try:
+            while not self._closed:
+                held = self._held
+                if held is not None and all(unit.job.future.done() for unit in held.units):
+                    self._held = None  # every request of the held slice is gone: drop it
+                    _discard_prefetch(held.prefetch, held.units)
+                    continue
+                if held is not None and not held.prefetch.done() and self.held_runs_next(held):
+                    # Held slice is next but still preprocessing: wait for that, or for new work.
+                    await self._wait_for(held.prefetch)
+                    continue
+                piece = self.next_slice(held)
+                if piece is None:
+                    self._wake.clear()
+                    await self._wake.wait()
+                    continue
+                if piece is held:
+                    self._held = None
+                    piece.prepared = _prefetch_result(piece.prefetch)
+                await self._dispatch(piece)
+                await asyncio.sleep(0)
+        finally:
+            self._requeue_held()
+
+    async def _wait_for(self, future):
+        """Wait until `future` is done or new work is submitted, whichever comes first."""
+        self._wake.clear()
+        waiter = asyncio.ensure_future(self._wake.wait())
+        try:
+            await asyncio.wait((future, waiter), return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            waiter.cancel()
+
+    async def _dispatch(self, piece):
+        """Execute `piece`; meanwhile take and CPU-prefetch the next embed slice (1-deep)."""
+        started = self._clock()
+        execution = asyncio.ensure_future(self._execute(piece))
+        try:
+            while self._prefetch is not None and self._held is None and not execution.done():
+                held = self.take_prefetch_slice()
+                if held is None:
+                    await self._wait_for(execution)  # new work may arrive while the GPU runs
+                    continue
+                held.prefetch = asyncio.ensure_future(self._prefetch(held))
+                self._held = held
             try:
-                results = await self._execute(piece)
+                results = await execution
             except Exception as error:  # noqa: BLE001 - the error reaches the waiting requests
                 self.fail_slice(piece, error)
             else:
                 self.finish_slice(piece, results, self._clock() - started)
-            await asyncio.sleep(0)
+            _close_abandoned(piece.units)
+        finally:
+            if not execution.done():
+                execution.cancel()
+
+    def _requeue_held(self):
+        """On worker exit, return the held slice's live units to the front of their lane."""
+        held, self._held = self._held, None
+        if held is None:
+            return
+        live = sorted((unit for unit in held.units if not unit.job.future.done()), key=lambda unit: unit.enqueued)
+        self._queues[held.lane].extendleft(reversed(live))
+        _discard_prefetch(held.prefetch, [unit for unit in held.units if unit.job.future.done()])
 
     def close(self):
         self._closed = True
@@ -725,10 +887,10 @@ class InferenceFrontend:
     """
 
     def __init__(self, execute, *, estimate_tokens=estimate_tokens_by_bytes, prepare=prepare_image,
-                 config=None, clock=time.monotonic):
+                 config=None, clock=time.monotonic, prefetch=None):
         self._estimate_tokens = estimate_tokens
         self._prepare = prepare
-        self._scheduler = PriorityScheduler(execute, clock=clock, config=config)
+        self._scheduler = PriorityScheduler(execute, clock=clock, config=config, prefetch=prefetch)
         self._worker = None
 
     @property
@@ -789,7 +951,8 @@ class InferenceFrontend:
                     entries.append(('image', image, IMAGE_TOKEN_ESTIMATE))
             return await self._scheduler.submit_embed(lane, entries)
         except asyncio.CancelledError:
-            images.clear()  # a slice may still be reading them; the garbage collector frees them
+            # A slice may still be reading them: the scheduler closes them once no slice needs them.
+            images.clear()
             raise
         finally:
             for image in images:
