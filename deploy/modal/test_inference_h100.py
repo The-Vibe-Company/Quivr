@@ -1982,7 +1982,8 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             auto_tok = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTok())
             ao_quant = types.SimpleNamespace(
                 Float8DynamicActivationFloat8WeightConfig=lambda **kw: ('fp8_cfg', kw),
-                PerRow=lambda: 'PerRow',
+                PerTensor=lambda: 'PerTensor',
+                PerRow=lambda: (_ for _ in ()).throw(AssertionError('PerRow must NEVER be used for torchao FP8')),
                 quantize_=lambda model, cfg, filter_fn=None: events.append(('quantize_', model.tag, cfg)),
             )
             return {
@@ -2031,13 +2032,14 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(w_opt.classify_cpu_thread.shutdown, wait=True)
         self.addCleanup(w_opt.mm_cpu_thread.shutdown, wait=True)
 
-        # Quantize runs ONLY on primary 4B and strictly BEFORE layer.compile.
+        # Quantize (PerTensor, NEVER PerRow) runs ONLY on primary 4B and strictly BEFORE layer.compile.
         q_idx = [i for i, e in enumerate(events) if e[0] == 'quantize_']
         c_idx = [i for i, e in enumerate(events) if e[0] == 'layer.compile']
         self.assertEqual(len(q_idx), 1)
-        self.assertEqual(events[q_idx[0]][1], '/models/reranker')
+        self.assertEqual(events[q_idx[0]], ('quantize_', '/models/reranker', ('fp8_cfg', {'granularity': 'PerTensor'})))
         self.assertLess(q_idx[0], c_idx[0])
         self.assertEqual(len(c_idx), 4)  # 2 layers on 4B + 2 layers on 0.6B
+        self.assertTrue(all(events[i][1] == {'mode': 'default', 'dynamic': True} for i in c_idx))
         fp_opt = [e for e in events if e[0] == 'from_pretrained']
         self.assertEqual([e[1] for e in fp_opt], ['/models/reranker', '/models/funnel_reranker'])
         self.assertTrue(all(e[2]['attn_implementation'] == 'flash_attention_2' for e in fp_opt))
@@ -2046,6 +2048,28 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(w[2] for w in warmups))
         self.assertIsNotNone(w_opt.funnel_reranker)
         self.assertIsNotNone(w_opt._funnel_metrics)
+
+        # 3. BF16 + RERANKER_COMPILE=1 (recommended H100 production mode): no torchao, mode='default', dynamic=True.
+        events.clear()
+        bf16_compile_mod, _ = load_entrypoint({'RERANKER_COMPILE': '1'})
+        w_bf16 = object.__new__(bf16_compile_mod.Inference)
+        with patch.dict(sys.modules, make_fakes(base_licences)):
+            bf16_compile_mod.Inference.load(w_bf16)
+        self.addCleanup(w_bf16.gpu_thread.shutdown, wait=True)
+        self.addCleanup(w_bf16.cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_bf16.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_bf16.classify_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_bf16.mm_cpu_thread.shutdown, wait=True)
+        self.assertEqual(bf16_compile_mod.RERANKER_QUANT, 'bf16')
+        self.assertFalse(any(e[0] == 'quantize_' for e in events))
+        bf16_compiles = [e for e in events if e[0] == 'layer.compile']
+        self.assertEqual(bf16_compiles, [
+            ('layer.compile', {'mode': 'default', 'dynamic': True}),
+            ('layer.compile', {'mode': 'default', 'dynamic': True}),
+        ])
+        bf16_warmups = [e for e in events if e[0] == 'warmup']
+        self.assertEqual(len(bf16_warmups), 4)  # 4 padded buckets under default sdpa
+        self.assertTrue(all(not w[2] for w in bf16_warmups))
 
     async def test_neural_funnel_end_to_end_selection_tail_metrics_and_classify_bypass(self):
         import concurrent.futures
@@ -2163,7 +2187,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
     def test_vlm_post_fallback_clears_rope_deltas_and_extends_seed_cache_with_4d_position_ids(self):
         """Regression test (P1-1): _mm_score_standard must not poison subsequent VLM prefix-cache RoPE."""
         fake_torch = fake_torch_module()
-        mod, _ = load_entrypoint({'MM_RERANKER_MODEL': 'Qwen/Qwen3-VL-Reranker-2B'})
+        mod, _ = load_entrypoint({'MM_RERANKER_MODEL': 'Qwen/Qwen3-VL-Reranker-2B', 'MM_PREFIX_CACHE': '1'})
         image_pad = 9001
 
         class Img:
@@ -2394,6 +2418,73 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(delta_call['pos_shape'][:2], (4, 1))
             for a, b in zip(got3, ref3):
                 self.assertAlmostEqual(a, b, places=8)
+
+    def test_vlm_prefix_cache_is_opt_in_off_by_default_while_text_4b_prefix_cache_stays_on(self):
+        """VLM prefix cache defaults off (MM_PREFIX_CACHE=0/off) for zero jitter; text-4B stays cached."""
+        fake_torch = fake_torch_module()
+        default_mod, rec = load_entrypoint({'MM_RERANKER_MODEL': 'Qwen/Qwen3-VL-Reranker-2B'})
+        self.assertFalse(default_mod.MM_PREFIX_CACHE_ENABLED)
+        self.assertEqual(default_mod.MM_PREFIX_CACHE, '0')
+        (gpu_cls,) = rec['cls']
+        (gateway,) = rec['function']
+        self.assertEqual(gpu_cls['image'].env_vars['MM_PREFIX_CACHE'], '0')
+        self.assertEqual(gateway['image'].env_vars['MM_PREFIX_CACHE'], '0')
+
+        for raw, expected in (('0', False), ('off', False), ('FALSE', False), ('1', True), ('on', True), ('true', True)):
+            mod, _ = load_entrypoint({'MM_PREFIX_CACHE': raw})
+            self.assertEqual(mod.MM_PREFIX_CACHE_ENABLED, expected, msg=raw)
+        with self.assertRaises(ValueError):
+            load_entrypoint({'MM_PREFIX_CACHE': 'maybe'})
+
+        # With default MM_PREFIX_CACHE=0, _mm_score runs direct use_cache=False (no prefix-KV calls)
+        # and clears rope_deltas, while text-4B _score still uses prefix KV!
+        mm_calls = []
+
+        class MmProc:
+            tokenizer = None
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                return 'SYS<Query>:q<Doc>:' + str(len(messages[1]['content']))
+
+            def __call__(self, text, images=None, padding=True, do_resize=False, return_tensors='pt'):
+                return {
+                    'input_ids': MiniTensor([[10, 20, 30, 40 + i] for i in range(len(text))], dtype='long', device='cpu'),
+                    'attention_mask': MiniTensor([[1, 1, 1, 1] for _ in text], dtype='long', device='cpu'),
+                }
+
+        class MmModel:
+            def __init__(self):
+                self.model = types.SimpleNamespace(rope_deltas=None)
+
+            def __call__(self, **kwargs):
+                mm_calls.append((kwargs.get('use_cache'), kwargs.get('past_key_values') is not None))
+                self.model.rope_deltas = [[-240]] * len(kwargs['input_ids'].tolist())
+                bs = len(kwargs['input_ids'].tolist())
+                vocab = [0.0] * (core.MM_YES_TOKEN_ID + 1)
+                vocab[core.MM_NO_TOKEN_ID] = 1.0
+                vocab[core.MM_YES_TOKEN_ID] = 3.0
+                return types.SimpleNamespace(logits=MiniTensor([[vocab] for _ in range(bs)], dtype='float', device='cuda'))
+
+        worker = object.__new__(default_mod.Inference)
+        worker.mm_processor = MmProc()
+        worker.mm_reranker = MmModel()
+        worker.tokenizer = _SimpleCharTokenizer()
+        worker.prefix = [11, 12, 13]
+        worker.suffix = [14, 15]
+        worker.label_ids = [1, 2]
+        worker.reranker = _CausalVarlenAttentionModel()
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            mm_req = core.MultimodalScoreRequest('harbour', 'judge', (('doc a', None), ('doc b', None)))
+            mm_margins = worker._mm_score(mm_req)
+            self.assertEqual(mm_margins, [2.0, 2.0])
+            self.assertEqual(mm_calls, [(False, False)])
+            self.assertIsNone(worker.mm_reranker.model.rope_deltas)
+
+            # Text-4B prefix cache remains ENABLED by default!
+            txt_req = core.ScoreRequest((('harbour', 'doc a'), ('harbour', 'doc b longer')), 'judge', False, 'right')
+            worker._score(txt_req)
+            self.assertTrue(any(call[3] for call in worker.reranker.calls))
 
 
 if __name__ == '__main__':

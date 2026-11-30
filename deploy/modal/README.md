@@ -147,10 +147,12 @@ Configure `newsroom.retrieve` with `rerank_endpoint` (`/rerank`), `rerank_protoc
 and `RERANKER_API_KEY` (`rerank_score_space: logit`, `rerank_ranking: zscore` default;
 also `prob`, `linear`, `rrf`, `rerank_only`). For one shared H100 hosting both models,
 priority lanes and `/v1/classify`, deploy [`inference_h100.py`](inference_h100.py)
-(`<= 1x H100`, `google/embeddinggemma-2` always BF16). Opt-in reranker flags (default off):
-`RERANKER_ATTN=fa2|fa3` (padding-free varlen packing; keeps prefix-KV when shared prefixes
-save >= 35% of tokens), `RERANKER_COMPILE=1` (regional decoder compile + bucket warmup),
-`RERANKER_QUANT=fp8` (torchao PerRow W8A8; validate via [`rerank_funnel.py`](rerank_funnel.py)
-200-pair EN/FR parity harness: Spearman >= 0.995, top-10 overlap >= 0.95 vs BF16), and
-`RERANKER_FUNNEL=Qwen/Qwen3-Reranker-0.6B:24:8` (co-loaded 0.6B->4B funnel with head
-protection, affine tail margins, and `reranker_funnel_*` `/metrics`).
+(`<= 1x H100`, `google/embeddinggemma-2` always BF16). Opt-in flags (all default off):
+`RERANKER_ATTN=fa2|fa3` (padding-free varlen packing; keeps text-4B prefix-KV when shared
+prefixes save >= 35% of tokens), `RERANKER_COMPILE=1` (regional decoder compile
+`mode="default", dynamic=True` + bucket warmup; live H100 BF16 K=20: 70.6 ms, -36.5%,
+0 NaNs, Spearman 0.9998), `RERANKER_QUANT=fp8` (torchao `PerTensor` W8A8, never `PerRow`;
+live H100 + compile K=20: 63.7 ms / 56.8 ms GPU, 0 NaNs, Spearman 0.9944; parity harness
+in [`rerank_funnel.py`](rerank_funnel.py)), `MM_PREFIX_CACHE=1` (opt-in VLM prefix KV; off
+by default after H100 +7.6 ms / 0.125 jitter vs `use_cache=False`), and `RERANKER_FUNNEL`
+(strictly opt-in 0.6B->4B funnel with head protection, affine tail, and `/metrics`).

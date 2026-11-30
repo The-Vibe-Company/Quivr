@@ -47,17 +47,22 @@ INFERENCE_MAX_CONTAINERS (default 1, never above 1), RERANKER_MODEL (Qwen3-Reran
 RERANKER_ATTN ("sdpa" default, "fa2" for FlashAttention-2, or "fa3" for FlashAttention-3; fa2/fa3
 enable padding-free 1-row varlen packing via cu_seqlens + position_ids resets when prefix-KV does
 not dominate, and automatically keep Wave-1 prefix-KV when shared prefixes save >= 35% of tokens),
-RERANKER_COMPILE ("0" default or "1": regionally compiles decoder blocks with dynamic=True,
-bounded recompiles, and load-time bucket warmup),
-RERANKER_QUANT ("bf16" default or "fp8": torchao PerRow W8A8 excluding lm_head; validate parity
-with the 200-pair EN/FR harness in rerank_funnel.py requiring Spearman >= 0.995 and top-10
-overlap >= 0.95 vs bf16 before rollout),
-RERANKER_FUNNEL (unset/empty default = off, or "<small_model>:<keep>:<protect>" such as
-"Qwen/Qwen3-Reranker-0.6B:24:8" to co-load 0.6B (~1.2 GB bf16) and funnel /rerank requests with
-n > keep using top-keep union first-protect Stage-1 head protection plus order-preserving affine
-tail margins; exports reranker_funnel_* counters on /metrics),
+RERANKER_COMPILE ("0" default or "1": regionally compiles decoder blocks with mode="default",
+dynamic=True, bounded recompiles, and load-time bucket warmup; live H100 BF16 K=20: 70.6 ms,
+-36.5% vs eager, 0 NaNs, Spearman 0.9998),
+RERANKER_QUANT ("bf16" default or "fp8": torchao PerTensor W8A8 excluding lm_head — NEVER PerRow,
+which produces NaNs on torchao==0.13.0 under torch.compile and VLM; live H100 PerTensor + compile
+K=20: 63.7 ms total / 56.8 ms GPU, 0 NaNs, Spearman 0.9944; validate parity with the 200-pair
+EN/FR harness in rerank_funnel.py before rollout),
+RERANKER_FUNNEL (unset/empty default = off; strictly opt-in since compiled 4B K=20 at 70.6 ms
+beats 0.6B(80)->4B(20) at 219.9 ms on H100; "<small_model>:<keep>:<protect>" such as
+"Qwen/Qwen3-Reranker-0.6B:24:8" co-loads 0.6B (~1.2 GB bf16) with top-keep union first-protect
+head protection, affine tail margins, and reranker_funnel_* /metrics),
 MM_RERANKER_MODEL ("off" default, or Qwen/Qwen3-VL-Reranker-2B: Apache-2.0, +4.26 GB BF16 weights
 co-located in the same container and CUDA context; ~16-19 GB of 80 GB in total),
+MM_PREFIX_CACHE ("0"/"off" default or "1"/"on": opt-in VLM shared text-prefix KV cache; off by
+default because live H100 bakeoff measured +7.6 ms slower at K=20 with 0.125 max_abs_diff jitter
+vs use_cache=False; text-4B prefix cache stays enabled),
 MM_IMAGE_MAX_EDGE (default 512, range 256-1024: default max image edge for multimodal reranking).
 Create secret `quivr-inference` with `INFERENCE_API_KEY`, as for the legacy apps.
 """
@@ -115,6 +120,14 @@ if MM_RERANKER_MODEL != 'off' and MM_RERANKER_MODEL not in MM_RERANKERS:
     raise ValueError('MM_RERANKER_MODEL must be off or Qwen/Qwen3-VL-Reranker-2B')
 MM_RERANKER_ENABLED = MM_RERANKER_MODEL != 'off'
 MM_RERANKER_REVISION, MM_RERANKER_LICENSE = MM_RERANKERS.get(MM_RERANKER_MODEL, (None, None))
+_MM_PREFIX_CACHE_RAW = os.environ.get('MM_PREFIX_CACHE', '0').strip().lower()
+if _MM_PREFIX_CACHE_RAW in ('0', 'off', 'false'):
+    MM_PREFIX_CACHE_ENABLED = False
+elif _MM_PREFIX_CACHE_RAW in ('1', 'on', 'true'):
+    MM_PREFIX_CACHE_ENABLED = True
+else:
+    raise ValueError('MM_PREFIX_CACHE must be 0/off or 1/on')
+MM_PREFIX_CACHE = '1' if MM_PREFIX_CACHE_ENABLED else '0'
 MM_IMAGE_MAX_EDGE = core.mm_image_max_edge_from_env(os.environ)
 MIN_CONTAINERS, MAX_CONTAINERS = core.validate_container_limits(
     int(os.environ.get('INFERENCE_MIN_CONTAINERS', '1')),
@@ -177,6 +190,7 @@ DEPLOY_ENV = {
     'RERANKER_COMPILE': RERANKER_COMPILE,
     'RERANKER_FUNNEL': RERANKER_FUNNEL_RAW,
     'MM_RERANKER_MODEL': MM_RERANKER_MODEL,
+    'MM_PREFIX_CACHE': MM_PREFIX_CACHE,
     'MM_IMAGE_MAX_EDGE': str(MM_IMAGE_MAX_EDGE),
 }
 gpu_image = gpu_image.env({
@@ -604,12 +618,15 @@ class Inference:
             reranker_kwargs['attn_implementation'] = attn_impl
         self.reranker = AutoModelForCausalLM.from_pretrained('/models/reranker', **reranker_kwargs).to('cuda').eval()
         if RERANKER_QUANT == 'fp8':
-            from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow, quantize_
-            quantize_(self.reranker, Float8DynamicActivationFloat8WeightConfig(granularity=PerRow()),
+            # torchao==0.13.0 PerTensor() (NEVER PerRow(), which caused NaNs on 88.3% of Qwen3-VL pairs
+            # and under torch.compile(Qwen3-Reranker-4B) in live 1x H100 bakeoff).
+            from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerTensor, quantize_
+            quantize_(self.reranker, Float8DynamicActivationFloat8WeightConfig(granularity=PerTensor()),
                       filter_fn=lambda module, name: isinstance(module, torch.nn.Linear) and 'lm_head' not in name)
         if RERANKER_COMPILE_ENABLED:
-            # Quantize BEFORE regional compile so Inductor fuses FP8 activation scaling with _scaled_mm.
-            funnel.compile_decoder_layers(self.reranker, dynamic=True)
+            # Quantize BEFORE regional compile (mode='default', dynamic=True) so Inductor fuses FP8
+            # activation scaling with _scaled_mm; also speeds up BF16 K=20 by -36.5% (70.6 ms on H100).
+            funnel.compile_decoder_layers(self.reranker, mode='default', dynamic=True)
             pad_id = getattr(self.tokenizer, 'pad_token_id', None)
             _warmup_reranker(self.reranker, attn_mode=RERANKER_ATTN, max_tokens=RERANKER_MAX_TOKENS,
                              pad_token_id=0 if pad_id is None else pad_id)
@@ -654,7 +671,7 @@ class Inference:
             model_kwargs['attn_implementation'] = attn_impl
         self.funnel_reranker = AutoModelForCausalLM.from_pretrained(directory, **model_kwargs).to('cuda').eval()
         if RERANKER_COMPILE_ENABLED:
-            funnel.compile_decoder_layers(self.funnel_reranker, dynamic=True)
+            funnel.compile_decoder_layers(self.funnel_reranker, mode='default', dynamic=True)
             pad_id = getattr(self.funnel_tokenizer, 'pad_token_id', None)
             _warmup_reranker(self.funnel_reranker, attn_mode=RERANKER_ATTN, max_tokens=RERANKER_FUNNEL.max_tokens,
                              pad_token_id=0 if pad_id is None else pad_id)
@@ -1000,56 +1017,57 @@ class Inference:
         finally:
             core.close_mm_images(request)
 
-        # Extract unpadded token sequences across every batch to find the shared pure-text prefix.
-        unpadded_ids = []
-        unpadded_types = []
-        has_types = True
-        can_cache_prefix = bool(raw_batches)
-        for _, features in raw_batches:
-            id_rows = _tensor_rows_2d(features.get('input_ids'))
-            mask_rows = _tensor_rows_2d(features.get('attention_mask'))
-            if id_rows is None or mask_rows is None or len(id_rows) != len(mask_rows):
-                can_cache_prefix = False
-                break
-            type_rows = _tensor_rows_2d(features.get('mm_token_type_ids'))
-            if type_rows is None or len(type_rows) != len(id_rows):
-                has_types = False
-            for row_idx, (ids, mask) in enumerate(zip(id_rows, mask_rows)):
-                try:
-                    pad_len = mask.index(1)
-                except ValueError:
-                    can_cache_prefix = False
-                    break
-                if any(m != 0 for m in mask[:pad_len]) or any(m != 1 for m in mask[pad_len:]):
-                    can_cache_prefix = False
-                    break
-                unpadded_ids.append(ids[pad_len:])
-                if has_types:
-                    unpadded_types.append(type_rows[row_idx][pad_len:])
-            if not can_cache_prefix:
-                break
-
         prefix_len = 0
         prefix_ids = []
-        if can_cache_prefix and unpadded_ids:
-            stop_ids = _mm_vision_stop_token_ids(getattr(self, 'mm_reranker', None), self.mm_processor)
-            token_types = unpadded_types if has_types else None
-            prefix_len = core.mm_shared_text_prefix_len(
-                unpadded_ids, stop_ids, min_suffix_len=1, token_type_sequences=token_types)
-            if (prefix_len <= 0 and static_ids and len(unpadded_ids) == 1
-                    and len(unpadded_ids[0]) > len(static_ids)
-                    and unpadded_ids[0][:len(static_ids)] == static_ids
-                    and not any(tok in stop_ids for tok in static_ids)
-                    and (token_types is None or all(t == 0 for t in token_types[0][:len(static_ids)]))):
-                prefix_len = len(static_ids)
-            if prefix_len > 0:
-                prefix_ids = unpadded_ids[0][:prefix_len]
+        if MM_PREFIX_CACHE_ENABLED:
+            # Extract unpadded token sequences across every batch to find the shared pure-text prefix.
+            unpadded_ids = []
+            unpadded_types = []
+            has_types = True
+            can_cache_prefix = bool(raw_batches)
+            for _, features in raw_batches:
+                id_rows = _tensor_rows_2d(features.get('input_ids'))
+                mask_rows = _tensor_rows_2d(features.get('attention_mask'))
+                if id_rows is None or mask_rows is None or len(id_rows) != len(mask_rows):
+                    can_cache_prefix = False
+                    break
+                type_rows = _tensor_rows_2d(features.get('mm_token_type_ids'))
+                if type_rows is None or len(type_rows) != len(id_rows):
+                    has_types = False
+                for row_idx, (ids, mask) in enumerate(zip(id_rows, mask_rows)):
+                    try:
+                        pad_len = mask.index(1)
+                    except ValueError:
+                        can_cache_prefix = False
+                        break
+                    if any(m != 0 for m in mask[:pad_len]) or any(m != 1 for m in mask[pad_len:]):
+                        can_cache_prefix = False
+                        break
+                    unpadded_ids.append(ids[pad_len:])
+                    if has_types:
+                        unpadded_types.append(type_rows[row_idx][pad_len:])
+                if not can_cache_prefix:
+                    break
+
+            if can_cache_prefix and unpadded_ids:
+                stop_ids = _mm_vision_stop_token_ids(getattr(self, 'mm_reranker', None), self.mm_processor)
+                token_types = unpadded_types if has_types else None
+                prefix_len = core.mm_shared_text_prefix_len(
+                    unpadded_ids, stop_ids, min_suffix_len=1, token_type_sequences=token_types)
+                if (prefix_len <= 0 and static_ids and len(unpadded_ids) == 1
+                        and len(unpadded_ids[0]) > len(static_ids)
+                        and unpadded_ids[0][:len(static_ids)] == static_ids
+                        and not any(tok in stop_ids for tok in static_ids)
+                        and (token_types is None or all(t == 0 for t in token_types[0][:len(static_ids)]))):
+                    prefix_len = len(static_ids)
+                if prefix_len > 0:
+                    prefix_ids = unpadded_ids[0][:prefix_len]
 
         batches = []
         for indices, features in raw_batches:
             pinned_features = _pin_memory(features)
             suffix_features = None
-            if prefix_len > 0:
+            if MM_PREFIX_CACHE_ENABLED and prefix_len > 0:
                 stripped = _strip_left_padded_prefix(pinned_features, prefix_len, prefix_ids)
                 if stripped is not None:
                     suffix_features = _pin_memory(stripped)
@@ -1122,9 +1140,9 @@ class Inference:
             if request.prepared is None:
                 request = self._prepare_mm_request(request)
             prepared = request.prepared
-            prefix_len = prepared['prefix_len']
+            prefix_len = prepared['prefix_len'] if MM_PREFIX_CACHE_ENABLED else 0
             base_cache = None
-            if prefix_len > 0:
+            if MM_PREFIX_CACHE_ENABLED and prefix_len > 0:
                 mm_cache_store = getattr(self, '_mm_static_prefix_caches', None)
                 if mm_cache_store is None:
                     mm_cache_store = self._mm_static_prefix_caches = collections.OrderedDict()

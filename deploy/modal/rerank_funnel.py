@@ -219,12 +219,13 @@ class FunnelMetrics:
 # --------------------------------------------------------------------------- regional compile helpers
 
 
-def compile_decoder_layers(model, *, dynamic=True, max_recompiles=DEFAULT_COMPILE_MAX_RECOMPILES):
+def compile_decoder_layers(model, *, dynamic=True, mode='default', max_recompiles=DEFAULT_COMPILE_MAX_RECOMPILES):
     """Regionally compile transformer decoder blocks with bounded recompiles.
 
-    Compiling decoder layers individually (rather than whole-model compile) shares the compiled
-    FX graph across identical blocks, keeps cold-start compile fast, and avoids graph breaks from
-    dynamic KV-cache management or LM-head slicing in the outer model wrapper.
+    Compiling decoder layers individually with `mode='default', dynamic=True` (rather than
+    whole-model compile) shares the compiled FX graph across identical blocks, keeps cold-start
+    compile fast, and avoids graph breaks from dynamic KV-cache management or LM-head slicing in
+    the outer model wrapper.
     """
     import torch
 
@@ -246,9 +247,9 @@ def compile_decoder_layers(model, *, dynamic=True, max_recompiles=DEFAULT_COMPIL
     for idx, layer in enumerate(layers):
         compile_method = getattr(layer, 'compile', None)
         if callable(compile_method):
-            compile_method(dynamic=dynamic)
+            compile_method(mode=mode, dynamic=dynamic)
         else:
-            layers[idx] = torch.compile(layer, dynamic=dynamic)
+            layers[idx] = torch.compile(layer, mode=mode, dynamic=dynamic)
     return len(layers)
 
 

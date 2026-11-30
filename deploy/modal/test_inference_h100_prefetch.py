@@ -834,15 +834,13 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(threads['mm_proc'][0].startswith('mm_prep'))
         self.assertTrue(all(name.startswith('cuda') for name in threads['gpu']))
         self.assertEqual([img.closes for img in opened], [1, 1])
-        # Verify host tensors (both full fallback features and suffix features) were pinned on mm_prep thread.
+        # Verify host tensors were pinned on mm_prep thread; VLM prefix cache is off by default (suffix_feats=None).
         (prep,) = seen_prepared
         self.assertIsNotNone(prep)
         _, full_feats, suffix_feats = prep['batches'][0]
         self.assertTrue(full_feats['input_ids'].is_pinned())
         self.assertTrue(full_feats['pixel_values'].is_pinned())
-        self.assertIsNotNone(suffix_feats)
-        self.assertTrue(suffix_feats['input_ids'].is_pinned())
-        self.assertTrue(suffix_feats['pixel_values'].is_pinned())
+        self.assertIsNone(suffix_feats)
 
     async def test_mm_score_cancellation_during_cpu_prep_closes_images_after_processor_finishes(self):
         fake_torch = fake_torch_module()

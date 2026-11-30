@@ -644,7 +644,7 @@ class VlmPrefixCacheTest(unittest.TestCase):
 
     def _build_vlm_fixture(self):
         fake_torch = fake_torch_module()
-        module, _ = load_entrypoint({'MM_RERANKER_MODEL': MM_MODEL})
+        module, _ = load_entrypoint({'MM_RERANKER_MODEL': MM_MODEL, 'MM_PREFIX_CACHE': '1'})
         vision_start, vision_end, image_pad = self.VISION_START, self.VISION_END, self.IMAGE_PAD
 
         class FakeVlmTokenizer:

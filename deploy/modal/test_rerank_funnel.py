@@ -261,9 +261,9 @@ class RegionalCompileAndGraphBreakTest(unittest.TestCase):
         self.assertEqual(dynamo_cfg.cache_size_limit, 6)
         self.assertEqual(dynamo_cfg.recompile_limit, 6)
         self.assertEqual(compiled_calls, [
-            ('method', 0, {'dynamic': True}),
-            ('method', 1, {'dynamic': True}),
-            ('torch.compile', 2, {'dynamic': True}),
+            ('method', 0, {'mode': 'default', 'dynamic': True}),
+            ('method', 1, {'mode': 'default', 'dynamic': True}),
+            ('torch.compile', 2, {'mode': 'default', 'dynamic': True}),
         ])
         self.assertEqual(model.model.layers[2][0], 'compiled')
 
