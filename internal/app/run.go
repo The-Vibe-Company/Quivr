@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -177,6 +178,49 @@ type RetrievalConfig struct {
 	// HydrationBlobCacheBytes bounds the API's in-memory content-addressed text
 	// blob LRU cache in bytes (default 64 MiB; 0 disables; at most 1 GiB).
 	HydrationBlobCacheBytes *int64 `json:"hydration_blob_cache_bytes,omitempty"`
+	// ModalityCentering configures opt-in GR-CLIP first-order modality-gap
+	// centering for multi-corpus semantic search sharing one vector space.
+	ModalityCentering ModalityCenteringConfig `json:"modality_centering"`
+}
+
+// ModalityCenteringConfig configures opt-in GR-CLIP first-order modality-gap
+// centering (default mode: "off", beta: 1.0, sample: 4096).
+type ModalityCenteringConfig struct {
+	Mode   string   `json:"mode,omitempty"`
+	Beta   *float64 `json:"beta,omitempty"`
+	Sample *int     `json:"sample,omitempty"`
+}
+
+func (c RetrievalConfig) modalityCentering() (weaviate.ModalityCenteringConfig, error) {
+	mc := c.ModalityCentering
+	out := weaviate.ModalityCenteringConfig{
+		Mode:   weaviate.ModalityCenteringOff,
+		Beta:   weaviate.DefaultModalityCenteringBeta,
+		Sample: weaviate.DefaultModalityCenteringSample,
+	}
+	switch mc.Mode {
+	case "", string(weaviate.ModalityCenteringOff):
+		out.Mode = weaviate.ModalityCenteringOff
+	case string(weaviate.ModalityCenteringFirstOrder):
+		out.Mode = weaviate.ModalityCenteringFirstOrder
+	default:
+		return weaviate.ModalityCenteringConfig{}, badConfig(configInvalid, "retrieval.modality_centering.mode", `retrieval.modality_centering.mode must be "off" or "first_order"`)
+	}
+	if mc.Beta != nil {
+		v := *mc.Beta
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > weaviate.MaxModalityCenteringBeta {
+			return weaviate.ModalityCenteringConfig{}, badConfig(configInvalid, "retrieval.modality_centering.beta", "retrieval.modality_centering.beta must be a finite number between 0 and 2")
+		}
+		out.Beta = v
+	}
+	if mc.Sample != nil {
+		n := *mc.Sample
+		if n < 1 || n > weaviate.MaxModalityCenteringSample {
+			return weaviate.ModalityCenteringConfig{}, badConfig(configInvalid, "retrieval.modality_centering.sample", "retrieval.modality_centering.sample must be an integer between 1 and 65536")
+		}
+		out.Sample = n
+	}
+	return out, nil
 }
 
 func (cfg Config) purgeTimeout() (time.Duration, error) {
@@ -420,6 +464,10 @@ func Run(command string, args ...string) error {
 	if err != nil {
 		return err
 	}
+	modalityCentering, err := cfg.Retrieval.modalityCentering()
+	if err != nil {
+		return err
+	}
 	backfillSettings, err := cfg.Backfill.settings()
 	if err != nil {
 		return err
@@ -637,6 +685,16 @@ func Run(command string, args ...string) error {
 	projection.LegacySpace = builtin.ID
 	defaultVectorIndex := cfg.VectorIndex.For(builtin.ID, builtin.Name)
 	projection.DefaultIndex = &defaultVectorIndex
+	if command != "migrate" && modalityCentering.Mode != weaviate.ModalityCenteringOff {
+		stopModalityCentering := projection.SetModalityCentering(modalityCentering)
+		prevClose := closeProjection
+		closeProjection = func() {
+			stopModalityCentering()
+			if prevClose != nil {
+				prevClose()
+			}
+		}
+	}
 	rebuilds.Projection = projection
 	corpusStore := postgres.Store{Pool: pool, Projection: projection, TenantCollection: weaviate.InitialCollection}
 	if command == "migrate" {
