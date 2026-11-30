@@ -63,6 +63,8 @@ type Store struct {
 	metrics            atomic.Pointer[telemetry.DependencyMetrics]
 	// bulkWrites admits bulk-class gRPC batch writes; nil admits all.
 	bulkWrites *semaphore.Weighted
+	// publishes coalesces bulk-class Publish calls; nil publishes each alone.
+	publishes *publishCoalescer
 }
 
 // legacyVector is the named vector of the built-in space and of every
@@ -314,6 +316,7 @@ func New(endpoint string, apiKey ...string) *Store {
 
 func newStore(endpoint string, transport http.RoundTripper, apiKey []string) *Store {
 	store := &Store{Endpoint: strings.TrimRight(endpoint, "/"), vectors: &sync.Map{}, vectorSchema: semaphore.NewWeighted(1), bulkWrites: semaphore.NewWeighted(bulkWriteConcurrency)}
+	store.publishes = newPublishCoalescer(store, publishCoalesceDocs, publishCoalesceWait)
 	store.Client = &http.Client{Timeout: 4 * time.Second, Transport: telemetry.Transport(store.countRequests(store.authenticate(transport, apiKey)), "weaviate.request")}
 	if store.apiKey != "" {
 		store.Client.CheckRedirect = outbound.CheckRedirect
@@ -1060,7 +1063,26 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 // Publish seeds segments and, for item-keyword generations, writes a separate
 // immutable BM25 anchor for the Version. Older generations serve BM25 from
 // immutable passage anchors, so their vectors remain in separate objects.
+//
+// Bulk-class calls for one tenant of a generation wait up to
+// publishCoalesceWait to share one PublishDocuments call with concurrent
+// siblings; live calls never wait. Either way Publish returns only once the
+// Version's own objects are written or have failed.
 func (s *Store) Publish(ctx context.Context, g content.Generation, org, corpusID, namespace string, v content.Version, seg content.Segmentation) error {
+	if s.publishes.coalesces(ctx) {
+		return s.publishes.publish(ctx, g, org, corpusID, retrieval.DocumentProjection{Namespace: namespace, Version: v, Segmentation: seg})
+	}
+	return s.publishDirect(ctx, g, org, corpusID, namespace, v, seg)
+}
+
+// Close publishes the documents waiting in a bulk window now and returns once
+// every waiting caller has its result. Later calls publish one at a time.
+func (s *Store) Close() {
+	s.publishes.close()
+}
+
+// publishDirect is Publish for one Version, without a window.
+func (s *Store) publishDirect(ctx context.Context, g content.Generation, org, corpusID, namespace string, v content.Version, seg content.Segmentation) error {
 	ctx, err := tenantContext(ctx, g.Collection, org, corpusID, g.ID)
 	if err != nil {
 		return err

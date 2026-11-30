@@ -117,7 +117,7 @@ func (s *Store) PublishDocuments(ctx context.Context, g content.Generation, org,
 			continue
 		}
 		d := docs[i]
-		if err := s.Publish(ctx, g, org, corpusID, d.Namespace, d.Version, d.Segmentation); err != nil {
+		if err := s.publishDirect(ctx, g, org, corpusID, d.Namespace, d.Version, d.Segmentation); err != nil {
 			return err
 		}
 		if len(d.Embeddings) > 0 {
