@@ -1,58 +1,76 @@
+# syntax=docker/dockerfile:1
 # Select a runtime using the release inventory.
 FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS go-build
 WORKDIR /src
-COPY sdks/go ./sdks/go
-COPY plugins ./plugins
+# Satisfy test-only replace directives to ../../tests/fakes without downloading test deps.
+RUN mkdir -p /out/runtime/tmp /src/tests/fakes \
+ && chmod 1777 /out/runtime/tmp \
+ && printf 'module github.com/The-Vibe-Company/quivr/tests/fakes\n\ngo 1.26.0\n' > /src/tests/fakes/go.mod
 ARG PLUGIN
-RUN cd "plugins/${PLUGIN}" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/plugin . \
- && cp quivr-plugin.yaml /out/quivr-plugin.yaml \
- && mkdir -p /out/runtime/tmp && chmod 1777 /out/runtime/tmp
+COPY sdks/go/go.mod sdks/go/go.sum ./sdks/go/
+COPY plugins/${PLUGIN}/go.mod plugins/${PLUGIN}/go.sum ./plugins/${PLUGIN}/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cd "plugins/${PLUGIN}" && go mod download
+COPY sdks/go ./sdks/go
+COPY plugins/${PLUGIN} ./plugins/${PLUGIN}
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    cd "plugins/${PLUGIN}" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/plugin . \
+ && cp -p quivr-plugin.yaml /out/quivr-plugin.yaml
 
 FROM scratch AS go-plugin
-ARG VERSION=dev
-ARG REVISION=unknown
-LABEL org.opencontainers.image.source="https://github.com/The-Vibe-Company/quivr" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.revision="${REVISION}" \
-      org.opencontainers.image.licenses="MIT"
 COPY --from=go-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
-COPY --from=go-build /out/plugin /usr/local/bin/plugin
-COPY --from=go-build /out/quivr-plugin.yaml /app/quivr-plugin.yaml
 COPY --from=go-build /out/runtime/ /
+COPY --from=go-build /out/quivr-plugin.yaml /app/quivr-plugin.yaml
+COPY --from=go-build /out/plugin /usr/local/bin/plugin
 WORKDIR /app
 ENV QUIVR_PLUGIN_HOST=0.0.0.0 QUIVR_PLUGIN_PORT=8080 QUIVR_PLUGIN_MANIFEST=/app/quivr-plugin.yaml TMPDIR=/tmp
 VOLUME ["/tmp"]
 USER 10001:10001
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/plugin"]
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/The-Vibe-Company/quivr" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 FROM python:3.12.16-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS python-build
 WORKDIR /src
 COPY contracts/http/v0/checks/requirements.txt /tmp/constraints.txt
 COPY scripts/ci-constraints.txt /tmp/ci-constraints.txt
 ENV PIP_CONSTRAINT=/tmp/ci-constraints.txt
-COPY sdks/python ./sdks/python
-COPY plugins ./plugins
 ARG PLUGIN
-RUN python -m venv /opt/venv \
- && /opt/venv/bin/pip install --no-cache-dir --disable-pip-version-check -c /tmp/constraints.txt ./sdks/python "./plugins/${PLUGIN}" \
+COPY sdks/python/pyproject.toml ./sdks/python/pyproject.toml
+COPY plugins/${PLUGIN}/pyproject.toml ./plugins/${PLUGIN}/pyproject.toml
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m venv /opt/venv \
+ && python -c "import pathlib, sys, tomllib; deps = [d for p in ('sdks/python', f'plugins/{sys.argv[1]}') for d in tomllib.loads((pathlib.Path(p)/'pyproject.toml').read_text())['project'].get('dependencies', []) if not d.lower().startswith('quivr-plugin-sdk')]; pathlib.Path('/tmp/deps.txt').write_text('\n'.join(deps) + '\n')" "${PLUGIN}" \
+ && /opt/venv/bin/pip install --disable-pip-version-check -c /tmp/constraints.txt setuptools -r /tmp/deps.txt
+COPY sdks/python ./sdks/python
+COPY plugins/${PLUGIN} ./plugins/${PLUGIN}
+RUN --mount=type=cache,target=/root/.cache/pip \
+    /opt/venv/bin/pip install --disable-pip-version-check --no-build-isolation -c /tmp/constraints.txt ./sdks/python "./plugins/${PLUGIN}" \
  && /opt/venv/bin/pip check \
- && mkdir /out && cp "plugins/${PLUGIN}/quivr-plugin.yaml" /out/quivr-plugin.yaml \
+ && mkdir -p /out && cp -p "plugins/${PLUGIN}/quivr-plugin.yaml" /out/quivr-plugin.yaml \
  && /opt/venv/bin/pip uninstall -y pip setuptools wheel
 
 FROM python:3.12.16-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS tokenizer
 WORKDIR /app
-COPY scripts/prepare_tokenizer.py ./scripts/
-COPY third_party/tokenizer ./third_party/tokenizer
+COPY third_party/tokenizer/requirements-linux-x86_64.txt ./third_party/tokenizer/requirements-linux-x86_64.txt
 COPY plugins/core-ingest/profile.json ./plugins/core-ingest/profile.json
-RUN python scripts/prepare_tokenizer.py \
+COPY scripts/prepare_tokenizer.py ./scripts/
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python scripts/prepare_tokenizer.py \
  && .scratch/tokenizer/venv/bin/pip uninstall -y pip setuptools wheel
 
 # Hosted models supply their own tokenizer.json through a read-only mount.
 FROM python:3.12.16-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS hosted-tokenizer
 COPY third_party/tokenizer/requirements-linux-x86_64.txt /tmp/tokenizer-requirements.txt
-RUN python -m venv /opt/tokenizer \
- && /opt/tokenizer/bin/pip install --no-cache-dir --only-binary=:all: --no-deps --require-hashes -r /tmp/tokenizer-requirements.txt \
+RUN --mount=type=cache,target=/root/.cache/pip \
+    python -m venv /opt/tokenizer \
+ && /opt/tokenizer/bin/pip install --only-binary=:all: --no-deps --require-hashes -r /tmp/tokenizer-requirements.txt \
  && /opt/tokenizer/bin/pip uninstall -y pip setuptools wheel
 
 # The interpreter is required at runtime; package installers and headers are not.
@@ -68,12 +86,6 @@ RUN rm -rf /var/lib/apt/lists/* \
       /usr/local/lib/python3.12/ensurepip /usr/local/lib/python3.12/config-* \
       /usr/local/lib/pkgconfig /usr/local/include /root/.cache \
       /usr/bin/apt* /usr/bin/dpkg* /usr/sbin/dpkg* /usr/lib/apt
-ARG VERSION=dev
-ARG REVISION=unknown
-LABEL org.opencontainers.image.source="https://github.com/The-Vibe-Company/quivr" \
-      org.opencontainers.image.version="${VERSION}" \
-      org.opencontainers.image.revision="${REVISION}" \
-      org.opencontainers.image.licenses="MIT"
 WORKDIR /app
 ENV QUIVR_PLUGIN_HOST=0.0.0.0 QUIVR_PLUGIN_PORT=8080 QUIVR_PLUGIN_MANIFEST=/app/quivr-plugin.yaml \
     PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 TMPDIR=/tmp
@@ -82,24 +94,42 @@ USER 10001:10001
 EXPOSE 8080
 
 FROM python-runtime AS core-ingest
-COPY --from=go-build /out/plugin /usr/local/bin/plugin
-COPY --from=go-build /out/quivr-plugin.yaml /app/quivr-plugin.yaml
 COPY --from=tokenizer /app/.scratch/tokenizer /app/.scratch/tokenizer
+COPY --from=go-build /out/quivr-plugin.yaml /app/quivr-plugin.yaml
+COPY --from=go-build /out/plugin /usr/local/bin/plugin
 ENTRYPOINT ["/usr/local/bin/plugin"]
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/The-Vibe-Company/quivr" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 FROM python-runtime AS text-embed
-COPY --from=go-build /out/plugin /usr/local/bin/plugin
-COPY --from=go-build /out/quivr-plugin.yaml /app/quivr-plugin.yaml
 COPY --from=hosted-tokenizer /opt/tokenizer /opt/tokenizer
+COPY --from=go-build /out/quivr-plugin.yaml /app/quivr-plugin.yaml
+COPY --from=go-build /out/plugin /usr/local/bin/plugin
 ENTRYPOINT ["/usr/local/bin/plugin"]
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/The-Vibe-Company/quivr" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"
 
 FROM python-runtime AS python-plugin
 ARG PLUGIN
 ENV QUIVR_PLUGIN_MODULE=${PLUGIN}
+COPY deploy/images/plugin.py /app/plugin.py
 COPY --from=python-build /opt/venv /opt/venv
 COPY --from=python-build /out/quivr-plugin.yaml /app/quivr-plugin.yaml
 # These plugins resolve the manifest beside the installed package. Keep the
 # same bytes at both the public extraction path and that runtime lookup path.
 COPY --from=python-build /out/quivr-plugin.yaml /opt/venv/lib/python3.12/site-packages/quivr-plugin.yaml
-COPY deploy/images/plugin.py /app/plugin.py
 ENTRYPOINT ["/opt/venv/bin/python", "/app/plugin.py"]
+ARG VERSION=dev
+ARG REVISION=unknown
+LABEL org.opencontainers.image.source="https://github.com/The-Vibe-Company/quivr" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.licenses="MIT"

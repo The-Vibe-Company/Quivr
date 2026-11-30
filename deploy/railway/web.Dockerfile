@@ -2,7 +2,10 @@ FROM node:22-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3
 WORKDIR /app
 COPY quivr-search/package*.json ./
 RUN npm ci
-COPY quivr-search ./
+COPY quivr-search/index.html quivr-search/tsconfig.json quivr-search/vite.config.ts ./
+COPY quivr-search/perf/budgets.json quivr-search/perf/bundle-budget.mjs ./perf/
+COPY quivr-search/public ./public
+COPY quivr-search/src ./src
 RUN npm run build
 
 FROM node:22-bookworm-slim@sha256:4b150b48b4116e2a22f2c39cc27025fbf4f153e2078fd3b14d159fdb5c7279da
