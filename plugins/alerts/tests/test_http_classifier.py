@@ -32,6 +32,19 @@ PARTS = [
 ]
 
 
+# The pre-registered polarity rubric and probe statements, spelled out so an accidental edit fails a test.
+POLARITY = ("The Query is a news ARTICLE and the Document is a news ALERT description. Answer yes only if the article's main "
+            "subject (or a substantial part of it) is the event or development the alert describes AND it goes in the SAME "
+            "direction. The article may use other words or another language. Answer no if the article reports the opposite or "
+            "reversed outcome \u2014 for example a rate cut instead of a hike, a merger approved instead of blocked, restrictions "
+            "lifted or eased instead of imposed or tightened, a strike averted or called off instead of happening, prices "
+            "falling instead of rising. Also answer no if the article is about something else or mentions the topic only in passing.")
+PROBE_INSTRUCTION = "Judge whether the statement in the Document is true for the text in the Query. The texts may be in different languages."
+PROBES = ["The article reports that an expected, threatened or ongoing event was cancelled, called off, averted, lifted, eased, "
+          "denied, rejected, blocked, abandoned, reversed or ended, or that a feared problem did not happen or was resolved.",
+          "The article reports that something decreased, fell, was cut, frozen, reduced, removed or scrapped."]
+
+
 def sigmoid(value):
     return 1.0 / (1.0 + math.exp(-value))
 
@@ -44,6 +57,8 @@ class Endpoint(unittest.TestCase):
         self.status = 200
         self.raw = None          # a literal response body replacing the computed one
         self.margins = None      # a list of margins replacing the computed ones
+        self.margins_for = None  # a function of the request body returning margins, replacing the computed ones
+        self.status_for = None   # a function of the request body returning the status
         self.release = threading.Event()
         test = self
 
@@ -54,15 +69,16 @@ class Endpoint(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 test.requests.append({"path": self.path, "headers": dict(self.headers), "body": body})
-                if test.status == "hang":
+                status = test.status_for(body) if test.status_for else test.status
+                if status == "hang":
                     test.release.wait(10)
                     return
-                if test.status != 200:
+                if status != 200:
                     payload = b'{"error":{"code":"nope"}}'
-                    self.send_response(test.status)
+                    self.send_response(status)
                 else:
                     a, b = body.get("calibration_a", 1.0), body.get("calibration_b", 0.0)
-                    margins = test.margins or [3.0 if alert.split()[0].lower() in body["article"].lower() else -3.0
+                    margins = (test.margins_for(body) if test.margins_for else None) or test.margins or [3.0 if alert.split()[0].lower() in body["article"].lower() else -3.0
                                                for alert in body["alerts"]]
                     payload = test.raw if test.raw is not None else json.dumps({
                         "object": "list", "model": "test-model", "role_order": body.get("role_order", "canonical"),
@@ -85,14 +101,14 @@ class Endpoint(unittest.TestCase):
 
 
 class Wire(Endpoint):
-    def test_the_default_request_puts_the_article_first_and_sends_no_optional_keys(self):
+    def test_the_default_request_puts_the_article_first_with_the_polarity_instruction_and_no_calibration(self):
         self.assertEqual(self.client().judge(STATE, [STRIKE, VISAS]), {STRIKE: sigmoid(3), VISAS: sigmoid(-3)})
         (request,) = self.requests
         self.assertEqual(request["path"], "/v1/classify")
         self.assertEqual(request["body"], {
             "article": "Harbour staff walk out over pay\nsource: wire\nauthor: Jane Doe\n\n"
                        "Dockers at the northern harbour began a walkout on Tuesday.",
-            "alerts": [STRIKE, VISAS], "role_order": "article_first"})
+            "alerts": [STRIKE, VISAS], "role_order": "article_first", "instruction": POLARITY})
         self.assertNotIn("Authorization", request["headers"])
         self.assertEqual(request["headers"]["Content-Type"], "application/json")
 
@@ -109,12 +125,32 @@ class Wire(Endpoint):
                          {"alerts": [STRIKE], "role_order": "canonical", "instruction": "Judge the fit",
                           "calibration_a": 2.0, "calibration_b": -1.0})
 
+    def test_explicit_settings_keep_their_exact_previous_behaviour(self):
+        canonical = self.client(role_order="canonical", instruction="Judge the fit", calibration_a=2.0, calibration_b=-1.0)
+        canonical.judge(STATE, [STRIKE])
+        self.assertEqual({k: v for k, v in self.requests[-1]["body"].items() if k != "article"},
+                         {"alerts": [STRIKE], "role_order": "canonical", "instruction": "Judge the fit",
+                          "calibration_a": 2.0, "calibration_b": -1.0})
+        # An explicit empty instruction is the endpoint's own default, as before; only an omitted one is the polarity rubric.
+        self.client(role_order="canonical", instruction="").judge(STATE, [STRIKE])
+        self.assertEqual(self.requests[-1]["body"], {**self.requests[-1]["body"], "role_order": "canonical"})
+        self.assertNotIn("instruction", self.requests[-1]["body"])
+        self.assertNotIn("calibration_a", self.requests[-1]["body"])
+        # A blank environment value keeps the default rubric, and the probes stay off.
+        client = HTTPClassifier.from_environment({"ALERTS_CLASSIFY_URL": self.url, "ALERTS_CLASSIFY_INSTRUCTION": "  "})
+        client.judge(STATE, [STRIKE])
+        self.assertEqual(self.requests[-1]["body"]["instruction"], POLARITY)
+        self.assertEqual(len(self.requests), 3)
+        self.assertFalse(client.article_polarity_probes)
+
     def test_defaults_and_misconfiguration(self):
         self.assertIsNone(HTTPClassifier.from_environment({"ALERTS_CLASSIFY_URL": "  "}))
         client = HTTPClassifier.from_environment({"ALERTS_CLASSIFY_URL": self.url})
         self.assertEqual((client.model, client._role_order, client._a, client._b, client._timeout),
                          ("Qwen/Qwen3-Reranker-4B", "article_first", 1.0, 0.0, 15.0))
-        for name, value in [("ROLE_ORDER", "reversed"), ("CAL_A", "0"), ("CAL_A", "abc"), ("CAL_B", "nan"), ("TIMEOUT_SECONDS", "inf")]:
+        for name, value in [("ROLE_ORDER", "reversed"), ("CAL_A", "0"), ("CAL_A", "abc"), ("CAL_B", "nan"), ("TIMEOUT_SECONDS", "inf"),
+                            ("INSTRUCTION", "é" * 1100), ("ARTICLE_PROBES", "maybe"), ("PROBE_INSTRUCTION", "é" * 1100),
+                            ("PROBE_WEIGHTS", "1"), ("PROBE_WEIGHTS", "1,2,3"), ("PROBE_WEIGHTS", "a,b"), ("PROBE_WEIGHTS", "nan,1")]:
             with self.subTest(name=name, value=value):
                 with self.assertRaises(TerminalError) as caught:
                     HTTPClassifier.from_environment({"ALERTS_CLASSIFY_URL": self.url, f"ALERTS_CLASSIFY_{name}": value})
@@ -303,6 +339,124 @@ class Stage1(Endpoint):
             (decision,) = handler_decisions([evaluation], parts=PARTS, query_vectors=[self.near([1, 0])],
                                             record={"vector_space_id": SPACE, "vectors_ready": True})
         self.assertEqual((decision["decision"], decision["evidence"]["details"]["score"]), ("match", 0.9))
+
+
+class Probes(Endpoint):
+    """Article polarity probes: one extra call per article, added to the joint logit; off unless asked for."""
+
+    # The deploy values of the probe model (no probes: 0.7686, 23.2620, -16.9474), as literal reference numbers.
+    PROBED = {"stage1_gate_threshold": 0.6, "joint_wz": 0.7619, "joint_wc": 28.0997, "joint_b": -22.4142}
+    PLAIN = {"stage1_gate_threshold": 0.6, "joint_wz": 0.7686, "joint_wc": 23.2620, "joint_b": -16.9474}
+
+    def ask(self, evaluations, classifier, query_vector=None):
+        with patch.object(rule, "classifier", lambda: classifier):
+            return handler_decisions(
+                [({"kind": "described", "description": d, "meaning_check": "classifier"}, c) for d, c in evaluations],
+                parts=PARTS, query_vectors=[query_vector] * len(evaluations),
+                record={"vector_space_id": SPACE, "vectors_ready": True})
+
+    def near(self, vector):  # [4, 3] against the stored [1, 0]: cosine 0.8
+        return {"vector_space_id": SPACE, "vector": vector}
+
+    def probe_margins(self, neg, down):
+        self.margins_for = lambda body: [neg, down] if body["alerts"] == PROBES else None
+
+    def score(self, decisions, index=0):
+        return decisions[index]["evidence"]["details"]["score"]
+
+    def test_probes_are_off_by_default_and_the_p2_joint_logit_matches_the_reference(self):
+        decisions = self.ask([(STRIKE, self.PLAIN)], self.client(), self.near([4, 3]))
+        # 0.7686 * 3 + 23.2620 * 0.8 - 16.9474 = 3.968
+        self.assertEqual(self.score(decisions), 0.9814)
+        self.assertEqual(len(self.requests), 1)
+        self.assertNotIn("article_probes", decisions[0]["evidence"]["details"])
+
+    def test_one_probe_call_serves_every_alert_and_adds_the_weighted_margins_to_the_logit(self):
+        self.probe_margins(2.0, -1.0)
+        alerts = [(STRIKE, self.PROBED), (STRIKE + " today", self.PROBED), (VISAS, self.PROBED)]
+        decisions = self.ask(alerts, self.client(article_polarity_probes=True), self.near([4, 3]))
+        alert_calls = [r for r in self.requests if r["body"]["alerts"] != PROBES]
+        probe_calls = [r for r in self.requests if r["body"]["alerts"] == PROBES]
+        self.assertEqual((len(alert_calls), len(probe_calls)), (1, 1))
+        self.assertEqual(len(alert_calls[0]["body"]["alerts"]), 3)
+        # 0.7619 * 3 + 28.0997 * 0.8 + (-0.0952 * 2) + (-0.1447 * -1) - 22.4142 = 2.30556
+        self.assertEqual(self.score(decisions), 0.9093)
+        self.assertEqual(self.score(decisions, 1), 0.9093)
+        # VISAS has the raw margin -3: 0.7619 * -3 + 22.47976 - 0.0457 - 22.4142 = -2.26, a no_match.
+        self.assertEqual([d["decision"] for d in decisions], ["match", "match", "no_match"])
+        self.assertTrue(decisions[0]["evidence"]["details"]["article_probes"])
+        probe = probe_calls[0]["body"]
+        self.assertEqual({k: v for k, v in probe.items() if k != "article"},
+                         {"alerts": PROBES, "role_order": "article_first", "instruction": PROBE_INSTRUCTION})
+        self.assertEqual(probe["article"], alert_calls[0]["body"]["article"])
+
+    def test_probe_weights_instruction_and_calibration_are_their_own(self):
+        self.probe_margins(2.0, -1.0)
+        client = self.client(article_polarity_probes=True, article_probe_instruction="Is it true?", article_probe_weights=(0.5, 0.25),
+                             instruction="Judge the fit", role_order="canonical", calibration_a=2.0, calibration_b=-1.0)
+        decisions = self.ask([(STRIKE, self.PROBED)], client, self.near([4, 3]))
+        # The alert margin is the raw +3, whatever the endpoint's calibration: the joint logit uses raw margins only.
+        self.assertEqual(self.score(decisions), round(sigmoid(0.7619 * 3 + 28.0997 * 0.8 + 0.5 * 2 + 0.25 * -1 - 22.4142), 4))
+        alerts, probe = (r["body"] for r in self.requests)
+        self.assertEqual((alerts["role_order"], alerts["instruction"], alerts["calibration_a"]), ("canonical", "Judge the fit", 2.0))
+        self.assertEqual({k: v for k, v in probe.items() if k != "article"},
+                         {"alerts": PROBES, "role_order": "article_first", "instruction": "Is it true?"})
+
+    def test_probes_are_not_asked_when_no_pair_is_scored_jointly(self):
+        client = self.client(article_polarity_probes=True)
+        self.ask([(STRIKE, {})], client, self.near([4, 3]))                                    # no joint parameters
+        self.ask([(STRIKE, {"joint_wz": 1, "joint_wc": 1, "joint_b": 0})], client, self.near([4, 3]))   # no gate: no cosine
+        self.ask([(STRIKE, {**self.PROBED, "stage1_gate_threshold": 0.9})], client, self.near([4, 3]))  # pruned: nothing asked
+        self.assertEqual([r["body"]["alerts"] for r in self.requests][:2], [[STRIKE], [STRIKE]])
+        self.assertEqual(len(self.requests), 2)
+
+    def test_a_probe_failure_is_reported_and_never_replaced_by_a_neutral_value(self):
+        for status, error, code in [(503, RetryableError, "classifier_unavailable"), (401, TerminalError, "classifier_unauthorized"),
+                                    (422, TerminalError, "classifier_refused_request")]:
+            self.status_for = lambda body, status=status: status if body["alerts"] == PROBES else 200
+            with self.subTest(status=status), self.assertRaises(error) as caught:
+                self.ask([(STRIKE, self.PROBED)], self.client(article_polarity_probes=True), self.near([4, 3]))
+            self.assertEqual(caught.exception.code, code)
+        self.status_for = None
+        self.raw = b'{"data":[]}'
+        with self.assertRaises(TerminalError) as caught:
+            self.client().article_polarity_margins(STATE)
+        self.assertEqual(caught.exception.code, "classifier_invalid_answer")
+
+    def test_an_empty_article_has_neutral_probes_without_a_request(self):
+        self.assertEqual(self.client().article_polarity_margins({}), (0.0, 0.0))
+        self.assertEqual(self.requests, [])
+
+    def test_the_environment_enables_the_probes_and_sets_their_instruction_and_weights(self):
+        env = {"ALERTS_CLASSIFY_URL": self.url}
+        client = HTTPClassifier.from_environment(env)
+        self.assertEqual((client.article_polarity_probes, client.article_probe_weights), (False, (-0.0952, -0.1447)))
+        for value in ("1", "true", "YES", "on"):
+            self.assertTrue(HTTPClassifier.from_environment({**env, "ALERTS_CLASSIFY_ARTICLE_PROBES": value}).article_polarity_probes)
+        for value in ("", "0", "false", "off"):
+            self.assertFalse(HTTPClassifier.from_environment({**env, "ALERTS_CLASSIFY_ARTICLE_PROBES": value}).article_polarity_probes)
+        client = HTTPClassifier.from_environment({**env, "ALERTS_CLASSIFY_ARTICLE_PROBES": "true", "ALERTS_CLASSIFY_PROBE_INSTRUCTION": "Is it true?",
+                                                  "ALERTS_CLASSIFY_PROBE_WEIGHTS": "0.5, -0.25"})
+        self.probe_margins(1.0, 1.0)
+        self.assertEqual(client.article_probe_weights, (0.5, -0.25))
+        self.assertEqual(client.article_polarity_margins(STATE), (1.0, 1.0))
+        self.assertEqual(self.requests[0]["body"]["instruction"], "Is it true?")
+
+    def test_jev_and_a_classifier_without_probes_keep_the_plain_joint_score(self):
+        self.assertFalse(getattr(Jev, "article_polarity_probes", False))
+
+        class Margins:
+            name, model = "Margins", "margins"
+
+            def judge_with_margins(self, state, descriptions):
+                return {d: (0.5, 3.0) for d in descriptions}
+
+            def judge(self, state, descriptions):
+                return {d: 0.5 for d in descriptions}
+
+        decisions = self.ask([(STRIKE, self.PLAIN)], Margins(), self.near([4, 3]))
+        self.assertEqual(self.score(decisions), 0.9814)
+        self.assertEqual(self.requests, [])
 
 
 if __name__ == "__main__":
