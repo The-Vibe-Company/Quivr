@@ -67,6 +67,102 @@ func shingles(title, lead string) []uint64 {
 	return slices.Compact(out)
 }
 
+// quoteMarks lists the balanced quote styles stripped before relay shingling:
+// straight double quotes, French guillemets, English curly quotes and the German
+// low-high pair (which may close with either curly mark). Single quotes are not
+// listed: they double as apostrophes, so they cannot be paired reliably.
+var quoteMarks = [...]struct {
+	open    rune
+	closers string
+}{
+	{'"', `"`},
+	{'«', "»"},
+	{'“', "”"},
+	{'„', "“”"},
+}
+
+const quoteOpeners = "\"«“„"
+
+// stripQuotes replaces every balanced quoted span, marks included, with one
+// space. An opening mark with no closing mark after it is plain text, so a
+// stray quote character never swallows the rest of the article. The closer is
+// the next matching mark (spans do not nest), and one failed search settles all
+// later openers of the same style, so the scan is linear.
+func stripQuotes(text string) string {
+	if !strings.ContainsAny(text, quoteOpeners) {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	var unclosed [len(quoteMarks)]bool
+	for i := 0; i < len(text); {
+		r, size := utf8.DecodeRuneInString(text[i:])
+		for k := range quoteMarks {
+			if r != quoteMarks[k].open || unclosed[k] {
+				continue
+			}
+			rest := text[i+size:]
+			j := strings.IndexAny(rest, quoteMarks[k].closers)
+			if j < 0 {
+				unclosed[k] = true
+				break
+			}
+			_, closeSize := utf8.DecodeRuneInString(rest[j:])
+			out.WriteByte(' ')
+			i += size + j + closeSize
+			size = 0
+			break
+		}
+		if size > 0 {
+			out.WriteString(text[i : i+size])
+			i += size
+		}
+	}
+	return out.String()
+}
+
+// relayShingles is the shingle set behind the relay signal. With strip set it
+// leaves out quoted spans (c5q), so two outlets that quote the same statement
+// in their own words do not read as a relay. A text made only of quotes keeps
+// its quotes: with nothing else to compare, dropping them would hide a copy.
+func relayShingles(title, lead string, strip bool) []uint64 {
+	if strip {
+		if set := shingles(stripQuotes(title), stripQuotes(lead)); set != nil {
+			return set
+		}
+	}
+	return shingles(title, lead)
+}
+
+// sentenceCoverage is the directional share of in's sentences whose best cosine
+// against any sentence of old reaches tau (cov at tau). A sentence with an
+// empty, zero or mismatched vector is never covered but still counts in the
+// denominator. It is 0 when either side has no sentences. The result depends
+// only on the two sets, not on the order of their sentences.
+func sentenceCoverage(in, old [][]float32, tau float64) float64 {
+	if len(in) == 0 || len(old) == 0 {
+		return 0
+	}
+	oldNorms := make([]float64, len(old))
+	for j, v := range old {
+		oldNorms[j] = vecNorm(v)
+	}
+	covered := 0
+	for _, s := range in {
+		sNorm := vecNorm(s)
+		if sNorm == 0 {
+			continue
+		}
+		for j, o := range old {
+			if oldNorms[j] != 0 && len(o) == len(s) && cosineNorms(s, sNorm, o, oldNorms[j]) >= tau {
+				covered++
+				break
+			}
+		}
+	}
+	return float64(covered) / float64(len(in))
+}
+
 // intersectCount counts the common elements of two sorted, de-duplicated sets.
 func intersectCount(a, b []uint64) int {
 	n := 0
