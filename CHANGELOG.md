@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.11.0](https://github.com/The-Vibe-Company/quivr/compare/v2.10.4...v2.11.0) (2026-11-30)
+
+
+### Features
+
+* **retrieval:** region label filters, BM25 keyword operator and visual query template (Plugin API 0.24) ([#4193](https://github.com/The-Vibe-Company/quivr/issues/4193)) ([bca1e2d](https://github.com/The-Vibe-Company/quivr/commit/bca1e2d73bd248092be60b21b247286da0685fbf))
+* **search:** opt-in co-located Qwen3-VL-Reranker-2B multimodal photo reranking ([#4192](https://github.com/The-Vibe-Company/quivr/issues/4192)) ([d9c0193](https://github.com/The-Vibe-Company/quivr/commit/d9c0193c5e4706eeaee76fd0c91635a58c4f39de))
+
+
+### Bug Fixes
+
+* **image-ingestion:** preview renditions, clean joint text, persons, UTC dates, multilingual XMP and upright WebP crops ([#4191](https://github.com/The-Vibe-Company/quivr/issues/4191)) ([718409f](https://github.com/The-Vibe-Company/quivr/commit/718409f05439e0705482cf3c09e6bf4dddbfb2f5))
+* **newsroom-retrieve:** visual-aware photo reranking, depth monotonicity and relevance floor ([#4188](https://github.com/The-Vibe-Company/quivr/issues/4188)) ([728fe0f](https://github.com/The-Vibe-Company/quivr/commit/728fe0fd87f86f4eb3f6fe60825f1bccbcc3f42f))
+
+
+### Performance Improvements
+
+* **docker:** optimize Dockerfile layer caching and .dockerignore ([#4196](https://github.com/The-Vibe-Company/quivr/issues/4196)) ([f963183](https://github.com/The-Vibe-Company/quivr/commit/f9631836c68329f859832aad6c6548e4e064a889))
+* **search:** overlap keyword fallback with vector search and cache absent hydrations ([#4190](https://github.com/The-Vibe-Company/quivr/issues/4190)) ([661c6c2](https://github.com/The-Vibe-Company/quivr/commit/661c6c2ba8c7085a2b7724c69b6bb353232f676b))
+* **search:** overlap record lookup reads and keep stale modality rejections ([#4187](https://github.com/The-Vibe-Company/quivr/issues/4187)) ([46f0c4e](https://github.com/The-Vibe-Company/quivr/commit/46f0c4e8a3c174595ffc77eb0d44107f0f08600a))
+
 ## [2.10.4](https://github.com/The-Vibe-Company/quivr/compare/v2.10.3...v2.10.4) (2026-11-30)
 
 
