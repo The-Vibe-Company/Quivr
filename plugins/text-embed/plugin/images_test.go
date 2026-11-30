@@ -356,8 +356,8 @@ func TestImageSegmentsAndEmbeddings(t *testing.T) {
 			t.Fatalf("segment %d differs between stages:\n%s\n%s", n, ja, jb)
 		}
 	}
-	if len(provider.images) != 2 || len(provider.images[0]) != 8 || len(provider.images[1]) != 2 {
-		t.Fatalf("image batches %d, want 8 then 2", len(provider.images))
+	if len(provider.images) != 1 || len(provider.images[0]) != 10 {
+		t.Fatalf("image batches %d, want one of 10 (at most %d per request)", len(provider.images), maxImagesPerRequest)
 	}
 	var sent [][]byte
 	for _, batch := range provider.images {

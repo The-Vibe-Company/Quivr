@@ -193,16 +193,18 @@ func BenchmarkDocumentBatcherFill(b *testing.B) {
 	b.ReportMetric(float64(counter.rows.Load())/float64(b.N), "tok_rows/op")
 }
 
-// BenchmarkImageVersionsFill embeds 16 concurrent single-photo Versions of one
-// Organization and reports image provider calls per round.
+// BenchmarkImageVersionsFill embeds 32 concurrent single-photo Versions of one
+// Organization and reports image provider calls per round: one request of 32
+// images, where the former 8-image cap needed four.
 func BenchmarkImageVersionsFill(b *testing.B) {
-	var calls atomic.Int64
+	var calls, images atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Input []json.RawMessage `json:"input"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		calls.Add(1)
+		images.Add(int64(len(body.Input)))
 		data := make([]map[string]any, len(body.Input))
 		for n := range data {
 			vector := make([]float32, 8)
@@ -218,7 +220,7 @@ func BenchmarkImageVersionsFill(b *testing.B) {
 	}
 	ing := newIngester(c, "key", slog.New(slog.DiscardHandler))
 	dir := b.TempDir()
-	reqs := make([]*quivrplugin.IngestRequest, 16)
+	reqs := make([]*quivrplugin.IngestRequest, 32)
 	for k := range reqs {
 		data := []byte(fmt.Sprintf("jpeg photo %02d", k))
 		path := filepath.Join(dir, fmt.Sprint(k))
@@ -232,6 +234,7 @@ func BenchmarkImageVersionsFill(b *testing.B) {
 		reqs[k] = req
 	}
 	calls.Store(0)
+	images.Store(0)
 	rounds := 0
 	for b.Loop() {
 		// A new Organization each round keeps the vector cache cold.
@@ -250,4 +253,5 @@ func BenchmarkImageVersionsFill(b *testing.B) {
 		wg.Wait()
 	}
 	b.ReportMetric(float64(calls.Load())/float64(rounds), "provider_calls/op")
+	b.ReportMetric(float64(images.Load())/float64(max(1, calls.Load())), "images/call")
 }

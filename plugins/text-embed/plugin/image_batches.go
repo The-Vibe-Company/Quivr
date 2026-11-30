@@ -26,9 +26,12 @@ type imageRequest struct {
 // imageBatchKey separates Organizations and, within one, pure image inputs
 // from joint image+text inputs. A joint input runs the text tower too, so the
 // service schedules the two kinds apart; a batch of one kind is never split.
+// The scheduling lane separates them too, so a live upload's photo never
+// waits in, or lends its lane to, a bulk request.
 type imageBatchKey struct {
 	organization string
 	joint        bool
+	lane         string
 }
 
 type imageBatch struct {
@@ -86,7 +89,7 @@ func (b *imageBatcher) submit(ctx context.Context, organization string, joint bo
 		size += int64(len(in.data))
 	}
 	job := imageRequest{ctx: ctx, inputs: inputs, bytes: size, invocation: invocation, result: make(chan imageResult, 1)}
-	key := imageBatchKey{organization: organization, joint: joint}
+	key := imageBatchKey{organization: organization, joint: joint, lane: documentLane(ctx)}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	batch := b.pending[key]

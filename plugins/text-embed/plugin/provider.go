@@ -127,14 +127,15 @@ func (i *ingester) localQueries(ctx context.Context, endpoint string) error {
 }
 
 // priorityHeader names the scheduling lane of an OpenAI-format call: live for
-// a search query, bulk for document ingestion.
+// a search query and for document work of the engine's live queue, bulk for
+// other document work. The engine names the same lane on segment_and_embed.
 const priorityHeader = "X-Quivr-Priority"
 
-func priorityFor(mode string) string {
+func priorityFor(ctx context.Context, mode string) string {
 	if mode == "query" {
-		return "live"
+		return laneLive
 	}
-	return "bulk"
+	return documentLane(ctx)
 }
 
 // inputRefusal retains the failure class internally while preserving the
@@ -224,6 +225,11 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 		}
 		return nil, quivrplugin.TerminalIngestError("provider_credentials", "EMBED_API_KEY is required")
 	}
+	return p.send(ctx, imageRequestBody(c, images), "/embeddings", len(images), mode, invocations, admitted, imageTokenEstimate*len(images))
+}
+
+// imageRequestBody is the OpenAI /embeddings body for images.
+func imageRequestBody(c configuration, images []imageInput) map[string]any {
 	inputs := make([]map[string]any, len(images))
 	for n, image := range images {
 		item := map[string]any{"type": "image_base64", "media_type": image.mediaType, "data": base64.StdEncoding.EncodeToString(image.data), "max_edge": c.ImageMaxEdge}
@@ -239,7 +245,7 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 	if c.EncodingFormat != "" {
 		body["encoding_format"] = c.EncodingFormat
 	}
-	return p.send(ctx, body, "/embeddings", len(images), mode, invocations, admitted, imageTokenEstimate*len(images))
+	return body
 }
 
 // send posts one embedding request with bounded retries and returns count
@@ -271,7 +277,7 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 			// The lane travels as a header: the request body is the provider's
 			// schema, and a service that schedules by size alone would treat
 			// a small bulk call, such as one photo, as a live query.
-			req.Header.Set(priorityHeader, priorityFor(mode))
+			req.Header.Set(priorityHeader, priorityFor(ctx, mode))
 		}
 		if p.local {
 			remaining := time.Duration(c.RequestTimeoutMS) * time.Millisecond
