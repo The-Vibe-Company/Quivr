@@ -212,8 +212,8 @@ configuration:
         type: integer
         minimum: 200
         maximum: 4000
-        default: 400
-        description: Maximum surrogate length per photo candidate (never above the text or band cap in force). Sections are kept in the order [TITLE], [CAPTION], then metadata, so overflow trims the trailing metadata first.
+        default: 800
+        description: Maximum surrogate length per photo candidate (never above the text or band cap in force). Sections are kept in the order [TITLE], [CAPTION], [LOCATION], [DATE], [TOPICS], [AUTHOR]; each metadata line has a reserved budget (at most a eighth of the cap) and only the caption is truncated to fit, so long captions never wipe the metadata. Photos without caption, title or metadata are sent as "[PHOTO] (no caption)".
       rerank_confidence_gate_lo:
         type: number
         minimum: -50
@@ -399,6 +399,53 @@ configuration:
         maximum: 20
         default: -5.5
         description: Lowest score the weaker modality's best reranker score may have for a query to read as bimodal, for joint_15_20 and rerank_bimodal_div_lambda.
+      rerank_photo_weight:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0
+        description: Opt-in reranker weight for photo Records in the "zscore" blend (confidence-gated like rerank_weight). 0 uses rerank_weight for every modality.
+      rerank_photo_rich_runes:
+        type: integer
+        minimum: 0
+        maximum: 4000
+        default: 0
+        description: Opt-in caption-richness gate. When above 0, a photo's reranker weight is scaled by min(1, caption runes / this value), so a captionless photo keeps its Stage-1 (visual) score. 0 disables the gate.
+      rerank_visual_protect_tau:
+        type: number
+        minimum: 0
+        maximum: 10
+        default: 0
+        description: Opt-in one-sided visual-evidence protection. A photo whose Stage-1 z-score within the reranked head is at least this value has its negative reranker z-score damped by rerank_visual_protect; positive reranker evidence is never reduced. 0 disables it.
+      rerank_visual_protect:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0
+        description: Fraction of a protected photo's negative reranker z-score that is removed (see rerank_visual_protect_tau).
+      entity_gate_strength:
+        type: number
+        minimum: 0
+        maximum: 5
+        default: 0
+        description: Opt-in entity-binding gate for multi-word queries. The rarest query aspect within the reranked head (capitalized entity aspects first, French elisions and stopwords handled) must be present; Records with text evidence that lack it lose this many z units, so generic-word-only matches cannot beat the entity match. Records without text evidence are never penalized. 0 disables it.
+      relevance_floor:
+        type: number
+        minimum: -30
+        maximum: 30
+        description: Opt-in calibrated relevance floor in rerank_score_space. When set and the top reranked Record scores at least relevance_cutoff_conf, reranked Records below the floor (beyond relevance_cutoff_min_keep, unless visually protected) are dropped, together with the never-reranked Stage-1 tail. Unset disables the cutoff.
+      relevance_cutoff_conf:
+        type: number
+        minimum: -30
+        maximum: 30
+        default: 2
+        description: Minimum top-1 reranker score for the relevance floor to apply.
+      relevance_cutoff_min_keep:
+        type: integer
+        minimum: 1
+        maximum: 400
+        default: 3
+        description: Number of leading Records the relevance floor never removes, so results are never emptied.
       rerank_visual_mode:
         type: string
         enum: [preserve_rank, rerank_all, skip_rerank]

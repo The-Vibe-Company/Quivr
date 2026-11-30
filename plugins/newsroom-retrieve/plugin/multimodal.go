@@ -480,9 +480,11 @@ func fuseImageToImage(visualCands []quivrplugin.Candidate) []*recordBundle {
 
 // isPureVisualBundle reports whether b is an image candidate with empty or
 // short record-level text evidence that a text-only cross-encoder reranker
-// would mis-score. Inspects Title, BestSeg text, LeadPassage, LeadSeg text,
-// and CommonMetadata strings so captioned photos whose BestSeg is an image
-// segment are not wrongly pinned out of reranking.
+// would mis-score. Inspects the semantic title and caption (see
+// photoTitleAndCaption) plus the descriptive CommonMetadata (subjects, tags,
+// place, country, author) so captioned photos whose BestSeg is an image segment
+// are not wrongly pinned out of reranking. Non-semantic fields — Source,
+// PublishedAt and bare media filenames — never count as evidence.
 func isPureVisualBundle(b *recordBundle) bool {
 	if b == nil || !b.HasBestSeg {
 		return false
@@ -493,44 +495,22 @@ func isPureVisualBundle(b *recordBundle) bool {
 	seen := map[string]bool{}
 	var evidence []string
 	add := func(raw string) {
-		s := strings.TrimSpace(raw)
+		s := semanticPhotoText(raw)
 		if s == "" || seen[s] {
 			return
 		}
 		seen[s] = true
 		evidence = append(evidence, s)
 	}
-	title := strings.TrimSpace(b.Title)
-	if title == "" {
-		title = strings.TrimSpace(b.BestSeg.Title)
-	}
-	if title == "" && b.LeadSeg != nil {
-		title = strings.TrimSpace(b.LeadSeg.Title)
-	}
+	title, caption := photoTitleAndCaption(b)
 	add(title)
-	add(candidateBodyText(b.BestSeg))
-	add(b.LeadPassage)
-	if b.LeadSeg != nil {
-		add(candidateBodyText(*b.LeadSeg))
-	}
+	add(caption)
 	if m := b.CommonMetadata; m != nil {
-		for _, v := range m.Subjects {
-			add(v)
+		for _, list := range [][]string{m.Subjects, m.Tags, m.Place, m.Country, m.Author} {
+			for _, v := range list {
+				add(v)
+			}
 		}
-		for _, v := range m.Tags {
-			add(v)
-		}
-		for _, v := range m.Place {
-			add(v)
-		}
-		for _, v := range m.Country {
-			add(v)
-		}
-		for _, v := range m.Author {
-			add(v)
-		}
-		add(m.Source)
-		add(m.PublishedAt)
 	}
 	combined := strings.Join(evidence, " ")
 	return utf8.RuneCountInString(combined) <= pureVisualMaxTextRunes

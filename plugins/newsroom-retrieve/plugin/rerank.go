@@ -631,6 +631,14 @@ func (r retriever) scoreProgressive(
 		want = mapDepthWant(cfg.RerankDepthPolicy, window, probe, probeScores, single, modalities)
 	}
 	want = unionIdx(probe, want)
+	// Depth monotonicity: with adaptive_cascade on, the full tier must never
+	// rerank fewer (or different leading) documents than the fast tier would
+	// have, whatever the progressive policy decided.
+	if tier == cascadeTierFull && cfg.AdaptiveCascade {
+		if fastK, _ := cfg.rerankParams(cascadeTierFast); fastK > 0 {
+			want = unionIdx(want, firstN(window, fastK))
+		}
+	}
 	extra := diffIdx(want, probe)
 
 	scoreByIdx := make(map[int]float64, len(want))

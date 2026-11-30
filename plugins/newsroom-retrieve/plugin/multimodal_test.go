@@ -797,6 +797,8 @@ func TestMultimodalManifestSchemaAndProtocolRoundTrip(t *testing.T) {
 			"fusion": "asinh_rrf", "asinh_scale": 3.0, "asinh_score_weight": 0.7, "photo_asinh_score_weight": 0.55, "photo_rrf_k": 20,
 			"modality_calibration": "carz_moor", "carz_text_mu": 0.52, "carz_text_sigma": 0.045, "carz_image_mu": 0.53, "carz_image_sigma": 0.032,
 			"moor_peakness_tau": 4.2, "moor_peakness_gamma": 0.7, "moor_gate_floor": 0.7,
+			"rerank_photo_weight": 0.75, "rerank_photo_rich_runes": 160, "rerank_visual_protect_tau": 1.5, "rerank_visual_protect": 0.5,
+			"entity_gate_strength": 0.5, "relevance_floor": -4.0, "relevance_cutoff_conf": 2.0, "relevance_cutoff_min_keep": 3,
 		},
 		"profile": "default",
 		"round":   1,
@@ -1204,8 +1206,8 @@ func TestIsPureVisualBundleChecksRecordLevelEvidenceAndPhotoSurrogate(t *testing
 		t.Fatalf("missing expected photo surrogate sections:\n%s", gotPartial)
 	}
 
-	// A long caption stays within maxChars and outranks the trailing metadata
-	// sections, which overflow trims first (see TestPhotoSurrogateCapTrimsTailSectionsFirst).
+	// A long caption stays within maxChars and is truncated to fit the reserved
+	// metadata lines (see TestPhotoSurrogateReservesMetadataBudget).
 	longCapPhoto := *richPhoto
 	longCapPhoto.LeadSeg = &quivrplugin.Candidate{
 		SegmentID: "cap_long",
@@ -1218,8 +1220,8 @@ func TestIsPureVisualBundleChecksRecordLevelEvidenceAndPhotoSurrogate(t *testing
 	if len([]rune(gotBudgeted)) > 240 {
 		t.Fatalf("photo surrogate exceeded maxChars=240: %d runes", len([]rune(gotBudgeted)))
 	}
-	if !strings.HasPrefix(gotBudgeted, "[TITLE] Harbour cranes at dusk\n[CAPTION] Detailed photographic") || strings.Contains(gotBudgeted, "[LOCATION]") {
-		t.Fatalf("long caption must keep title and caption and trim the metadata tail:\n%s", gotBudgeted)
+	if !strings.HasPrefix(gotBudgeted, "[TITLE] Harbour cranes at dusk\n[CAPTION] Detailed photographic") || !strings.Contains(gotBudgeted, "[LOCATION]") {
+		t.Fatalf("long caption must keep title, caption and the reserved metadata lines:\n%s", gotBudgeted)
 	}
 
 	// Pure-text article stays 100% untouched (uses [TITLE]: and [LEAD]:, never [CAPTION]).

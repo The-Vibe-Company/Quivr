@@ -43,46 +43,46 @@ type extraLeg struct {
 }
 
 type configuration struct {
-	DenseK                  int     `json:"dense_k"`
-	LexicalK                int     `json:"lexical_k"`
-	IncludeLead             *bool   `json:"include_lead"`
-	CleanLexicalQuery       bool    `json:"clean_lexical_query"`
-	Fusion                  string  `json:"fusion"`
-	RRFK                    float64 `json:"rrf_k"`
-	DenseWeight             float64 `json:"dense_weight"`
-	LexicalWeight           float64 `json:"lexical_weight"`
-	DenseViewMode           string  `json:"dense_view_mode"`
-	DenseViewWeight         float64 `json:"dense_view_weight"`
-	DenseViewGrouped        bool    `json:"dense_view_grouped"`
-	LexicalViewMode         string  `json:"lexical_view_mode"`
-	LexicalViewWeight       float64 `json:"lexical_view_weight"`
-	TitleLeadWeight         float64 `json:"title_lead_weight"`
-	LeadChars               int     `json:"lead_chars"`
-	PassageRatioWeight      float64 `json:"passage_ratio_weight"`
-	PassageSupportWeight    float64 `json:"passage_support_weight"`
-	MetadataOverlapWeight   float64 `json:"metadata_overlap_weight"`
-	DateAlignmentWeight     float64 `json:"date_alignment_weight"`
-	RecencyWeight           float64 `json:"recency_weight"`
-	RecencyHalfLifeDays     float64 `json:"recency_half_life_days"`
-	RerankEndpoint          string  `json:"rerank_endpoint"`
-	RerankProtocol          string  `json:"rerank_protocol"`
-	RerankModel             string  `json:"rerank_model"`
-	RerankInstruction       string  `json:"rerank_instruction"`
-	RerankTopK              int     `json:"rerank_top_k"`
-	RerankScoreSpace        string  `json:"rerank_score_space"`
-	RerankRanking           string  `json:"rerank_ranking"`
-	RerankWeight            float64 `json:"rerank_weight"`
-	RerankMaxDocChars       int     `json:"rerank_max_doc_chars"`
-	RerankTimeoutMS         int     `json:"rerank_timeout_ms"`
-	RerankParallelRequests  int     `json:"rerank_parallel_requests"`
-	RerankBandStart         int     `json:"rerank_band_start"`
-	RerankBandEnd           int     `json:"rerank_band_end"`
-	RerankBandMaxChars      int     `json:"rerank_band_max_chars"`
-	RerankBandWeight        float64 `json:"rerank_band_weight"`
-	RerankPhotoMaxChars     int     `json:"rerank_photo_max_chars"`
-	RerankConfidenceGateLo  float64 `json:"rerank_confidence_gate_lo"`
-	RerankConfidenceGateHi  float64 `json:"rerank_confidence_gate_hi"`
-	RerankDepthPolicy       string  `json:"rerank_depth_policy"`
+	DenseK                        int     `json:"dense_k"`
+	LexicalK                      int     `json:"lexical_k"`
+	IncludeLead                   *bool   `json:"include_lead"`
+	CleanLexicalQuery             bool    `json:"clean_lexical_query"`
+	Fusion                        string  `json:"fusion"`
+	RRFK                          float64 `json:"rrf_k"`
+	DenseWeight                   float64 `json:"dense_weight"`
+	LexicalWeight                 float64 `json:"lexical_weight"`
+	DenseViewMode                 string  `json:"dense_view_mode"`
+	DenseViewWeight               float64 `json:"dense_view_weight"`
+	DenseViewGrouped              bool    `json:"dense_view_grouped"`
+	LexicalViewMode               string  `json:"lexical_view_mode"`
+	LexicalViewWeight             float64 `json:"lexical_view_weight"`
+	TitleLeadWeight               float64 `json:"title_lead_weight"`
+	LeadChars                     int     `json:"lead_chars"`
+	PassageRatioWeight            float64 `json:"passage_ratio_weight"`
+	PassageSupportWeight          float64 `json:"passage_support_weight"`
+	MetadataOverlapWeight         float64 `json:"metadata_overlap_weight"`
+	DateAlignmentWeight           float64 `json:"date_alignment_weight"`
+	RecencyWeight                 float64 `json:"recency_weight"`
+	RecencyHalfLifeDays           float64 `json:"recency_half_life_days"`
+	RerankEndpoint                string  `json:"rerank_endpoint"`
+	RerankProtocol                string  `json:"rerank_protocol"`
+	RerankModel                   string  `json:"rerank_model"`
+	RerankInstruction             string  `json:"rerank_instruction"`
+	RerankTopK                    int     `json:"rerank_top_k"`
+	RerankScoreSpace              string  `json:"rerank_score_space"`
+	RerankRanking                 string  `json:"rerank_ranking"`
+	RerankWeight                  float64 `json:"rerank_weight"`
+	RerankMaxDocChars             int     `json:"rerank_max_doc_chars"`
+	RerankTimeoutMS               int     `json:"rerank_timeout_ms"`
+	RerankParallelRequests        int     `json:"rerank_parallel_requests"`
+	RerankBandStart               int     `json:"rerank_band_start"`
+	RerankBandEnd                 int     `json:"rerank_band_end"`
+	RerankBandMaxChars            int     `json:"rerank_band_max_chars"`
+	RerankBandWeight              float64 `json:"rerank_band_weight"`
+	RerankPhotoMaxChars           int     `json:"rerank_photo_max_chars"`
+	RerankConfidenceGateLo        float64 `json:"rerank_confidence_gate_lo"`
+	RerankConfidenceGateHi        float64 `json:"rerank_confidence_gate_hi"`
+	RerankDepthPolicy             string  `json:"rerank_depth_policy"`
 	FallbackOnError               *bool   `json:"fallback_on_error"`
 	AdaptiveCascade               bool    `json:"adaptive_cascade"`
 	CascadeJaccardThreshold       float64 `json:"cascade_jaccard_threshold"`
@@ -114,6 +114,18 @@ type configuration struct {
 	RerankBimodalDivLambda   float64 `json:"rerank_bimodal_div_lambda"`
 	RerankBimodalGapLogits   float64 `json:"rerank_bimodal_gap_logits"`
 	RerankBimodalFloorLogits float64 `json:"rerank_bimodal_floor_logits"`
+
+	// Visual-aware reranking (all opt-in; zero values keep the pooled blend).
+	RerankPhotoWeight      float64 `json:"rerank_photo_weight"`
+	RerankPhotoRichRunes   int     `json:"rerank_photo_rich_runes"`
+	RerankVisualProtectTau float64 `json:"rerank_visual_protect_tau"`
+	RerankVisualProtect    float64 `json:"rerank_visual_protect"`
+	EntityGateStrength     float64 `json:"entity_gate_strength"`
+
+	// Calibrated relevance floor (opt-in: nil disables the cutoff).
+	RelevanceFloor         *float64 `json:"relevance_floor"`
+	RelevanceCutoffConf    float64  `json:"relevance_cutoff_conf"`
+	RelevanceCutoffMinKeep int      `json:"relevance_cutoff_min_keep"`
 }
 
 // fusionSpec returns the Stage-1 normalization parameters for a leg whose
@@ -219,7 +231,7 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		RerankBandMaxChars:            900,
 		RerankBandWeight:              0.85,
 		RerankInstruction:             defaultRerankInstruction,
-		RerankPhotoMaxChars:           400,
+		RerankPhotoMaxChars:           800,
 		RerankConfidenceGateLo:        -2.2,
 		RerankConfidenceGateHi:        2.2,
 		RerankDepthPolicy:             depthPolicyFixed,
@@ -251,6 +263,8 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		RerankBimodalDivLambda:        0,
 		RerankBimodalGapLogits:        6.5,
 		RerankBimodalFloorLogits:      -5.5,
+		RelevanceCutoffConf:           2.0,
+		RelevanceCutoffMinKeep:        3,
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -302,6 +316,20 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	}
 	if cfg.RerankPhotoMaxChars < 200 || cfg.RerankPhotoMaxChars > 4000 {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_photo_max_chars must be between 200 and 4000")
+	}
+	if !(cfg.RerankPhotoWeight >= 0 && cfg.RerankPhotoWeight <= 1) || cfg.RerankPhotoRichRunes < 0 || cfg.RerankPhotoRichRunes > 4000 {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_photo_weight must be between 0 and 1 and rerank_photo_rich_runes between 0 and 4000")
+	}
+	if !(cfg.RerankVisualProtectTau >= 0 && cfg.RerankVisualProtectTau <= 10) || !(cfg.RerankVisualProtect >= 0 && cfg.RerankVisualProtect <= 1) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_protect_tau must be between 0 and 10 and rerank_visual_protect between 0 and 1")
+	}
+	if !(cfg.EntityGateStrength >= 0 && cfg.EntityGateStrength <= 5) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "entity_gate_strength must be between 0 and 5")
+	}
+	if (cfg.RelevanceFloor != nil && !(*cfg.RelevanceFloor >= -30 && *cfg.RelevanceFloor <= 30)) ||
+		!(cfg.RelevanceCutoffConf >= -30 && cfg.RelevanceCutoffConf <= 30) ||
+		cfg.RelevanceCutoffMinKeep < 1 || cfg.RelevanceCutoffMinKeep > maxCandidates {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "relevance_floor and relevance_cutoff_conf must be between -30 and 30 and relevance_cutoff_min_keep between 1 and 400")
 	}
 	if cfg.RerankDepthPolicy == "" {
 		cfg.RerankDepthPolicy = depthPolicyFixed
@@ -459,7 +487,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 					}
 					logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 				}
-				return rankTopBundles(bundles, req.Limit), nil
+				return rankTopBundles(applyRelevanceCutoff(bundles, cfg), req.Limit), nil
 			}
 		}
 
@@ -483,7 +511,20 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	return rankTopBundles(bundles, req.Limit), nil
+	return rankTopBundles(applyRelevanceCutoff(bundles, cfg), req.Limit), nil
+}
+
+// blendParams returns the visual-aware zscore blend parameters.
+func (c configuration) blendParams(gateLo, gateHi float64) blendParams {
+	return blendParams{
+		W:          c.RerankWeight,
+		PhotoW:     c.RerankPhotoWeight,
+		Lo:         gateLo,
+		Hi:         gateHi,
+		RichRunes:  c.RerankPhotoRichRunes,
+		ProtectTau: c.RerankVisualProtectTau,
+		Protect:    c.RerankVisualProtect,
+	}
 }
 
 func rankTopBundles(bundles []*recordBundle, reqLimit int) *quivrplugin.SearchAnswer {
@@ -1513,6 +1554,13 @@ func (r retriever) applyDeepRerank(
 
 	reranked := make([]*recordBundle, len(head))
 	copy(reranked, head)
+	for i, b := range reranked {
+		b.RerankScore, b.HasRerankScore = scores[i], true
+	}
+	for i := 0; i < bandN && len(head)+i < len(all); i++ {
+		b := tail[tailOffset+i]
+		b.RerankScore, b.HasRerankScore = all[len(head)+i], true
+	}
 
 	switch cfg.RerankRanking {
 	case "rrf":
@@ -1540,11 +1588,21 @@ func (r retriever) applyDeepRerank(
 		if cfg.RerankScoreSpace != "logit" {
 			gateLo, gateHi = 0, 0
 		}
-		blended, _ := gatedZBlend(scores, baseScores, cfg.RerankWeight, gateLo, gateHi)
+		info := make([]blendInfo, len(reranked))
+		for i, b := range reranked {
+			info[i] = blendInfo{IsPhoto: isPhotoBundle(b), CaptionRunes: photoCaptionRunes(b)}
+		}
+		blended, protected := visualAwareBlend(scores, baseScores, info, cfg.blendParams(gateLo, gateHi))
+		if pen := entityGatePenalties(req.Query.Text, reranked, cfg.EntityGateStrength); pen != nil {
+			for i := range blended {
+				blended[i] -= pen[i]
+			}
+		}
 		exp := fmt.Sprintf("newsroom+deep(zscore,tier=%s)", tier)
 		for i, b := range reranked {
 			b.FinalScore = blended[i]
 			b.Explanation = exp
+			b.VisualProtected = protected[i]
 		}
 	case "linear":
 		baseScores := make([]float64, len(reranked))
