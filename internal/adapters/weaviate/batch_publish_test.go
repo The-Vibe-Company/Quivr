@@ -432,10 +432,10 @@ func TestPublishDocumentsMatchesPerDocumentPublication(t *testing.T) {
 	}
 }
 
-// Two hundred documents of two segments (600 objects) exceed the 500-object
-// gRPC insert chunk bound, land in two gRPC inserts and two lookups with zero
+// Two hundred documents of two segments (600 objects) exceed the 250-object
+// gRPC insert chunk bound, land in three gRPC inserts and two lookups with zero
 // REST calls, and leave byte-identical objects to per-document publication.
-func TestPublishDocumentsGRPCChunksAt500Objects(t *testing.T) {
+func TestPublishDocumentsGRPCChunksAt250Objects(t *testing.T) {
 	ctx := context.Background()
 	g := batchGeneration(true)
 	docs := batchDocuments(t, g, 200, 2, 8, 1)
@@ -448,8 +448,8 @@ func TestPublishDocumentsGRPCChunksAt500Objects(t *testing.T) {
 	if err := batched.store().PublishDocuments(ctx, g, batchOrg, "corpus", docs); err != nil {
 		t.Fatal(err)
 	}
-	if batched.batches != 2 || batched.searches != 2 || batched.restCalls() != 0 {
-		t.Fatalf("200 docs (600 objects): searches=%d batches=%d rest=%v, want 2 lookups, 2 inserts and 0 REST calls", batched.searches, batched.batches, batched.rest)
+	if batched.batches != 3 || batched.searches != 2 || batched.restCalls() != 0 {
+		t.Fatalf("200 docs (600 objects): searches=%d batches=%d rest=%v, want 2 lookups, 3 inserts and 0 REST calls", batched.searches, batched.batches, batched.rest)
 	}
 	sameSnapshots(t, batched.snapshot(t), reference.snapshot(t))
 }

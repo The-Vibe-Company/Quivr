@@ -197,8 +197,9 @@ func valueSize(value *structpb.Value) int {
 
 // bulkWriteConcurrency bounds the bulk-class batch writes in flight per Store,
 // one per process, so rebuilds and backfills cannot hold every shard lock and
-// gRPC stream that live ingestion and search share.
-const bulkWriteConcurrency = 6
+// gRPC stream that live ingestion and search share. Live writes never take
+// this semaphore.
+const bulkWriteConcurrency = 12
 
 // admitWrite waits for a bulk write slot when ctx carries the bulk work class.
 // Live writes are never queued behind bulk ones. The wait ends with ctx, before

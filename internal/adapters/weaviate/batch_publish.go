@@ -14,7 +14,7 @@ import (
 // gRPC batching bounds for unified document publication. REST retains
 // projectionBatch (100) for both lookups and inserts.
 const (
-	grpcInsertBatch     = 500
+	grpcInsertBatch     = 250
 	grpcInsertMaxBytes  = 16 << 20
 	grpcClassifyBatch   = 250
 	classifyConcurrency = 4
@@ -343,7 +343,7 @@ func estimatedObjectBytes(o projectionObject) int {
 }
 
 // insertDocuments writes the fresh documents' objects in batches of up to
-// grpcInsertBatch (500, bounded by grpcInsertMaxBytes) over gRPC or
+// grpcInsertBatch (250, bounded by grpcInsertMaxBytes) over gRPC or
 // projectionBatch (100) over REST, keeping a document in one batch when it
 // fits and its item anchor beside its last segment otherwise.
 func (s *Store) insertDocuments(ctx context.Context, plans []documentPlan, fresh []int) error {

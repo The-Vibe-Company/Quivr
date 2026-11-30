@@ -258,6 +258,47 @@ func TestSaveEmbeddingGroupReturnsCommittedRowsWithoutReadback(t *testing.T) {
 	}
 }
 
+// SaveEmbeddingGroup trusts a batch prefetch snapshot of the group only on
+// its first attempt: a hit skips the repository read, and after a CAS miss
+// proves the snapshot stale the retry reads the repository and adopts what
+// another writer stored instead of spinning to ErrConflict.
+func TestSaveEmbeddingGroupHonorsPrefetchOnlyOnFirstAttempt(t *testing.T) {
+	seg, space, data := embeddingGroupFixture(t, 4)
+	absent := WithDerivationPrefetch(context.Background(), &DerivationPrefetch{
+		queriedEmbs: map[embPrefetchKey]struct{}{{org: "org", spaceID: space.ID, segmentationID: seg.ID}: {}},
+		embs:        map[embPrefetchKey]StoredEmbeddingGroup{},
+	})
+	t.Run("first attempt skips the repository read", func(t *testing.T) {
+		files := &memoryEmbeddingFiles{}
+		got, err := (Service{Embeddings: files, Blobs: &countingBlobs{}}).SaveEmbeddingGroup(absent, seg, space, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if files.groupReads != 0 || len(got) != len(data) {
+			t.Fatalf("group reads=%d rows=%d, want 0 reads and %d rows", files.groupReads, len(got), len(data))
+		}
+	})
+	t.Run("CAS retry reads the repository", func(t *testing.T) {
+		files, blobs := &memoryEmbeddingFiles{}, &countingBlobs{}
+		svc := Service{Embeddings: files, Blobs: blobs}
+		// Another writer stores part of the group after the snapshot was taken.
+		if _, err := svc.SaveEmbeddingGroup(context.Background(), seg, space, data[1:3]); err != nil {
+			t.Fatal(err)
+		}
+		before := files.groupReads
+		got, err := svc.SaveEmbeddingGroup(absent, seg, space, data)
+		if err != nil {
+			t.Fatalf("stale prefetch: %v", err)
+		}
+		if reads := files.groupReads - before; reads != 1 {
+			t.Fatalf("group reads=%d, want exactly one fresh read after the CAS miss", reads)
+		}
+		if len(got) != len(data) || len(files.rows) != len(data) {
+			t.Fatalf("rows=%d stored=%d, want %d", len(got), len(files.rows), len(data))
+		}
+	})
+}
+
 // BenchmarkSaveEmbeddingGroup compares the readback a repository without
 // SaveEmbeddingGroupID needs with the zero-readback save, in memory: the
 // difference is the post-save group read, the vector file GET, its SHA-256

@@ -1473,3 +1473,236 @@ func closedCh() chan struct{} {
 	close(ch)
 	return ch
 }
+
+// rebuildEvents is an ordered log of publication, metadata and coverage
+// writes, one entry per Version.
+type rebuildEvents struct {
+	mu  sync.Mutex
+	log []string
+}
+
+func (e *rebuildEvents) add(kind string, ids []string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, id := range ids {
+		e.log = append(e.log, kind+":"+id)
+	}
+}
+
+func (e *rebuildEvents) index(entry string) int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Index(e.log, entry)
+}
+
+type loggedRebuildProjection struct {
+	fakeRebuildProjection
+	events     *rebuildEvents
+	err        error
+	calls      atomic.Int32
+	metaActive *atomic.Int32
+	overlapped atomic.Bool
+	release    chan struct{}
+}
+
+func (p *loggedRebuildProjection) PublishDocuments(_ context.Context, _ content.Generation, _, _ string, docs []retrieval.DocumentProjection) error {
+	if p.err != nil {
+		return p.err
+	}
+	ids := make([]string, len(docs))
+	for i, d := range docs {
+		ids[i] = d.Version.ID
+	}
+	p.events.add("publish", ids)
+	if p.calls.Add(1) == 2 {
+		p.overlapped.Store(p.metaActive.Load() > 0)
+		close(p.release)
+	}
+	return nil
+}
+
+type loggedMetadata struct {
+	events  *rebuildEvents
+	active  atomic.Int32
+	calls   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+}
+
+func (m *loggedMetadata) SaveProjectionMetadata(context.Context, string, string, string, map[string]any) error {
+	return errors.New("unused: the batch capability records rebuild metadata")
+}
+
+func (m *loggedMetadata) SaveProjectionMetadataBatch(_ context.Context, _, _ string, items []retrieval.VersionMetadata) error {
+	m.active.Add(1)
+	defer m.active.Add(-1)
+	if m.calls.Add(1) == 1 {
+		close(m.started)
+		// Bounded in synctest time so a serialized pipeline fails the
+		// overlap check instead of hanging.
+		select {
+		case <-m.release:
+		case <-time.After(time.Minute):
+		}
+	}
+	ids := make([]string, len(items))
+	for i, item := range items {
+		ids[i] = item.VersionID
+	}
+	m.events.add("metadata", ids)
+	return nil
+}
+
+type loggedCoverStore struct {
+	*fakeRebuildStore
+	events *rebuildEvents
+}
+
+func (s *loggedCoverStore) CoverRebuildBatch(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) []retrieval.RebuildCovered {
+	out := make([]retrieval.RebuildCovered, len(items))
+	ids := make([]string, len(items))
+	for i, item := range items {
+		ids[i] = item.Segmentation.VersionID
+		out[i].Covered, out[i].Err = s.CoverRebuild(ctx, org, id, item.Segmentation, item.Artifacts)
+	}
+	s.events.add("cover", ids)
+	return out
+}
+
+// Owns the rebuild metadata ordering: a batch's catalog metadata is recorded
+// in coverStage only after its search projection succeeded and before its
+// coverage commits, overlapping the next batch's projection; a failed
+// projection records neither.
+func TestRebuildRecordsMetadataAfterProjectionAndBeforeCoverage(t *testing.T) {
+	setup := func(versions int) (*fakeRebuildStore, *loggedCoverStore, *rebuildEvents) {
+		base := &fakeRebuildStore{covered: map[string][]content.Embedding{}, generation: content.Generation{ID: "target", Collection: "Shared", SpaceID: "space", MetadataProjected: true}}
+		for i := range versions {
+			id := fmt.Sprintf("v%03d", i)
+			base.candidates = append(base.candidates, retrieval.RebuildCandidate{RecordID: "r" + id, VersionID: id, VectorsRequired: true})
+		}
+		events := &rebuildEvents{}
+		return base, &loggedCoverStore{fakeRebuildStore: base, events: events}, events
+	}
+	t.Run("ordered and overlapped", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			const versions = 6
+			base, store, events := setup(versions)
+			metadata := &loggedMetadata{events: events, started: make(chan struct{}), release: make(chan struct{})}
+			projection := &loggedRebuildProjection{events: events, metaActive: &metadata.active, release: metadata.release}
+			// Only v000 derives until batch 1's metadata write starts, so the
+			// remaining Versions form batch 2, projected while it is held.
+			plugin := &heldRebuildDeriver{first: "v000", held: metadata.started}
+			r := retrieval.Rebuilder{Concurrency: 4, Store: store, Cancellation: base, Content: &batchedRebuildContent{}, Projection: retrieval.MetadataProjection{Projection: projection, Metadata: metadata}, Plugin: plugin, Routing: routedTo("space")}
+			if _, err := r.Step(t.Context(), "org", "op"); err != nil {
+				t.Fatal(err)
+			}
+			if !projection.overlapped.Load() || projection.calls.Load() < 2 {
+				t.Fatalf("publications=%d overlapped=%v, want batch 2 projected during batch 1's metadata write", projection.calls.Load(), projection.overlapped.Load())
+			}
+			for i := range versions {
+				id := fmt.Sprintf("v%03d", i)
+				published, saved, covered := events.index("publish:"+id), events.index("metadata:"+id), events.index("cover:"+id)
+				if published < 0 || saved <= published || covered <= saved {
+					t.Fatalf("%s: publish=%d metadata=%d cover=%d in %v, want publish < metadata < cover", id, published, saved, covered, events.log)
+				}
+			}
+			if len(base.covered) != versions {
+				t.Fatalf("covered=%d, want %d", len(base.covered), versions)
+			}
+		})
+	})
+	t.Run("failed projection records no metadata", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			base, store, events := setup(4)
+			metadata := &loggedMetadata{events: events, started: make(chan struct{}), release: closedCh()}
+			projection := &loggedRebuildProjection{events: events, err: errors.New("projection unavailable"), metaActive: &metadata.active}
+			r := retrieval.Rebuilder{Concurrency: 2, Store: store, Cancellation: base, Content: &batchedRebuildContent{}, Projection: retrieval.MetadataProjection{Projection: projection, Metadata: metadata}, Plugin: &fakeDeriver{}, Routing: routedTo("space")}
+			if _, err := r.Step(t.Context(), "org", "op"); err == nil {
+				t.Fatal("step succeeded although projection failed")
+			}
+			if metadata.calls.Load() != 0 || len(base.covered) != 0 || len(events.log) != 0 {
+				t.Fatalf("metadata calls=%d covered=%d events=%v, want no metadata or coverage after a failed projection", metadata.calls.Load(), len(base.covered), events.log)
+			}
+		})
+	})
+}
+
+// stageLatency models one rebuild stage's latency per batch call: a fixed
+// round trip plus a per-Version cost.
+type stageLatency struct{ fixed, perDoc time.Duration }
+
+func (l stageLatency) wait(n int) { time.Sleep(l.fixed + time.Duration(n)*l.perDoc) }
+
+type modeledProjection struct {
+	fakeRebuildProjection
+	latency stageLatency
+}
+
+func (p *modeledProjection) PublishDocuments(_ context.Context, _ content.Generation, _, _ string, docs []retrieval.DocumentProjection) error {
+	p.latency.wait(len(docs))
+	return nil
+}
+
+type modeledMetadata struct{ latency stageLatency }
+
+func (modeledMetadata) SaveProjectionMetadata(context.Context, string, string, string, map[string]any) error {
+	return errors.New("unused")
+}
+
+func (m modeledMetadata) SaveProjectionMetadataBatch(_ context.Context, _, _ string, items []retrieval.VersionMetadata) error {
+	m.latency.wait(len(items))
+	return nil
+}
+
+type modeledCoverStore struct {
+	*fakeRebuildStore
+	latency stageLatency
+}
+
+func (s *modeledCoverStore) CoverRebuildBatch(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) []retrieval.RebuildCovered {
+	s.latency.wait(len(items))
+	out := make([]retrieval.RebuildCovered, len(items))
+	for i, item := range items {
+		out[i].Covered, out[i].Err = s.CoverRebuild(ctx, org, id, item.Segmentation, item.Artifacts)
+	}
+	return out
+}
+
+// BenchmarkRebuildPipelineModeledLatency measures sustained rebuild throughput
+// when publication, catalog metadata and coverage each cost a modeled round
+// trip, with derivation free, so docs/sec shows the publish/cover ceiling the
+// batch size and stage overlap set. The latencies are a model, not a
+// measurement of any deployment.
+func BenchmarkRebuildPipelineModeledLatency(b *testing.B) {
+	const versions = 2000
+	candidates := make([]retrieval.RebuildCandidate, versions)
+	for i := range versions {
+		id := fmt.Sprintf("v%05d", i)
+		candidates[i] = retrieval.RebuildCandidate{RecordID: "r" + id, VersionID: id, VectorsRequired: true}
+	}
+	publish := stageLatency{fixed: 30 * time.Millisecond, perDoc: 250 * time.Microsecond}
+	metadata := stageLatency{fixed: 5 * time.Millisecond, perDoc: 50 * time.Microsecond}
+	cover := stageLatency{fixed: 15 * time.Millisecond, perDoc: 150 * time.Microsecond}
+	start := time.Now()
+	totalDocs := 0
+	for b.Loop() {
+		base := &fakeRebuildStore{candidates: candidates, covered: map[string][]content.Embedding{}, generation: content.Generation{ID: "target", Collection: "Shared", SpaceID: "space", MetadataProjected: true}}
+		r := retrieval.Rebuilder{
+			Concurrency:  16,
+			Store:        &modeledCoverStore{fakeRebuildStore: base, latency: cover},
+			Cancellation: base,
+			Content:      &batchedRebuildContent{},
+			Projection:   retrieval.MetadataProjection{Projection: &modeledProjection{latency: publish}, Metadata: modeledMetadata{latency: metadata}},
+			Plugin:       &fakeDeriver{},
+			Routing:      routedTo("space"),
+		}
+		if _, err := r.Step(context.Background(), "org", "op"); err != nil {
+			b.Fatal(err)
+		}
+		if len(base.covered) != versions {
+			b.Fatalf("covered=%d, want %d", len(base.covered), versions)
+		}
+		totalDocs += versions
+	}
+	b.ReportMetric(float64(totalDocs)/time.Since(start).Seconds(), "docs/sec")
+}

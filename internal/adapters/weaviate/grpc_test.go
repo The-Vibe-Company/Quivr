@@ -428,9 +428,9 @@ func TestGRPCPoolRoundRobinDistributesAcrossConnections(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Hold the first wave of 16 concurrent RPCs behind a barrier so inFlight > 4
-	// is guaranteed and round-robin must dispatch actual RPCs across all 4 pooled
-	// TCP connections (not merely eager dials).
+	// Hold the first wave of 16 concurrent RPCs behind a barrier so round-robin
+	// must dispatch actual RPCs across the pooled TCP connections (not merely
+	// eager dials) instead of pinning them to the first one.
 	const workers = 16
 	fixture := &peerRecordingSearchFixture{
 		reply:       searchFixtureReply(),

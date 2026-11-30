@@ -24,19 +24,21 @@ import (
 )
 
 const (
-	defaultGRPCPoolSize       = 4
-	grpcInitialWindowSize     = 1 << 20 // 1 MiB per HTTP/2 stream
-	grpcInitialConnWindowSize = 4 << 20 // 4 MiB per HTTP/2 connection
+	defaultGRPCPoolSize       = 8
+	grpcInitialWindowSize     = 8 << 20  // 8 MiB per HTTP/2 stream
+	grpcInitialConnWindowSize = 32 << 20 // 32 MiB per HTTP/2 connection
 	grpcKeepaliveTime         = 30 * time.Second
 	grpcKeepaliveTimeout      = 10 * time.Second
 )
 
 var ErrGRPCAddress = errors.New("weaviate_grpc_address must be a host and port")
 
+// grpcConnPool spreads every call round-robin across its healthy
+// connections, so bulk BatchObjects streams never share one connection's
+// HTTP/2 flow-control window with every live search.
 type grpcConnPool struct {
-	conns    []*grpc.ClientConn
-	next     atomic.Uint64
-	inFlight atomic.Int32
+	conns []*grpc.ClientConn
+	next  atomic.Uint64
 }
 
 func isUsableConn(conn *grpc.ClientConn) bool {
@@ -54,16 +56,6 @@ func (p *grpcConnPool) pickRoundRobin() *grpc.ClientConn {
 		}
 	}
 	return p.conns[start%uint64(n)]
-}
-
-func (p *grpcConnPool) pick() *grpc.ClientConn {
-	if len(p.conns) == 1 {
-		return p.conns[0]
-	}
-	if p.inFlight.Load() <= 4 && isUsableConn(p.conns[0]) {
-		return p.conns[0]
-	}
-	return p.pickRoundRobin()
 }
 
 // prepareProbe resets reconnect backoff across pooled connections so a
@@ -84,9 +76,7 @@ func (p *grpcConnPool) prepareProbe(ctx context.Context) {
 }
 
 func (p *grpcConnPool) Invoke(ctx context.Context, method string, args, reply any, opts ...grpc.CallOption) error {
-	p.inFlight.Add(1)
-	defer p.inFlight.Add(-1)
-	return p.pick().Invoke(ctx, method, args, reply, opts...)
+	return p.pickRoundRobin().Invoke(ctx, method, args, reply, opts...)
 }
 
 func (p *grpcConnPool) NewStream(ctx context.Context, desc *grpc.StreamDesc, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {

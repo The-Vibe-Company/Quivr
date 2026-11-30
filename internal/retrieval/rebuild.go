@@ -131,7 +131,7 @@ type GenerationRouter interface {
 
 // rebuildBatch bounds candidate buffering, the checkpoint completion interval
 // and the Versions one canonical read or one publication batch carries.
-const rebuildBatch = 160
+const rebuildBatch = 320
 
 // rebuildPipelineDepth is how many batches may wait around the derivation
 // stage: read ahead of it, queued for publication, and overlapping projection
@@ -534,6 +534,9 @@ type rebuildJob struct {
 type publishedBatch struct {
 	jobs  []*rebuildJob
 	items []RebuildCoverage
+	// saveMetadata records the batch's catalog metadata once its search
+	// projection succeeded; nil when publication already recorded it.
+	saveMetadata func(context.Context) error
 }
 
 // rebuildPipeline reads, derives, projects and covers the admitted Versions of
@@ -789,20 +792,31 @@ func (p *rebuildPipeline) publishBatch(jobs []*rebuildJob) {
 		}
 		items[i] = RebuildCoverage{Segmentation: job.seg, Artifacts: artifacts}
 	}
-	if err := PublishDocuments(p.work, p.r.Projection, p.target.Generation, p.org, p.target.Operation.CorpusID, docs); err != nil {
+	projection, saveMetadata := deferMetadata(p.r.Projection, p.target.Generation, p.org, docs)
+	if err := PublishDocuments(p.work, projection, p.target.Generation, p.org, p.target.Operation.CorpusID, docs); err != nil {
 		p.failBatch(jobs, err)
 		return
 	}
-	p.coverCh <- publishedBatch{jobs: jobs, items: items}
+	p.coverCh <- publishedBatch{jobs: jobs, items: items, saveMetadata: saveMetadata}
 }
 
-// coverStage records canonical target coverage for projected batches in order
-// so durable checkpoints only advance after both projection and coverage commit.
+// coverStage records the catalog metadata and then the canonical target
+// coverage of projected batches in order, so durable checkpoints only advance
+// after projection, metadata and coverage all committed. Batch N's metadata
+// and coverage writes overlap batch N+1's projection in publishStage.
 func (p *rebuildPipeline) coverStage() {
 	for batch := range p.coverCh {
 		if err := p.work.Err(); err != nil {
 			p.failBatch(batch.jobs, err)
 			continue
+		}
+		if batch.saveMetadata != nil {
+			// A failed metadata write leaves the whole batch uncovered, as a
+			// failed PublishDocuments did when it recorded metadata itself.
+			if err := batch.saveMetadata(p.work); err != nil {
+				p.failBatch(batch.jobs, err)
+				continue
+			}
 		}
 		for i, out := range p.r.coverRebuild(p.work, p.org, p.target.Operation.ID, batch.items) {
 			err := out.Err

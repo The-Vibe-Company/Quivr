@@ -362,19 +362,19 @@ func TestGRPCPoolSkipsUnavailableConnections(t *testing.T) {
 	t.Cleanup(closeStore)
 
 	pool := store.grpcPooled().pool
-	// Close connections 0, 1, and 2 (Shutdown state), leaving only conn 3 usable.
-	for i := range 3 {
+	// Close every connection but the last (Shutdown state), leaving one usable.
+	last := len(pool.conns) - 1
+	for i := range last {
 		_ = pool.conns[i].Close()
 	}
-	pool.inFlight.Store(10)
-	for i := range 12 {
-		if got := pool.pick(); got != pool.conns[3] {
-			t.Fatalf("pick %d returned unavailable conn %p, want healthy conn %p", i, got, pool.conns[3])
+	for i := range 3 * len(pool.conns) {
+		if got := pool.pickRoundRobin(); got != pool.conns[last] {
+			t.Fatalf("pick %d returned unavailable conn %p, want healthy conn %p", i, got, pool.conns[last])
 		}
 	}
 	// When no connection is usable, pick falls back to round-robin without panicking.
-	_ = pool.conns[3].Close()
-	if got := pool.pick(); got == nil {
+	_ = pool.conns[last].Close()
+	if got := pool.pickRoundRobin(); got == nil {
 		t.Fatal("fallback pick returned nil")
 	}
 }

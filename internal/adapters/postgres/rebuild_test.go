@@ -654,7 +654,7 @@ func TestRebuildBookkeepingUsesOneStatementPerBatch(t *testing.T) {
 	f := controlFixture{t: t, ctx: ctx, pool: pool, org: "adapter-rebuild-batch", store: contentStores(pool)}
 	corpusID := f.corpus("batch")
 	scope := corpus.Scope{Organization: f.org, Actions: []string{"content:write"}, Corpora: []string{"*"}}
-	const versions = 6
+	const versions = 16
 	var segs []content.Segmentation
 	for i := range versions {
 		segs = append(segs, rebuildSegmentation(t, ctx, f.store, scope, corpusID, fmt.Sprint(i)))
@@ -736,6 +736,25 @@ func TestRebuildBookkeepingUsesOneStatementPerBatch(t *testing.T) {
 		t.Fatalf("CoverRebuild of the conflicting item = %v %v", single, err)
 	}
 	trace.take()
+
+	// A large batch bisects around its conflicting item instead of covering
+	// every item alone: of 16 items with the conflict at index 4, [0,4) and
+	// [8,16) commit as halves and only [4,8) is covered item by item.
+	bisected := slices.Clone(segs)
+	bisected[4] = tampered
+	for i, out := range cover(bisected...) {
+		if i == 4 {
+			if out.Covered || !errors.Is(out.Err, content.ErrConflict) {
+				t.Fatalf("bisected conflicting item %+v", out)
+			}
+		} else if !out.Covered || out.Err != nil {
+			t.Fatalf("bisected item %d: %+v", i, out)
+		}
+	}
+	if n := trace.take(progress); n[0] != 5 {
+		t.Fatalf("one conflict among %d items took %d committed transactions, want 5 from bisection", versions, n[0])
+	}
+	counted(versions)
 
 	// Catalog metadata: one fenced read and one upsert. An unknown Version is
 	// not writable, and a repeated Version keeps its last values.

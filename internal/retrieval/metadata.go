@@ -58,6 +58,23 @@ func (p MetadataProjection) saveMetadata(ctx context.Context, g content.Generati
 	return nil
 }
 
+// deferMetadata splits a batched MetadataProjection publication in two: the
+// returned projection publishes only the search objects, and the returned
+// function records the documents' catalog metadata. The caller must run it
+// only after that publication succeeded, before coverage commits. Any other
+// projection is returned unchanged with a nil function.
+func deferMetadata(p Projection, g content.Generation, org string, docs []DocumentProjection) (Projection, func(context.Context) error) {
+	mp, ok := p.(MetadataProjection)
+	if !ok {
+		return p, nil
+	}
+	if _, batched := mp.Projection.(UnifiedBatchProjection); !batched {
+		// The per-document path records metadata after each document.
+		return p, nil
+	}
+	return mp.Projection, func(ctx context.Context) error { return mp.saveMetadata(ctx, g, org, docs) }
+}
+
 func (p MetadataProjection) UpdateLexicalText(ctx context.Context, g content.Generation, org, corpusID string, updates []content.SegmentLexicalUpdate) error {
 	updater, ok := p.Projection.(LexicalProjection)
 	if !ok {

@@ -195,27 +195,33 @@ func (s RebuildStore) CoverRebuild(ctx context.Context, org, id string, seg cont
 
 // errCoverRebuildItem reports a batch item whose CoverRebuild result differs
 // from coverage: it would fail, or be withdrawn after its preparation. The
-// batch rolls back and each of its items is covered alone.
+// batch rolls back and is bisected until that item is covered alone.
 var errCoverRebuildItem = errors.New("rebuild coverage item needs its own transaction")
+
+// coverRebuildSerialBatch is the failed batch size at or below which covering
+// each item alone takes no more transactions than bisecting further.
+const coverRebuildSerialBatch = 4
 
 // CoverRebuildBatch records the coverage of several Versions with one
 // Operation lock, one coverage insert and one progress update. Each result
 // equals CoverRebuild's for that item: an item that would fail, or lose its
-// eligibility after preparation, makes every item of the batch be covered
-// alone instead.
+// eligibility after preparation, rolls the batch back, which is then split in
+// two halves covered in order the same way, down to coverRebuildSerialBatch
+// items covered alone. One such item among n costs about 2·log2(n)
+// transactions instead of n.
 func (s RebuildStore) CoverRebuildBatch(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) []retrieval.RebuildCovered {
-	if len(items) <= 1 {
-		return s.coverRebuild(ctx, org, id, items)
-	}
 	out := s.coverRebuild(ctx, org, id, items)
-	if len(out) == 0 || !errors.Is(out[0].Err, errCoverRebuildItem) {
+	if len(items) <= 1 || len(out) == 0 || !errors.Is(out[0].Err, errCoverRebuildItem) {
 		return out
 	}
-	out = make([]retrieval.RebuildCovered, len(items))
-	for i := range items {
-		out[i] = s.coverRebuild(ctx, org, id, items[i:i+1])[0]
+	if len(items) <= coverRebuildSerialBatch {
+		for i := range items {
+			out[i] = s.coverRebuild(ctx, org, id, items[i:i+1])[0]
+		}
+		return out
 	}
-	return out
+	half := len(items) / 2
+	return append(s.CoverRebuildBatch(ctx, org, id, items[:half]), s.CoverRebuildBatch(ctx, org, id, items[half:])...)
 }
 
 func (s RebuildStore) coverRebuild(ctx context.Context, org, id string, items []retrieval.RebuildCoverage) []retrieval.RebuildCovered {
