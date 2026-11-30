@@ -467,21 +467,20 @@ func TestDocumentBatchHoldsUntilFullCompletedOrCapped(t *testing.T) {
 
 	t.Run("batching disabled is never held", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
-			rig := newCoalesceRig(t, coalesceOptions{holdDepth: defaultCoalesceDepth, holdDemand: defaultCoalesceDemand, batchSize: 4, batchWaitMS: 0, concurrent: 8})
+			// Admission allows all 12 calls at once, so only coalescing could
+			// make an input wait for a call to complete.
+			rig := newCoalesceRig(t, coalesceOptions{holdDepth: defaultCoalesceDepth, holdDemand: defaultCoalesceDemand, batchSize: 4, batchWaitMS: 0, concurrent: 12})
 			rig.block = make(chan struct{})
 			var jobs []<-chan error
+			// Submit one input at a time so every zero-length window closes with
+			// calls in flight and, from the ninth input, more than holdDemand full
+			// batches outstanding: exactly when an enabled window would be held.
 			for range 12 {
 				jobs = append(jobs, rig.submit(t.Context(), "org", 1))
+				synctest.Wait()
 			}
-			synctest.Wait()
-			// Inputs submitted in one instant may still share a call, exactly as
-			// before; what matters is that none waits for a call to complete.
-			sent := 0
-			for _, n := range rig.callSizes() {
-				sent += n
-			}
-			if sent != 12 {
-				t.Fatalf("sent %d of 12 inputs with calls still in flight", sent)
+			if got := rig.callSizes(); !slices.Equal(got, slices.Repeat([]int{1}, 12)) {
+				t.Fatalf("calls = %v with calls still in flight, want 12 single-input calls", got)
 			}
 			finish(t, rig, jobs)
 		})
