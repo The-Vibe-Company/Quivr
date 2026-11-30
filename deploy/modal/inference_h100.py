@@ -44,9 +44,20 @@ design targets that have NOT been measured on a live H100; confirm them at rollo
 
 Settings (environment at deploy time): INFERENCE_MIN_CONTAINERS (default 1),
 INFERENCE_MAX_CONTAINERS (default 1, never above 1), RERANKER_MODEL (Qwen3-Reranker-4B or 0.6B),
-RERANKER_QUANT ("bf16" default or "fp8": torchao W8A8, unverified; compare rankings with bf16
-before enabling), MM_RERANKER_MODEL ("off" default, or Qwen/Qwen3-VL-Reranker-2B: Apache-2.0, +4.26 GB
-BF16 weights co-located in the same container and CUDA context; ~16-19 GB of 80 GB in total),
+RERANKER_ATTN ("sdpa" default, "fa2" for FlashAttention-2, or "fa3" for FlashAttention-3; fa2/fa3
+enable padding-free 1-row varlen packing via cu_seqlens + position_ids resets when prefix-KV does
+not dominate, and automatically keep Wave-1 prefix-KV when shared prefixes save >= 35% of tokens),
+RERANKER_COMPILE ("0" default or "1": regionally compiles decoder blocks with dynamic=True,
+bounded recompiles, and load-time bucket warmup),
+RERANKER_QUANT ("bf16" default or "fp8": torchao PerRow W8A8 excluding lm_head; validate parity
+with the 200-pair EN/FR harness in rerank_funnel.py requiring Spearman >= 0.995 and top-10
+overlap >= 0.95 vs bf16 before rollout),
+RERANKER_FUNNEL (unset/empty default = off, or "<small_model>:<keep>:<protect>" such as
+"Qwen/Qwen3-Reranker-0.6B:24:8" to co-load 0.6B (~1.2 GB bf16) and funnel /rerank requests with
+n > keep using top-keep union first-protect Stage-1 head protection plus order-preserving affine
+tail margins; exports reranker_funnel_* counters on /metrics),
+MM_RERANKER_MODEL ("off" default, or Qwen/Qwen3-VL-Reranker-2B: Apache-2.0, +4.26 GB BF16 weights
+co-located in the same container and CUDA context; ~16-19 GB of 80 GB in total),
 MM_IMAGE_MAX_EDGE (default 512, range 256-1024: default max image edge for multimodal reranking).
 Create secret `quivr-inference` with `INFERENCE_API_KEY`, as for the legacy apps.
 """
@@ -64,12 +75,18 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import inference_h100_core as core  # noqa: E402 - needs ROOT on sys.path
+import rerank_funnel as funnel  # noqa: E402 - needs ROOT on sys.path
 
 GPU = 'H100'
 EMBEDDER = ('google/embeddinggemma-2', '914f7f89142e33e77833254d9c9b90c3cef7303b', 'apache-2.0')
 RERANKERS = {
     'Qwen/Qwen3-Reranker-4B': ('22e683669bc0f0bd69640a1354a6d0aebcfeede5', 'apache-2.0', 4096),
     'Qwen/Qwen3-Reranker-0.6B': ('e61197ed45024b0ed8a2d74b80b4d909f1255473', 'apache-2.0', 4096),
+}
+RERANKER_ATTN_IMPLEMENTATIONS = {
+    'sdpa': None,
+    'fa2': 'flash_attention_2',
+    'fa3': 'flash_attention_3',
 }
 RERANKER_MODEL = os.environ.get('RERANKER_MODEL', 'Qwen/Qwen3-Reranker-4B')
 if RERANKER_MODEL not in RERANKERS:
@@ -78,6 +95,16 @@ RERANKER_REVISION, RERANKER_LICENSE, RERANKER_MAX_TOKENS = RERANKERS[RERANKER_MO
 RERANKER_QUANT = os.environ.get('RERANKER_QUANT', 'bf16')
 if RERANKER_QUANT not in ('bf16', 'fp8'):
     raise ValueError('RERANKER_QUANT must be bf16 or fp8')
+RERANKER_ATTN = os.environ.get('RERANKER_ATTN', 'sdpa')
+if RERANKER_ATTN not in RERANKER_ATTN_IMPLEMENTATIONS:
+    raise ValueError('RERANKER_ATTN must be sdpa, fa2, or fa3')
+RERANKER_COMPILE = os.environ.get('RERANKER_COMPILE', '0')
+if RERANKER_COMPILE not in ('0', '1'):
+    raise ValueError('RERANKER_COMPILE must be 0 or 1')
+RERANKER_COMPILE_ENABLED = RERANKER_COMPILE == '1'
+RERANKER_FUNNEL_RAW = os.environ.get('RERANKER_FUNNEL', '')
+RERANKER_FUNNEL = funnel.parse_funnel_config(
+    RERANKER_FUNNEL_RAW, primary_model=RERANKER_MODEL, allowed_models=RERANKERS)
 # Opt-in multimodal (photo + caption) reranker, co-located on the same single H100. "off" loads nothing
 # and keeps every existing route byte-identical; POST /v1/rerank-multimodal then answers 503.
 MM_RERANKERS = {
@@ -93,7 +120,7 @@ MIN_CONTAINERS, MAX_CONTAINERS = core.validate_container_limits(
     int(os.environ.get('INFERENCE_MIN_CONTAINERS', '1')),
     int(os.environ.get('INFERENCE_MAX_CONTAINERS', '1')))
 core.validate_gpu_spec(GPU)
-MAX_BATCH_TOKENS = 12288  # reranker padded-token budget per forward pass
+MAX_BATCH_TOKENS = 12288  # reranker token budget per forward pass
 MAX_BATCH_SIZE = 32
 STATIC_PREFIX_CACHE_MAX = 8  # bounded LRU of static system+instruction KV caches per reranker
 
@@ -108,7 +135,7 @@ def cache_model(model, revision, license_id, local_dir, ignore_patterns=None, al
 
 
 def _local_files(image):
-    for name in ('embedding_api.py', 'reranker_api.py', 'inference_h100_core.py'):
+    for name in ('embedding_api.py', 'reranker_api.py', 'inference_h100_core.py', 'rerank_funnel.py'):
         image = image.add_local_file(ROOT / name, f'/root/{name}', copy=True)
     return image
 
@@ -120,6 +147,12 @@ _gpu_image = (modal.Image.debian_slim(python_version='3.12')
                            'sentencepiece==0.2.1', 'pillow==13.0.0'))
 if RERANKER_QUANT == 'fp8':
     _gpu_image = _gpu_image.pip_install('torchao==0.13.0')
+if RERANKER_ATTN == 'fa2':
+    _gpu_image = _gpu_image.pip_install('flash-attn==2.8.3', extra_options='--no-build-isolation')
+elif RERANKER_ATTN == 'fa3':
+    _gpu_image = _gpu_image.pip_install('kernels==0.10.2', 'flash-attn-3',
+                                        index_url='https://download.pytorch.org/whl/cu126',
+                                        extra_index_url='https://pypi.org/simple')
 gpu_image = (
     _local_files(_gpu_image)
     .env({'HF_HOME': '/opt/huggingface', 'HF_HUB_DISABLE_TELEMETRY': '1', 'TOKENIZERS_PARALLELISM': 'false'})
@@ -128,6 +161,11 @@ gpu_image = (
     .run_function(cache_model, args=(RERANKER_MODEL, RERANKER_REVISION, RERANKER_LICENSE, '/models/reranker',
                                      None, ['README.md', '*.json', '*.txt', '*.model', '*.safetensors']))
     )
+if RERANKER_FUNNEL is not None:
+    gpu_image = gpu_image.run_function(
+        cache_model, args=(RERANKER_FUNNEL.model, RERANKER_FUNNEL.revision, RERANKER_FUNNEL.license_id,
+                           '/models/funnel_reranker', None,
+                           ['README.md', '*.json', '*.txt', '*.model', '*.safetensors']))
 if MM_RERANKER_ENABLED:
     gpu_image = gpu_image.run_function(
         cache_model, args=(MM_RERANKER_MODEL, MM_RERANKER_REVISION, MM_RERANKER_LICENSE, '/models/mm_reranker',
@@ -135,6 +173,9 @@ if MM_RERANKER_ENABLED:
 DEPLOY_ENV = {
     'RERANKER_MODEL': RERANKER_MODEL,
     'RERANKER_QUANT': RERANKER_QUANT,
+    'RERANKER_ATTN': RERANKER_ATTN,
+    'RERANKER_COMPILE': RERANKER_COMPILE,
+    'RERANKER_FUNNEL': RERANKER_FUNNEL_RAW,
     'MM_RERANKER_MODEL': MM_RERANKER_MODEL,
     'MM_IMAGE_MAX_EDGE': str(MM_IMAGE_MAX_EDGE),
 }
@@ -434,6 +475,71 @@ def _compute_mm_position_ids(model, suffix_features, prefix_len, full_mask):
     return torch.cat([text_positions.unsqueeze(0), vision_positions], dim=0)
 
 
+def _pack_score_inputs(batch_inputs):
+    """Build pinned 1-row FlashAttention varlen tensors (`cu_seqlens` + `position_ids` resets)."""
+    import torch
+    from reranker_api import pack_sequence_metadata
+
+    meta = pack_sequence_metadata([pair['input_ids'] for pair in batch_inputs])
+    int32 = getattr(torch, 'int32', torch.long)
+    cu_seqlens = _pin_memory(torch.tensor(meta['cu_seqlens'], dtype=int32))
+    return {
+        'input_ids': _pin_memory(torch.tensor([meta['input_ids']], dtype=torch.long)),
+        'position_ids': _pin_memory(torch.tensor([meta['position_ids']], dtype=torch.long)),
+        'cu_seq_lens_q': cu_seqlens,
+        'cu_seq_lens_k': cu_seqlens,
+        'max_length_q': meta['max_seqlen'],
+        'max_length_k': meta['max_seqlen'],
+        'last_token_indices': _pin_memory(torch.tensor(meta['last_token_indices'], dtype=torch.long)),
+        'last_token_list': meta['last_token_indices'],
+        'num_seqs': len(batch_inputs),
+        'total_tokens': len(meta['input_ids']),
+    }
+
+
+def _warmup_reranker(model, *, attn_mode='sdpa', max_tokens=RERANKER_MAX_TOKENS,
+                     buckets=funnel.RERANKER_WARMUP_BUCKETS, pad_token_id=0):
+    """Warm up representative bucket lengths at container load so compile cost never hits live L0."""
+    import torch
+
+    int32 = getattr(torch, 'int32', torch.long)
+    with torch.inference_mode():
+        for length in buckets:
+            if length > max_tokens or length < 2:
+                continue
+            if attn_mode in ('fa2', 'fa3'):
+                first = length // 2
+                second = length - first
+                packed = _to_cuda_bf16({
+                    'input_ids': torch.tensor([[pad_token_id] * length], dtype=torch.long),
+                    'position_ids': torch.tensor([list(range(first)) + list(range(second))], dtype=torch.long),
+                    'cu_seq_lens_q': torch.tensor([0, first, length], dtype=int32),
+                    'cu_seq_lens_k': torch.tensor([0, first, length], dtype=int32),
+                    'last_token_indices': torch.tensor([first - 1, length - 1], dtype=torch.long),
+                })
+                model(
+                    input_ids=packed['input_ids'],
+                    position_ids=packed['position_ids'],
+                    cu_seq_lens_q=packed['cu_seq_lens_q'],
+                    cu_seq_lens_k=packed['cu_seq_lens_k'],
+                    max_length_q=max(first, second),
+                    max_length_k=max(first, second),
+                    use_cache=False,
+                    logits_to_keep=packed['last_token_indices'],
+                )
+            else:
+                padded = _to_cuda_bf16({
+                    'input_ids': torch.tensor([[pad_token_id] * length, [pad_token_id] * length], dtype=torch.long),
+                    'attention_mask': torch.ones((2, length), dtype=torch.long),
+                })
+                model(**padded, use_cache=False, logits_to_keep=1)
+    cuda = getattr(torch, 'cuda', None)
+    if cuda is not None and callable(getattr(cuda, 'is_available', None)) and cuda.is_available():
+        synchronize = getattr(cuda, 'synchronize', None)
+        if callable(synchronize):
+            synchronize()
+
+
 # One container, one CUDA context, many concurrent requests: a single scheduler thread owns the GPU.
 @app.cls(image=gpu_image, gpu=GPU, cpu=8, memory=32768, timeout=90,
          min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS, scaledown_window=300)
@@ -467,13 +573,31 @@ class Inference:
         self.prefix = self.tokenizer.encode(QWEN_PREFIX, add_special_tokens=False)
         self.suffix = self.tokenizer.encode(QWEN_SUFFIX, add_special_tokens=False)
         self.label_ids = [self.tokenizer.convert_tokens_to_ids(label) for label in ('no', 'yes')]
-        self.reranker = AutoModelForCausalLM.from_pretrained(
-            '/models/reranker', local_files_only=True, trust_remote_code=False, use_safetensors=True,
-            dtype=torch.bfloat16).to('cuda').eval()
+        reranker_kwargs = {
+            'local_files_only': True,
+            'trust_remote_code': False,
+            'use_safetensors': True,
+            'dtype': torch.bfloat16,
+        }
+        attn_impl = RERANKER_ATTN_IMPLEMENTATIONS[RERANKER_ATTN]
+        if attn_impl is not None:
+            reranker_kwargs['attn_implementation'] = attn_impl
+        self.reranker = AutoModelForCausalLM.from_pretrained('/models/reranker', **reranker_kwargs).to('cuda').eval()
         if RERANKER_QUANT == 'fp8':
             from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow, quantize_
             quantize_(self.reranker, Float8DynamicActivationFloat8WeightConfig(granularity=PerRow()),
                       filter_fn=lambda module, name: isinstance(module, torch.nn.Linear) and 'lm_head' not in name)
+        if RERANKER_COMPILE_ENABLED:
+            # Quantize BEFORE regional compile so Inductor fuses FP8 activation scaling with _scaled_mm.
+            funnel.compile_decoder_layers(self.reranker, dynamic=True)
+            pad_id = getattr(self.tokenizer, 'pad_token_id', None)
+            _warmup_reranker(self.reranker, attn_mode=RERANKER_ATTN, max_tokens=RERANKER_MAX_TOKENS,
+                             pad_token_id=0 if pad_id is None else pad_id)
+        self.funnel_reranker = self.funnel_tokenizer = None
+        self.funnel_prefix = self.funnel_suffix = self.funnel_label_ids = None
+        self._funnel_metrics = None
+        if RERANKER_FUNNEL is not None:
+            self._load_funnel_reranker()
         self.mm_reranker = self.mm_processor = None
         if MM_RERANKER_ENABLED:
             self._load_mm_reranker()
@@ -481,6 +605,40 @@ class Inference:
         self.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
         self._init_preprocess_worker()
         self.frontend = None
+
+    def _load_funnel_reranker(self):
+        """Co-load the compact Stage-1 funnel reranker (e.g. Qwen3-Reranker-0.6B, ~1.2 GB bf16)."""
+        import torch
+        from huggingface_hub import ModelCard
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from reranker_api import QWEN_PREFIX, QWEN_SUFFIX
+
+        directory = '/models/funnel_reranker'
+        if ModelCard.load(f'{directory}/README.md').data.license != RERANKER_FUNNEL.license_id:
+            raise ValueError('baked model card licence does not match the expected licence')
+        self.funnel_tokenizer = AutoTokenizer.from_pretrained(directory, local_files_only=True,
+                                                              trust_remote_code=False)
+        self.funnel_tokenizer.padding_side = 'left'
+        self.funnel_prefix = self.funnel_tokenizer.encode(QWEN_PREFIX, add_special_tokens=False)
+        self.funnel_suffix = self.funnel_tokenizer.encode(QWEN_SUFFIX, add_special_tokens=False)
+        self.funnel_label_ids = [self.funnel_tokenizer.convert_tokens_to_ids(label) for label in ('no', 'yes')]
+        # Stage-1 funnel model stays BF16 (~1.2 GB) so candidate selection has zero quantization drift.
+        model_kwargs = {
+            'local_files_only': True,
+            'trust_remote_code': False,
+            'use_safetensors': True,
+            'dtype': torch.bfloat16,
+        }
+        attn_impl = RERANKER_ATTN_IMPLEMENTATIONS[RERANKER_ATTN]
+        if attn_impl is not None:
+            model_kwargs['attn_implementation'] = attn_impl
+        self.funnel_reranker = AutoModelForCausalLM.from_pretrained(directory, **model_kwargs).to('cuda').eval()
+        if RERANKER_COMPILE_ENABLED:
+            funnel.compile_decoder_layers(self.funnel_reranker, dynamic=True)
+            pad_id = getattr(self.funnel_tokenizer, 'pad_token_id', None)
+            _warmup_reranker(self.funnel_reranker, attn_mode=RERANKER_ATTN, max_tokens=RERANKER_FUNNEL.max_tokens,
+                             pad_token_id=0 if pad_id is None else pad_id)
+        self._funnel_metrics = funnel.FunnelMetrics()
 
     def _load_mm_reranker(self):
         """Load the opt-in VL reranker next to the embedder and text reranker (same CUDA context)."""
@@ -518,8 +676,10 @@ class Inference:
         self.mm_cpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='mm_prep')
         self.mm_preprocess_lock = threading.Lock()
         self._static_prefix_caches = collections.OrderedDict()
+        self._funnel_static_prefix_caches = collections.OrderedDict()
         self._mm_static_prefix_caches = collections.OrderedDict()
         self._static_prefix_ids = {}
+        self._funnel_static_prefix_ids = {}
         self._mm_static_prefix_ids = {}
 
     def _frontend(self):
@@ -613,21 +773,24 @@ class Inference:
         with self.preprocess_lock:
             return self._preprocess(modality, payloads)
 
-    def _text_static_prefix_ids(self, instruction):
+    def _text_static_prefix_ids(self, instruction, *, tokenizer=None, prefix=None, cache_attr='_static_prefix_ids'):
         """Token ids for the static `<system> + <Instruct>: {instruction}\\n<Query>:` prefix."""
         from reranker_api import QWEN_INSTRUCTION
+        tokenizer = self.tokenizer if tokenizer is None else tokenizer
+        prefix = self.prefix if prefix is None else prefix
         key = instruction or QWEN_INSTRUCTION
-        cache = getattr(self, '_static_prefix_ids', None)
+        cache = getattr(self, cache_attr, None)
         if cache is None:
-            cache = self._static_prefix_ids = {}
+            cache = {}
+            setattr(self, cache_attr, cache)
         ids = cache.get(key)
         if ids is None:
-            encode = getattr(self.tokenizer, 'encode', None)
+            encode = getattr(tokenizer, 'encode', None)
             if not callable(encode):
                 return None
             # Stop at `<Query>:` (before the space) so BPE merging `' ' + first_word` cannot break match.
             body = encode(f'<Instruct>: {key}\n<Query>:', add_special_tokens=False)
-            ids = list(self.prefix) + list(body)
+            ids = list(prefix) + list(body)
             if len(cache) >= STATIC_PREFIX_CACHE_MAX * 4:
                 cache.clear()
             cache[key] = ids
@@ -658,10 +821,71 @@ class Inference:
         cache[key] = ids
         return ids
 
+    def _build_score_plan(self, inputs, *, static_ids, pad_fn, attn_mode=None):
+        """Build pinned batch tensors (packed varlen for fa2/fa3 or Wave-1 prefix-KV/standard)."""
+        from reranker_api import (
+            plan_dynamic_batches,
+            plan_packed_batches,
+            shared_token_prefix_len,
+            should_use_prefix_kv_with_varlen,
+        )
+
+        attn_mode = RERANKER_ATTN if attn_mode is None else attn_mode
+        lengths = [len(pair['input_ids']) for pair in inputs]
+        prefix_len = shared_token_prefix_len([pair['input_ids'] for pair in inputs], min_suffix_len=1)
+        if (prefix_len <= 0 and static_ids and len(inputs[0]['input_ids']) > len(static_ids)
+                and inputs[0]['input_ids'][:len(static_ids)] == static_ids):
+            prefix_len = len(static_ids)
+        prefix_ids = inputs[0]['input_ids'][:prefix_len] if prefix_len > 0 else []
+
+        # `flash_attn_varlen_func` packed rows cannot share a single (1, H, P, D) past_key_values
+        # prefix across multiple packed suffixes without leaking cross-sequence attention or
+        # duplicating prefix KV B times. Use padding-free varlen packing unless prefix-KV saves
+        # a dominant share of tokens (e.g. /v1/classify article_first or single-doc static prefix).
+        use_packed = (
+            attn_mode in ('fa2', 'fa3')
+            and not should_use_prefix_kv_with_varlen(
+                lengths, prefix_len, max_batch_tokens=MAX_BATCH_TOKENS, max_batch_size=MAX_BATCH_SIZE)
+        )
+        if use_packed:
+            packed_indices = plan_packed_batches(inputs, max_batch_tokens=MAX_BATCH_TOKENS,
+                                                 max_batch_size=MAX_BATCH_SIZE)
+            packed_batches = []
+            for indices in packed_indices:
+                batch_inputs = [inputs[i] for i in indices]
+                packed_batches.append((indices, batch_inputs, _pack_score_inputs(batch_inputs)))
+            return {
+                'prefix_len': 0,
+                'prefix_ids': [],
+                'static_ids': static_ids,
+                'batches': [],
+                'packed_batches': packed_batches,
+            }
+
+        batch_indices = plan_dynamic_batches(inputs, max_batch_tokens=MAX_BATCH_TOKENS,
+                                             max_batch_size=MAX_BATCH_SIZE)
+        batches = []
+        for indices in batch_indices:
+            batch_inputs = [inputs[i] for i in indices]
+            suffix_batch = None
+            standard_batch = None
+            if prefix_len > 0:
+                suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
+                suffix_batch = pad_fn(suffix_inputs)
+            else:
+                standard_batch = pad_fn(batch_inputs)
+            batches.append((indices, batch_inputs, suffix_batch, standard_batch))
+        return {
+            'prefix_len': prefix_len,
+            'prefix_ids': prefix_ids,
+            'static_ids': static_ids,
+            'batches': batches,
+            'packed_batches': None,
+        }
+
     def _prepare_score_request(self, request):
-        """CPU thread: tokenize, plan batches, pre-pad suffixes and pin host tensors for 4B rerank."""
+        """CPU thread: tokenize, plan batches, pre-pad/pack and pin host tensors for rerank."""
         import contextlib
-        from reranker_api import plan_dynamic_batches, shared_token_prefix_len
 
         lock = getattr(self, 'score_preprocess_lock', None)
         with (lock if lock is not None else contextlib.nullcontext()):
@@ -669,32 +893,47 @@ class Inference:
             if inputs is None or any(len(pair['input_ids']) > RERANKER_MAX_TOKENS for pair in inputs):
                 return None
             static_ids = self._text_static_prefix_ids(request.instruction)
-            prefix_len = shared_token_prefix_len([pair['input_ids'] for pair in inputs], min_suffix_len=1)
-            if (prefix_len <= 0 and static_ids and len(inputs[0]['input_ids']) > len(static_ids)
-                    and inputs[0]['input_ids'][:len(static_ids)] == static_ids):
-                prefix_len = len(static_ids)
-            prefix_ids = inputs[0]['input_ids'][:prefix_len] if prefix_len > 0 else []
-            batch_indices = plan_dynamic_batches(inputs, max_batch_tokens=MAX_BATCH_TOKENS,
-                                                 max_batch_size=MAX_BATCH_SIZE)
-            batches = []
-            for indices in batch_indices:
-                batch_inputs = [inputs[i] for i in indices]
-                suffix_batch = None
-                standard_batch = None
-                if prefix_len > 0:
-                    suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
-                    suffix_batch = _pin_memory(dict(self.tokenizer.pad(suffix_inputs, padding=True,
-                                                                       return_tensors='pt')))
+            pad_primary = lambda batch: _pin_memory(dict(self.tokenizer.pad(batch, padding=True,  # noqa: E731
+                                                                            return_tensors='pt')))
+            funnel_model = getattr(self, 'funnel_reranker', None)
+            use_funnel = (
+                RERANKER_FUNNEL is not None
+                and funnel_model is not None
+                and request.elastic is None
+                and len(inputs) > RERANKER_FUNNEL.keep
+            )
+            if use_funnel:
+                funnel_tok = getattr(self, 'funnel_tokenizer', None) or self.tokenizer
+                funnel_prefix = getattr(self, 'funnel_prefix', None)
+                if funnel_prefix is None:
+                    funnel_prefix = self.prefix
+                funnel_suffix = getattr(self, 'funnel_suffix', None)
+                if funnel_suffix is None:
+                    funnel_suffix = self.suffix
+                if funnel_tok is self.tokenizer and funnel_prefix == self.prefix and funnel_suffix == self.suffix:
+                    stage1_inputs = inputs
+                    stage1_static_ids = static_ids
                 else:
-                    standard_batch = _pin_memory(dict(self.tokenizer.pad(batch_inputs, padding=True,
-                                                                         return_tensors='pt')))
-                batches.append((indices, batch_inputs, suffix_batch, standard_batch))
-        prepared = {
-            'prefix_len': prefix_len,
-            'prefix_ids': prefix_ids,
-            'static_ids': static_ids,
-            'batches': batches,
-        }
+                    stage1_inputs = self._prepare(
+                        request, tokenizer=funnel_tok, prefix=funnel_prefix, suffix=funnel_suffix,
+                        max_tokens=RERANKER_FUNNEL.max_tokens)
+                    if (stage1_inputs is None
+                            or any(len(pair['input_ids']) > RERANKER_FUNNEL.max_tokens for pair in stage1_inputs)):
+                        return None
+                    stage1_static_ids = self._text_static_prefix_ids(
+                        request.instruction, tokenizer=funnel_tok, prefix=funnel_prefix,
+                        cache_attr='_funnel_static_prefix_ids')
+                pad_stage1 = lambda batch: _pin_memory(dict(funnel_tok.pad(batch, padding=True,  # noqa: E731
+                                                                           return_tensors='pt')))
+                stage1_plan = self._build_score_plan(stage1_inputs, static_ids=stage1_static_ids, pad_fn=pad_stage1)
+                prepared = {
+                    'funnel': True,
+                    'inputs': inputs,
+                    'static_ids': static_ids,
+                    'stage1': stage1_plan,
+                }
+            else:
+                prepared = self._build_score_plan(inputs, static_ids=static_ids, pad_fn=pad_primary)
         return dataclasses.replace(request, prepared=prepared)
 
     def _prepare_mm_request(self, request):
@@ -912,10 +1151,14 @@ class Inference:
         embeddings = torch.nn.functional.normalize(embeddings.float(), p=2, dim=1, eps=1e-12)
         return np.ascontiguousarray(embeddings.cpu().numpy(), dtype='<f4')
 
-    def _prepare(self, request):
+    def _prepare(self, request, *, tokenizer=None, prefix=None, suffix=None, max_tokens=None):
         """Token ids per pair, or None when even the instruction and an alert overflow the window."""
         from reranker_api import qwen_pair
-        budget = RERANKER_MAX_TOKENS - len(self.prefix) - len(self.suffix)
+        tokenizer = self.tokenizer if tokenizer is None else tokenizer
+        prefix = self.prefix if prefix is None else prefix
+        suffix = self.suffix if suffix is None else suffix
+        max_tokens = RERANKER_MAX_TOKENS if max_tokens is None else max_tokens
+        budget = max_tokens - len(prefix) - len(suffix)
         pairs = request.pairs
         if request.elastic is not None:
             side = 0 if request.elastic == 'query' else 1
@@ -928,36 +1171,72 @@ class Inference:
                         for pair in pairs]
 
             def count(prompts):
-                return [len(ids) for ids in self.tokenizer(prompts, add_special_tokens=False,
-                                                           verbose=False)['input_ids']]
+                return [len(ids) for ids in tokenizer(prompts, add_special_tokens=False,
+                                                      verbose=False)['input_ids']]
 
             fitted = core.fit_elastic_text(
                 elastic, build, count,
-                lambda text: self.tokenizer.encode(text, add_special_tokens=False),
-                lambda ids: self.tokenizer.decode(ids, skip_special_tokens=False,
-                                                  clean_up_tokenization_spaces=False),
+                lambda text: tokenizer.encode(text, add_special_tokens=False),
+                lambda ids: tokenizer.decode(ids, skip_special_tokens=False,
+                                             clean_up_tokenization_spaces=False),
                 budget)
             if fitted is None:
                 return None
             prompts, truncate = build(fitted), False
         else:
-            self.tokenizer.truncation_side = request.direction
+            tokenizer.truncation_side = request.direction
             prompts, truncate = [qwen_pair(query, text, request.instruction) for query, text in pairs], request.truncate
-        bodies = self.tokenizer(prompts, add_special_tokens=False, truncation=truncate,
-                                max_length=budget, verbose=False)['input_ids']
-        return [{'input_ids': self.prefix + body + self.suffix} for body in bodies]
+        bodies = tokenizer(prompts, add_special_tokens=False, truncation=truncate,
+                           max_length=budget, verbose=False)['input_ids']
+        return [{'input_ids': prefix + body + suffix} for body in bodies]
 
-    def _pad_score_inputs(self, inputs):
+    def _pad_score_inputs(self, inputs, *, tokenizer=None):
         import contextlib
+        tokenizer = self.tokenizer if tokenizer is None else tokenizer
         lock = getattr(self, 'score_preprocess_lock', None)
         with (lock if lock is not None else contextlib.nullcontext()):
-            return _pin_memory(dict(self.tokenizer.pad(inputs, padding=True, return_tensors='pt')))
+            return _pin_memory(dict(tokenizer.pad(inputs, padding=True, return_tensors='pt')))
 
-    def _score_with_prefix(self, batch_inputs, prefix_len, base_cache, prepared_suffix=None):
+    def _score_packed(self, batch_inputs, *, model=None, label_ids=None, prepared_packed=None):
+        """Padding-free 1-row FlashAttention varlen forward pass (`cu_seqlens` + `position_ids`)."""
+        model = self.reranker if model is None else model
+        label_ids = self.label_ids if label_ids is None else label_ids
+        if prepared_packed is None:
+            prepared_packed = _pack_score_inputs(batch_inputs)
+        cuda_packed = _to_cuda_bf16(prepared_packed)
+        num_seqs = cuda_packed['num_seqs']
+        total_tokens = cuda_packed['total_tokens']
+        out = model(
+            input_ids=cuda_packed['input_ids'],
+            position_ids=cuda_packed['position_ids'],
+            cu_seq_lens_q=cuda_packed['cu_seq_lens_q'],
+            cu_seq_lens_k=cuda_packed['cu_seq_lens_k'],
+            max_length_q=cuda_packed['max_length_q'],
+            max_length_k=cuda_packed['max_length_k'],
+            use_cache=False,
+            logits_to_keep=cuda_packed['last_token_indices'],
+        )
+        raw_logits = out.logits
+        if len(raw_logits.shape) != 3 or raw_logits.shape[0] != 1:
+            return None
+        if raw_logits.shape[1] == num_seqs:
+            logits = raw_logits[0, :, label_ids]
+        elif raw_logits.shape[1] == total_tokens:
+            selected = raw_logits[0, cuda_packed['last_token_list'], :]
+            logits = selected[:, label_ids]
+        else:
+            return None
+        return logits if tuple(logits.shape) == (num_seqs, len(label_ids)) else None
+
+    def _score_with_prefix(self, batch_inputs, prefix_len, base_cache, prepared_suffix=None,
+                           *, model=None, label_ids=None, pad_fn=None):
         import torch
+        model = self.reranker if model is None else model
+        label_ids = self.label_ids if label_ids is None else label_ids
+        pad_fn = self._pad_score_inputs if pad_fn is None else pad_fn
         if prepared_suffix is None:
             suffix_inputs = [{'input_ids': pair['input_ids'][prefix_len:]} for pair in batch_inputs]
-            prepared_suffix = self._pad_score_inputs(suffix_inputs)
+            prepared_suffix = pad_fn(suffix_inputs)
         suffix = _to_cuda_bf16(prepared_suffix)
         batch_size = suffix['input_ids'].shape[0]
         cache = _expand_prefix_cache(base_cache, batch_size)
@@ -968,33 +1247,50 @@ class Inference:
         full_mask = torch.cat([prefix_mask, suffix['attention_mask']], dim=1)
         position_ids = full_mask.long().cumsum(-1) - 1
         position_ids.masked_fill_(full_mask == 0, 1)
-        logits = self.reranker(input_ids=suffix['input_ids'], attention_mask=full_mask,
-                               position_ids=position_ids[:, prefix_len:], past_key_values=cache,
-                               use_cache=True, logits_to_keep=1).logits[:, -1, self.label_ids]
-        return logits if tuple(logits.shape) == (batch_size, len(self.label_ids)) else None
+        logits = model(input_ids=suffix['input_ids'], attention_mask=full_mask,
+                       position_ids=position_ids[:, prefix_len:], past_key_values=cache,
+                       use_cache=True, logits_to_keep=1).logits[:, -1, label_ids]
+        return logits if tuple(logits.shape) == (batch_size, len(label_ids)) else None
 
-    def _score_standard(self, batch_inputs, prepared_batch=None):
+    def _score_standard(self, batch_inputs, prepared_batch=None, *, model=None, label_ids=None, pad_fn=None):
+        model = self.reranker if model is None else model
+        label_ids = self.label_ids if label_ids is None else label_ids
+        pad_fn = self._pad_score_inputs if pad_fn is None else pad_fn
         if prepared_batch is None:
-            prepared_batch = self._pad_score_inputs(batch_inputs)
+            prepared_batch = pad_fn(batch_inputs)
         batch = _to_cuda_bf16(prepared_batch)
-        return self.reranker(**batch, use_cache=False, logits_to_keep=1).logits[:, -1, self.label_ids]
+        return model(**batch, use_cache=False, logits_to_keep=1).logits[:, -1, label_ids]
 
-    def _score(self, request):
-        """Yes-minus-no margins for the pairs, or None when a pair exceeds the model window."""
+    def _score_prepared(self, prepared, *, model, cache_store, label_ids, pad_fn):
+        """Execute a prepared batch plan (packed varlen or prefix-KV/padded) with safe fallback."""
         from reranker_api import logit_margin, unsort_scores
-        if request.prepared is None:
-            request = self._prepare_score_request(request)
-            if request is None:
-                return None
-        prepared = request.prepared
+
+        packed_batches = prepared.get('packed_batches')
+        if packed_batches is not None:
+            batch_indices = []
+            batch_scores = []
+            packed_ok = True
+            for indices, batch_inputs, packed_batch in packed_batches:
+                batch_indices.append(indices)
+                logits = None
+                if packed_ok:
+                    try:
+                        logits = self._score_packed(batch_inputs, model=model, label_ids=label_ids,
+                                                    prepared_packed=packed_batch)
+                    except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
+                        logits = None
+                    if logits is None:
+                        packed_ok = False
+                if logits is None:
+                    logits = self._score_standard(batch_inputs, model=model, label_ids=label_ids, pad_fn=pad_fn)
+                batch_scores.append([logit_margin(row) for row in logits.float().tolist()])
+            return unsort_scores(batch_indices, batch_scores)
+
         prefix_len = prepared['prefix_len']
         base_cache = None
         if prefix_len > 0:
-            cache_store = getattr(self, '_static_prefix_caches', None)
-            if cache_store is None:
-                cache_store = self._static_prefix_caches = collections.OrderedDict()
             prefix_len, base_cache = _build_prefix_cache_from_ids(
-                self.reranker, cache_store, prepared['prefix_ids'], prepared['static_ids'])
+                model, cache_store, prepared['prefix_ids'], prepared['static_ids'])
 
         batch_indices = []
         batch_scores = []
@@ -1004,15 +1300,60 @@ class Inference:
             if base_cache is not None:
                 try:
                     logits = self._score_with_prefix(batch_inputs, prefix_len, base_cache,
-                                                     prepared_suffix=suffix_batch)
+                                                     prepared_suffix=suffix_batch,
+                                                     model=model, label_ids=label_ids, pad_fn=pad_fn)
                 except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
                     logits = None
                 if logits is None:
                     base_cache = None
             if logits is None:
-                logits = self._score_standard(batch_inputs, prepared_batch=standard_batch)
+                logits = self._score_standard(batch_inputs, prepared_batch=standard_batch,
+                                              model=model, label_ids=label_ids, pad_fn=pad_fn)
             batch_scores.append([logit_margin(row) for row in logits.float().tolist()])
         return unsort_scores(batch_indices, batch_scores)
+
+    def _score(self, request):
+        """Yes-minus-no margins for the pairs, or None when a pair exceeds the model window."""
+        if request.prepared is None:
+            request = self._prepare_score_request(request)
+            if request is None:
+                return None
+        prepared = request.prepared
+        cache_store = getattr(self, '_static_prefix_caches', None)
+        if cache_store is None:
+            cache_store = self._static_prefix_caches = collections.OrderedDict()
+
+        funnel_model = getattr(self, 'funnel_reranker', None)
+        funnel_metrics = getattr(self, '_funnel_metrics', None)
+        if prepared.get('funnel') and RERANKER_FUNNEL is not None and funnel_model is not None:
+            funnel_cache_store = getattr(self, '_funnel_static_prefix_caches', None)
+            if funnel_cache_store is None:
+                funnel_cache_store = self._funnel_static_prefix_caches = collections.OrderedDict()
+            funnel_tok = getattr(self, 'funnel_tokenizer', None) or self.tokenizer
+            funnel_label_ids = getattr(self, 'funnel_label_ids', None) or self.label_ids
+            pad_funnel = lambda batch: self._pad_score_inputs(batch, tokenizer=funnel_tok)  # noqa: E731
+            stage1_margins = self._score_prepared(
+                prepared['stage1'], model=funnel_model, cache_store=funnel_cache_store,
+                label_ids=funnel_label_ids, pad_fn=pad_funnel)
+            kept_indices, dropped_indices = funnel.select_funnel_candidates(
+                stage1_margins, RERANKER_FUNNEL.keep, RERANKER_FUNNEL.protect)
+            kept_inputs = [prepared['inputs'][idx] for idx in kept_indices]
+            stage2_plan = self._build_score_plan(
+                kept_inputs, static_ids=prepared['static_ids'], pad_fn=self._pad_score_inputs)
+            kept_margins = self._score_prepared(
+                stage2_plan, model=self.reranker, cache_store=cache_store,
+                label_ids=self.label_ids, pad_fn=self._pad_score_inputs)
+            merged = funnel.merge_funnel_margins(stage1_margins, kept_indices, kept_margins, dropped_indices)
+            if funnel_metrics is not None:
+                funnel_metrics.record_funnel(len(kept_indices), len(dropped_indices))
+            return merged
+
+        margins = self._score_prepared(
+            prepared, model=self.reranker, cache_store=cache_store,
+            label_ids=self.label_ids, pad_fn=self._pad_score_inputs)
+        if RERANKER_FUNNEL is not None and funnel_model is not None and request.elastic is None and funnel_metrics is not None:
+            funnel_metrics.record_bypass(len(request.pairs))
+        return margins
 
     # ---- one remote call per HTTP request -----------------------------------------------------
 
@@ -1034,7 +1375,11 @@ class Inference:
 
     @modal.method()
     async def metrics(self):
-        return await self._frontend().metrics()
+        text = await self._frontend().metrics()
+        funnel_metrics = getattr(self, '_funnel_metrics', None)
+        if funnel_metrics is not None:
+            text += funnel_metrics.render_prometheus()
+        return text
 
 
 # Authentication and validation run on CPU before any GPU dispatch; GPU containers never see the key.

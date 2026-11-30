@@ -134,27 +134,23 @@ printf 'Authorization: Bearer %s\n' "$RERANKER_API_KEY" |
     "$origin/rerank"
 ```
 
-Both routes return HTTP 401 without a valid token. Health returns the selected
-model and revision without starting a GPU. Use the rerank request to verify
-inference. Each result includes the original zero-based `index`, `score`,
-and unsaturated `raw_score`, ordered by descending margin. The request flag
-`raw_score: true` (or TEI's `raw_scores`) puts the margin in `score` too.
-Omit it or set it to false for the sigmoid probability. Set `return_text: true`
-to include the original text. The gateway accepts 1–128 texts, up to 8 KiB of
-UTF-8 per query or text, 2 KiB per optional instruction, and 8 MiB of JSON.
-Overlong tokenized pairs return HTTP 400 unless `truncate: true` is set.
-Truncation defaults to the right. Qwen formats the instruction with the query
-and document, uses its standard web search instruction when omitted, and scores
-the yes minus no logits. For a sequence classifier, the instruction is prefixed
-to the query and the single relevance logit is used directly.
+Both routes return HTTP 401 without a valid token; `/health` returns model and
+revision without starting a GPU. Each `/rerank` result returns zero-based `index`,
+`score`, and unsaturated `raw_score` sorted by descending margin (`raw_score`/`raw_scores: true`
+puts margins in `score`; `return_text: true` echoes texts). Limits: 1–128 texts, 8 KiB
+UTF-8 per query/text, 2 KiB instruction, 8 MiB JSON; overlong pairs return HTTP 400
+unless `truncate: true` (right-truncation default). Qwen formats instruction, query,
+and document and scores `yes - no` logits; sequence classifiers prefix the instruction
+to the query and use the single relevance logit directly.
 
-Configure `newsroom.retrieve` with the full HTTPS `/rerank` URL as
-`rerank_endpoint`, `rerank_protocol: tei`, and the same `RERANKER_API_KEY`
-through the plugin's secret interface. The deep profile defaults to
-`rerank_score_space: logit` and `rerank_ranking: zscore`. It standardizes
-the raw margins and first-stage scores per query before combining them.
-Set the score space to `prob` for sigmoid probabilities. Ranking modes also
-include `linear`, `rrf`, and `rerank_only`. The combined and API images include
-`quivr-newsroom-retrieve` for opt-in registration.
-For one shared H100 hosting both models, with priority lanes and `/v1/classify`,
-deploy [`inference_h100.py`](inference_h100.py); its docstring is the operator guide.
+Configure `newsroom.retrieve` with `rerank_endpoint` (`/rerank`), `rerank_protocol: tei`,
+and `RERANKER_API_KEY` (`rerank_score_space: logit`, `rerank_ranking: zscore` default;
+also `prob`, `linear`, `rrf`, `rerank_only`). For one shared H100 hosting both models,
+priority lanes and `/v1/classify`, deploy [`inference_h100.py`](inference_h100.py)
+(`<= 1x H100`, `google/embeddinggemma-2` always BF16). Opt-in reranker flags (default off):
+`RERANKER_ATTN=fa2|fa3` (padding-free varlen packing; keeps prefix-KV when shared prefixes
+save >= 35% of tokens), `RERANKER_COMPILE=1` (regional decoder compile + bucket warmup),
+`RERANKER_QUANT=fp8` (torchao PerRow W8A8; validate via [`rerank_funnel.py`](rerank_funnel.py)
+200-pair EN/FR parity harness: Spearman >= 0.995, top-10 overlap >= 0.95 vs BF16), and
+`RERANKER_FUNNEL=Qwen/Qwen3-Reranker-0.6B:24:8` (co-loaded 0.6B->4B funnel with head
+protection, affine tail margins, and `reranker_funnel_*` `/metrics`).

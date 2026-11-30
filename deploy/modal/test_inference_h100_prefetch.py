@@ -915,6 +915,73 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(features['input_ids'].is_pinned())
         self.assertTrue(features['pixel_values'].is_pinned())
 
+    async def test_packed_varlen_score_prep_runs_on_score_cpu_thread_and_pins_cu_seqlens(self):
+        fake_torch = fake_torch_module()
+        fake_torch.int32 = 'int32'
+        module, _ = load_entrypoint({'RERANKER_ATTN': 'fa2'})
+        inference = object.__new__(module.Inference)
+        inference.embedder = None
+        inference.mm_processor = None
+        inference.mm_reranker = None
+        inference._init_preprocess_worker()
+        inference.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
+        inference.frontend = None
+        self.addCleanup(inference.gpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.mm_cpu_thread.shutdown, wait=True)
+
+        threads = {'tok': [], 'gpu': []}
+
+        class Tokenizer:
+            truncation_side = 'right'
+
+            def __call__(self, texts, add_special_tokens=False, truncation=False, max_length=None, verbose=False):
+                threads['tok'].append(threading.current_thread().name)
+                return {'input_ids': [[ord(c) for c in text] for text in texts]}
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) for c in text]
+
+            def pad(self, *args, **kwargs):
+                raise AssertionError('packed varlen path must not pad on CPU')
+
+        inference.tokenizer = Tokenizer()
+        inference.prefix = [1, 2]
+        inference.suffix = [3, 4]
+        seen_prepared = []
+
+        def run_slice(kind, key, payloads, prepared=None):
+            threads['gpu'].append(threading.current_thread().name)
+            seen_prepared.extend(req.prepared for req in payloads)
+            return [[float(i) for i in range(len(req.pairs))] for req in payloads]
+
+        inference._run_slice = run_slice
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            frontend = inference._frontend()
+            self.addCleanup(frontend.close)
+            req = rr.parse_request({
+                'query': 'storm',
+                'texts': [
+                    'short doc one',
+                    'a longer passage describing maritime weather and coastal tides in detail',
+                    'third varied document',
+                ],
+            })
+            margins = await asyncio.wait_for(frontend.rerank(req), TIMEOUT_S)
+
+        self.assertEqual(margins, [0.0, 1.0, 2.0])
+        self.assertTrue(threads['tok'] and all(name.startswith('score_prep') for name in threads['tok']))
+        self.assertTrue(threads['gpu'] and all(name.startswith('cuda') for name in threads['gpu']))
+        (prep,) = seen_prepared
+        self.assertIsNotNone(prep['packed_batches'])
+        _, _, packed = prep['packed_batches'][0]
+        self.assertTrue(packed['input_ids'].is_pinned())
+        self.assertTrue(packed['position_ids'].is_pinned())
+        self.assertTrue(packed['cu_seq_lens_q'].is_pinned())
+        self.assertTrue(packed['last_token_indices'].is_pinned())
+        self.assertEqual(packed['num_seqs'], 3)
+
 
 if __name__ == '__main__':
     unittest.main()
