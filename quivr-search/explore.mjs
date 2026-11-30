@@ -683,7 +683,8 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       const needsVersion = Boolean(id) && !versions.has(id);
       if (!needsSource && !needsVersion) continue;
       asked.add(record);
-      wanted.push(id ? { record_id: record, version_id: id } : { record_id: record });
+      // A Version already cached is not read again with its Record.
+      wanted.push(needsVersion ? { record_id: record, version_id: id } : { record_id: record });
     }
     if (!wanted.length || Date.now() < lookupUnsupportedUntil) return absent;
     for (let at = 0; at < wanted.length; at += LOOKUP_LIMIT) {
@@ -702,7 +703,10 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       }
       if (!answered) return absent;
       answered.forEach((item, index) => {
-        const entry = items[item?.index ?? index] || items[index];
+        // Only an in-range integer index names an entry: any other value
+        // falls back to the answer's position, never to an Array property.
+        const idx = Number.isInteger(item?.index) && item.index >= 0 && item.index < items.length ? item.index : index;
+        const entry = items[idx];
         if (item?.record?.source?.corpus_id) rememberSource(entry.record_id, item.record.source);
         if (entry.version_id && item?.version?.version_id === entry.version_id)
           rememberVersion(entry.record_id, entry.version_id, item.version);

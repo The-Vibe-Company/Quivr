@@ -238,3 +238,72 @@ func TestLookupRecordsRefusals(t *testing.T) {
 		})
 	}
 }
+
+// panickingLookupStore panics on reads of the named Records and Versions, as a
+// store bug would.
+type panickingLookupStore struct {
+	*lookupStore
+	panics map[string]bool
+}
+
+func (s panickingLookupStore) Record(ctx context.Context, scope, id string) (content.Record, error) {
+	if s.panics[id] {
+		panic("record store bug")
+	}
+	return s.lookupStore.Record(ctx, scope, id)
+}
+
+func (s panickingLookupStore) Version(ctx context.Context, scope, recordID, id string) (content.StoredVersion, error) {
+	if s.panics[id] {
+		panic("version store bug")
+	}
+	return s.lookupStore.Version(ctx, scope, recordID, id)
+}
+
+// A read that panics on a lookup worker answers that entry
+// content_unavailable instead of crashing the process; sibling entries,
+// including those after more panics than there are workers, still answer.
+func TestLookupRecordsRecoversEntryPanic(t *testing.T) {
+	_, store := lookupHandler(t)
+	panicking := panickingLookupStore{lookupStore: store, panics: map[string]bool{"rec-panic": true, "ver-2": true}}
+	keys := map[string]corpus.Scope{"reader": {Organization: "org", Actions: []string{"content:read"}, Corpora: []string{"corpus"}}}
+	handler, err := httpapi.New(nil, content.Service{RecordStore: panicking, Versions: panicking, Blobs: store}, retrieval.Service{}, uploads.Service{}, keys, catalogCursorKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reference, _ := lookupHandler(t)
+	entries := []map[string]string{{"record_id": "rec-1", "version_id": "ver-1"}}
+	for range 2 * 8 {
+		entries = append(entries, map[string]string{"record_id": "rec-panic"}, map[string]string{"record_id": "rec-2", "version_id": "ver-2"})
+	}
+	entries = append(entries, map[string]string{"record_id": "rec-2"}, map[string]string{"record_id": "rec-1", "version_id": "ver-1"})
+	status, body := lookupCall(t, handler, "POST", "/v0/records/lookup", "reader", map[string]any{"items": entries}, "")
+	if status != http.StatusOK {
+		t.Fatalf("lookup: %d %v", status, body)
+	}
+	items := body["items"].([]any)
+	if len(items) != len(entries) {
+		t.Fatalf("items=%d want %d", len(items), len(entries))
+	}
+	unavailable := map[string]any{"code": "content_unavailable", "message": "content unavailable", "retryable": true}
+	for i, entry := range entries {
+		item := items[i].(map[string]any)
+		want := map[string]any{"index": float64(i)}
+		if entry["record_id"] == "rec-panic" || entry["version_id"] == "ver-2" {
+			want["error"] = unavailable
+		} else {
+			_, record := lookupCall(t, reference, "GET", "/v0/records/"+entry["record_id"], "reader", nil, "")
+			want["record"] = record
+			if id, ok := entry["version_id"]; ok {
+				_, version := lookupCall(t, reference, "GET", "/v0/records/"+entry["record_id"]+"/versions/"+id, "reader", nil, "")
+				want["version"] = version
+			}
+		}
+		if e, ok := item["error"].(map[string]any); ok {
+			item["error"] = uncorrelated(e)
+		}
+		if !reflect.DeepEqual(item, want) {
+			t.Fatalf("entry %d (%v):\n got %v\nwant %v", i, entry, item, want)
+		}
+	}
+}
