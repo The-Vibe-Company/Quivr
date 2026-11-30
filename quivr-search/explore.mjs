@@ -110,6 +110,12 @@ const MAX_VERSIONS = 20000;
 const CORPUS_TTL_MS = 60000;
 const MAX_BLOBS = 5;
 const HYDRATE_CONCURRENCY = 12;
+// Entries one POST /v0/records/lookup reads at most (the engine's bound).
+const LOOKUP_LIMIT = 100;
+// An engine without the lookup read (404, 405 or 501, as during a rolling
+// upgrade) is asked again only after this long; meanwhile each Record and
+// Version is read alone, as before.
+const LOOKUP_RETRY_MS = 5 * 60_000;
 const MAX_HISTORY_RECORDS = 20000;
 const MAX_HISTORY_VERSIONS = 50;
 const FIELD = /^(metadata\.)?[a-z][a-z0-9_]{0,63}$/;
@@ -649,11 +655,62 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       );
       if (response.status === 404) return null;
       if (response.status !== 200) throw failure(503, "Ces documents sont momentanément indisponibles. Réessayez.");
-      versions.set(id, response.data);
-      if (versions.size > MAX_VERSIONS) versions.delete(versions.keys().next().value);
-      history.note(record, id, response.data.accepted_at);
+      rememberVersion(record, id, response.data);
       return response.data;
     });
+  }
+  function rememberVersion(record, id, data) {
+    versions.delete(id);
+    versions.set(id, data);
+    if (versions.size > MAX_VERSIONS) versions.delete(versions.keys().next().value);
+    history.note(record, id, data.accepted_at);
+  }
+
+  // Reads the Records and Versions of a page not known yet in one request
+  // (POST /v0/records/lookup), under the same authorization as their single
+  // reads, into the caches those reads fill. Returns the Record IDs the engine
+  // answered absent or inaccessible, whose row is left out without another
+  // read. An entry it could not answer now, or an engine without the lookup
+  // read, is left to the single reads.
+  let lookupUnsupportedUntil = 0;
+  async function prefetch(entries, signal, timeout = READ_TIMEOUT_MS) {
+    const absent = new Set();
+    const wanted = [];
+    const asked = new Set();
+    for (const { record_id: record, version_id: id } of entries) {
+      if (!record || asked.has(record)) continue;
+      const needsSource = !sources.has(record);
+      const needsVersion = Boolean(id) && !versions.has(id);
+      if (!needsSource && !needsVersion) continue;
+      asked.add(record);
+      wanted.push(id ? { record_id: record, version_id: id } : { record_id: record });
+    }
+    if (!wanted.length || Date.now() < lookupUnsupportedUntil) return absent;
+    for (let at = 0; at < wanted.length; at += LOOKUP_LIMIT) {
+      const items = wanted.slice(at, at + LOOKUP_LIMIT);
+      let response;
+      try {
+        response = await upstream("/v0/records/lookup", "POST", { items }, timeout, signal);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return absent;
+      }
+      const answered = response?.status === 200 && Array.isArray(response.data?.items) ? response.data.items : null;
+      if ([404, 405, 501].includes(response?.status) || (response?.status === 200 && answered?.length !== items.length)) {
+        lookupUnsupportedUntil = Date.now() + LOOKUP_RETRY_MS;
+        return absent;
+      }
+      if (!answered) return absent;
+      answered.forEach((item, index) => {
+        const entry = items[item?.index ?? index] || items[index];
+        if (item?.record?.source?.corpus_id) rememberSource(entry.record_id, item.record.source);
+        if (entry.version_id && item?.version?.version_id === entry.version_id)
+          rememberVersion(entry.record_id, entry.version_id, item.version);
+        else if (item?.error && !item.error.retryable && ["not_found", "forbidden"].includes(item.error.code))
+          absent.add(entry.record_id);
+      });
+    }
+    return absent;
   }
 
   // The engine's refusal of a listing page, as the Explorer says it.
@@ -1364,8 +1421,15 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const hits = [...(response.data.items || [])]
       .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))
       .filter((hit) => hit?.record_id && !seen.has(hit.record_id) && seen.add(hit.record_id));
+    // Inline sources are known already; the rest is read in one request.
+    for (const hit of hits) if (hit.source?.corpus_id) rememberSource(hit.record_id, hit.source);
+    const absent = await prefetch(
+      hits,
+      signal,
+      Math.min(READ_TIMEOUT_MS, Math.max(1, SEARCH_TIMEOUT_MS - (Date.now() - startedAt))),
+    );
     const records = [];
-    const queue = [...hits.entries()];
+    const queue = [...hits.entries()].filter(([, hit]) => !absent.has(hit.record_id));
     let hydrationFailed = false;
     await Promise.all(
       Array.from({ length: Math.min(HYDRATE_CONCURRENCY, Math.max(1, hits.length)) }, async () => {
@@ -1515,9 +1579,17 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
   // The current Version of each listed Record, in order; withdrawn ones left out.
   async function hydrate(records, signal) {
     const out = [];
-    const queue = records
-      .filter((r) => !r.withdrawn && r.current_version_id)
-      .map((record, index) => ({ record, index }));
+    const shown = records.filter((r) => !r.withdrawn && r.current_version_id);
+    rememberSources(shown);
+    const absent = await prefetch(
+      shown
+        .filter((r) => !("_version" in r) && !r._versionError && !versions.has(r.current_version_id))
+        .map((r) => ({ record_id: r.record_id, version_id: r.current_version_id })),
+      signal,
+    );
+    const queue = shown
+      .map((record, index) => ({ record, index }))
+      .filter(({ record }) => !absent.has(record.record_id) || "_version" in record || record._versionError);
     await Promise.all(
       Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
         for (let next; !signal?.aborted && (next = queue.shift()); ) {

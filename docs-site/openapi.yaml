@@ -1699,6 +1699,41 @@ paths:
       tags:
       - Records
       summary: Ingest batch
+  /v0/records/lookup:
+    post:
+      operationId: lookupRecords
+      description: 'Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized
+        reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and
+        withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would.
+        HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one
+        was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version
+        does not reports that Version''s Error and no Record. Repeated entries are answered independently. Clients that meet
+        404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.'
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordLookupResult'
+        default:
+          description: Structured error. 400 malformed; 401 unauthenticated; 403 forbidden action; 404 absent or inaccessible;
+            409 conflict; 413 oversized; 422 invalid input; 429 throttled; 503 temporary failure.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordLookupRequest'
+      x-required-permissions:
+      - content:read
+      tags:
+      - Records
+      summary: Lookup records
   /v0/records/withdrawals:
     post:
       operationId: withdrawRecord
@@ -6279,6 +6314,71 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/BatchItem'
+          maxItems: 100
+      required:
+      - items
+    RecordLookupRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RecordLookupEntry'
+          minItems: 1
+          maxItems: 100
+      required:
+      - items
+    RecordLookupEntry:
+      type: object
+      additionalProperties: false
+      properties:
+        record_id:
+          type: string
+          minLength: 1
+        version_id:
+          type: string
+          minLength: 1
+          description: A Version of this Record to read as well, such as a search hit's version_id.
+      required:
+      - record_id
+    RecordLookupItem:
+      type: object
+      additionalProperties: false
+      properties:
+        index:
+          type: integer
+          minimum: 0
+          description: Position of the entry in the request.
+        record:
+          $ref: '#/components/schemas/Record'
+        version:
+          $ref: '#/components/schemas/Version'
+        error:
+          $ref: '#/components/schemas/Error'
+      required:
+      - index
+      if:
+        required:
+        - record
+      then:
+        not:
+          required:
+          - error
+      else:
+        required:
+        - error
+        not:
+          required:
+          - version
+    RecordLookupResult:
+      type: object
+      additionalProperties: false
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RecordLookupItem'
           maxItems: 100
       required:
       - items

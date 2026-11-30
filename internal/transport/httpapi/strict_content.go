@@ -33,6 +33,10 @@ func (a *API) GetVersion(ctx context.Context, in transport.GetVersionRequestObje
 	}), nil
 }
 
+func (a *API) LookupRecords(ctx context.Context, in transport.LookupRecordsRequestObject) (transport.LookupRecordsResponseObject, error) {
+	return transport.LookupRecordsResponseFunc(func(w http.ResponseWriter) { a.handleLookupRecords(w, in.HTTPRequest, requestScope(ctx)) }), nil
+}
+
 func (a *API) GetReceipt(ctx context.Context, in transport.GetReceiptRequestObject) (transport.GetReceiptResponseObject, error) {
 	return transport.GetReceiptResponseFunc(func(w http.ResponseWriter) { a.handleGetReceipt(w, in.HTTPRequest, requestScope(ctx), in.ReceiptId) }), nil
 }
