@@ -270,21 +270,21 @@ class EmbeddingAPITest(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(dispatched[4], {'type': 'text', 'text': 'caption four'})
 
-        # Boundary maxima: 8 images alone, 24 texts + 8 images (32 total), exact 4 MiB image,
+        # Boundary maxima: 32 images alone, 32 texts + 32 images (64 total), exact 4 MiB image,
         # and multimodal body between 8 MiB and 16 MiB all succeed.
         status, _, _, _, mm = await self.request(
-            {**valid, 'input': [_image_item()] * 8},
-            multimodal=True, multimodal_vectors=[_vec(1.0)] * 8,
-        )
-        self.assertEqual(status, 200)
-        self.assertEqual(len(mm.await_args.args[0]), 8)
-
-        status, _, _, _, mm = await self.request(
-            {**valid, 'input': ['t'] * 24 + [_image_item()] * 8},
+            {**valid, 'input': [_image_item()] * 32},
             multimodal=True, multimodal_vectors=[_vec(1.0)] * 32,
         )
         self.assertEqual(status, 200)
         self.assertEqual(len(mm.await_args.args[0]), 32)
+
+        status, _, _, _, mm = await self.request(
+            {**valid, 'input': ['t'] * 32 + [_image_item()] * 32},
+            multimodal=True, multimodal_vectors=[_vec(1.0)] * 64,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(len(mm.await_args.args[0]), 64)
 
         exact_max_img = base64.b64encode(b'\xff\xd8\xff' + b'a' * (api.MAX_IMAGE_BYTES - 3)).decode('ascii')
         status, _, _, _, mm = await self.request(
@@ -322,8 +322,8 @@ class EmbeddingAPITest(unittest.IsolatedAsyncioTestCase):
             ('base64_nul', [_image_item('image/jpeg', JPEG_B64 + '\x00')]),
             ('empty_data', [_image_item('image/jpeg', '')]),
             ('decoded_over_4mib', [_image_item('image/jpeg', oversized_img)]),
-            ('nine_images', [_image_item()] * 9),
-            ('mixed_nine_images', ['ok'] + [_image_item()] * 9),
+            ('thirty_three_images', [_image_item()] * 33),
+            ('mixed_thirty_three_images', ['ok'] + [_image_item()] * 33),
             ('total_over_64', ['t'] * 57 + [_image_item()] * 8),
             ('text_over_64', [{'type': 'text', 'text': 'x'}] * 65),
             ('unknown_text_key', [{'type': 'text', 'text': 'ok', 'extra': 1}]),

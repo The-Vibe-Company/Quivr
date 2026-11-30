@@ -30,7 +30,8 @@ Routes (all need `Authorization: Bearer $INFERENCE_API_KEY`, held only by the CP
 One GPU thread runs bounded slices in strict L0 > L1 > L2 order. Bulk embeds from different
 requests pool into length buckets (64/128/256/384/512/640) under `bulk_token_budget`, which a
 closed loop halves when L0's p95 queue wait passes 10 ms and regrows by 10%. A full bulk queue
-returns HTTP 429 with Retry-After. Aging keeps L0 bursts from starving the others: an L1 head
+returns HTTP 429 with Retry-After. Image and joint text+image slices keep their own throughput
+estimate, a 4,096-token floor and at most 16 items. Aging keeps L0 bursts from starving the others: an L1 head
 queued for 500 ms (L2: 2 s) runs ahead of L0, one slice at a time, never two in a row. Slice timing targets (15-20 ms) and the VRAM footprint are
 design targets that have NOT been measured on a live H100; confirm them at rollout.
 
@@ -125,6 +126,24 @@ def _expand_prefix_cache(base_cache, batch_size):
     return None
 
 
+def _to_cuda_bf16(value):
+    """Move tensors (in nested mappings, lists and tuples) to CUDA; floating tensors become bfloat16."""
+    import collections.abc
+
+    import torch
+    if isinstance(value, torch.Tensor):
+        if value.is_floating_point():
+            return value.to('cuda', dtype=torch.bfloat16, non_blocking=True)
+        return value.to('cuda', non_blocking=True)
+    if isinstance(value, collections.abc.Mapping):
+        return {key: _to_cuda_bf16(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_to_cuda_bf16(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_to_cuda_bf16(item) for item in value)
+    return value
+
+
 # One container, one CUDA context, many concurrent requests: a single scheduler thread owns the GPU.
 @app.cls(image=gpu_image, gpu=GPU, cpu=8, memory=32768, timeout=90,
          min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS, scaledown_window=300)
@@ -192,20 +211,11 @@ class Inference:
 
     def _embed_slice(self, modality, payloads):
         import numpy as np
-        import torch
-        if modality == 'text':
-            preprocess = getattr(self.embedder, 'preprocess', self.embedder.tokenize)
-            features = preprocess(payloads)
-            features = {
-                key: value.to('cuda', non_blocking=True) if isinstance(value, torch.Tensor) else value
-                for key, value in features.items()
-            }
-            embeddings = self.embedder(features)['sentence_embedding']
-            if embeddings.shape != (len(payloads), core.emb.DIMENSIONS):
-                raise RuntimeError('unexpected embedding shape')
-            embeddings = torch.nn.functional.normalize(embeddings.float(), p=2, dim=1, eps=1e-12)
-            vectors = np.ascontiguousarray(embeddings.cpu().numpy(), dtype='<f4')
-        else:
+        if modality == 'joint':
+            # `text` strictly before `image`: the prompt tokens follow <bos> (the legacy contract).
+            payloads = [{'text': payload['text'], 'image': payload['image']} for payload in payloads]
+        vectors = self._forward_bf16(modality, payloads)
+        if vectors is None:
             vectors = self.embedder.encode(payloads, prompt='', batch_size=len(payloads), show_progress_bar=False,
                                            convert_to_numpy=True, normalize_embeddings=True)
             if vectors.shape != (len(payloads), core.emb.DIMENSIONS):
@@ -216,6 +226,40 @@ class Inference:
         if not np.isfinite(vectors).all():
             raise RuntimeError('non-finite embeddings')
         return [row.tobytes() for row in vectors]
+
+    def _forward_bf16(self, modality, payloads):
+        """One direct BF16 forward pass: preprocess, move to CUDA, L2-normalize on the GPU.
+
+        Text, image and joint slices skip SentenceTransformer.encode's per-call overhead. Floating
+        point inputs such as `pixel_values` are cast to bfloat16 to match the weights. Returns
+        float32 rows, or None when this sentence-transformers build cannot preprocess the
+        multimodal payloads, in which case the caller falls back to `encode`.
+        """
+        import collections.abc
+
+        import numpy as np
+        import torch
+        preprocess = getattr(self.embedder, 'preprocess', None)
+        if modality == 'text' and preprocess is None:
+            preprocess = self.embedder.tokenize
+        if preprocess is None:
+            return None
+        try:
+            features = preprocess(payloads)
+        except (TypeError, ValueError, KeyError, AttributeError, NotImplementedError):
+            if modality == 'text':
+                raise
+            return None
+        if not isinstance(features, collections.abc.Mapping):
+            if modality == 'text':
+                raise RuntimeError('unexpected text features')
+            return None
+        features = _to_cuda_bf16(features)
+        embeddings = self.embedder(features)['sentence_embedding']
+        if embeddings.shape != (len(payloads), core.emb.DIMENSIONS):
+            raise RuntimeError('unexpected embedding shape')
+        embeddings = torch.nn.functional.normalize(embeddings.float(), p=2, dim=1, eps=1e-12)
+        return np.ascontiguousarray(embeddings.cpu().numpy(), dtype='<f4')
 
     def _prepare(self, request):
         """Token ids per pair, or None when even the instruction and an alert overflow the window."""
