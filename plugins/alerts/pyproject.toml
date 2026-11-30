@@ -11,5 +11,9 @@ license = "MIT"
 # The Quivr Plugin SDK is installed from the Quivr repository (see README.md).
 dependencies = ["quivr-plugin-sdk>=0.6.1,<0.7"]
 
+[project.optional-dependencies]
+# Optional title NLI soft features of the open classifier backend (README.md, "Title NLI").
+title-nli = ["onnxruntime>=1.17", "numpy>=1.26", "tokenizers>=0.15"]
+
 [tool.setuptools]
 packages = ["alerts"]

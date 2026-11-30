@@ -719,7 +719,11 @@ class CoreEntrypointTest(unittest.TestCase):
                     'ALERTS_CLASSIFY_CAL_A': '1.5', 'ALERTS_CLASSIFY_CAL_B': '-0.25',
                     'ALERTS_CLASSIFY_INSTRUCTION': 'Judge whether the article matches.',
                     'ALERTS_CLASSIFY_ARTICLE_PROBES': 'true', 'ALERTS_CLASSIFY_PROBE_INSTRUCTION': 'Is the statement true?',
-                    'ALERTS_CLASSIFY_PROBE_WEIGHTS': '-0.1,-0.2'}
+                    'ALERTS_CLASSIFY_PROBE_WEIGHTS': '-0.1,-0.2',
+                    'ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH': '/models/nli/model.onnx',
+                    'ALERTS_CLASSIFY_TITLE_NLI_TOKENIZER_PATH': '/models/nli/tokenizer.json',
+                    'ALERTS_CLASSIFY_TITLE_NLI_LABELS': 'entailment,neutral,contradiction',
+                    'ALERTS_CLASSIFY_TITLE_NLI_WEIGHTS': '-0.3580,0.3528'}
         env = {**ENV, 'QUIVR_DEMO_PLUGINS': '1', 'PATH': '/usr/bin', 'TYPESAFE_API_KEY': 'placeholder-typesafe-key'}
 
         def children(extra, role='worker'):

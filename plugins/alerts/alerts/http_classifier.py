@@ -9,7 +9,8 @@ Two opt-in-free defaults come from polarity research: the article goes first
 (one shared prefix across alerts) and the instruction asks for the same direction
 as the alert, so a reversed outcome (a rate cut for a hike) is a "no". Both stay
 overridable. Optional article polarity probes add one extra call per article, never
-per alert; see ``HTTPClassifier.article_polarity_margins``.
+per alert; see ``HTTPClassifier.article_polarity_margins``. Optional title NLI soft features
+(``alerts.title_nli``) add one local CPU call per article; see ``HTTPClassifier.title_nli_terms``.
 """
 from __future__ import annotations
 
@@ -22,6 +23,8 @@ import urllib.request
 from typing import Any
 
 from quivr_plugin import RetryableError, TerminalError
+
+from .title_nli import MIN_PROBABILITY, ONNXTitleNLIScorer, TitleNLIScorer
 
 URL_VARIABLE = "ALERTS_CLASSIFY_URL"
 DEFAULT_MODEL = "Qwen/Qwen3-Reranker-4B"
@@ -57,6 +60,11 @@ PROBE_STATEMENTS = (
 # (w_neg, w_down): the weights of the two probe margins in the joint logit, calibrated with the joint
 # parameters listed under "Article polarity probes" in README.md.
 DEFAULT_PROBE_WEIGHTS = (-0.0952, -0.1447)
+# (w_lpC, w_lpE): the weights of log(p_contradiction) and log(p_entailment) of the title NLI pair, calibrated with
+# the joint parameters listed under "Title NLI" in README.md.
+DEFAULT_TITLE_NLI_WEIGHTS = (-0.3580, 0.3528)
+TITLE_NLI_VARIABLES = ("ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH", "ALERTS_CLASSIFY_TITLE_NLI_TOKENIZER_PATH",
+                       "ALERTS_CLASSIFY_TITLE_NLI_LABELS", "ALERTS_CLASSIFY_TITLE_NLI_WEIGHTS")
 
 _RETRYABLE_STATUSES = (408, 429)
 
@@ -104,18 +112,35 @@ def _flag(env: dict[str, str], name: str) -> bool:
     raise TerminalError("classifier_misconfigured", f"{name} must be true or false.")
 
 
-def _weights(env: dict[str, str], name: str) -> tuple[float, float]:
+def _valid_weights(weights: tuple[float, ...]) -> bool:
+    return len(weights) == 2 and all(math.isfinite(w) and abs(w) <= MAX_CALIBRATION for w in weights)
+
+
+def _weights(env: dict[str, str], name: str, default: tuple[float, float] = DEFAULT_PROBE_WEIGHTS,
+             names: str = "w_neg and w_down") -> tuple[float, float]:
     raw = env.get(name, "").strip()
     if not raw:
-        return DEFAULT_PROBE_WEIGHTS
+        return default
     parts = raw.replace(",", " ").split()
     try:
         values = tuple(float(p) for p in parts)
     except ValueError:
         values = ()
-    if len(values) != 2 or not all(math.isfinite(v) and abs(v) <= MAX_CALIBRATION for v in values):
-        raise TerminalError("classifier_misconfigured", f"{name} must be two finite numbers, w_neg and w_down.")
+    if not _valid_weights(values):
+        raise TerminalError("classifier_misconfigured", f"{name} must be two finite numbers, {names}.")
     return values  # type: ignore[return-value]
+
+
+def _title_nli(env: dict[str, str]) -> TitleNLIScorer | None:
+    """The ONNX title NLI scorer when ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH is set, else None (the default)."""
+    model = env.get("ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH", "").strip()
+    if not model:
+        stray = [name for name in TITLE_NLI_VARIABLES[1:] if env.get(name, "").strip()]
+        if stray:
+            raise TerminalError("classifier_misconfigured", f"{stray[0]} needs ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH.")
+        return None
+    labels = env.get("ALERTS_CLASSIFY_TITLE_NLI_LABELS", "").replace(",", " ").split()
+    return ONNXTitleNLIScorer(model, env.get("ALERTS_CLASSIFY_TITLE_NLI_TOKENIZER_PATH", "").strip(), labels=labels or None)
 
 
 def _number(env: dict[str, str], name: str, default: float) -> float:
@@ -137,7 +162,8 @@ class HTTPClassifier:
     ``instruction`` is the polarity-aware ``POLARITY_INSTRUCTION`` unless given; an explicit empty string
     sends none, so the endpoint's own default applies. ``role_order="canonical"`` keeps the previous framing.
     ``article_polarity_probes`` (off by default) lets ``described.decide`` ask ``article_polarity_margins``
-    once per article and add ``w_neg * z_neg + w_down * z_down`` to a joint logit.
+    once per article and add ``w_neg * z_neg + w_down * z_down`` to a joint logit. ``title_nli`` (None by default)
+    lets it ask ``title_nli_terms`` once per article and add ``w_lpC * log(p_contradiction) + w_lpE * log(p_entailment)``.
     """
 
     name = "HTTP classifier"
@@ -146,7 +172,9 @@ class HTTPClassifier:
                  instruction: str | None = None, calibration_a: float = 1.0, calibration_b: float = 0.0,
                  timeout: float = TIMEOUT_SECONDS, article_polarity_probes: bool = False,
                  article_probe_instruction: str = PROBE_INSTRUCTION,
-                 article_probe_weights: tuple[float, float] = DEFAULT_PROBE_WEIGHTS) -> None:
+                 article_probe_weights: tuple[float, float] = DEFAULT_PROBE_WEIGHTS,
+                 title_nli: TitleNLIScorer | None = None,
+                 title_nli_weights: tuple[float, float] = DEFAULT_TITLE_NLI_WEIGHTS) -> None:
         if role_order not in ROLE_ORDERS:
             raise TerminalError("classifier_misconfigured", f"ALERTS_CLASSIFY_ROLE_ORDER must be one of {', '.join(ROLE_ORDERS)}.")
         if calibration_a <= 0 or max(abs(calibration_a), abs(calibration_b)) > MAX_CALIBRATION:
@@ -157,8 +185,10 @@ class HTTPClassifier:
             raise TerminalError("classifier_misconfigured", f"ALERTS_CLASSIFY_INSTRUCTION must be at most {MAX_INSTRUCTION_BYTES} bytes.")
         if not article_probe_instruction.strip() or _bytes(article_probe_instruction) > MAX_INSTRUCTION_BYTES:
             raise TerminalError("classifier_misconfigured", f"ALERTS_CLASSIFY_PROBE_INSTRUCTION must be 1 to {MAX_INSTRUCTION_BYTES} bytes.")
-        if len(article_probe_weights) != 2 or not all(math.isfinite(w) and abs(w) <= MAX_CALIBRATION for w in article_probe_weights):
+        if not _valid_weights(tuple(article_probe_weights)):
             raise TerminalError("classifier_misconfigured", "ALERTS_CLASSIFY_PROBE_WEIGHTS must be two finite numbers, w_neg and w_down.")
+        if not _valid_weights(tuple(title_nli_weights)):
+            raise TerminalError("classifier_misconfigured", "ALERTS_CLASSIFY_TITLE_NLI_WEIGHTS must be two finite numbers, w_lpC and w_lpE.")
         self.url = url
         self.model = model
         self._key = api_key
@@ -170,6 +200,8 @@ class HTTPClassifier:
         self.article_polarity_probes = article_polarity_probes
         self._probe_instruction = article_probe_instruction
         self.article_probe_weights = (float(article_probe_weights[0]), float(article_probe_weights[1]))
+        self.title_nli = title_nli
+        self.title_nli_weights = (float(title_nli_weights[0]), float(title_nli_weights[1]))
 
     @classmethod
     def from_environment(cls, environ: dict[str, str] | None = None) -> "HTTPClassifier | None":
@@ -189,6 +221,8 @@ class HTTPClassifier:
             article_polarity_probes=_flag(env, "ALERTS_CLASSIFY_ARTICLE_PROBES"),
             article_probe_instruction=env.get("ALERTS_CLASSIFY_PROBE_INSTRUCTION", "").strip() or PROBE_INSTRUCTION,
             article_probe_weights=_weights(env, "ALERTS_CLASSIFY_PROBE_WEIGHTS"),
+            title_nli=_title_nli(env),
+            title_nli_weights=_weights(env, "ALERTS_CLASSIFY_TITLE_NLI_WEIGHTS", DEFAULT_TITLE_NLI_WEIGHTS, "w_lpC and w_lpE"),
         )
 
     def judge(self, state: dict[str, Any], descriptions: list[str]) -> dict[str, float]:
@@ -221,6 +255,25 @@ class HTTPClassifier:
             return (0.0, 0.0)
         (_, z_neg), (_, z_down) = self._classify(article, list(PROBE_STATEMENTS), probe=True)
         return (z_neg, z_down)
+
+    def title_nli_terms(self, state: dict[str, Any], descriptions: list[str]) -> dict[str, float]:
+        """``{description: w_lpC * log(p_contradiction) + w_lpE * log(p_entailment)}`` of (title, description) pairs.
+
+        One scorer call for all the descriptions of an article; probabilities are clamped to [1e-6, 1] before the
+        log. An article without a title, or no description, makes no call and returns ``{}``: those pairs keep the
+        joint logit without the title terms. Failures raise like ``judge`` and are never replaced by a neutral value.
+        """
+        title = " ".join(_clean(str(state.get("title") or "")).split())
+        if self.title_nli is None or not title or not descriptions:
+            return {}
+        pairs = [(title, " ".join(_clean(d).split())) for d in descriptions]
+        answers = self.title_nli.score(pairs)
+        if not isinstance(answers, list) or len(answers) != len(pairs) or not all(
+                isinstance(a, tuple) and len(a) == 2 and all(type(p) in (int, float) and 0.0 <= p <= 1.0 for p in a) for a in answers):
+            raise TerminalError("classifier_invalid_answer", "The title NLI scorer answered without valid probabilities.")
+        w_c, w_e = self.title_nli_weights
+        return {d: w_c * math.log(max(p_c, MIN_PROBABILITY)) + w_e * math.log(max(p_e, MIN_PROBABILITY))
+                for d, (p_c, p_e) in zip(descriptions, answers)}
 
     def _body(self, article: str, alerts: list[str], *, probe: bool = False) -> bytes:
         body: dict[str, Any] = {"article": article, "alerts": alerts, "role_order": "article_first" if probe else self._role_order}

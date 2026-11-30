@@ -366,6 +366,10 @@ whichever backend the plugin environment selects.
 | `ALERTS_CLASSIFY_ARTICLE_PROBES` | `false` | `true` turns on the article polarity probes below |
 | `ALERTS_CLASSIFY_PROBE_INSTRUCTION` | built-in | Instruction of the probe request, at most 2048 bytes |
 | `ALERTS_CLASSIFY_PROBE_WEIGHTS` | `-0.0952, -0.1447` | `w_neg, w_down`, the weights of the two probe margins |
+| `ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH` | none | FP32 ONNX NLI model file; set, it turns on the title NLI below |
+| `ALERTS_CLASSIFY_TITLE_NLI_TOKENIZER_PATH` | `tokenizer.json` beside the model | Hugging Face `tokenizers` file |
+| `ALERTS_CLASSIFY_TITLE_NLI_LABELS` | `id2label` of a `config.json` beside the model, else `entailment, neutral, contradiction` | Label names in logit order |
+| `ALERTS_CLASSIFY_TITLE_NLI_WEIGHTS` | `-0.3580, 0.3528` | `w_lpC, w_lpE`, the weights of the two log-probabilities |
 
 The article is rendered once as text (title, source and mapped fields, then the body, cut
 to 16 KiB at a word boundary) and the descriptions go in requests of at most 64. The
@@ -405,8 +409,27 @@ Reference values measured on a polarity evaluation set (re-fit them on your own 
 | Default rubric, no probes | `0.60` | `0.7686` | `23.2620` | `-16.9474` | none |
 | With probes | `0.60` | `0.7619` | `28.0997` | `-22.4142` | `-0.0952`, `-0.1447` |
 
+**Title NLI (optional, off by default).** With `ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH` set, the plugin runs an
+NLI cross-encoder (for example an ONNX export of mDeBERTa-v3-base-mnli-fever-anli) on the CPU of the plugin
+process, never on a GPU, with the article title as premise and each jointly scored alert description as
+hypothesis. All the pairs of an article go in one call. The softmax probabilities, clamped to `[1e-6, 1]`,
+join the joint logit, so a title that reports the opposite outcome pushes the alert down:
+
+```text
+logit = joint_wz * z + joint_wc * c_max + [probe terms] + w_lpC * log(p_contradiction) + w_lpE * log(p_entailment) + joint_b
+```
+
+Install them with `pip install -e '.[title-nli]'` (`onnxruntime`, `numpy`, `tokenizers`). Missing packages,
+an unreadable model or tokenizer, or a quantized (INT8) graph fail described checks with
+`classifier_misconfigured`. Use the FP32 export: INT8 collapses the model towards "neutral". As for the probes, no call is made without a pair scored
+jointly, and a failure raises (`classifier_unavailable` when out of memory, else terminal) and is never
+replaced by a neutral value. An article without a title makes no call and keeps the logit without the title
+terms; the evidence then has no `title_nli: true`. Reference full-fit values (re-fit them on your own data):
+`stage1_gate_threshold` `0.60`, `joint_wz` `0.7013`, `joint_wc` `22.8464`, `joint_b` `-16.9639`, with the
+default `w_lpC, w_lpE`.
+
 Nothing changes for existing settings: `role_order: canonical`, your own instruction, your own
-calibration and Jev behave as before. The built-in rubric is the only changed default; to keep the
+calibration and Jev behave as before. Jev never uses the probes or the title NLI. The built-in rubric is the only changed default; to keep the
 endpoint's own rubric, point `ALERTS_CLASSIFY_INSTRUCTION` at it.
 
 ## Text notation
