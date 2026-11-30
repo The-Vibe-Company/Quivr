@@ -72,7 +72,7 @@ func (s *lookupStore) Read(_ context.Context, b content.Blob) ([]byte, error) {
 	return data, nil
 }
 
-func (s *lookupStore) add(t *testing.T, corpusID, recordID, versionID, text string, acl ...string) {
+func (s *lookupStore) add(t testing.TB, corpusID, recordID, versionID, text string, acl ...string) {
 	t.Helper()
 	ctx := context.Background()
 	m := content.Manifest{Kind: "manifest", Parts: []content.Part{{Key: "body", Role: "body", Content: content.Text{Kind: "text", Text: text}}}}
@@ -90,7 +90,7 @@ func (s *lookupStore) add(t *testing.T, corpusID, recordID, versionID, text stri
 		Provenance: map[string]any{}, Availability: content.Availability{State: "retrieval_ready", Current: true, Searchable: true}, Processing: content.Processing{State: "idle"}}
 }
 
-func lookupHandler(t *testing.T) (http.Handler, *lookupStore) {
+func lookupHandler(t testing.TB) (http.Handler, *lookupStore) {
 	t.Helper()
 	store := &lookupStore{records: map[string]content.Record{}, acls: map[string][]string{}, versions: map[string]content.StoredVersion{}, blobs: map[string][]byte{}}
 	store.add(t, "corpus", "rec-1", "ver-1", "first text")
@@ -109,7 +109,7 @@ func lookupHandler(t *testing.T) (http.Handler, *lookupStore) {
 	return handler, store
 }
 
-func lookupCall(t *testing.T, handler http.Handler, method, path, key string, body any, principals string) (int, map[string]any) {
+func lookupCall(t testing.TB, handler http.Handler, method, path, key string, body any, principals string) (int, map[string]any) {
 	t.Helper()
 	var payload []byte
 	if body != nil {

@@ -788,6 +788,27 @@ func (s Service) storedVersion(ctx context.Context, scope corpus.Scope, recordID
 	return stored, nil
 }
 func (s Service) versionFromStored(ctx context.Context, scope corpus.Scope, recordID, id string, stored StoredVersion) (Version, error) {
+	// The Manifest and text Blobs are independent reads: the text one runs
+	// beside the Manifest one, so a Version costs one Blob round trip instead
+	// of two. Errors keep their order: a failed Manifest read wins and stops
+	// the text read.
+	textCtx, cancelText := context.WithCancel(ctx)
+	defer cancelText()
+	type blobRead struct {
+		data []byte
+		err  error
+	}
+	textRead := make(chan blobRead, 1)
+	go func() {
+		// No caller's recovery reaches this goroutine: a panic fails the read.
+		defer func() {
+			if r := recover(); r != nil {
+				textRead <- blobRead{err: fmt.Errorf("text blob read panicked: %T", r)}
+			}
+		}()
+		data, err := s.Blobs.Read(textCtx, stored.TextBlob)
+		textRead <- blobRead{data, err}
+	}()
 	data, err := s.Blobs.Read(ctx, stored.ManifestBlob)
 	if err != nil {
 		return Version{}, err
@@ -796,7 +817,8 @@ func (s Service) versionFromStored(ctx context.Context, scope corpus.Scope, reco
 	if err = json.Unmarshal(data, &manifest); err != nil {
 		return Version{}, err
 	}
-	text, err := s.Blobs.Read(ctx, stored.TextBlob)
+	read := <-textRead
+	text, err := read.data, read.err
 	if err != nil {
 		return Version{}, err
 	}

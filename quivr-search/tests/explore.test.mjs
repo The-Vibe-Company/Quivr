@@ -948,13 +948,20 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
     { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
   ]);
 
-  // 2b. Advancing past the 30s TTL expires the negative cache: the next search re-probes legacy
-  //     and caches its rejection anew so the following search skips legacy again.
+  // 2b. Past the 30s TTL the rejection is stale, not gone: the search still asks ONLY ["photos"]
+  //     (no refused search, no per-corpus fan-out, no re-search) and one background probe of
+  //     legacy alone re-caches its rejection.
   t.mock.timers.tick(15_001);
   const beforeExpired = calls.length;
   const afterExpiry = await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  await new Promise((resolve) => setImmediate(resolve));
   const reprobed = calls.slice(beforeExpired);
-  assert.ok(reprobed.some((b) => b.corpus_ids.includes("legacy")), "expired cache must re-probe legacy");
+  assert.deepEqual(
+    reprobed.map((b) => b.corpus_ids),
+    [["legacy"], ["photos"]],
+    "a stale rejection probes legacy once in the background and searches photos alone",
+  );
+  assert.deepEqual(reprobed[0], { query: "harbor", corpus_ids: ["legacy"], limit: 1, include_media: true, filter: { modalities: ["image"] } });
   assert.equal(afterExpiry.items.length, 1);
   assert.deepEqual(afterExpiry.excluded_corpora, [
     { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
@@ -963,6 +970,15 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
   await explorer.page(new URLSearchParams({ q: "boats", modality: "image" }));
   assert.equal(calls.length, beforeRecached + 1);
   assert.deepEqual(calls.at(-1).corpus_ids, ["photos"]);
+
+  // 2c. Past the stale window the rejection is forgotten and the full path re-probes legacy in line.
+  t.mock.timers.tick(30_000 + 10 * 60_000 + 1);
+  const beforeForgotten = calls.length;
+  const forgotten = await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  assert.ok(calls.slice(beforeForgotten).some((b) => b.corpus_ids.length === 2), "a forgotten rejection searches both corpora");
+  assert.deepEqual(forgotten.excluded_corpora, [
+    { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
+  ]);
 
   // 3. When ALL corpora reject modality filtering, falls back to metadata.source_type (+ lexical on model_unavailable),
   //    and caches every rejecting corpus so a subsequent multi-corpus request when all are cached returns empty 200
@@ -1037,6 +1053,41 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
     (err) => err.status === 409 && err.code === "generation_conflict",
   );
   assert.equal(conflictCalls, 1);
+});
+
+test("Explorer modality=image search searches a corpus again once its background probe finds it rebuilt", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  const calls = [];
+  let rebuilt = false;
+  const explorer = createExplorer({
+    upstream: async (path, _method, body) => {
+      if (path === "/v0/search") {
+        calls.push(body.corpus_ids);
+        if (!rebuilt && body.corpus_ids.includes("legacy"))
+          return { status: 422, data: { code: "modality_filter_unavailable" } };
+        return { status: 200, data: { items: [{ record_id: "rec_photo", version_id: "ver_rec_photo", rank: 1 }] } };
+      }
+      if (path === "/v0/records/rec_photo") return { status: 200, data: imageRecord("rec_photo", "photos") };
+      if (path === "/v0/records/rec_photo/versions/ver_rec_photo")
+        return { status: 200, data: imageVersion("rec_photo", "Harbor sunrise") };
+      return { status: 200, data: { name: path.split("/").at(-1), effective_retrieval: { fields: [] } } };
+    },
+    picked: async () => ["legacy", "photos"],
+    demo: () => "legacy",
+    history: { note() {}, of: () => [] },
+  });
+  await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  rebuilt = true;
+  t.mock.timers.tick(30_001);
+  calls.length = 0;
+  const stale = await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(calls, [["legacy"], ["photos"]]);
+  assert.deepEqual(stale.excluded_corpora, [{ corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" }]);
+  calls.length = 0;
+  const fresh = await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  assert.deepEqual(calls, [["legacy", "photos"]]);
+  assert.equal(fresh.excluded_corpora, undefined);
 });
 
 test("Explorer modality=image browse isolates filter_too_broad/metadata_filter_unavailable via split cursor and scans legacy corpora", async () => {
