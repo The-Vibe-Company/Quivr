@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -379,5 +380,92 @@ func TestBundlesKeepCandidateThumbnails(t *testing.T) {
 	}
 	if byID["r1"] == nil || byID["r1"].Thumbnail != thumb || byID["r2"] == nil || byID["r2"].Thumbnail != nil {
 		t.Fatalf("bundle thumbnails not propagated: %+v", byID)
+	}
+}
+
+func TestMultimodalRequestGoldens(t *testing.T) {
+	cfg := mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", "")
+	const instruction = `"instruction":"Given a news photo search query, judge whether the photo (its visual content and, when present, its caption and metadata) directly illustrates the query"`
+	for _, tc := range []struct {
+		name, query string
+		cfg         configuration
+		captions    []string
+		want        string
+	}{
+		{
+			// No entity aspect and no weak caption: the body is the pre-aspect shape, byte for byte.
+			name: "without aspects", query: "harbour storm", cfg: cfg,
+			captions: []string{"Storm waves hit the harbour wall at night, flooding the quay and the old fish market."},
+			want:     `{"query":"harbour storm",` + instruction + `,"documents":[{"text":"[CAPTION] Storm waves hit the harbour wall at night, flooding the quay and the old fish market.","image_base64":"/9j/4GpwZWcA"}],"raw_score":true}`,
+		},
+		{
+			name: "weak caption flagged", query: "harbour storm", cfg: cfg,
+			captions: []string{"Storm over the harbour.", "A view."},
+			want:     `{"query":"harbour storm",` + instruction + `,"documents":[{"text":"[CAPTION] Storm over the harbour.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A view.","image_base64":"/9j/4GpwZWcB","weak_caption":true}],"raw_score":true}`,
+		},
+		{
+			name: "with aspects", query: "Lena Varga portrait", cfg: cfg,
+			captions: []string{"Singer Lena Varga poses for a portrait in her studio.", "A portrait of a fisherman at dawn."},
+			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"text":"[CAPTION] Singer Lena Varga poses for a portrait in her studio.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A portrait of a fisherman at dawn.","image_base64":"/9j/4GpwZWcB"}],"raw_score":true,"aspects":[{"text":"Lena Varga","role":"entity"},{"text":"portrait","role":"descriptor"}]}`,
+		},
+		{
+			// Without captions there is no text to weigh: no weak flag, aspects still come from the evidence.
+			name: "captions off", query: "Lena Varga portrait",
+			cfg:      mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", `,"rerank_multimodal_send_caption":false`),
+			captions: []string{"Singer Lena Varga poses for a portrait.", "A view."},
+			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"image_base64":"/9j/4GpwZWcA"},{"image_base64":"/9j/4GpwZWcB"}],"raw_score":true,"aspects":[{"text":"Lena Varga","role":"entity"},{"text":"portrait","role":"descriptor"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(buildMultimodalRequest(tc.cfg, tc.query, captionedPhotos(tc.captions...)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(raw) != tc.want {
+				t.Fatalf("request body\n got: %s\nwant: %s", raw, tc.want)
+			}
+		})
+	}
+}
+
+func TestWeakPhotoCaption(t *testing.T) {
+	query := tokenSetOf("harbour storm")
+	long := "Fishermen repair their nets on the quay while the morning ferry leaves for the islands."
+	for caption, want := range map[string]bool{
+		"":                        true,  // captionless
+		"A view.":                 true,  // short and generic
+		"Storm over the harbour.": false, // short but about the query
+		"Harbours":                false, // stems match
+		long:                      false, // long enough to carry its own evidence
+	} {
+		if got := weakPhotoCaption(captionedPhoto(0, caption), query); got != want {
+			t.Errorf("weakPhotoCaption(%q) = %v, want %v", caption, got, want)
+		}
+	}
+}
+
+func TestCallMultimodalRerankerSendsAspects(t *testing.T) {
+	mm := newMMServer(t, func(photo int) float64 { return float64(photo) })
+	cfg := mmConfig(t, "http://text.example.invalid/rerank", mm.srv.URL, "")
+	r := retriever{client: newRerankHTTPClient()}
+	photos := captionedPhotos("Singer Lena Varga poses for a portrait in her studio.", "A portrait of a fisherman at dawn.")
+	margins, err := r.callMultimodalReranker(context.Background(), cfg, "Lena Varga portrait", photos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(margins) != 2 || margins[0] != 0 || margins[1] != 1 {
+		t.Fatalf("unexpected margins %v", margins)
+	}
+	if _, err := r.callMultimodalReranker(context.Background(), cfg, "harbour storm", photos); err != nil {
+		t.Fatal(err)
+	}
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+	want := []any{map[string]any{"text": "Lena Varga", "role": "entity"}, map[string]any{"text": "portrait", "role": "descriptor"}}
+	if got := mm.bodies[0]["aspects"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("aspects sent = %#v, want %#v", got, want)
+	}
+	if _, ok := mm.bodies[1]["aspects"]; ok {
+		t.Fatalf("a query without an entity aspect must omit the field: %v", mm.bodies[1])
 	}
 }

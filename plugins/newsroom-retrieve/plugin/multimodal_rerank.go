@@ -38,6 +38,10 @@ const (
 	// longer query is cut on a rune boundary rather than refused.
 	maxMultimodalQueryBytes = 2048
 	maxMultimodalDocBytes   = 8 * 1024
+	// weakCaptionMaxRunes is the caption length under which a photo whose
+	// title and caption share no content word with the query is flagged
+	// weak_caption (see weakPhotoCaption).
+	weakCaptionMaxRunes = 80
 )
 
 // defaultMultimodalInstruction asks about the pixels, not only the caption:
@@ -159,17 +163,36 @@ func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration,
 type multimodalDocument struct {
 	Text        string `json:"text,omitempty"`
 	ImageBase64 string `json:"image_base64"`
+	// WeakCaption flags a short caption that says nothing about the query.
+	// An endpoint deployed with MM_WEAK_CAPTION_IMAGE_ONLY=on scores such a
+	// photo on its pixels alone, because a generic caption anchors even a VLM
+	// on its text. Other endpoints score it with the caption as usual.
+	WeakCaption bool `json:"weak_caption,omitempty"`
 }
 
-// callMultimodalReranker posts the photos to the VLM endpoint and returns their
-// yes/no logit margins in photo order.
-func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration, query string, photos []*recordBundle) ([]float64, error) {
+// multimodalRequest is the POST /v1/rerank-multimodal body. Aspects is set
+// only for "<entity> <descriptor>" queries (see multimodalAspects).
+type multimodalRequest struct {
+	Query       string               `json:"query"`
+	Instruction string               `json:"instruction"`
+	Documents   []multimodalDocument `json:"documents"`
+	RawScore    bool                 `json:"raw_score"`
+	Aspects     []multimodalAspect   `json:"aspects,omitempty"`
+}
+
+// buildMultimodalRequest builds the VLM request for query and photos.
+func buildMultimodalRequest(cfg configuration, query string, photos []*recordBundle) multimodalRequest {
 	docs := make([]multimodalDocument, len(photos))
+	var queryStems map[string]bool
 	for i, b := range photos {
 		docs[i].ImageBase64 = base64.StdEncoding.EncodeToString(b.Thumbnail.Data)
 		if cfg.multimodalSendCaption() {
 			if text, ok := buildPhotoSurrogate(b, min(cfg.RerankPhotoMaxChars, maxMultimodalDocBytes/4)); ok {
 				docs[i].Text = truncateUTF8Bytes(text, maxMultimodalDocBytes)
+				if queryStems == nil {
+					queryStems = tokenSetOf(query)
+				}
+				docs[i].WeakCaption = weakPhotoCaption(b, queryStems)
 			}
 		}
 	}
@@ -177,12 +200,36 @@ func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration
 	if instruction == "" {
 		instruction = defaultMultimodalInstruction
 	}
-	body, err := json.Marshal(struct {
-		Query       string               `json:"query"`
-		Instruction string               `json:"instruction"`
-		Documents   []multimodalDocument `json:"documents"`
-		RawScore    bool                 `json:"raw_score"`
-	}{truncateUTF8Bytes(query, maxMultimodalQueryBytes), instruction, docs, true})
+	query = truncateUTF8Bytes(query, maxMultimodalQueryBytes)
+	return multimodalRequest{
+		Query:       query,
+		Instruction: instruction,
+		Documents:   docs,
+		RawScore:    true,
+		Aspects:     multimodalAspects(query, photos),
+	}
+}
+
+// weakPhotoCaption reports whether a photo's caption is weak for the query:
+// shorter than weakCaptionMaxRunes (or absent), and its title and caption
+// share no content word with the query.
+func weakPhotoCaption(b *recordBundle, queryStems map[string]bool) bool {
+	title, caption := photoTitleAndCaption(b)
+	if utf8.RuneCountInString(caption) >= weakCaptionMaxRunes {
+		return false
+	}
+	for stem := range tokenSetOf(title + " " + caption) {
+		if queryStems[stem] {
+			return false
+		}
+	}
+	return true
+}
+
+// callMultimodalReranker posts the photos to the VLM endpoint and returns their
+// yes/no logit margins in photo order.
+func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration, query string, photos []*recordBundle) ([]float64, error) {
+	body, err := json.Marshal(buildMultimodalRequest(cfg, query, photos))
 	if err != nil {
 		return nil, errors.New("could not encode multimodal reranker request")
 	}
