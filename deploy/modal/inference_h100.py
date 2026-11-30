@@ -388,17 +388,33 @@ def _get_or_build_static_prefix_cache(cache_store, model, static_ids):
     return base_cache
 
 
-def _build_prefix_cache_from_ids(model, cache_store, prefix_ids, static_ids=None):
+def _clear_model_rope_deltas(model):
+    inner = getattr(model, 'model', None)
+    if inner is not None and hasattr(inner, 'rope_deltas'):
+        inner.rope_deltas = None
+
+
+def _is_mrope_model(model):
+    """True for Qwen3-VL-style M-RoPE models that expect 4-channel `(4, B, S)` position_ids."""
+    inner = getattr(model, 'model', None)
+    return (hasattr(inner, 'get_rope_index') or hasattr(model, 'get_rope_index')
+            or hasattr(inner, 'rope_deltas'))
+
+
+def _build_prefix_cache_from_ids(model, cache_store, prefix_ids, static_ids=None, *, multimodal=False):
     """Build batch=1 KV cache for `prefix_ids`, reusing cached `static_ids` KV when it matches."""
     import torch
 
+    _clear_model_rope_deltas(model)
     prefix_len = len(prefix_ids)
     if prefix_len <= 0:
         return 0, None
+    use_mrope = multimodal or _is_mrope_model(model)
     try:
         if (static_ids and len(static_ids) <= prefix_len
                 and list(prefix_ids[:len(static_ids)]) == list(static_ids)):
             static_cache = _get_or_build_static_prefix_cache(cache_store, model, static_ids)
+            _clear_model_rope_deltas(model)
             if static_cache is not None:
                 if len(static_ids) == prefix_len:
                     return prefix_len, static_cache
@@ -406,30 +422,30 @@ def _build_prefix_cache_from_ids(model, cache_store, prefix_ids, static_ids=None
                 if seed_cache is not None:
                     delta_ids = torch.tensor([list(prefix_ids[len(static_ids):])], dtype=torch.long, device='cuda')
                     full_mask = torch.ones((1, prefix_len), dtype=torch.long, device='cuda')
-                    position_ids = torch.arange(len(static_ids), prefix_len, dtype=torch.long,
-                                                device='cuda').unsqueeze(0)
+                    text_positions = torch.arange(len(static_ids), prefix_len, dtype=torch.long,
+                                                  device='cuda').unsqueeze(0)
+                    # Qwen3-VL requires explicit 4-channel (4, 1, delta_len) position_ids so
+                    # extending seed_cache never consumes stale rope_deltas from prior calls.
+                    position_ids = text_positions.unsqueeze(0).expand(4, -1, -1) if use_mrope else text_positions
                     out = model(input_ids=delta_ids, attention_mask=full_mask, position_ids=position_ids,
                                 past_key_values=seed_cache, use_cache=True, logits_to_keep=1)
                     extended = getattr(out, 'past_key_values', None)
                     if extended is not None and _cache_seq_length(extended) == prefix_len:
                         return prefix_len, extended
     except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
-        pass
+        _clear_model_rope_deltas(model)
     try:
+        _clear_model_rope_deltas(model)
         ids_tensor = torch.tensor([list(prefix_ids)], dtype=torch.long, device='cuda')
         out = model(input_ids=ids_tensor, use_cache=True, logits_to_keep=1)
+        _clear_model_rope_deltas(model)
         base_cache = getattr(out, 'past_key_values', None)
         if base_cache is None or _cache_seq_length(base_cache) != prefix_len:
             return 0, None
         return prefix_len, base_cache
     except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
+        _clear_model_rope_deltas(model)
         return 0, None
-
-
-def _clear_model_rope_deltas(model):
-    inner = getattr(model, 'model', None)
-    if inner is not None and hasattr(inner, 'rope_deltas'):
-        inner.rope_deltas = None
 
 
 def _compute_mm_position_ids(model, suffix_features, prefix_len, full_mask):
@@ -570,6 +586,10 @@ class Inference:
         self.tokenizer = AutoTokenizer.from_pretrained('/models/reranker', local_files_only=True,
                                                        trust_remote_code=False)
         self.tokenizer.padding_side = 'left'
+        # Separate CPU tokenizer instance for L1 /v1/classify so L1 bursts never lock-contend with L0 /rerank.
+        self.classify_tokenizer = AutoTokenizer.from_pretrained('/models/reranker', local_files_only=True,
+                                                                trust_remote_code=False)
+        self.classify_tokenizer.padding_side = 'left'
         self.prefix = self.tokenizer.encode(QWEN_PREFIX, add_special_tokens=False)
         self.suffix = self.tokenizer.encode(QWEN_SUFFIX, add_special_tokens=False)
         self.label_ids = [self.tokenizer.convert_tokens_to_ids(label) for label in ('no', 'yes')]
@@ -666,13 +686,16 @@ class Inference:
             attn_implementation='sdpa').to('cuda').eval()
 
     def _init_preprocess_worker(self):
-        """Dedicated CPU preprocess threads (embed prefetch + text/VL scoring) off the GPU thread."""
+        """Dedicated CPU preprocess threads (embed prefetch + L0 rerank + L1 classify + VL) off GPU."""
         import concurrent.futures
         import threading
         self.cpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='preprocess')
         self.preprocess_lock = threading.Lock()  # held by the CPU prefetch while it preprocesses
         self.score_cpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='score_prep')
         self.score_preprocess_lock = threading.Lock()
+        self.classify_cpu_thread = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix='classify_prep')
+        self.classify_preprocess_lock = threading.Lock()
         self.mm_cpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='mm_prep')
         self.mm_preprocess_lock = threading.Lock()
         self._static_prefix_caches = collections.OrderedDict()
@@ -697,8 +720,13 @@ class Inference:
 
             prepare_score = None
             if getattr(self, 'tokenizer', None) is not None and hasattr(self, 'score_cpu_thread'):
+                classify_pool = getattr(self, 'classify_cpu_thread', self.score_cpu_thread)
+
                 async def prepare_score(score):
-                    return await loop.run_in_executor(self.score_cpu_thread, self._prepare_score_request, score)
+                    # Separate L1 /v1/classify (elastic != None) from L0 /rerank so L1 bursts never
+                    # head-of-line block L0 CPU tokenization.
+                    pool = classify_pool if score.elastic is not None else self.score_cpu_thread
+                    return await loop.run_in_executor(pool, self._prepare_score_request, score)
 
             prepare_mm_score = None
             if getattr(self, 'mm_processor', None) is not None and hasattr(self, 'mm_cpu_thread'):
@@ -884,17 +912,24 @@ class Inference:
         }
 
     def _prepare_score_request(self, request):
-        """CPU thread: tokenize, plan batches, pre-pad/pack and pin host tensors for rerank."""
+        """CPU thread: tokenize, plan batches, pre-pad/pack and pin host tensors for rerank/classify."""
         import contextlib
 
-        lock = getattr(self, 'score_preprocess_lock', None)
+        use_classify_tok = (
+            request.elastic is not None
+            and getattr(self, 'classify_tokenizer', None) is not None
+        )
+        tokenizer = self.classify_tokenizer if use_classify_tok else self.tokenizer
+        lock = getattr(self, 'classify_preprocess_lock' if use_classify_tok else 'score_preprocess_lock', None)
         with (lock if lock is not None else contextlib.nullcontext()):
-            inputs = self._prepare(request)
+            inputs = self._prepare(request, tokenizer=tokenizer)
             if inputs is None or any(len(pair['input_ids']) > RERANKER_MAX_TOKENS for pair in inputs):
                 return None
-            static_ids = self._text_static_prefix_ids(request.instruction)
-            pad_primary = lambda batch: _pin_memory(dict(self.tokenizer.pad(batch, padding=True,  # noqa: E731
-                                                                            return_tensors='pt')))
+            static_ids = self._text_static_prefix_ids(
+                request.instruction, tokenizer=tokenizer,
+                cache_attr='_classify_static_prefix_ids' if use_classify_tok else '_static_prefix_ids')
+            pad_primary = lambda batch: _pin_memory(dict(tokenizer.pad(batch, padding=True,  # noqa: E731
+                                                                       return_tensors='pt')))
             funnel_model = getattr(self, 'funnel_reranker', None)
             use_funnel = (
                 RERANKER_FUNNEL is not None
@@ -1066,7 +1101,10 @@ class Inference:
 
     def _mm_score_standard(self, features, count):
         cuda_features = _to_cuda_bf16(features)
-        logits = self.mm_reranker(**cuda_features, use_cache=False, logits_to_keep=1).logits[:, -1, :]
+        try:
+            logits = self.mm_reranker(**cuda_features, use_cache=False, logits_to_keep=1).logits[:, -1, :]
+        finally:
+            _clear_model_rope_deltas(self.mm_reranker)
         return core.mm_margins(logits[:, [core.MM_NO_TOKEN_ID, core.MM_YES_TOKEN_ID]].float().tolist(), count)
 
     def _mm_score(self, request):
@@ -1091,7 +1129,8 @@ class Inference:
                 if mm_cache_store is None:
                     mm_cache_store = self._mm_static_prefix_caches = collections.OrderedDict()
                 prefix_len, base_cache = _build_prefix_cache_from_ids(
-                    self.mm_reranker, mm_cache_store, prepared['prefix_ids'], prepared['static_ids'])
+                    self.mm_reranker, mm_cache_store, prepared['prefix_ids'], prepared['static_ids'],
+                    multimodal=True)
 
             batch_indices = []
             batch_scores = []

@@ -687,6 +687,7 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(inference.gpu_thread.shutdown, wait=True)
         self.addCleanup(inference.cpu_thread.shutdown, wait=True)
         self.addCleanup(inference.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.classify_cpu_thread.shutdown, wait=True)
         self.addCleanup(inference.mm_cpu_thread.shutdown, wait=True)
         return module, inference
 
@@ -748,8 +749,10 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(overflow)
             self.assertEqual(len(threads['gpu']), gpu_count_before)
 
-        self.assertTrue(threads['tok'] and all(name.startswith('score_prep') for name in threads['tok']))
-        self.assertTrue(threads['pad'] and all(name.startswith('score_prep') for name in threads['pad']))
+        self.assertTrue(threads['tok'] and any(name.startswith('score_prep') for name in threads['tok']))
+        self.assertTrue(any(name.startswith('classify_prep') for name in threads['tok']))
+        self.assertTrue(threads['pad'] and all(
+            name.startswith(('score_prep', 'classify_prep')) for name in threads['pad']))
         self.assertTrue(threads['gpu'] and all(name.startswith('cuda') for name in threads['gpu']))
         # Host tensors were pinned on the CPU thread before reaching gpu_thread.
         self.assertEqual(len(received_prepared), 2)
@@ -929,6 +932,7 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(inference.gpu_thread.shutdown, wait=True)
         self.addCleanup(inference.cpu_thread.shutdown, wait=True)
         self.addCleanup(inference.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.classify_cpu_thread.shutdown, wait=True)
         self.addCleanup(inference.mm_cpu_thread.shutdown, wait=True)
 
         threads = {'tok': [], 'gpu': []}
@@ -981,6 +985,61 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(packed['cu_seq_lens_q'].is_pinned())
         self.assertTrue(packed['last_token_indices'].is_pinned())
         self.assertEqual(packed['num_seqs'], 3)
+
+    async def test_l1_classify_cpu_prep_never_blocks_l0_rerank_cpu_prep(self):
+        """P2-2: L0 /rerank and L1 /v1/classify tokenize concurrently on separate CPU threads."""
+        fake_torch = fake_torch_module()
+        _, inference = self.make_inference()
+        overlap = threading.Barrier(2, timeout=TIMEOUT_S)
+        threads = {'rerank': [], 'classify': []}
+
+        class IsolatedTokenizer:
+            def __init__(self, bucket):
+                self.bucket = bucket
+                self.truncation_side = 'right'
+
+            def __call__(self, texts, add_special_tokens=False, truncation=False, max_length=None, verbose=False):
+                threads[self.bucket].append(threading.current_thread().name)
+                if len(threads[self.bucket]) == 1:
+                    overlap.wait()  # opens ONLY if L0 rerank and L1 classify tokenize simultaneously!
+                ids = [[ord(c) for c in text] for text in texts]
+                return {'input_ids': [row[:max_length] if truncation else row for row in ids]}
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) for c in text]
+
+            def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+                return ''.join(map(chr, ids))
+
+            def pad(self, items, padding=True, return_tensors='pt'):
+                max_len = max(len(item['input_ids']) for item in items)
+                ids = [[0] * (max_len - len(it['input_ids'])) + list(it['input_ids']) for it in items]
+                masks = [[0] * (max_len - len(it['input_ids'])) + [1] * len(it['input_ids']) for it in items]
+                return {'input_ids': MiniTensor(ids, dtype='long', device='cpu'),
+                        'attention_mask': MiniTensor(masks, dtype='long', device='cpu')}
+
+        inference.tokenizer = IsolatedTokenizer('rerank')
+        inference.classify_tokenizer = IsolatedTokenizer('classify')
+        inference.prefix = [1, 2, 3]
+        inference.suffix = [4, 5]
+        inference._run_slice = lambda kind, key, payloads, prepared=None: [
+            [float(i) for i in range(len(req.pairs))] for req in payloads
+        ]
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            frontend = inference._frontend()
+            self.addCleanup(frontend.close)
+            cls_req = core.parse_classify_request({
+                'article': 'harbour storm warning', 'alerts': ['storm', 'strike'], 'role_order': 'article_first'})
+            rerank_req = rr.parse_request({'query': 'harbour', 'texts': ['doc alpha', 'doc beta']})
+            cls_task = asyncio.create_task(frontend.classify(cls_req))
+            rerank_task = asyncio.create_task(frontend.rerank(rerank_req))
+            cls_out, rerank_out = await asyncio.wait_for(asyncio.gather(cls_task, rerank_task), TIMEOUT_S)
+
+        self.assertEqual(cls_out, [0.0, 1.0])
+        self.assertEqual(rerank_out, [0.0, 1.0])
+        self.assertTrue(threads['rerank'] and all(n.startswith('score_prep') for n in threads['rerank']))
+        self.assertTrue(threads['classify'] and all(n.startswith('classify_prep') for n in threads['classify']))
 
 
 if __name__ == '__main__':

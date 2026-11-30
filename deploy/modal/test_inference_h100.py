@@ -2004,6 +2004,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(w_default.gpu_thread.shutdown, wait=True)
         self.addCleanup(w_default.cpu_thread.shutdown, wait=True)
         self.addCleanup(w_default.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_default.classify_cpu_thread.shutdown, wait=True)
         self.addCleanup(w_default.mm_cpu_thread.shutdown, wait=True)
         fp_calls = [e for e in events if e[0] == 'from_pretrained']
         self.assertEqual(len(fp_calls), 1)
@@ -2027,6 +2028,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(w_opt.gpu_thread.shutdown, wait=True)
         self.addCleanup(w_opt.cpu_thread.shutdown, wait=True)
         self.addCleanup(w_opt.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_opt.classify_cpu_thread.shutdown, wait=True)
         self.addCleanup(w_opt.mm_cpu_thread.shutdown, wait=True)
 
         # Quantize runs ONLY on primary 4B and strictly BEFORE layer.compile.
@@ -2077,6 +2079,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(worker.gpu_thread.shutdown, wait=True)
         self.addCleanup(worker.cpu_thread.shutdown, wait=True)
         self.addCleanup(worker.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(worker.classify_cpu_thread.shutdown, wait=True)
         self.addCleanup(worker.mm_cpu_thread.shutdown, wait=True)
 
         with patch.dict(sys.modules, {'torch': fake_torch}):
@@ -2156,6 +2159,241 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f'reranker_funnel_bypassed_total 1\n', metrics_text)
             self.assertIn(f'reranker_funnel_kept_docs_total {3 + len(kept)}\n', metrics_text)
             self.assertIn(f'reranker_funnel_dropped_docs_total {len(dropped)}\n', metrics_text)
+
+    def test_vlm_post_fallback_clears_rope_deltas_and_extends_seed_cache_with_4d_position_ids(self):
+        """Regression test (P1-1): _mm_score_standard must not poison subsequent VLM prefix-cache RoPE."""
+        fake_torch = fake_torch_module()
+        mod, _ = load_entrypoint({'MM_RERANKER_MODEL': 'Qwen/Qwen3-VL-Reranker-2B'})
+        image_pad = 9001
+
+        class Img:
+            def __init__(self, tag):
+                self.width, self.height = 512, 352
+                self.pixel_tag = tag
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class VlmTokenizer:
+            padding_side = 'left'
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) + 10 for c in text]
+
+            def convert_tokens_to_ids(self, tok):
+                return image_pad if tok == '<|image_pad|>' else None
+
+        class VlmProcessor:
+            def __init__(self):
+                self.tokenizer = VlmTokenizer()
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                parts = []
+                for item in messages[1]['content']:
+                    parts.append('<IMG>' if item['type'] == 'image' else item['text'])
+                return 'SYS|' + ''.join(parts) + '|END'
+
+            def __call__(self, text, images=None, padding=True, do_resize=False, return_tensors='pt'):
+                rows, types_rows, grids = [], [], []
+                img_idx = 0
+                for prompt in text:
+                    ids, tts = [], []
+                    i = 0
+                    while i < len(prompt):
+                        if prompt.startswith('<IMG>', i):
+                            ids.extend([image_pad] * 4)
+                            tts.extend([1] * 4)
+                            grids.append([1, 2, 2])
+                            img_idx += 1
+                            i += 5
+                        else:
+                            ids.append(ord(prompt[i]) + 10)
+                            tts.append(0)
+                            i += 1
+                    rows.append(ids)
+                    types_rows.append(tts)
+                width = max(len(r) for r in rows)
+                padded_ids = [[0] * (width - len(r)) + r for r in rows]
+                padded_mask = [[0] * (width - len(r)) + [1] * len(r) for r in rows]
+                padded_types = [[0] * (width - len(t)) + t for t in types_rows]
+                out = {
+                    'input_ids': MiniTensor(padded_ids, dtype='long', device='cpu'),
+                    'attention_mask': MiniTensor(padded_mask, dtype='long', device='cpu'),
+                    'mm_token_type_ids': MiniTensor(padded_types, dtype='long', device='cpu'),
+                }
+                if images:
+                    out['pixel_values'] = MiniTensor([img.pixel_tag for img in images], dtype='float', device='cpu')
+                    out['image_grid_thw'] = MiniTensor(grids, dtype='long', device='cpu')
+                return out
+
+        class StrictRopeQwen3VLInner:
+            def __init__(self):
+                self.rope_deltas = None
+
+            def get_rope_index(self, input_ids, image_grid_thw=None, attention_mask=None, mm_token_type_ids=None):
+                id_rows = input_ids.tolist()
+                mask_rows = attention_mask.tolist()
+                t_rows, h_rows, w_rows = [], [], []
+                for ids, mask in zip(id_rows, mask_rows):
+                    tr, hr, wr = [], [], []
+                    pos, img_seen = 0, 0
+                    for tok, m in zip(ids, mask):
+                        if not m:
+                            tr.append(1); hr.append(1); wr.append(1)
+                        elif tok == image_pad:
+                            tr.append(pos); hr.append(pos + (img_seen // 2)); wr.append(pos + (img_seen % 2))
+                            img_seen += 1
+                            if img_seen == 4:
+                                pos += 2
+                                img_seen = 0
+                        else:
+                            tr.append(pos); hr.append(pos); wr.append(pos)
+                            pos += 1
+                    t_rows.append(tr); h_rows.append(hr); w_rows.append(wr)
+                return MiniTensor([t_rows, h_rows, w_rows], dtype='long', device='cuda'), None
+
+        class StrictRopeQwen3VL:
+            """Reproduces Qwen3-VL rope_deltas caching: stale deltas corrupt 2D position_ids or raise."""
+
+            def __init__(self):
+                self.config = types.SimpleNamespace(image_token_id=image_pad)
+                self.model = StrictRopeQwen3VLInner()
+                self.calls = []
+                self.fail_on_past = False
+
+            def __call__(self, *, input_ids, attention_mask=None, position_ids=None, past_key_values=None,
+                         pixel_values=None, image_grid_thw=None, mm_token_type_ids=None,
+                         use_cache=False, logits_to_keep=1):
+                id_rows = input_ids.tolist()
+                bs, seq_len = len(id_rows), len(id_rows[0])
+                self.calls.append({
+                    'bs': bs, 'seq_len': seq_len, 'has_past': past_key_values is not None,
+                    'use_cache': use_cache, 'pos_shape': position_ids.shape if position_ids is not None else None,
+                    'rope_deltas_at_entry': self.model.rope_deltas,
+                })
+                if self.fail_on_past and past_key_values is not None:
+                    raise RuntimeError('simulated vlm prefix cache failure')
+                mask_rows = [[1] * seq_len for _ in range(bs)] if attention_mask is None else attention_mask.tolist()
+                suffix_masks = [row[-seq_len:] for row in mask_rows]
+
+                if position_ids is None:
+                    # Standard forward caches rope_deltas of shape (bs, 1) with image compression shift -240.
+                    self.model.rope_deltas = [[-240] for _ in range(bs)]
+                    if image_grid_thw is not None:
+                        vis_pos, _ = self.model.get_rope_index(
+                            input_ids, image_grid_thw=image_grid_thw, attention_mask=attention_mask,
+                            mm_token_type_ids=mm_token_type_ids)
+                        vis_pos_list = vis_pos.tolist()
+                    else:
+                        txt = []
+                        for row in suffix_masks:
+                            p, acc = [], 0
+                            for m in row:
+                                p.append(acc if m else 1)
+                                acc += m
+                            txt.append(p)
+                        vis_pos_list = [txt, txt, txt]
+                elif position_ids.ndim == 3 and position_ids.shape[0] == 4:
+                    # Explicit 4-channel (4, B, S) M-RoPE bypasses rope_deltas completely.
+                    vis_pos_list = position_ids[1:].tolist()
+                elif position_ids.ndim == 2:
+                    # Mirrors Qwen3-VL bug: 2D position_ids adds stale self.model.rope_deltas!
+                    p2 = position_ids.tolist()
+                    if self.model.rope_deltas is not None:
+                        if len(self.model.rope_deltas) != bs:
+                            raise RuntimeError(f'rope_deltas shape mismatch: {len(self.model.rope_deltas)} vs {bs}')
+                        p2 = [[v + self.model.rope_deltas[b][0] for v in p2[b]] for b in range(bs)]
+                    vis_pos_list = [p2, p2, p2]
+                else:
+                    raise ValueError('unexpected position_ids shape')
+
+                pix_iter = iter(pixel_values.tolist() if pixel_values is not None else [])
+                k_data = []
+                for b in range(bs):
+                    row_kv = []
+                    cur_pix, img_left = None, 0
+                    for s in range(seq_len):
+                        if not suffix_masks[b][s]:
+                            row_kv.append([0.0, 0.0, 0.0, 0.0])
+                            continue
+                        tok = id_rows[b][s]
+                        if tok == image_pad:
+                            if img_left == 0:
+                                cur_pix = next(pix_iter)
+                                img_left = 4
+                            val = cur_pix * 100.0
+                            img_left -= 1
+                        else:
+                            val = float(tok)
+                        t, h, w = vis_pos_list[0][b][s], vis_pos_list[1][b][s], vis_pos_list[2][b][s]
+                        row_kv.append([val, float(t), float(h), float(w)])
+                    k_data.append([row_kv])
+                k_tensor = MiniTensor(k_data, dtype='float', device='cuda')
+                if past_key_values is None:
+                    cache = FakeDynamicCache([FakeDynamicLayer(k_tensor, k_tensor)]) if use_cache else None
+                    full_kv = k_data
+                else:
+                    cache = past_key_values
+                    merged_k, _ = cache.layers[0].update(k_tensor, k_tensor)
+                    full_kv = merged_k.tolist()
+
+                rows = []
+                for b in range(bs):
+                    yes_v, no_v = 0.0, 0.0
+                    for val, t, h, w in full_kv[b][0]:
+                        if val != 0.0:
+                            yes_v += val * (0.01 + 0.001 * t + 0.0007 * h + 0.0003 * w)
+                            no_v += val * 0.004
+                    vocab = [0.0] * (core.MM_YES_TOKEN_ID + 1)
+                    vocab[core.MM_YES_TOKEN_ID] = yes_v
+                    vocab[core.MM_NO_TOKEN_ID] = no_v
+                    rows.append([vocab])
+                return types.SimpleNamespace(logits=MiniTensor(rows, dtype='float', device='cuda'),
+                                             past_key_values=cache)
+
+        inference = object.__new__(mod.Inference)
+        inference.mm_processor = VlmProcessor()
+        inference.mm_reranker = StrictRopeQwen3VL()
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            # 1. Warm the static prefix cache.
+            req1 = core.MultimodalScoreRequest('storm surge', 'judge photos', (('cap 1', Img(2.0)), ('cap 2', Img(5.0))))
+            inference._mm_score(req1)
+            self.assertEqual(len(inference._mm_static_prefix_caches), 1)
+
+            # 2. Trigger fallback to _mm_score_standard (batch_size=3): rope_deltas MUST be cleared afterward!
+            inference.mm_reranker.fail_on_past = True
+            req2 = core.MultimodalScoreRequest(
+                'coastal fog', 'judge photos', (('c1', Img(1.0)), ('c2', Img(3.0)), ('c3', None)))
+            inference._mm_score(req2)
+            self.assertIsNone(inference.mm_reranker.model.rope_deltas)
+
+            # 3. Compute exact uncached use_cache=False reference for req3.
+            inference.mm_reranker.fail_on_past = False
+            docs3 = (('lighthouse photo', Img(4.25)), ('longer dock caption', Img(8.5)))
+            req3_ref = core.MultimodalScoreRequest('harbour sunset', 'judge photos', docs3)
+            raw_prompts = [inference.mm_processor.apply_chat_template(
+                core.mm_messages(req3_ref.instruction, req3_ref.query, t, img is not None),
+                tokenize=False, add_generation_prompt=True) for t, img in docs3]
+            raw_feats = dict(inference.mm_processor(text=raw_prompts, images=[d[1] for d in docs3],
+                                                    padding=True, do_resize=False, return_tensors='pt'))
+            ref3 = inference._mm_score_standard(raw_feats, len(docs3))
+            self.assertIsNone(inference.mm_reranker.model.rope_deltas)
+
+            # 4. Also poison rope_deltas explicitly to prove _build_prefix_cache_from_ids clears it on entry
+            #    AND passes 4D (4, 1, delta_len) position_ids when extending seed_cache!
+            inference.mm_reranker.model.rope_deltas = [[-240], [-240], [-240]]
+            inference.mm_reranker.calls.clear()
+            got3 = inference._mm_score(core.MultimodalScoreRequest(
+                'harbour sunset', 'judge photos', (('lighthouse photo', Img(4.25)), ('longer dock caption', Img(8.5)))))
+            self.assertEqual(len(inference.mm_reranker.calls), 2)  # query delta + suffix batch (static hit!)
+            delta_call = inference.mm_reranker.calls[0]
+            self.assertTrue(delta_call['has_past'])
+            self.assertIsNone(delta_call['rope_deltas_at_entry'])
+            self.assertEqual(delta_call['pos_shape'][:2], (4, 1))
+            for a, b in zip(got3, ref3):
+                self.assertAlmostEqual(a, b, places=8)
 
 
 if __name__ == '__main__':
