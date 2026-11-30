@@ -5418,7 +5418,9 @@ paths:
           description: Successful response
           headers:
             Server-Timing:
-              description: Time spent in each search phase, in milliseconds (routing, coverage, plugin, encode, index, hydrate).
+              description: Time spent in each search phase, in milliseconds (routing, coverage, plugin, encode, index, hydrate),
+                then the wait for a search admission slot (queue) and the handler's wall time from the request's arrival to
+                its headers (app).
               schema:
                 type: string
             X-Correlation-ID:

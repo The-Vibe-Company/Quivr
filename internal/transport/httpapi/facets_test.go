@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -249,4 +250,64 @@ func TestFacetCapacityAndDeadline(t *testing.T) {
 			}
 		}
 	})
+}
+
+// timedRouting is a routing store whose every read costs one storage round
+// trip of fake synctest time; a Corpus in panics reads panic.
+type timedRouting struct {
+	rtt    time.Duration
+	panics string
+}
+
+func (timedRouting) Authorize(context.Context, corpus.Scope, []string) error { return nil }
+func (r timedRouting) Generation(_ context.Context, _, id string) (content.Generation, error) {
+	time.Sleep(r.rtt)
+	if id == r.panics {
+		panic("routing store bug")
+	}
+	return content.Generation{ID: "g_" + id, MetadataProjected: true}, nil
+}
+
+// Owns the routing reads of multi-Corpus listings and facet counts: they run
+// concurrently, so two Corpora cost one round trip, not two, and a read
+// that panics answers 503 instead of crashing the process.
+func TestMultiCorpusRoutingReadsOverlap(t *testing.T) {
+	const rtt = 10 * time.Millisecond
+	ids := []string{"corpus_a", "corpus_b"}
+	metadata := url.QueryEscape(`[{"field":"metadata.language","any_of":["en"]}]`)
+	requests := map[string]func() *http.Request{
+		"records": func() *http.Request {
+			return httptest.NewRequest(http.MethodGet, "/v0/records?corpus_ids="+strings.Join(ids, ",")+"&metadata="+metadata, nil)
+		},
+		"facets": func() *http.Request {
+			req := httptest.NewRequest(http.MethodPost, "/v0/facets", strings.NewReader(`{"corpus_ids":["corpus_a","corpus_b"],"fields":[{"field":"metadata.language"}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			return req
+		},
+	}
+	for name, request := range requests {
+		for _, panics := range []string{"", "corpus_b"} {
+			t.Run(name+"/panics="+panics, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					keys := map[string]corpus.Scope{catalogReader: {Organization: "org_a", Actions: []string{"content:read"}, Corpora: []string{"*"}}}
+					handler, err := httpapi.New(knownCorpora{}, content.Service{Catalog: &memoryCatalog{}, Facets: &facetStorage{}}, retrieval.Service{Routing: timedRouting{rtt: rtt, panics: panics}}, uploads.Service{}, keys, catalogCursorKey)
+					if err != nil {
+						t.Fatal(err)
+					}
+					req := request()
+					req.Header.Set("Authorization", "Bearer "+catalogReader)
+					w := httptest.NewRecorder()
+					started := time.Now()
+					handler.ServeHTTP(w, req)
+					want := http.StatusOK
+					if panics != "" {
+						want = http.StatusServiceUnavailable
+					}
+					if w.Code != want || time.Since(started) != rtt {
+						t.Fatalf("status %d after %v; want %d after one %v round trip: %s", w.Code, time.Since(started), want, rtt, w.Body)
+					}
+				})
+			})
+		}
+	}
 }

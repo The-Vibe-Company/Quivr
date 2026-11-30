@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -493,6 +494,45 @@ func TestSearchAdmissionMixedHealthyTrafficAndDeepProfileDoNotCollapseLimit(t *t
 		}
 		if stats := limiter.Stats(); stats.Limit < 64 {
 			t.Fatalf("healthy deep profile traffic collapsed limit to %d; want >= 64", stats.Limit)
+		}
+	})
+}
+
+// A search that waited for an admission slot says so in Server-Timing: queue
+// is the wait, app the handler's whole time, so a client can tell the queue
+// and the handler from the network. synctest time makes both exact.
+func TestSearchServerTimingReportsAdmissionWaitAndHandlerTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dep := slowSearchDep{delay: 50 * time.Millisecond}
+		limiter := httpapi.NewSearchAdmission(httpapi.SearchAdmissionConfig{InitialLimit: 1, MinLimit: 1, MaxLimit: 1, MaxQueue: 1, QueueTimeout: 100 * time.Millisecond})
+		keys := map[string]corpus.Scope{observer: {Organization: "org_a", Actions: []string{"search:query", "content:read"}, Corpora: []string{"*"}}}
+		handler, err := httpapi.New(knownCorpora{}, content.Service{}, retrieval.Service{Ranker: dep, Routing: dep, Projection: dep}, uploads.Service{}, keys, catalogCursorKey, httpapi.WithSearchAdmission(limiter))
+		if err != nil {
+			t.Fatal(err)
+		}
+		api := checkedAPI(t, handler)
+		search := func() *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/v0/search", strings.NewReader(`{"query":"harbour","corpus_ids":["corpus_a"],"mode":"lexical"}`))
+			req.Header.Set("Authorization", "Bearer "+observer)
+			req.Header.Set("Content-Type", "application/json")
+			w := httptest.NewRecorder()
+			api.ServeHTTP(w, req)
+			return w
+		}
+		first := make(chan *httptest.ResponseRecorder, 1)
+		go func() { first <- search() }()
+		synctest.Wait()
+		queued := search()
+		for name, w := range map[string]*httptest.ResponseRecorder{"admitted": <-first, "queued": queued} {
+			if w.Code != http.StatusOK {
+				t.Fatalf("%s search status %d: %s", name, w.Code, w.Body)
+			}
+		}
+		timing := queued.Header().Get("Server-Timing")
+		for _, want := range []string{"index;dur=50", "queue;dur=50", "app;dur=100"} {
+			if !slices.Contains(strings.Split(timing, ", "), want) {
+				t.Fatalf("queued search Server-Timing %q; want %s", timing, want)
+			}
 		}
 	})
 }

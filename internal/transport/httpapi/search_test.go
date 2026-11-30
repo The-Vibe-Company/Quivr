@@ -46,12 +46,13 @@ func TestSearchUsageNamesEachPhase(t *testing.T) {
 
 }
 
-// Server-Timing names each phase with the vocabulary of the HTTP header, in
-// milliseconds with microsecond precision.
+// Server-Timing names each phase with the vocabulary of the HTTP header, then
+// the handler's admission wait and wall time, in milliseconds with
+// microsecond precision.
 func TestServerTimingNamesEachPhase(t *testing.T) {
 	us := func(n int) time.Duration { return time.Duration(n) * time.Microsecond }
-	got := serverTiming(retrieval.Phases{Routing: us(1500), Coverage: us(2), PluginRounds: us(3000), QueryEncoding: us(4250), IndexQuery: us(0), Hydration: us(6001)})
-	want := "routing;dur=1.5, coverage;dur=0.002, plugin;dur=3, encode;dur=4.25, index;dur=0, hydrate;dur=6.001"
+	got := serverTiming(retrieval.Phases{Routing: us(1500), Coverage: us(2), PluginRounds: us(3000), QueryEncoding: us(4250), IndexQuery: us(0), Hydration: us(6001)}, requestTiming{queue: us(750), app: us(20125)})
+	want := "routing;dur=1.5, coverage;dur=0.002, plugin;dur=3, encode;dur=4.25, index;dur=0, hydrate;dur=6.001, queue;dur=0.75, app;dur=20.125"
 	if got != want {
 		t.Fatalf("Server-Timing %q; want %q", got, want)
 	}
