@@ -112,7 +112,8 @@ func TestVersionsByIDMatchesVersion(t *testing.T) {
 			seen := 0
 			for _, ref := range refs {
 				want, err := f.stores.Version(tc.ctx, f.org, ref.RecordID, ref.ID)
-				v, found := got[ref]
+				read, found := got[ref]
+				v := read.Version
 				if errors.Is(err, corpus.ErrNotFound) {
 					if found {
 						t.Fatalf("%v: VersionsByID found a Version Version reports absent", ref)
@@ -122,7 +123,7 @@ func TestVersionsByIDMatchesVersion(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if !found || !reflect.DeepEqual(v, want) {
+				if !found || read.Err != nil || !reflect.DeepEqual(v, want) {
 					t.Fatalf("%v:\n got %+v (found %v)\nwant %+v", ref, v, found, want)
 				}
 				seen++
@@ -137,14 +138,14 @@ func TestVersionsByIDMatchesVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	evaluated, conflicted := got[refs[6]].Diagnostics, got[refs[7]].Diagnostics
+	evaluated, conflicted := got[refs[6]].Version.Diagnostics, got[refs[7]].Version.Diagnostics
 	if len(evaluated) != 2 || evaluated[0].Message != "alpha.evaluator failed." || evaluated[1].Message != "zeta.evaluator failed." {
 		t.Fatalf("evaluation diagnostics %+v, want both failures in plugin order", evaluated)
 	}
 	if len(conflicted) != 1 || conflicted[0].Code != content.CodeNormalizerConflict {
 		t.Fatalf("normalization diagnostics %+v, want the recorded conflict", conflicted)
 	}
-	if q := got[refs[5]].Diagnostics; len(q) != 1 || q[0].Code != "unsafe_content" {
+	if q := got[refs[5]].Version.Diagnostics; len(q) != 1 || q[0].Code != "unsafe_content" {
 		t.Fatalf("quarantine diagnostics %+v, want the structured reason", q)
 	}
 	// The fixture reaches the distinct branches it seeds.
@@ -280,5 +281,38 @@ func BenchmarkLookup50(b *testing.B) {
 			}
 			b.ReportMetric(float64(statements.n.Load()-before)/float64(b.N), "statements/op")
 		})
+	}
+}
+
+// A Version whose stored JSON does not decode fails alone, with the error
+// Version fails with; the other Versions of the batch are still read.
+func TestVersionsByIDIsolatesUndecodableVersions(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+	defer cancel()
+	pool, _ := countedPool(t, ctx)
+	f := diverseVersions(t, ctx, pool)
+	if _, err := pool.Exec(ctx, `UPDATE record_versions SET provenance='"not an object"' WHERE organization=$1 AND id=$2`, f.org, f.versions[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	var refs []content.VersionRef
+	for _, v := range f.versions {
+		refs = append(refs, content.VersionRef{RecordID: v.RecordID, ID: v.ID})
+	}
+	got, err := f.stores.VersionsByID(ctx, f.org, refs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ref := range refs {
+		want, wantErr := f.stores.Version(ctx, f.org, ref.RecordID, ref.ID)
+		read := got[ref]
+		if (wantErr == nil) != (read.Err == nil) || wantErr != nil && wantErr.Error() != read.Err.Error() {
+			t.Fatalf("%v: error %v, want %v", ref, read.Err, wantErr)
+		}
+		if wantErr == nil && !reflect.DeepEqual(read.Version, want) {
+			t.Fatalf("%v:\n got %+v\nwant %+v", ref, read.Version, want)
+		}
+	}
+	if got[refs[1]].Err == nil {
+		t.Fatal("the undecodable Version read without error")
 	}
 }

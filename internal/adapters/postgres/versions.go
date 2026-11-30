@@ -100,24 +100,28 @@ const versionDiagnosticsByIDSQL = `SELECT version_id,diagnostic FROM ingestion_e
 const versionNormalizationsByIDSQL = `SELECT version_id,` + normalizationMetadataColumns + `, '{}'::jsonb, '', '', 0, NULL::jsonb FROM normalizations WHERE organization=$1 AND version_id=ANY($2::text[])`
 
 var _ interface {
-	VersionsByID(context.Context, string, []content.VersionRef) (map[content.VersionRef]content.StoredVersion, error)
+	VersionsByID(context.Context, string, []content.VersionRef) (map[content.VersionRef]content.VersionRead, error)
 } = VersionStore{}
 
 // batchedVersion is one Version VersionsByID found, with the stored facts its
-// availability, processing and diagnostics derive from.
+// availability, processing and diagnostics derive from, or the error decoding
+// them.
 type batchedVersion struct {
+	ref     content.VersionRef
 	v       content.StoredVersion
 	status  versionStatusRow
 	sources diagnosticSources
+	err     error
 }
 
 // VersionsByID reads many Versions of one Organization, each exactly as
 // Version reads it, in two round trips whatever their number: one statement
 // for their canonical and status columns, then one pipelined batch for their
 // evaluation diagnostics and normalizations. A Version that is absent, not of
-// its named Record, or not visible is omitted.
-func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []content.VersionRef) (map[content.VersionRef]content.StoredVersion, error) {
-	out := make(map[content.VersionRef]content.StoredVersion, len(refs))
+// its named Record, or not visible is omitted; one whose stored JSON does not
+// decode fails alone, with the error Version fails with.
+func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []content.VersionRef) (map[content.VersionRef]content.VersionRead, error) {
+	out := make(map[content.VersionRef]content.VersionRead, len(refs))
 	if len(refs) == 0 {
 		return out, nil
 	}
@@ -141,9 +145,9 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 	foundIDs := make([]string, 0, len(found))
 	unique := found[:0]
 	for _, f := range found {
-		if byID[f.v.ID] == nil {
-			byID[f.v.ID] = f
-			foundIDs = append(foundIDs, f.v.ID)
+		if byID[f.ref.ID] == nil {
+			byID[f.ref.ID] = f
+			foundIDs = append(foundIDs, f.ref.ID)
 			unique = append(unique, f)
 		}
 	}
@@ -180,13 +184,18 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 		return nil, err
 	}
 	for _, f := range found {
+		if f.err != nil {
+			out[f.ref] = content.VersionRead{Err: f.err}
+			continue
+		}
 		v := f.v
 		var code string
 		v.Availability, v.Processing, code = f.status.status()
 		if v.Diagnostics, err = f.sources.diagnostics(v.Availability.State == "quarantined", enrichmentBlocked(v.Processing), code); err != nil {
-			return nil, err
+			out[f.ref] = content.VersionRead{Err: err}
+			continue
 		}
-		out[content.VersionRef{RecordID: v.RecordID, ID: v.ID}] = v
+		out[f.ref] = content.VersionRead{Version: v}
 	}
 	return out, nil
 }
@@ -206,9 +215,8 @@ func (s VersionStore) scanVersionsByID(ctx context.Context, sql string, args []a
 		if err = rows.Scan(append(row.targets(), &st.baseline, &st.quarantined, &st.withdrawn, &st.current, &st.processing, &st.errorCode, &st.enrichmentState, &st.enrichmentError, &st.servedComplete, &f.sources.enrichmentReason, &f.sources.quarantine)...); err != nil {
 			return nil, err
 		}
-		if f.v, err = row.decode(); err != nil {
-			return nil, err
-		}
+		f.ref = content.VersionRef{RecordID: row.v.RecordID, ID: row.v.ID}
+		f.v, f.err = row.decode()
 		out = append(out, f)
 	}
 	return out, rows.Err()

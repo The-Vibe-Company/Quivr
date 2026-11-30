@@ -24,6 +24,8 @@ type batchedLookupStore struct {
 	recordBatches, versionBatches, singleReads atomic.Int32
 	recordErr, versionErr                      error
 	panicRecords                               bool
+	// failVersions fails the named Versions alone, as an undecodable row.
+	failVersions map[string]error
 }
 
 func (s *batchedLookupStore) Record(ctx context.Context, org, id string) (content.Record, error) {
@@ -53,15 +55,15 @@ func (s *batchedLookupStore) RecordsByID(ctx context.Context, org string, ids []
 	return out, nil
 }
 
-func (s *batchedLookupStore) VersionsByID(ctx context.Context, org string, refs []content.VersionRef) (map[content.VersionRef]content.StoredVersion, error) {
+func (s *batchedLookupStore) VersionsByID(ctx context.Context, org string, refs []content.VersionRef) (map[content.VersionRef]content.VersionRead, error) {
 	s.versionBatches.Add(1)
 	if s.versionErr != nil {
 		return nil, s.versionErr
 	}
-	out := map[content.VersionRef]content.StoredVersion{}
+	out := map[content.VersionRef]content.VersionRead{}
 	for _, ref := range refs {
 		if v, err := s.lookupStore.Version(ctx, org, ref.RecordID, ref.ID); err == nil {
-			out[ref] = v
+			out[ref] = content.VersionRead{Version: v, Err: s.failVersions[ref.ID]}
 		}
 	}
 	return out, nil
@@ -163,6 +165,28 @@ func TestLookupRecordsBatchFailures(t *testing.T) {
 				if !reflect.DeepEqual(got["record"], record) {
 					t.Fatalf("entry %d: got %v, want its Record", i, got)
 				}
+			}
+		}
+	})
+	t.Run("one undecodable version", func(t *testing.T) {
+		handler, store := batchedLookupHandler(t)
+		store.failVersions = map[string]error{"ver-2": errors.New("undecodable provenance")}
+		reference, _ := lookupHandler(t)
+		status, body := lookupCall(t, handler, "POST", "/v0/records/lookup", "reader", map[string]any{"items": lookupMix}, "")
+		_, wantBody := lookupCall(t, reference, "POST", "/v0/records/lookup", "reader", map[string]any{"items": lookupMix}, "")
+		if status != http.StatusOK {
+			t.Fatalf("lookup: %d %v", status, body)
+		}
+		got, want := uncorrelatedItems(body), uncorrelatedItems(wantBody)
+		for i, entry := range lookupMix {
+			if entry["record_id"] == "rec-2" && entry["version_id"] == "ver-2" {
+				if !reflect.DeepEqual(got[i].(map[string]any)["error"], unavailable) {
+					t.Fatalf("entry %d: got %v, want content_unavailable", i, got[i])
+				}
+				continue
+			}
+			if !reflect.DeepEqual(got[i], want[i]) {
+				t.Fatalf("entry %d:\n got %v\nwant %v", i, got[i], want[i])
 			}
 		}
 	})

@@ -71,14 +71,14 @@ func (s slowBatchedLookupStore) RecordsByID(ctx context.Context, org string, ids
 	return out, nil
 }
 
-func (s slowBatchedLookupStore) VersionsByID(ctx context.Context, org string, refs []content.VersionRef) (map[content.VersionRef]content.StoredVersion, error) {
+func (s slowBatchedLookupStore) VersionsByID(ctx context.Context, org string, refs []content.VersionRef) (map[content.VersionRef]content.VersionRead, error) {
 	if err := wait(ctx, s.latency); err != nil {
 		return nil, err
 	}
-	out := map[content.VersionRef]content.StoredVersion{}
+	out := map[content.VersionRef]content.VersionRead{}
 	for _, ref := range refs {
 		if v, err := s.lookupStore.Version(ctx, org, ref.RecordID, ref.ID); err == nil {
-			out[ref] = v
+			out[ref] = content.VersionRead{Version: v}
 		}
 	}
 	return out, nil

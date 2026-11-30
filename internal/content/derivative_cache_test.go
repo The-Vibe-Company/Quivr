@@ -142,3 +142,49 @@ func TestReadDerivativeSharesConcurrentMisses(t *testing.T) {
 		}
 	})
 }
+
+// Derivatives together hold at most 1/derivativeShare of the cache's budget:
+// beyond it, a derivative is read every time while canonical text is still
+// admitted.
+func TestReadDerivativeShareIsBounded(t *testing.T) {
+	ctx := context.Background()
+	c := NewHydrationBlobCache(8 * 4096)
+	var readers []*objectReader
+	for i := range 3 {
+		data := append(bytes.Repeat([]byte{'t'}, 1500), byte(i))
+		readers = append(readers, &objectReader{data: data})
+	}
+	for range 2 {
+		for _, r := range readers {
+			if _, err := c.ReadDerivative(ctx, derivativeKey("org", r.data), r.read); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	reads := []int32{readers[0].reads.Load(), readers[1].reads.Load(), readers[2].reads.Load()}
+	if reads[0] != 1 || reads[1] != 1 || reads[2] != 2 {
+		t.Fatalf("object reads %v, want the first two cached and the third over the share read every time", reads)
+	}
+	if c.derivativeBytes > c.maxBytes/derivativeShare {
+		t.Fatalf("derivatives hold %d bytes, over their %d byte share", c.derivativeBytes, c.maxBytes/derivativeShare)
+	}
+	svc := Service{Blobs: &countingBlobs{}, BlobCache: c}
+	blob, err := svc.Blobs.Put(ctx, "org", bytes.Repeat([]byte{'x'}, 3000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.readBlob(ctx, blobCacheKey{organization: "org", key: blob.Key, sha256: blob.SHA256, size: blob.Size}); err != nil {
+		t.Fatal(err)
+	}
+	if c.Stats().Entries != 3 {
+		t.Fatalf("cache holds %d entries, want two derivatives and the text", c.Stats().Entries)
+	}
+	// Evicting derivatives releases their share.
+	c.mu.Lock()
+	c.evictLocked(c.maxBytes)
+	derivatives := c.derivativeBytes
+	c.mu.Unlock()
+	if derivatives != 0 {
+		t.Fatalf("derivatives hold %d bytes after eviction, want 0", derivatives)
+	}
+}

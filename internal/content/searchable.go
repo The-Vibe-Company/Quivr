@@ -645,6 +645,10 @@ type HydrationBlobCache struct {
 	tail      *blobCacheEntry
 	usedBytes int64
 
+	// derivativeBytes is the share of usedBytes derivative entries hold,
+	// bounded by maxBytes/derivativeShare.
+	derivativeBytes int64
+
 	lookups   *telemetry.Counter
 	evictions *telemetry.Counter
 
@@ -832,22 +836,28 @@ func derivativeDigest(objectKey string) (string, bool) {
 	return digest, true
 }
 
+// derivativeShare is the inverse of the largest share of the cache's byte
+// budget derivative objects may hold together, so image searches never
+// flush more than that share of the canonical text hydration reads.
+const derivativeShare = 8
+
 // ReadDerivative returns the bytes of the immutable derivative object
 // objectKey names, such as a thumbnail, calling read on a miss. A
 // content-addressed key ("<prefix>/sha256/<hex digest>") is cached, and
 // concurrent misses of it share one read, but only once its bytes hash to
 // that digest: other bytes are returned uncached, and any other key is read
 // every time. The key's prefix binds it to one Organization, so a cached
-// object answers only callers that hydrated that exact key. Derivatives share
-// the cache's byte budget with canonical text, but never its entries. The
-// caller owns the returned bytes. A nil cache always calls read.
+// object answers only callers that hydrated that exact key. Derivatives hold
+// at most 1/derivativeShare of the cache's byte budget, never share entries
+// with canonical text, and are not counted as hydration lookups. The caller
+// owns the returned bytes. A nil cache always calls read.
 func (c *HydrationBlobCache) ReadDerivative(ctx context.Context, objectKey string, read func(context.Context) ([]byte, error)) ([]byte, error) {
 	digest, ok := derivativeDigest(objectKey)
 	if c == nil || !ok {
 		return read(ctx)
 	}
 	key := blobCacheKey{key: objectKey, sha256: digest, derivative: true}
-	if e := c.get(key); e != nil {
+	if e := c.resident(key); e != nil {
 		return []byte(e.text), nil
 	}
 	e, err := c.flights.do(ctx, key, func(ctx context.Context) (*blobCacheEntry, error) {
@@ -887,10 +897,17 @@ func (c *HydrationBlobCache) put(e *blobCacheEntry) *blobCacheEntry {
 		c.mu.Unlock()
 		return existing
 	}
+	if e.key.derivative && c.derivativeBytes+e.bytes > c.maxBytes/derivativeShare {
+		c.mu.Unlock()
+		return e
+	}
 	evicted := c.evictLocked(e.bytes)
 	c.entries[e.key] = e
 	c.pushFront(e)
 	c.usedBytes += e.bytes
+	if e.key.derivative {
+		c.derivativeBytes += e.bytes
+	}
 	c.mu.Unlock()
 	if evicted > 0 {
 		c.evictions.Add(evicted)
@@ -939,6 +956,9 @@ func (c *HydrationBlobCache) evictLocked(incoming int64) int {
 		c.unlink(victim)
 		delete(c.entries, victim.key)
 		c.usedBytes -= victim.bytes
+		if victim.key.derivative {
+			c.derivativeBytes -= victim.bytes
+		}
 		evicted++
 	}
 	return evicted
