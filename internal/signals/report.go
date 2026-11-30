@@ -41,6 +41,8 @@ const (
 //	  "schema_version": 1,
 //	  "record_id": "a1",
 //	  "signals": {"relation": "independent_corroboration", ...},
+//	  "attributed_sources": [{"kind": "direct_quote", ...}], // only when some are found
+//	  "quoted_count": 1,                           // only when some quotes are found
 //	  "reference_record_id": "a0",                 // only when slots were compared
 //	  "discrepancies": [{"kind": "numeric", ...}], // only when some differ
 //	  "framing": {"tone": "neutral", ...},         // only when framing was applied
@@ -62,16 +64,22 @@ const (
 // LeadText of that side. A discrepancy says two records state different
 // values, never which one is right.
 type SignalReport struct {
-	SchemaVersion     int            `json:"schema_version"`
-	RecordID          string         `json:"record_id"`
-	Signals           Result         `json:"signals"`
-	ReferenceRecordID string         `json:"reference_record_id,omitempty"`
-	Discrepancies     []Discrepancy  `json:"discrepancies,omitempty"`
-	Framing           *FramingResult `json:"framing,omitempty"`
-	FramingStatus     FramingStatus  `json:"framing_status,omitempty"`
+	SchemaVersion int    `json:"schema_version"`
+	RecordID      string `json:"record_id"`
+	Signals       Result `json:"signals"`
+	// AttributedSources and QuotedCount describe the record's own sourcing
+	// marks (see ExtractAttributions); both are omitted when there are none or
+	// Config.Attributions is off.
+	AttributedSources []SourceAttribution `json:"attributed_sources,omitempty"`
+	QuotedCount       int                 `json:"quoted_count,omitempty"`
+	ReferenceRecordID string              `json:"reference_record_id,omitempty"`
+	Discrepancies     []Discrepancy       `json:"discrepancies,omitempty"`
+	Framing           *FramingResult      `json:"framing,omitempty"`
+	FramingStatus     FramingStatus       `json:"framing_status,omitempty"`
 }
 
-// BuildReport runs Evaluate, compares the record with its event lead when
+// BuildReport runs Evaluate, extracts the record's quotes and attributions
+// when cfg.Attributions is set, compares the record with its event lead when
 // cfg.Discrepancies is set, then, when framer is not nil, asks it for the
 // record's framing. A framing failure never fails the report: the signals are
 // returned without Framing and FramingStatus says why, so a caller keeps its
@@ -83,6 +91,10 @@ func BuildReport(ctx context.Context, rec Record, neighbors []Neighbor, cfg Conf
 		return SignalReport{}, err
 	}
 	report := SignalReport{SchemaVersion: ReportSchemaVersion, RecordID: rec.ID, Signals: res}
+	if cfg.Attributions {
+		report.AttributedSources = ExtractAttributions(rec.Title, rec.LeadText)
+		report.QuotedCount = quotedCount(report.AttributedSources)
+	}
 	if cfg.Discrepancies {
 		if lead := eventLead(&rec, neighbors, &res, &cfg); lead != nil {
 			report.ReferenceRecordID = lead.ID

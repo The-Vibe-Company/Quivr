@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,6 +76,25 @@ func TestSignalReportJSONGolden(t *testing.T) {
 		`"span_a":{"start":5,"end":17},"span_b":{"start":9,"end":11},"raw_a":"50","raw_b":"41",` +
 		`"interval_a":{"low":50,"high":null},"interval_b":{"low":41,"high":41},"context_similarity":0.5}]}`
 
+	// Attributions are optional and sit before the lead comparison.
+	attributed := SignalReport{SchemaVersion: ReportSchemaVersion, RecordID: "r5", Signals: bare.Signals,
+		AttributedSources: []SourceAttribution{
+			{Kind: AttributionDirectQuote, Speaker: "governor reed", SpeakerRaw: "Governor Reed", Cue: "said", CueLanguage: "en",
+				MentionSpan: &Span{40, 53}, QuoteSpan: &Span{2, 37}},
+			{Kind: AttributionDirectQuote, QuoteSpan: &Span{70, 82}},
+			{Kind: AttributionReported, Speaker: "police", SpeakerRaw: "police", Cue: "selon", CueLanguage: "fr", MentionSpan: &Span{90, 96}},
+		},
+		QuotedCount: 2, ReferenceRecordID: "m0"}
+	const wantAttributed = `{"schema_version":1,"record_id":"r5","signals":{"relation":"breaking_new","event_id":"r2",` +
+		`"cosine":0,"score":0,"cross_language":false,"same_emitter":false,"containment":0,"ratio":0,` +
+		`"independent_emitters":1,"earliest_record_id":"r2","distinct_emitters_window":1,"burst":false,` +
+		`"noise":"agenda","noise_score":0},"attributed_sources":[` +
+		`{"kind":"direct_quote","speaker":"governor reed","speaker_raw":"Governor Reed","cue":"said","cue_language":"en",` +
+		`"mention_span":{"start":40,"end":53},"quote_span":{"start":2,"end":37}},` +
+		`{"kind":"direct_quote","quote_span":{"start":70,"end":82}},` +
+		`{"kind":"reported","speaker":"police","speaker_raw":"police","cue":"selon","cue_language":"fr",` +
+		`"mention_span":{"start":90,"end":96}}],"quoted_count":2,"reference_record_id":"m0"}`
+
 	for name, tc := range map[string]struct {
 		report SignalReport
 		want   string
@@ -83,6 +103,7 @@ func TestSignalReportJSONGolden(t *testing.T) {
 		"without match or framing": {bare, wantBare},
 		"with a rewritten relay":   {rewritten, wantRewritten},
 		"with discrepancies":       {differing, wantDiffering},
+		"with attributions":        {attributed, wantAttributed},
 	} {
 		for run := range 3 {
 			got, err := json.Marshal(tc.report)
@@ -95,7 +116,7 @@ func TestSignalReportJSONGolden(t *testing.T) {
 		}
 	}
 
-	for want, report := range map[string]SignalReport{wantFull: full, wantRewritten: rewritten, wantDiffering: differing} {
+	for want, report := range map[string]SignalReport{wantFull: full, wantRewritten: rewritten, wantDiffering: differing, wantAttributed: attributed} {
 		var back SignalReport
 		if err := json.Unmarshal([]byte(want), &back); err != nil || !reflect.DeepEqual(back, report) {
 			t.Errorf("round trip = %+v, %v; want the original report", back, err)
@@ -190,7 +211,7 @@ func TestBuildReport(t *testing.T) {
 
 // TestReportCarriesOnlyObservableFacts guards the package's hard rule: no truth,
 // credibility, accuracy, reliability or bias verdict in any serialized name,
-// tone value or built-in prompt.
+// tone value, attribution or built-in prompt.
 func TestReportCarriesOnlyObservableFacts(t *testing.T) {
 	forbidden := []string{"truth", "veracity", "credib", "accura", "reliab", "bias", "fake", "false", "misinform", "trust"}
 	var texts []string
@@ -211,10 +232,11 @@ func TestReportCarriesOnlyObservableFacts(t *testing.T) {
 		}
 	}
 	stub := newStub(t, answer([4]float64{1, 2, 3, 4}))
-	rec, neighbors := floodEvent(conflictingLead)
+	rec, neighbors := floodEvent(conflictingLead + ` "Shelters stay open tonight," Governor Reed said.`)
 	report, err := BuildReport(context.Background(), rec, neighbors, DefaultConfig(), newFramer(t, stub.URL))
-	if err != nil || report.Framing == nil || len(report.Discrepancies) == 0 {
-		t.Fatalf("BuildReport must carry framing and discrepancies: %+v, %v", report, err)
+	if err != nil || report.Framing == nil || len(report.Discrepancies) == 0 || report.QuotedCount == 0 ||
+		!slices.ContainsFunc(report.AttributedSources, func(a SourceAttribution) bool { return a.Kind == AttributionReported }) {
+		t.Fatalf("BuildReport must carry framing, discrepancies, a quote and a reported source: %+v, %v", report, err)
 	}
 	js, _ := json.Marshal(report)
 	var generic any
