@@ -38,7 +38,7 @@ const (
 	// descriptor is cut and a longer entity drops the field.
 	maxMultimodalAspectTextBytes = 256
 	// maxNameParticles bounds a run of particles inside or before a name
-	// ("de", "von der", "Le").
+	// ("de", "von der", "Le"; see nameParticle).
 	maxNameParticles = 2
 )
 
@@ -191,23 +191,39 @@ func (ev aspectEvidence) df(stems []string) int {
 	return n
 }
 
+// holds reports whether candidate d's evidence holds every stem.
+func (ev aspectEvidence) holds(d int, stems []string) bool {
+	for _, s := range stems {
+		if !ev.sets[d][s] {
+			return false
+		}
+	}
+	return true
+}
+
+// phraseAt reports whether candidate d's evidence holds forms as consecutive
+// words.
+func (ev aspectEvidence) phraseAt(d int, forms []string) bool {
+	seq := ev.seqs[d]
+next:
+	for i := 0; len(forms) > 0 && i+len(forms) <= len(seq); i++ {
+		for j, f := range forms {
+			if seq[i+j] != f {
+				continue next
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // phraseDF counts the candidates whose evidence holds forms as consecutive
 // words.
 func (ev aspectEvidence) phraseDF(forms []string) int {
-	if len(forms) == 0 {
-		return 0
-	}
 	n := 0
-	for _, seq := range ev.seqs {
-	next:
-		for i := 0; i+len(forms) <= len(seq); i++ {
-			for j, f := range forms {
-				if seq[i+j] != f {
-					continue next
-				}
-			}
+	for d := range ev.seqs {
+		if ev.phraseAt(d, forms) {
 			n++
-			break
 		}
 	}
 	return n
@@ -399,15 +415,10 @@ func multimodalAspects(query string, photos []*recordBundle) []multimodalAspect 
 // nameSpan returns the end (exclusive) of the entity span that starts at word
 // i, or i when none starts there.
 //
-// A span starts at a name, or at a capitalized particle (a capitalized
-// stopword such as "Le" in "Le Pen"). It ends at a name. In between it holds
-// names and runs of at most maxNameParticles particles (any other words).
-// Adjacent names join when some candidate's evidence holds them as
-// consecutive words, so a full name stays one span while "<person> <place>"
-// splits. A span with particles joins only when its phrase is the dominant
-// context of its last name in the evidence, so "<name> de <name>" joins and
-// "<name> in <place>" does not. The longest joined span wins, and a lone name
-// always stands.
+// A span starts at a name, or at a capitalized stopword ("Le" in "Le Pen"). It
+// ends at a name. In between it holds names and runs of at most
+// maxNameParticles particles (see nameParticle). The longest span that
+// joinsName accepts wins, and a lone name always stands.
 func nameSpan(words []aspectWord, name []bool, i int, ev aspectEvidence) int {
 	if !name[i] && (!words[i].capital || words[i].content()) {
 		return i
@@ -420,30 +431,97 @@ func nameSpan(words []aspectWord, name []bool, i int, ev aspectEvidence) int {
 			ends = append(ends, k+1)
 			continue
 		}
-		if gap++; gap > maxNameParticles {
+		if gap++; gap > maxNameParticles || !nameParticle(words[k]) {
 			break
 		}
 	}
 	for e := len(ends) - 1; e >= 0; e-- {
-		end := ends[e]
-		if end == i+1 {
-			return end // a lone name
-		}
-		var forms []string
-		particles := false
-		for k := i; k < end; k++ {
-			forms = append(forms, words[k].forms...)
-			particles = particles || !name[k]
-		}
-		docs := ev.phraseDF(forms)
-		if docs > 0 && (!particles || 2*docs > ev.df(words[end-1].stems)) {
-			return end
+		if ends[e] == i+1 || joinsName(words, name, i, ends[e], ev) {
+			return ends[e]
 		}
 	}
 	if name[i] {
 		return i + 1
 	}
 	return i
+}
+
+// nameParticle reports whether a non-name word may sit inside a name: a
+// stopword or a lower-case word of at most three letters ("de", "von", "der",
+// "bin"). Longer words ("meets", "visits") never do.
+func nameParticle(w aspectWord) bool {
+	if !w.content() {
+		return true
+	}
+	n := 0
+	for _, r := range w.text {
+		if !unicode.IsLower(r) {
+			return false
+		}
+		n++
+	}
+	return n <= 3
+}
+
+// joinsName reports whether words[i:end], which ends at a name, is one name.
+//
+// Adjacent names join when some candidate's evidence holds them as
+// consecutive words, so a full name stays one span while "<person> <place>"
+// splits. A span with particles must pass two more checks, because the
+// candidates were retrieved for this very query and so tend to repeat its
+// phrase ("<person> in <place>"):
+//   - Some content word of the query must stay outside the span.
+//   - Its last particle run with the following name ("de Gaulle", "in Paris")
+//     must be the dominant context of that name in the independent candidates,
+//     those that hold that name but not the span's earlier names.
+//
+// Without independent evidence, the span does not join.
+func joinsName(words []aspectWord, name []bool, i, end int, ev aspectEvidence) bool {
+	var forms []string
+	last := -1 // the last particle
+	for k := i; k < end; k++ {
+		forms = append(forms, words[k].forms...)
+		if !name[k] {
+			last = k
+		}
+	}
+	if ev.phraseDF(forms) == 0 {
+		return false
+	}
+	if last < 0 {
+		return true
+	}
+	outside := false
+	for k, w := range words {
+		outside = outside || ((k < i || k >= end) && w.content())
+	}
+	if !outside {
+		return false
+	}
+	run := last
+	for run > i && !name[run-1] {
+		run--
+	}
+	var tail, before []string
+	for k := run; k <= last+1; k++ {
+		tail = append(tail, words[k].forms...)
+	}
+	for k := i; k < run; k++ {
+		if name[k] {
+			before = append(before, words[k].stems...)
+		}
+	}
+	independent, held := 0, 0
+	for d := range ev.seqs {
+		if !ev.holds(d, words[last+1].stems) || (len(before) > 0 && ev.holds(d, before)) {
+			continue
+		}
+		independent++
+		if ev.phraseAt(d, tail) {
+			held++
+		}
+	}
+	return 2*held > independent && independent > 0
 }
 
 // boundMultimodalAspects cuts descriptors to maxMultimodalAspectTextBytes,

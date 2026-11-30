@@ -431,10 +431,7 @@ func TestMultimodalRequestGoldens(t *testing.T) {
 func TestWeakPhotoCaption(t *testing.T) {
 	query := tokenSetOf("harbour storm")
 	long := "Fishermen repair their nets on the quay while the morning ferry leaves for the islands."
-	weak := func(b *recordBundle) bool {
-		text, _ := buildPhotoSurrogate(b, 2000)
-		return weakPhotoCaption(b, text, query)
-	}
+	weak := func(b *recordBundle) bool { return weakPhotoCaption(b, query) }
 	for caption, want := range map[string]bool{
 		"":                        true,  // captionless
 		"A view.":                 true,  // short and generic
@@ -452,9 +449,18 @@ func TestWeakPhotoCaption(t *testing.T) {
 	if weak(tagged) {
 		t.Fatal("a photo whose metadata matches the query must keep its text")
 	}
-	tagged.CommonMetadata = &quivrplugin.CommonMetadata{Subjects: []string{"Weather"}}
+	tagged.CommonMetadata = &quivrplugin.CommonMetadata{Subjects: []string{"Weather"}, PublishedAt: "2024-01-02"}
 	if !weak(tagged) {
 		t.Fatal("unrelated metadata does not make a generic caption informative")
+	}
+	// Surrogate labels, the no-caption marker and dates are not evidence.
+	for _, q := range []string{"photo caption", "topics author", "harbour 2024"} {
+		if !weakPhotoCaption(tagged, tokenSetOf(q)) && q != "harbour 2024" {
+			t.Errorf("labels matched query %q", q)
+		}
+	}
+	if !weakPhotoCaption(tagged, tokenSetOf("2024 storm")) || !weakPhotoCaption(captionedPhoto(0, ""), tokenSetOf("photo")) {
+		t.Fatal("a date or the no-caption marker must not count as overlap")
 	}
 }
 

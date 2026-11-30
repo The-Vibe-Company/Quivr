@@ -1159,9 +1159,13 @@ class AspectFrontendTest(unittest.IsolatedAsyncioTestCase):
                 margins, slices, decoded = await self.run_frontend(20, request_aspects, config)
                 self.assertEqual(margins, baseline)
                 self.assertEqual((len(slices), decoded), (1, [512] * 20))
-        self.assertFalse(core.MM_ASPECT_CONFIG.verify)  # read from the environment at import: off
-        margins, slices, _ = await self.run_frontend(20, aspects, None)
+        # Without mm_aspect, the frontend uses MM_ASPECT_CONFIG, read from the environment at import.
+        with patch.object(core, 'MM_ASPECT_CONFIG', core.mm_aspect_config_from_env({})):
+            margins, slices, _ = await self.run_frontend(20, aspects, None)
         self.assertEqual((margins, len(slices)), (baseline, 1))
+        with patch.object(core, 'MM_ASPECT_CONFIG', core.MultimodalAspectConfig(verify=True)):
+            _, slices, _ = await self.run_frontend(20, aspects, None)
+        self.assertEqual(len(slices), 2)
 
     async def test_on_verifies_min_k_n_top_documents_at_the_aspect_edge(self):
         aspects = (('Lena Varga', 'entity'), ('portrait', 'descriptor'))
@@ -1208,7 +1212,8 @@ class AspectRouteTest(RouteTest):
     async def test_aspects_and_weak_captions_reach_the_backend(self):
         body = {'query': 'Lena Varga portrait', 'aspects': ASPECTS, 'raw_score': True, 'documents': [
             {'text': 'A view.', 'image_base64': b64(JPEG_MAGIC), 'weak_caption': True}, {'text': 'article text'}]}
-        status, _, ranks, backend = await self.call(core.MM_RERANK_ROUTE, body)
+        with patch.dict(os.environ, {'MM_WEAK_CAPTION_IMAGE_ONLY': 'off'}):
+            status, _, ranks, backend = await self.call(core.MM_RERANK_ROUTE, body)
         self.assertEqual(status, 200)
         ((_, request),) = backend.calls
         self.assertEqual(request.aspects, (('Lena Varga', 'entity'), ('portrait', 'descriptor')))

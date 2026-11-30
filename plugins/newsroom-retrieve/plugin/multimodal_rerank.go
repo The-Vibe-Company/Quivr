@@ -192,7 +192,7 @@ func buildMultimodalRequest(cfg configuration, query string, photos []*recordBun
 				if queryStems == nil {
 					queryStems = tokenSetOf(query)
 				}
-				docs[i].WeakCaption = weakPhotoCaption(b, docs[i].Text, queryStems)
+				docs[i].WeakCaption = weakPhotoCaption(b, queryStems)
 			}
 		}
 	}
@@ -211,15 +211,20 @@ func buildMultimodalRequest(cfg configuration, query string, photos []*recordBun
 }
 
 // weakPhotoCaption reports whether a photo's caption is weak for the query.
-// The caption must be shorter than weakCaptionMaxRunes (or absent), and text,
-// the whole document sent (title, caption and metadata lines), must share no
-// content word with the query. A photo whose metadata names the query's
-// subject keeps its text.
-func weakPhotoCaption(b *recordBundle, text string, queryStems map[string]bool) bool {
-	if _, caption := photoTitleAndCaption(b); utf8.RuneCountInString(caption) >= weakCaptionMaxRunes {
+// The caption must be shorter than weakCaptionMaxRunes (or absent), and the
+// values the document sends (title, caption, place, country, subjects, tags
+// and author, without labels or dates) must share no content word with the
+// query. A photo whose metadata names the query's subject keeps its text.
+func weakPhotoCaption(b *recordBundle, queryStems map[string]bool) bool {
+	title, caption := photoTitleAndCaption(b)
+	if utf8.RuneCountInString(caption) >= weakCaptionMaxRunes {
 		return false
 	}
-	for stem := range tokenSetOf(text) {
+	values := title + " " + caption
+	if m := b.CommonMetadata; m != nil {
+		values += " " + joinUniqueTrimmed(m.Place, m.Country, m.Subjects, m.Tags, m.Author)
+	}
+	for stem := range tokenSetOf(values) {
 		if queryStems[stem] {
 			return false
 		}
