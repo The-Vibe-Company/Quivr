@@ -114,6 +114,20 @@ func TestFacetSQLPlaceholderBindings(t *testing.T) {
 							}
 						}
 					}
+					// Several fields share one filter-values statement: values only,
+					// dates only, both, and a field counted twice.
+					for _, fields := range [][]content.FacetField{
+						{singleFieldTypes[0], singleFieldTypes[1]},
+						{singleFieldTypes[4], singleFieldTypes[6]},
+						{singleFieldTypes[0], singleFieldTypes[1], singleFieldTypes[4], singleFieldTypes[5], singleFieldTypes[1]},
+					} {
+						for _, filters := range [][]corpus.TypedFilter{nil, anyOfFilters} {
+							fvq := makeQuery(fields, multiCorpus, filters, withExtras)
+							fvLabel := fmt.Sprintf("fv/multi=%d/%s/filters=%d/below=%t/multi=%t/extras=%t", len(fields), c.name, len(filters), below != "", multiCorpus, withExtras)
+							fvSQL, fvArgs := filterValuesFacetRowsSQL(c.ctx, "org_a", fvq, below)
+							assertAllPlaceholdersBound(t, fvLabel, fvSQL, fvArgs)
+						}
+					}
 					multi := makeQuery(singleFieldTypes[:5], multiCorpus, allFilters, withExtras)
 					label := fmt.Sprintf("pm/multi/%s/below=%t/multi=%t/extras=%t", c.name, below != "", multiCorpus, withExtras)
 					sql, args := facetRowsSQL(c.ctx, "org_a", multi, below)
@@ -145,14 +159,19 @@ func (t *facetSQLTracer) reset() {
 }
 
 func (t *facetSQLTracer) saw(substr string) bool {
+	return t.count(substr) > 0
+}
+
+func (t *facetSQLTracer) count(substr string) int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	n := 0
 	for _, s := range t.sqls {
 		if strings.Contains(s, substr) {
-			return true
+			n++
 		}
 	}
-	return false
+	return n
 }
 
 // Owns byte-identical bucket parity between the projection_metadata_filter_values
@@ -212,6 +231,7 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 	seedDoc("ca", "record_10", "pub", "v1", "2026-10-01T00:00:00Z", nil, false, true, false, false, map[string]any{
 		"metadata.language": "en",
 		"metadata.subjects": []string{"sea", "sea", "wind", "alpha"},
+		"metadata.rating":   4,
 		// Milliseconds and the last instant of a UTC day.
 		"metadata.published_at": "2026-10-01T23:59:59.999Z",
 	})
@@ -265,25 +285,22 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 	}
 	defer tracedPool.Close()
 
-	runSQL := func(qCtx context.Context, sql string, args []any) [][]rawBucket {
+	// runSQL reads the buckets of a statement counting that many fields, with
+	// hash joins only when it reads the filter values, as the store does.
+	runSQL := func(qCtx context.Context, fields int, sql string, args []any) [][]rawBucket {
 		t.Helper()
-		rows, err := tracedPool.Query(qCtx, sql, args...)
+		tx, err := tracedPool.BeginTx(qCtx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer rows.Close()
-		out := make([][]rawBucket, 1)
-		for rows.Next() {
-			var i int
-			var raw []byte
-			var b rawBucket
-			if err := rows.Scan(&i, &raw, &b.Count); err != nil {
+		defer tx.Rollback(context.WithoutCancel(qCtx))
+		if strings.Contains(sql, "FROM projection_metadata_filter_values fv") {
+			if err = hashJoinsOnly(qCtx, tx); err != nil {
 				t.Fatal(err)
 			}
-			b.Value = raw
-			out[i] = append(out[i], b)
 		}
-		if err := rows.Err(); err != nil {
+		out, err := scanFacetRows(qCtx, tx, fields, sql, args)
+		if err != nil {
 			t.Fatal(err)
 		}
 		return out
@@ -390,7 +407,7 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 				t.Fatalf("expected a sample to read projection_metadata")
 			}
 			pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, tc.below)
-			want := runSQL(tc.ctx, pmSQL, pmArgs)
+			want := runSQL(tc.ctx, 1, pmSQL, pmArgs)
 			if strings.HasPrefix(tc.name, "datetime") && len(want[0]) < 2 {
 				t.Fatalf("pm buckets = %#v; a date case needs several buckets to compare", want)
 			}
@@ -420,12 +437,119 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 		})
 	}
 
+	// Several fields count in one statement over the filter values, with each
+	// field's buckets, ties, limits and date periods exactly those of the
+	// projection_metadata statement that counts them all together.
+	multiFields := []content.FacetField{
+		{Field: "metadata.language", Type: "string", Limit: 10},
+		{Field: "metadata.subjects", Type: "string_array", Limit: 3},
+		{Field: "metadata.published_at", Type: "datetime", Interval: "month", Limit: 10},
+		{Field: "metadata.published_at", Type: "datetime", Interval: "day", Limit: 2},
+		{Field: "metadata.subjects", Type: "string_array", Limit: 10},
+		// The same field counted as values and as dates keeps both sets.
+		{Field: "metadata.published_at", Type: "string", Limit: 10},
+	}
+	multiCases := []struct {
+		name string
+		ctx  context.Context
+		q    content.FacetQuery
+	}{
+		{"fields_unfiltered", ctx, content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}, Fields: multiFields}},
+		{"fields_acl_alice", visibility.WithPrincipals(ctx, []string{"user:alice"}), content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: multiFields}},
+		{"fields_anyof_and_namespace_and_time", ctx, content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: filteredRoutes, AcceptedAfter: &after}, SourceNamespaces: []string{"pub", "priv"}, Fields: multiFields}},
+		{"dates_only", ctx, content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: multiFields[2:4]}},
+		{"values_only", ctx, content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: multiFields[:2]}},
+	}
+	for _, tc := range multiCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fvSQL, fvArgs := filterValuesFacetRowsSQL(tc.ctx, org, tc.q, "")
+			got := runSQL(tc.ctx, len(tc.q.Fields), fvSQL, fvArgs)
+			pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, "")
+			want := runSQL(tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("buckets = %#v, want exact pm parity %#v", got, want)
+			}
+		})
+	}
+
+	// A snapshot refresh counts every field the index can count in a single
+	// statement, which reads the current Records and Versions once, however
+	// many fields there are; the other fields keep reading projection_metadata.
+	snapshotFields := append(append([]content.FacetField(nil), multiFields...), content.FacetField{Field: "metadata.rating", Type: "number", Limit: 10})
+	snapshotQuery := content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}, Fields: snapshotFields}
+	tracer.reset()
+	got, err := RecordStore{Pool: tracedPool}.boundedFieldRows(ctx, org, snapshotQuery, time.Minute, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := tracer.count("FROM projection_metadata_filter_values fv"); n != 1 {
+		t.Fatalf("snapshot refresh ran %d filter-values statements, want 1 for all %d indexed fields", n, len(multiFields))
+	}
+	pmSQL, pmArgs := facetRowsSQL(ctx, org, snapshotQuery, "")
+	if want := runSQL(ctx, len(snapshotFields), pmSQL, pmArgs); !reflect.DeepEqual(got, want) || len(want[len(want)-1]) == 0 {
+		t.Fatalf("snapshot buckets = %#v, want exact pm parity %#v with a counted number field", got, want)
+	}
+	// EXPLAIN shape: one scan of records and of record_versions for all the
+	// fields, and fewer buffers than counting each field on its own.
+	explainBuffers := func(q content.FacetQuery) (blocks int, scans map[string]int) {
+		t.Helper()
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback(context.WithoutCancel(ctx))
+		if err = hashJoinsOnly(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		if err = customPlans(ctx, tx); err != nil {
+			t.Fatal(err)
+		}
+		sql, args := filterValuesFacetRowsSQL(ctx, org, q, "")
+		var raw []byte
+		if err = tx.QueryRow(ctx, "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) "+sql, args...).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var plans []struct {
+			Plan map[string]any `json:"Plan"`
+		}
+		if err = json.Unmarshal(raw, &plans); err != nil {
+			t.Fatal(err)
+		}
+		scans = map[string]int{}
+		var walk func(map[string]any)
+		walk = func(node map[string]any) {
+			if rel, ok := node["Relation Name"].(string); ok {
+				scans[rel]++
+			}
+			children, _ := node["Plans"].([]any)
+			for _, child := range children {
+				walk(child.(map[string]any))
+			}
+		}
+		walk(plans[0].Plan)
+		hit, _ := plans[0].Plan["Shared Hit Blocks"].(float64)
+		read, _ := plans[0].Plan["Shared Read Blocks"].(float64)
+		return int(hit + read), scans
+	}
+	together, scans := explainBuffers(content.FacetQuery{Records: snapshotQuery.Records, Fields: multiFields})
+	if scans["records"] != 1 || scans["record_versions"] != 1 {
+		t.Fatalf("multi-field plan scans = %v, want records and record_versions once each", scans)
+	}
+	apart := 0
+	for _, f := range multiFields {
+		blocks, _ := explainBuffers(content.FacetQuery{Records: snapshotQuery.Records, Fields: []content.FacetField{f}})
+		apart += blocks
+	}
+	if together >= apart {
+		t.Fatalf("multi-field statement read %d buffers, want fewer than the %d of one statement per field", together, apart)
+	}
+
 	// Flipping one row to filter_indexed=false must fall back to projection_metadata
 	// and preserve exact bucket parity.
 	exec(`UPDATE projection_metadata SET filter_indexed=false WHERE organization=$1 AND version_id='v1'`, org)
 	tc := cases[1]
 	tracer.reset()
-	got, err := facetRows(tc.ctx, tracedPool, org, tc.q, "")
+	got, err = facetRows(tc.ctx, tracedPool, org, tc.q, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -435,8 +559,8 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 	if tracer.saw("FROM projection_metadata_filter_values fv") {
 		t.Fatalf("unexpected projection_metadata_filter_values scan when filter_indexed=false")
 	}
-	pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, "")
-	want := runSQL(tc.ctx, pmSQL, pmArgs)
+	pmSQL, pmArgs = facetRowsSQL(tc.ctx, org, tc.q, "")
+	want := runSQL(tc.ctx, 1, pmSQL, pmArgs)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("fallback buckets = %#v, want %#v", got, want)
 	}
