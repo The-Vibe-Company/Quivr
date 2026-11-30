@@ -294,6 +294,20 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(piece.padded_tokens, 5 * 640)
         self.assertIsNone(scheduler.next_slice())
 
+    async def test_l2_slice_caps_bucket_widening_once_batch_is_substantial(self):
+        scheduler = self.make(bulk_token_budget_initial=32768, bulk_token_budget_min=16384,
+                              bulk_token_budget_cap=65536)
+        # 20 short passages (bucket 128) + 2 long outliers (bucket 640): once >=16 items are
+        # packed, the slice must not widen max_bucket past 2*128=256 and pad short items to 640.
+        entries = [('text', f's{i}', 100) for i in range(20)] + [('text', f'l{i}', 600) for i in range(2)]
+        scheduler.submit_embed(Lane.L2, entries)
+        first = scheduler.next_slice()
+        self.assertEqual(len(first.units), 20)
+        self.assertEqual(first.padded_tokens, 20 * 128)
+        second = scheduler.next_slice()
+        self.assertEqual(len(second.units), 2)
+        self.assertEqual(second.padded_tokens, 2 * 640)
+
     async def test_budget_is_trimmed_to_the_micro_batch_time_target(self):
         scheduler = self.make(bulk_token_budget_initial=8192, bulk_token_budget_min=640,
                               bulk_token_budget_cap=8192, slice_target_ms=15.0)
@@ -441,7 +455,8 @@ class AimdThrottleTest(unittest.TestCase):
 class PriorityResolutionTest(unittest.TestCase):
     def test_default_lane_follows_batch_size(self):
         self.assertEqual(core.resolve_embed_lane({}, None, 1), Lane.L0)
-        self.assertEqual(core.resolve_embed_lane({}, None, 4), Lane.L0)
+        self.assertEqual(core.resolve_embed_lane({}, None, 2), Lane.L2)
+        self.assertEqual(core.resolve_embed_lane({}, None, 4), Lane.L2)
         self.assertEqual(core.resolve_embed_lane({}, None, 5), Lane.L2)
 
     def test_explicit_field_or_header_selects_the_lane(self):
@@ -538,6 +553,24 @@ class EmbeddingsRouteTest(AppTestCase):
         self.assertEqual(struct.pack('<f', 1.0), b'\x00\x00\x80\x3f')
         self.assertEqual(emb.pack_float32_base64([1.0]), base64.b64encode(b'\x00\x00\x80\x3f').decode())
 
+    async def test_packed_bytes_vectors_match_float_and_reject_non_finite(self):
+        vectors = [unit_vector(1), unit_vector(2)]
+        packed = [struct.pack('<768f', *row) for row in vectors]
+        backend = FakeBackend(vectors=packed)
+        status, as_base64, _, _ = await self.json_call('/v1/embeddings', {**self.body, 'encoding_format': 'base64'},
+                                                       backend=backend)
+        self.assertEqual(status, 200)
+        status, as_float, _, _ = await self.json_call('/v1/embeddings', {**self.body, 'encoding_format': 'float'},
+                                                      backend=backend)
+        self.assertEqual(status, 200)
+        for index, row in enumerate(vectors):
+            self.assertEqual(as_float['data'][index]['embedding'], row)
+            self.assertEqual(emb.unpack_float32_base64(as_base64['data'][index]['embedding']), row)
+        bad = [struct.pack('<768f', float('nan'), *([0.0] * 767)), packed[1]]
+        status, body, _, _ = await self.json_call('/v1/embeddings', {**self.body, 'encoding_format': 'base64'},
+                                                  backend=FakeBackend(vectors=bad))
+        self.assertEqual((status, body['error']['code']), (503, 'encoding_failed'))
+
     async def test_unknown_encoding_format_is_rejected(self):
         for value in ('int8', 'binary', 1, None, ['float']):
             with self.subTest(value=value):
@@ -547,18 +580,24 @@ class EmbeddingsRouteTest(AppTestCase):
                 self.assertEqual(backend.calls, [])
 
     async def test_whole_batch_is_one_backend_call_with_the_resolved_lane(self):
-        body = {**self.body, 'input': [f'text {i}' for i in range(32)]}
+        body = {**self.body, 'input': [f'text {i}' for i in range(64)]}
         status, _, _, backend = await self.json_call('/v1/embeddings', body)
         self.assertEqual(status, 200)
         (call,) = backend.calls  # no per-text fan-out
-        self.assertEqual((call[0], len(call[1]), call[2]), ('embed', 32, int(Lane.L2)))
+        self.assertEqual((call[0], len(call[1]), call[2]), ('embed', 64, int(Lane.L2)))
+        status, err_body, _, backend = await self.json_call(
+            '/v1/embeddings', {**self.body, 'input': [f'text {i}' for i in range(65)]})
+        self.assertEqual((status, err_body['error']['param']), (400, 'input'))
+        self.assertEqual(backend.calls, [])
         _, _, _, backend = await self.json_call('/v1/embeddings', {**body, 'priority': 'live'})
         self.assertEqual(backend.calls[0][2], int(Lane.L0))
         _, _, _, backend = await self.json_call('/v1/embeddings', self.body,
                                                 headers=[(b'x-quivr-priority', b'Bulk')])
         self.assertEqual(backend.calls[0][2], int(Lane.L2))
-        _, _, _, backend = await self.json_call('/v1/embeddings', self.body)
+        _, _, _, backend = await self.json_call('/v1/embeddings', {**self.body, 'input': ['single']})
         self.assertEqual(backend.calls[0][2], int(Lane.L0))
+        _, _, _, backend = await self.json_call('/v1/embeddings', self.body)
+        self.assertEqual(backend.calls[0][2], int(Lane.L2))
 
     async def test_priority_conflicts_are_invalid_before_any_gpu_work(self):
         status, body, _, backend = await self.json_call(

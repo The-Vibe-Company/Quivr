@@ -9,12 +9,12 @@ import struct
 MODEL = 'google/embeddinggemma-2'
 REVISION = '914f7f89142e33e77833254d9c9b90c3cef7303b'
 DIMENSIONS = 768
-MAX_BODY = 8 * 1024 * 1024  # Fits 32 maximum-size texts even with sixfold JSON escaping.
+MAX_BODY = 16 * 1024 * 1024  # Fits 64 maximum-size texts even with sixfold JSON escaping.
 MAX_MULTIMODAL_BODY = 16 * 1024 * 1024
 # Packed passages (512 body tokens plus a title) exceed 2 KiB in UTF-8; the
 # model's own 2,048-token window and text.embed's token budget bound the input.
 MAX_TEXT_BYTES = 32 * 1024
-MAX_TEXT_ITEMS = 32
+MAX_TEXT_ITEMS = 64
 MAX_IMAGE_ITEMS = 8
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 DEFAULT_IMAGE_MAX_EDGE = 512
@@ -182,16 +182,31 @@ def unpack_float32_base64(data):
     return list(struct.unpack(f'<{DIMENSIONS}f', raw))
 
 
+_PACKED_ROW_BYTES = 4 * DIMENSIONS
+_FLOAT32_ROW_STRUCT = struct.Struct(f'<{DIMENSIONS}f')
+
+
 def response_vectors(vectors, count, encoding_format='float'):
-    if (len(vectors) != count or any(len(row) != DIMENSIONS
-            or any(type(value) not in (int, float) or not math.isfinite(value) for value in row)
-            for row in vectors)):
+    if len(vectors) != count:
         raise RuntimeError('invalid embeddings')
-    if encoding_format == 'base64':
-        vectors = [pack_float32_base64(row) for row in vectors]
+    encoded = []
+    for row in vectors:
+        if isinstance(row, (bytes, bytearray, memoryview)):
+            raw = bytes(row)
+            if len(raw) != _PACKED_ROW_BYTES:
+                raise RuntimeError('invalid embeddings')
+            unpacked = _FLOAT32_ROW_STRUCT.unpack(raw)
+            if any(not math.isfinite(value) for value in unpacked):
+                raise RuntimeError('invalid embeddings')
+            encoded.append(base64.b64encode(raw).decode('ascii') if encoding_format == 'base64' else list(unpacked))
+        else:
+            if (len(row) != DIMENSIONS
+                    or any(type(value) not in (int, float) or not math.isfinite(value) for value in row)):
+                raise RuntimeError('invalid embeddings')
+            encoded.append(pack_float32_base64(row) if encoding_format == 'base64' else row)
     return {'object': 'list', 'model': MODEL,
             'data': [{'object': 'embedding', 'index': index, 'embedding': row}
-                     for index, row in enumerate(vectors)]}
+                     for index, row in enumerate(encoded)]}
 
 
 def create_app(token, embed, *, embed_multimodal=None):
