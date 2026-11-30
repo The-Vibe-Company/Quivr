@@ -1,5 +1,24 @@
 # Changelog
 
+## [2.10.1](https://github.com/The-Vibe-Company/quivr/compare/v2.10.0...v2.10.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* **modal:** preserve float32 pixel_values on CUDA for &gt;=0.999999 multimodal cosine parity ([#4169](https://github.com/The-Vibe-Company/quivr/issues/4169)) ([d50efb4](https://github.com/The-Vibe-Company/quivr/commit/d50efb479f3329ea7fdd94c854a667a4e6dac516))
+* **postgres:** short-circuit spaceOwnerPresence when generation lacks owner coverage ([#4168](https://github.com/The-Vibe-Company/quivr/issues/4168)) ([f8fbb0c](https://github.com/The-Vibe-Company/quivr/commit/f8fbb0c2bfddacc572390e2a929f8274c18e3063))
+
+
+### Performance Improvements
+
+* **bulk-ingest:** raise configurable bulk limiter ceiling, widen commit batching, and remove dispatch ticker stalls ([#4164](https://github.com/The-Vibe-Company/quivr/issues/4164)) ([e488912](https://github.com/The-Vibe-Company/quivr/commit/e48891295a0f36259255c977ab53bc16c2cb966f))
+* **ingestion,image-metadata:** cascade thumbnail downscale, cache extension schemas, and eliminate S3 double-upload ([#4165](https://github.com/The-Vibe-Company/quivr/issues/4165)) ([f3abe56](https://github.com/The-Vibe-Company/quivr/commit/f3abe5691450c4fe9d03e8a90ce6c336e8ebca0a))
+* **modal:** direct BF16 text forward, 64-item bulk batches, and L0/L2 lane isolation ([#4162](https://github.com/The-Vibe-Company/quivr/issues/4162)) ([b309634](https://github.com/The-Vibe-Company/quivr/commit/b309634012130f32c1dbf6a1024afc8c6020ad7c))
+* **modal:** eliminate H100 bulk embedder 640-token AIMD starvation cliff ([#4160](https://github.com/The-Vibe-Company/quivr/issues/4160)) ([01cd58f](https://github.com/The-Vibe-Company/quivr/commit/01cd58f54cff860dafe13fea73815e3fe4837180))
+* **modal:** parallelize image prep, direct BF16 multimodal forward, and modality-aware H100 scheduler ([#4163](https://github.com/The-Vibe-Company/quivr/issues/4163)) ([e167b5a](https://github.com/The-Vibe-Company/quivr/commit/e167b5a402fe342c4dee33ce808724fa9515c630))
+* **rebuild,weaviate:** unpin gRPC pool with larger HTTP/2 windows, overlap metadata in coverStage, and honor embedding prefetch ([#4166](https://github.com/The-Vibe-Company/quivr/issues/4166)) ([c814753](https://github.com/The-Vibe-Company/quivr/commit/c81475335b4277d8592066e8f3637d11caec3e90))
+* **text-embed,sdk:** add cross-version image batcher, priority headers, pooled blob reads, and fast validation ([#4167](https://github.com/The-Vibe-Company/quivr/issues/4167)) ([3cbfa48](https://github.com/The-Vibe-Company/quivr/commit/3cbfa48cbdd9c56d702477745dfed411eb82039b))
+
 ## [2.10.0](https://github.com/The-Vibe-Company/quivr/compare/v2.9.0...v2.10.0) (2026-11-30)
 
 
