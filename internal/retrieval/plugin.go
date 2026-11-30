@@ -801,10 +801,6 @@ type server struct {
 	mu     sync.Mutex
 	// hydrated caches the segments hydrated earlier in the search.
 	hydrated map[string]content.Hydrated
-	// withoutEmbedding marks the hydrated segments whose embedding coverage
-	// was not resolved (Candidate.SkipEmbeddingCheck): a candidate that needs
-	// it hydrates them again.
-	withoutEmbedding map[string]bool
 	// vectors caches query encodings when no pin-aware encoder is configured.
 	vectors map[string][]float32
 	// keywordCandidates avoids querying the same fallback partition for every
@@ -1347,11 +1343,6 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 			}
 			wave := unique[st.next:min(len(unique), st.next+size)]
 			st.next += len(wave)
-			// Only a purely lexical leg never reports a hit's embedding
-			// identity: a hybrid or vector hit carries its vector space and
-			// embedding artifact. A segment that only bm25 legs of the wave
-			// ask for skips its embedding-coverage seeks.
-			needsEmbedding := c.Primitive != plugins.PrimitiveBM25 || q.EvaluationPlugin != ""
 			idxs := make([]int, len(wave))
 			for j, f := range wave {
 				key := hydrateKey{
@@ -1365,9 +1356,6 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 					idx = len(combined)
 					dedup[key] = idx
 					combined = append(combined, f)
-					combined[idx].SkipEmbeddingCheck = !needsEmbedding
-				} else if needsEmbedding {
-					combined[idx].SkipEmbeddingCheck = false
 				}
 				if inlineLeads && c.IncludeLead {
 					combined[idx].IncludeLead = true
@@ -1475,10 +1463,8 @@ func fetchFor(k int, routes []Route, field string) int {
 }
 
 // hydrate rechecks and reads candidates from canonical storage in one batch,
-// reusing segments hydrated earlier in the search. A segment hydrated without
-// its embedding coverage is hydrated again for a candidate that needs it; one
-// hydrated with it keeps it. A candidate the caller may not read, or that is
-// no longer current, is absent.
+// reusing segments hydrated earlier in the search. A candidate the caller may
+// not read, or that is no longer current, is absent.
 func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[int]content.Hydrated, error) {
 	out := map[int]content.Hydrated{}
 	_, enforced := visibility.Principals(ctx)
@@ -1488,15 +1474,9 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 	sv.mu.Lock()
 	for i, f := range found {
 		// A hit hydrated without its lead is hydrated again when one is asked for.
-		h, cached := sv.hydrated[f.SegmentID]
-		withEmbedding := cached && !sv.withoutEmbedding[f.SegmentID]
-		if cached && !enforced && (!f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0) && (f.SkipEmbeddingCheck || withEmbedding) {
+		if h, cached := sv.hydrated[f.SegmentID]; cached && !enforced && (!f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0) {
 			out[i] = h
 			continue
-		}
-		if withEmbedding {
-			// Hydrated again, for its lead or its fences: keep its coverage.
-			f.SkipEmbeddingCheck = false
 		}
 		batch, at = append(batch, f), append(at, i)
 	}
@@ -1516,15 +1496,6 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 	for j, h := range hydrated {
 		out[at[j]] = h
 		sv.hydrated[h.Segment.ID] = h
-		switch {
-		case batch[j].SkipEmbeddingCheck:
-			if sv.withoutEmbedding == nil {
-				sv.withoutEmbedding = map[string]bool{}
-			}
-			sv.withoutEmbedding[h.Segment.ID] = true
-		case sv.withoutEmbedding != nil:
-			delete(sv.withoutEmbedding, h.Segment.ID)
-		}
 	}
 	sv.mu.Unlock()
 	return out, nil

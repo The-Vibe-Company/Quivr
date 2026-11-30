@@ -8,7 +8,6 @@ import (
 	"log/slog"
 	"regexp"
 	"runtime/debug"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -720,33 +719,13 @@ func hydrateSQL(acl string) string { return hydrateHeadSQL + acl + hydrateTailSQ
 var hydrateHeadSQL = hydrationLookupsSQL(true) + `, hits AS MATERIALIZED (
  SELECT c.*,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
-// hydrateTailSQL is the rest of hydrateSQL after the access predicate.
-var hydrateTailSQL = hydrateTail("")
-
-// hydrateSkippingTailSQL returns hydrateTailSQL for a batch whose
-// per-candidate Candidate.SkipEmbeddingCheck mask is bound as parameter
-// param, after the access predicate's. A masked hit resolves no embedding
-// space: it adds no storage_organizations or storage_spaces key, and its
-// storage_segments, compact_embeddings and compact_embedding_coverage seeks
-// never run.
-func hydrateSkippingTailSQL(param int) string { return hydrateTail("$" + strconv.Itoa(param)) }
-
-// hydrateTail returns the tail of hydrateSQL, masking the embedding coverage
-// of the hits that mask (a boolean[] parameter by ordinal) sets; "" masks none.
-func hydrateTail(mask string) string {
-	needs := func(n string) string {
-		if mask == "" {
-			return ""
-		}
-		return " AND NOT coalesce((" + mask + "::boolean[])[" + n + "::integer],false)"
-	}
-	return `
+var hydrateTailSQL = `
 ), storage_orgs AS MATERIALIZED (
  SELECT o.organization,o.id FROM storage_organizations o
- WHERE o.organization IN (SELECT DISTINCT organization FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>''` + needs("n") + `)
+ WHERE o.organization IN (SELECT DISTINCT organization FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>'')
 ), storage_space_ids AS MATERIALIZED (
  SELECT sp.space_id,sp.id FROM storage_spaces sp
- WHERE sp.space_id IN (SELECT DISTINCT embedding_space FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>''` + needs("n") + `)
+ WHERE sp.space_id IN (SELECT DISTINCT embedding_space FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>'')
 ), leads AS MATERIALIZED (
  SELECT h.n,lead.id AS segment_id,lead.part_key,lead.start_offset,lead.end_offset,lead.text_sha256,lead.derivation,` + prefixed("h.", hydrateRowFieldsSQL) + `
  FROM (SELECT DISTINCT ON (h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin) h.n,` + prefixed("h.", hydrateRowFieldsSQL) + `
@@ -767,7 +746,7 @@ SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.segmentation_id,c.segme
  coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,'')
 FROM rows c
 LEFT JOIN storage_orgs so ON NOT c.lead AND so.organization=c.organization
-LEFT JOIN storage_space_ids sp ON NOT c.lead AND sp.space_id=c.embedding_space` + needs("c.n") + `
+LEFT JOIN storage_space_ids sp ON NOT c.lead AND sp.space_id=c.embedding_space
 LEFT JOIN LATERAL (SELECT s.organization,s.id,s.segment_count FROM segmentations s
  WHERE NOT c.lead AND (s.organization,s.id)>=(c.organization,c.segmentation_id)
  ORDER BY s.organization,s.id LIMIT 1) s ON (s.organization,s.id)=(c.organization,c.segmentation_id)
@@ -799,7 +778,6 @@ LEFT JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.heigh
 LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
  WHERE bp.part_key IS NOT NULL AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
  ORDER BY td.organization,td.version_id,td.part_key,td.kind,td.variant LIMIT 1) td ON (td.organization,td.version_id,td.part_key,td.kind,td.variant)=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')`
-}
 
 // prefixed qualifies each column of a comma-separated list with prefix.
 func prefixed(prefix, columns string) string {
@@ -817,21 +795,6 @@ func hydrationArgs(scope corpus.Scope, cs []content.Candidate) []any {
 		corpora = []string{}
 	}
 	return []any{orgs, segments, generations, evaluations, spaces, allCorpora, corpora}
-}
-
-// hydrationSkipMask returns each candidate's Candidate.SkipEmbeddingCheck,
-// or nil when none skips its embedding check.
-func hydrationSkipMask(cs []content.Candidate) []bool {
-	var mask []bool
-	for i, c := range cs {
-		if c.SkipEmbeddingCheck {
-			if mask == nil {
-				mask = make([]bool, len(cs))
-			}
-			mask[i] = true
-		}
-	}
-	return mask
 }
 
 type hydratedSourceRow struct {
@@ -1152,14 +1115,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		return out, nil
 	}
 	acl, args := hydrationVisibility(ctx, scope, cs, true)
-	query := hydrateSQL(acl)
-	// Only a batch that skips an embedding check binds the mask, after the
-	// access predicate's parameters; any other batch is the plain statement.
-	if skip := hydrationSkipMask(cs); skip != nil {
-		args = append(args, skip)
-		query = hydrateHeadSQL + acl + hydrateSkippingTailSQL(len(args))
-	}
-	rows, err := db.Query(ctx, query, args...)
+	rows, err := db.Query(ctx, hydrateSQL(acl), args...)
 	if err != nil {
 		return nil, err
 	}

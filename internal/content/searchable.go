@@ -350,11 +350,6 @@ type Candidate struct {
 	// IncludeLead asks a LeadHydrator to resolve, in the same lookup, the
 	// opening text segment of the candidate's segmentation (Hydrated.Lead).
 	IncludeLead bool
-	// SkipEmbeddingCheck lets the repository skip resolving the candidate's
-	// embedding coverage: its Hydrated.EmbeddingID and SpaceID stay empty.
-	// Only a caller that never reads them, as for a purely lexical candidate,
-	// sets it; every other fence and field resolves as without it.
-	SkipEmbeddingCheck bool
 }
 type Hydrated struct {
 	RecordID, VersionID, SegmentationID string

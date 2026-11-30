@@ -166,39 +166,6 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 	}
 }
 
-// Owns the SQL shape of Candidate.SkipEmbeddingCheck: a batch that skips no
-// embedding check is the plain statement with no extra parameter, and a
-// masked batch binds its mask after the access predicate and gates every
-// embedding-coverage relation on it.
-func TestHydrateSQLMasksEmbeddingCoverage(t *testing.T) {
-	if hydrationSkipMask([]content.Candidate{{SegmentID: "s1"}, {SegmentID: "s2", IncludeLead: true}}) != nil {
-		t.Fatal("a batch that skips no embedding check must bind no mask")
-	}
-	if got := hydrationSkipMask([]content.Candidate{{SegmentID: "s1"}, {SegmentID: "s2", SkipEmbeddingCheck: true}}); len(got) != 2 || got[0] || !got[1] {
-		t.Fatalf("mask = %v; want [false true]", got)
-	}
-	if hydrateTailSQL != hydrateTail("") || strings.Contains(hydrateTailSQL, "::boolean[])[") {
-		t.Fatal("the unmasked tail must be the plain statement")
-	}
-	acl, args := hydrationVisibility(visibility.WithPrincipals(context.Background(), []string{"reader"}), corpus.Scope{Organization: "org"}, []content.Candidate{{SegmentID: "s1", GenerationID: "g1", SkipEmbeddingCheck: true}}, true)
-	masked := hydrateHeadSQL + acl + hydrateSkippingTailSQL(len(args)+1)
-	if !strings.Contains(acl, "$9::text[]") || strings.Contains(hydrateHeadSQL+acl, "$10") {
-		t.Fatal("the mask must bind after the access predicate's parameters")
-	}
-	for fragment, want := range map[string]int{
-		"embedding_space<>'' AND NOT coalesce(($10::boolean[])[n::integer],false))":                                 2, // storage_orgs, storage_space_ids
-		"sp.space_id=c.embedding_space AND NOT coalesce(($10::boolean[])[c.n::integer],false)":                      1,
-		"WHERE NOT c.lead AND so.id IS NOT NULL AND sp.id IS NOT NULL AND (k.organization_id,k.segment_id)>=(so.id": 1,
-	} {
-		if got := strings.Count(masked, fragment); got != want {
-			t.Fatalf("masked hydrateSQL has %d of %q, want %d", got, fragment, want)
-		}
-	}
-	if strings.Replace(strings.ReplaceAll(masked, " AND NOT coalesce(($10::boolean[])[n::integer],false)", ""), " AND NOT coalesce(($10::boolean[])[c.n::integer],false)", "", 1) != hydrateSQL(acl) {
-		t.Fatal("the mask must change nothing but the embedding-coverage gates")
-	}
-}
-
 // stallingProxy forwards TCP connections to a PostgreSQL server until
 // stall is called, after which its open connections forward nothing more, as
 // a backend or network path that stops answering, and new ones are refused.
