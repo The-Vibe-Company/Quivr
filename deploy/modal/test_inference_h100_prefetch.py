@@ -687,6 +687,7 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(inference.gpu_thread.shutdown, wait=True)
         self.addCleanup(inference.cpu_thread.shutdown, wait=True)
         self.addCleanup(inference.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.classify_cpu_thread.shutdown, wait=True)
         self.addCleanup(inference.mm_cpu_thread.shutdown, wait=True)
         return module, inference
 
@@ -748,8 +749,10 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(overflow)
             self.assertEqual(len(threads['gpu']), gpu_count_before)
 
-        self.assertTrue(threads['tok'] and all(name.startswith('score_prep') for name in threads['tok']))
-        self.assertTrue(threads['pad'] and all(name.startswith('score_prep') for name in threads['pad']))
+        self.assertTrue(threads['tok'] and any(name.startswith('score_prep') for name in threads['tok']))
+        self.assertTrue(any(name.startswith('classify_prep') for name in threads['tok']))
+        self.assertTrue(threads['pad'] and all(
+            name.startswith(('score_prep', 'classify_prep')) for name in threads['pad']))
         self.assertTrue(threads['gpu'] and all(name.startswith('cuda') for name in threads['gpu']))
         # Host tensors were pinned on the CPU thread before reaching gpu_thread.
         self.assertEqual(len(received_prepared), 2)
@@ -831,15 +834,13 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(threads['mm_proc'][0].startswith('mm_prep'))
         self.assertTrue(all(name.startswith('cuda') for name in threads['gpu']))
         self.assertEqual([img.closes for img in opened], [1, 1])
-        # Verify host tensors (both full fallback features and suffix features) were pinned on mm_prep thread.
+        # Verify host tensors were pinned on mm_prep thread; VLM prefix cache is off by default (suffix_feats=None).
         (prep,) = seen_prepared
         self.assertIsNotNone(prep)
         _, full_feats, suffix_feats = prep['batches'][0]
         self.assertTrue(full_feats['input_ids'].is_pinned())
         self.assertTrue(full_feats['pixel_values'].is_pinned())
-        self.assertIsNotNone(suffix_feats)
-        self.assertTrue(suffix_feats['input_ids'].is_pinned())
-        self.assertTrue(suffix_feats['pixel_values'].is_pinned())
+        self.assertIsNone(suffix_feats)
 
     async def test_mm_score_cancellation_during_cpu_prep_closes_images_after_processor_finishes(self):
         fake_torch = fake_torch_module()
@@ -914,6 +915,129 @@ class ScoreOffloadAndPinTest(unittest.IsolatedAsyncioTestCase):
             features = inference._prefetch_slice('text', ['hello'])
         self.assertTrue(features['input_ids'].is_pinned())
         self.assertTrue(features['pixel_values'].is_pinned())
+
+    async def test_packed_varlen_score_prep_runs_on_score_cpu_thread_and_pins_cu_seqlens(self):
+        fake_torch = fake_torch_module()
+        fake_torch.int32 = 'int32'
+        module, _ = load_entrypoint({'RERANKER_ATTN': 'fa2'})
+        inference = object.__new__(module.Inference)
+        inference.embedder = None
+        inference.mm_processor = None
+        inference.mm_reranker = None
+        inference._init_preprocess_worker()
+        inference.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
+        inference.frontend = None
+        self.addCleanup(inference.gpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.classify_cpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.mm_cpu_thread.shutdown, wait=True)
+
+        threads = {'tok': [], 'gpu': []}
+
+        class Tokenizer:
+            truncation_side = 'right'
+
+            def __call__(self, texts, add_special_tokens=False, truncation=False, max_length=None, verbose=False):
+                threads['tok'].append(threading.current_thread().name)
+                return {'input_ids': [[ord(c) for c in text] for text in texts]}
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) for c in text]
+
+            def pad(self, *args, **kwargs):
+                raise AssertionError('packed varlen path must not pad on CPU')
+
+        inference.tokenizer = Tokenizer()
+        inference.prefix = [1, 2]
+        inference.suffix = [3, 4]
+        seen_prepared = []
+
+        def run_slice(kind, key, payloads, prepared=None):
+            threads['gpu'].append(threading.current_thread().name)
+            seen_prepared.extend(req.prepared for req in payloads)
+            return [[float(i) for i in range(len(req.pairs))] for req in payloads]
+
+        inference._run_slice = run_slice
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            frontend = inference._frontend()
+            self.addCleanup(frontend.close)
+            req = rr.parse_request({
+                'query': 'storm',
+                'texts': [
+                    'short doc one',
+                    'a longer passage describing maritime weather and coastal tides in detail',
+                    'third varied document',
+                ],
+            })
+            margins = await asyncio.wait_for(frontend.rerank(req), TIMEOUT_S)
+
+        self.assertEqual(margins, [0.0, 1.0, 2.0])
+        self.assertTrue(threads['tok'] and all(name.startswith('score_prep') for name in threads['tok']))
+        self.assertTrue(threads['gpu'] and all(name.startswith('cuda') for name in threads['gpu']))
+        (prep,) = seen_prepared
+        self.assertIsNotNone(prep['packed_batches'])
+        _, _, packed = prep['packed_batches'][0]
+        self.assertTrue(packed['input_ids'].is_pinned())
+        self.assertTrue(packed['position_ids'].is_pinned())
+        self.assertTrue(packed['cu_seq_lens_q'].is_pinned())
+        self.assertTrue(packed['last_token_indices'].is_pinned())
+        self.assertEqual(packed['num_seqs'], 3)
+
+    async def test_l1_classify_cpu_prep_never_blocks_l0_rerank_cpu_prep(self):
+        """P2-2: L0 /rerank and L1 /v1/classify tokenize concurrently on separate CPU threads."""
+        fake_torch = fake_torch_module()
+        _, inference = self.make_inference()
+        overlap = threading.Barrier(2, timeout=TIMEOUT_S)
+        threads = {'rerank': [], 'classify': []}
+
+        class IsolatedTokenizer:
+            def __init__(self, bucket):
+                self.bucket = bucket
+                self.truncation_side = 'right'
+
+            def __call__(self, texts, add_special_tokens=False, truncation=False, max_length=None, verbose=False):
+                threads[self.bucket].append(threading.current_thread().name)
+                if len(threads[self.bucket]) == 1:
+                    overlap.wait()  # opens ONLY if L0 rerank and L1 classify tokenize simultaneously!
+                ids = [[ord(c) for c in text] for text in texts]
+                return {'input_ids': [row[:max_length] if truncation else row for row in ids]}
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) for c in text]
+
+            def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+                return ''.join(map(chr, ids))
+
+            def pad(self, items, padding=True, return_tensors='pt'):
+                max_len = max(len(item['input_ids']) for item in items)
+                ids = [[0] * (max_len - len(it['input_ids'])) + list(it['input_ids']) for it in items]
+                masks = [[0] * (max_len - len(it['input_ids'])) + [1] * len(it['input_ids']) for it in items]
+                return {'input_ids': MiniTensor(ids, dtype='long', device='cpu'),
+                        'attention_mask': MiniTensor(masks, dtype='long', device='cpu')}
+
+        inference.tokenizer = IsolatedTokenizer('rerank')
+        inference.classify_tokenizer = IsolatedTokenizer('classify')
+        inference.prefix = [1, 2, 3]
+        inference.suffix = [4, 5]
+        inference._run_slice = lambda kind, key, payloads, prepared=None: [
+            [float(i) for i in range(len(req.pairs))] for req in payloads
+        ]
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            frontend = inference._frontend()
+            self.addCleanup(frontend.close)
+            cls_req = core.parse_classify_request({
+                'article': 'harbour storm warning', 'alerts': ['storm', 'strike'], 'role_order': 'article_first'})
+            rerank_req = rr.parse_request({'query': 'harbour', 'texts': ['doc alpha', 'doc beta']})
+            cls_task = asyncio.create_task(frontend.classify(cls_req))
+            rerank_task = asyncio.create_task(frontend.rerank(rerank_req))
+            cls_out, rerank_out = await asyncio.wait_for(asyncio.gather(cls_task, rerank_task), TIMEOUT_S)
+
+        self.assertEqual(cls_out, [0.0, 1.0])
+        self.assertEqual(rerank_out, [0.0, 1.0])
+        self.assertTrue(threads['rerank'] and all(n.startswith('score_prep') for n in threads['rerank']))
+        self.assertTrue(threads['classify'] and all(n.startswith('classify_prep') for n in threads['classify']))
 
 
 if __name__ == '__main__':

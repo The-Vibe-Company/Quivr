@@ -180,6 +180,110 @@ def shared_token_prefix_len(sequences, *, min_suffix_len=1):
     return prefix_len
 
 
+def plan_packed_batches(items, *, max_batch_tokens=DEFAULT_MAX_BATCH_TOKENS,
+                        max_batch_size=DEFAULT_MAX_BATCH_SIZE, length_fn=estimate_token_length):
+    """Group item indices ascending by length within an unpadded (packed varlen) token budget.
+
+    Unlike `plan_dynamic_batches`, packed FlashAttention varlen rows carry zero padding tokens, so
+    the token footprint of a batch is `sum(lengths)` rather than `len(batch) * max(lengths)`.
+    A single item whose own length exceeds `max_batch_tokens` still forms a singleton batch.
+    """
+    if type(max_batch_tokens) is not int or max_batch_tokens < 1:
+        raise ValueError('max_batch_tokens must be a positive integer')
+    if type(max_batch_size) is not int or max_batch_size < 1:
+        raise ValueError('max_batch_size must be a positive integer')
+    if not items:
+        return []
+    ordered = []
+    for index, item in enumerate(items):
+        length = length_fn(item)
+        if type(length) is not int or length < 0:
+            raise ValueError('item token length must be a non-negative integer')
+        ordered.append((length, index))
+    ordered.sort()
+
+    batches = []
+    current = []
+    current_tokens = 0
+    for length, index in ordered:
+        if current and (len(current) + 1 > max_batch_size or current_tokens + length > max_batch_tokens):
+            batches.append(current)
+            current = []
+            current_tokens = 0
+        current.append(index)
+        current_tokens += length
+    if current:
+        batches.append(current)
+    return batches
+
+
+def pack_sequence_metadata(sequences):
+    """Pack variable-length token-id sequences into one unpadded row with per-sequence position resets.
+
+    Returns a dict with:
+      - `input_ids`: flat concatenated token ids of length `T = sum(len(s) for s in sequences)`
+      - `position_ids`: flat per-sequence `0..len(s)-1` positions of length `T`
+      - `cu_seqlens`: cumulative lengths `[0, L_0, L_0 + L_1, ..., T]` (length `len(sequences) + 1`)
+      - `max_seqlen`: maximum individual sequence length
+      - `last_token_indices`: index of each sequence's final token in the flat packed row
+    """
+    if not sequences:
+        raise ValueError('sequences must be non-empty')
+    flat_ids = []
+    position_ids = []
+    cu_seqlens = [0]
+    last_token_indices = []
+    max_seqlen = 0
+    offset = 0
+    for seq in sequences:
+        length = len(seq)
+        if length < 1:
+            raise ValueError('each sequence must contain at least one token')
+        flat_ids.extend(seq)
+        position_ids.extend(range(length))
+        offset += length
+        cu_seqlens.append(offset)
+        last_token_indices.append(offset - 1)
+        if length > max_seqlen:
+            max_seqlen = length
+    return {
+        'input_ids': flat_ids,
+        'position_ids': position_ids,
+        'cu_seqlens': cu_seqlens,
+        'max_seqlen': max_seqlen,
+        'last_token_indices': last_token_indices,
+    }
+
+
+def should_use_prefix_kv_with_varlen(lengths, prefix_len, *, max_batch_tokens=DEFAULT_MAX_BATCH_TOKENS,
+                                     max_batch_size=DEFAULT_MAX_BATCH_SIZE, min_savings_ratio=0.35):
+    """Decide whether shared prefix KV beats padding-free varlen packing for `fa2`/`fa3`.
+
+    `flash_attn_varlen_func` expects contiguous per-sequence slices (`cu_seqlens_k`), so a single
+    packed row `(1, sum(S_i))` cannot share one `(1, H, P, D)` prefix `past_key_values` across
+    packed suffixes without leaking cross-document attention or duplicating prefix KV `B` times.
+    We therefore keep the prefix-KV path when the shared prefix saves at least `min_savings_ratio`
+    of total tokens (e.g. `/v1/classify` `article_first` or single-document static-prefix reuse),
+    and use padding-free full-sequence varlen packing (`use_cache=False`) otherwise.
+    """
+    if not lengths or prefix_len <= 0:
+        return False
+    if any(length <= prefix_len for length in lengths):
+        return False
+    if len(lengths) == 1:
+        return True
+    total_full = sum(lengths)
+    if total_full <= 0:
+        return False
+    suffix_lengths = [length - prefix_len for length in lengths]
+    suffix_batches = plan_dynamic_batches(
+        suffix_lengths, max_batch_tokens=max_batch_tokens, max_batch_size=max_batch_size,
+        length_fn=lambda length: length,
+    )
+    padded_suffix_tokens = sum(len(batch) * max(suffix_lengths[i] for i in batch) for batch in suffix_batches)
+    return (prefix_len + padded_suffix_tokens) <= (1.0 - min_savings_ratio) * total_full
+
+
 def logit_margin(logits):
     """Single relevance logit or positive minus negative class logits."""
     if len(logits) == 1:

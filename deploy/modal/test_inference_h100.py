@@ -1692,5 +1692,800 @@ class EmbedderLoadTest(unittest.TestCase):
             'model_kwargs': {'dtype': 'bfloat16'}, 'processor_kwargs': {'backend': 'torchvision'}})])
 
 
+class _CausalVarlenAttentionModel:
+    """Deterministic causal self-attention model (RoPE-like pos encoding + softmax) for packed vs padded tests."""
+
+    def __init__(self, *, return_full_packed_logits=False, fail_packed=False, bias_scale=1.0):
+        self.calls = []
+        self.return_full_packed_logits = return_full_packed_logits
+        self.fail_packed = fail_packed
+        self.bias_scale = bias_scale
+
+    @staticmethod
+    def _embed(tok, pos):
+        # 4-d deterministic embedding rotated by position_id (exact sinusoidal positional encoding).
+        theta = pos * 0.13
+        c, s = math.cos(theta), math.sin(theta)
+        a = math.sin(tok * 0.17 + 0.3)
+        b = math.cos(tok * 0.23 - 0.5)
+        e2 = math.sin(tok * 0.07 + 1.1)
+        e3 = math.cos(tok * 0.11 + 0.7)
+        return (a * c - b * s, a * s + b * c, e2 * c - e3 * s, e2 * s + e3 * c)
+
+    def _causal_last_logits(self, tokens, positions):
+        vecs = [self._embed(tok, pos) for tok, pos in zip(tokens, positions)]
+        q = vecs[-1]
+        scale = 0.5  # 1 / sqrt(4)
+        raw_weights = [sum(qi * ki for qi, ki in zip(q, k)) * scale for k in vecs]
+        m = max(raw_weights)
+        exps = [math.exp(w - m) for w in raw_weights]
+        z = sum(exps)
+        ctx = [0.0, 0.0, 0.0, 0.0]
+        for w, v in zip(exps, vecs):
+            p = w / z
+            for d in range(4):
+                ctx[d] += p * v[d]
+        no_logit = self.bias_scale * (ctx[0] * 1.3 - ctx[1] * 0.7 + ctx[2] * 0.4)
+        yes_logit = self.bias_scale * (ctx[0] * 0.5 + ctx[1] * 1.9 + ctx[3] * 1.2)
+        return [0.0, no_logit, yes_logit]
+
+    def __call__(self, *, input_ids, attention_mask=None, position_ids=None,
+                 cu_seq_lens_q=None, cu_seq_lens_k=None, max_length_q=None, max_length_k=None,
+                 past_key_values=None, use_cache=False, logits_to_keep=1):
+        id_rows = input_ids.tolist()
+        if cu_seq_lens_q is not None:
+            if attention_mask is not None:
+                raise AssertionError('packed varlen call must omit attention_mask')
+            self.calls.append(('packed', len(id_rows[0]), cu_seq_lens_q.tolist(), max_length_q))
+            if self.fail_packed:
+                raise RuntimeError('simulated fa2 kernel failure')
+            cu = cu_seq_lens_q.tolist()
+            flat_ids = id_rows[0]
+            flat_pos = position_ids.tolist()[0]
+            per_seq_last = []
+            for start, end in zip(cu[:-1], cu[1:]):
+                # Enforce exact per-sequence causal isolation & position reset at 0.
+                assert flat_pos[start:end] == list(range(end - start)), 'position_ids must reset per sequence'
+                per_seq_last.append(self._causal_last_logits(flat_ids[start:end], flat_pos[start:end]))
+            if self.return_full_packed_logits:
+                full = [[0.0, 0.0, 0.0] for _ in range(len(flat_ids))]
+                for end, row in zip(cu[1:], per_seq_last):
+                    full[end - 1] = row
+                return types.SimpleNamespace(logits=MiniTensor([full], dtype='float', device='cuda'))
+            return types.SimpleNamespace(logits=MiniTensor([per_seq_last], dtype='float', device='cuda'))
+
+        batch_size, seq_len = len(id_rows), len(id_rows[0])
+        self.calls.append(('padded', batch_size, seq_len, past_key_values is not None, use_cache))
+        mask_rows = [[1] * seq_len for _ in range(batch_size)] if attention_mask is None else attention_mask.tolist()
+        if position_ids is None:
+            pos_rows = []
+            for row in mask_rows:
+                p, acc = [], 0
+                for m in row:
+                    p.append(acc if m else 1)
+                    acc += m
+                pos_rows.append(p[-seq_len:])
+        else:
+            pos_rows = position_ids.tolist()
+        suffix_masks = [row[-seq_len:] for row in mask_rows]
+        k_data = [[[[float(tok) if m else 0.0, float(pos) if m else 0.0]
+                    for tok, pos, m in zip(id_rows[b], pos_rows[b], suffix_masks[b])]]
+                  for b in range(batch_size)]
+        k_tensor = MiniTensor(k_data, dtype='float', device='cuda')
+        if past_key_values is None:
+            cache = FakeDynamicCache([FakeDynamicLayer(k_tensor, k_tensor)]) if use_cache else None
+            full_kv = k_data
+        else:
+            cache = past_key_values
+            merged_k, _ = cache.layers[0].update(k_tensor, k_tensor)
+            full_kv = merged_k.tolist()
+        logits = []
+        for b in range(batch_size):
+            active_toks = [int(tok) for tok, _ in full_kv[b][0] if tok != 0.0]
+            active_pos = [int(pos) for tok, pos in full_kv[b][0] if tok != 0.0]
+            logits.append([self._causal_last_logits(active_toks, active_pos)])
+        return types.SimpleNamespace(logits=MiniTensor(logits, dtype='float', device='cuda'), past_key_values=cache)
+
+
+class _SimpleCharTokenizer:
+    def __init__(self):
+        self.truncation_side = 'right'
+        self.padding_side = 'left'
+        self.pad_token_id = 0
+
+    def __call__(self, texts, add_special_tokens=False, truncation=False, max_length=None, verbose=False):
+        ids = [[ord(c) for c in text] for text in texts]
+        return {'input_ids': [row[:max_length] if truncation else row for row in ids]}
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(c) for c in text]
+
+    def decode(self, ids, skip_special_tokens=False, clean_up_tokenization_spaces=False):
+        return ''.join(map(chr, ids))
+
+    def pad(self, items, padding=True, return_tensors='pt'):
+        max_len = max(len(item['input_ids']) for item in items)
+        ids, masks = [], []
+        for item in items:
+            pad = max_len - len(item['input_ids'])
+            ids.append([0] * pad + list(item['input_ids']))
+            masks.append([0] * pad + [1] * len(item['input_ids']))
+        return {'input_ids': MiniTensor(ids, dtype='long', device='cpu'),
+                'attention_mask': MiniTensor(masks, dtype='long', device='cpu')}
+
+
+class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
+    def test_flags_default_off_validate_strictly_and_preserve_h100_and_gemma_invariants(self):
+        default_mod, recorded = load_entrypoint()
+        self.assertEqual(default_mod.RERANKER_ATTN, 'sdpa')
+        self.assertEqual(default_mod.RERANKER_COMPILE, '0')
+        self.assertFalse(default_mod.RERANKER_COMPILE_ENABLED)
+        self.assertEqual(default_mod.RERANKER_QUANT, 'bf16')
+        self.assertIsNone(default_mod.RERANKER_FUNNEL)
+        self.assertEqual(default_mod.EMBEDDER[0], 'google/embeddinggemma-2')
+        (cls,) = recorded['cls']
+        self.assertEqual((cls['gpu'], cls['min_containers'], cls['max_containers']), ('H100', 1, 1))
+
+        for bad_env in (
+            {'RERANKER_ATTN': 'eager'},
+            {'RERANKER_COMPILE': 'yes'},
+            {'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-4B:24:8'},
+            {'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-0.6B:0:8'},
+        ):
+            with self.subTest(bad_env=bad_env), self.assertRaises(ValueError):
+                load_entrypoint(bad_env)
+
+        # All opt-in flags enabled simultaneously still enforce <= 1x H100 and EmbeddingGemma 2.
+        full_env = {
+            'RERANKER_ATTN': 'fa3',
+            'RERANKER_COMPILE': '1',
+            'RERANKER_QUANT': 'fp8',
+            'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-0.6B:24:8',
+        }
+        mod, rec_full = load_entrypoint(full_env)
+        self.assertEqual(mod.RERANKER_ATTN, 'fa3')
+        self.assertTrue(mod.RERANKER_COMPILE_ENABLED)
+        self.assertEqual(mod.RERANKER_QUANT, 'fp8')
+        self.assertEqual((mod.RERANKER_FUNNEL.model, mod.RERANKER_FUNNEL.keep, mod.RERANKER_FUNNEL.protect),
+                         ('Qwen/Qwen3-Reranker-0.6B', 24, 8))
+        self.assertEqual(mod.EMBEDDER[0], 'google/embeddinggemma-2')
+        (gpu_cls,) = rec_full['cls']
+        (gateway,) = rec_full['function']
+        self.assertEqual((gpu_cls['gpu'], gpu_cls['min_containers'], gpu_cls['max_containers']), ('H100', 1, 1))
+        for image in (gpu_cls['image'], gateway['image']):
+            for key, val in full_env.items():
+                self.assertEqual(image.env_vars[key], val)
+
+    def test_packed_varlen_matches_padded_sdpa_within_1e_3_coexists_with_prefix_kv_and_falls_back(self):
+        fake_torch = fake_torch_module()
+        fake_torch.int32 = 'int32'
+        mod_sdpa, _ = load_entrypoint()
+        mod_fa2, _ = load_entrypoint({'RERANKER_ATTN': 'fa2'})
+
+        docs = [
+            'short',
+            'medium length document about astronomy and red iron oxide dust',
+            'x',
+            'a considerably longer passage discussing coastal climates, oceanic currents, and seasonal weather',
+            'another varied length document on volcanic geology',
+        ]
+        req = core.ScoreRequest(tuple(('mars climate', doc) for doc in docs), 'judge', False, 'right')
+
+        def make_worker(mod, model):
+            worker = object.__new__(mod.Inference)
+            worker.tokenizer = _SimpleCharTokenizer()
+            worker.prefix = [11, 12, 13]
+            worker.suffix = [14, 15]
+            worker.label_ids = [1, 2]
+            worker.reranker = model
+            return worker
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            # Reference: Wave-1 SDPA padded path.
+            ref_model = _CausalVarlenAttentionModel()
+            ref_scores = make_worker(mod_sdpa, ref_model)._score(req)
+            self.assertTrue(all(call[0] == 'padded' for call in ref_model.calls))
+
+            # Packed FA2 (both sliced logits_to_keep and full-seq logits return shapes).
+            for full_logits in (False, True):
+                with self.subTest(full_logits=full_logits):
+                    packed_model = _CausalVarlenAttentionModel(return_full_packed_logits=full_logits)
+                    got_scores = make_worker(mod_fa2, packed_model)._score(req)
+                    self.assertTrue(packed_model.calls and all(c[0] == 'packed' for c in packed_model.calls))
+                    for a, b in zip(got_scores, ref_scores):
+                        self.assertLessEqual(abs(a - b), 1e-3)
+                        self.assertAlmostEqual(a, b, places=10)
+
+            # Zero cross-sequence leakage: mutating doc 0 never changes doc 1..4 margins.
+            docs_mut = ['COMPLETELY DIFFERENT FIRST DOCUMENT TEXT'] + docs[1:]
+            req_mut = core.ScoreRequest(tuple(('mars climate', doc) for doc in docs_mut), 'judge', False, 'right')
+            mut_scores = make_worker(mod_fa2, _CausalVarlenAttentionModel())._score(req_mut)
+            self.assertNotAlmostEqual(mut_scores[0], ref_scores[0], places=5)
+            for a, b in zip(mut_scores[1:], ref_scores[1:]):
+                self.assertAlmostEqual(a, b, places=10)
+
+            # Prefix-KV coexistence: /v1/classify article_first (long shared prefix) keeps prefix-KV under fa2!
+            long_article = 'harbour weather bulletin ' * 40
+            cls_req = core.ScoreRequest(
+                tuple((long_article, f'alert {i}') for i in range(6)),
+                core.CLASSIFY_INSTRUCTION, True, 'right', elastic='query')
+            cls_model = _CausalVarlenAttentionModel()
+            cls_scores = make_worker(mod_fa2, cls_model)._score(cls_req)
+            cls_ref = make_worker(mod_sdpa, _CausalVarlenAttentionModel())._score(cls_req)
+            self.assertTrue(all(call[0] == 'padded' for call in cls_model.calls))
+            self.assertTrue(any(call[3] for call in cls_model.calls))  # past_key_values used
+            for a, b in zip(cls_scores, cls_ref):
+                self.assertAlmostEqual(a, b, places=10)
+
+            # Runtime packed failure falls back transparently to standard padded scoring.
+            fallback_model = _CausalVarlenAttentionModel(fail_packed=True)
+            fallback_scores = make_worker(mod_fa2, fallback_model)._score(req)
+            self.assertEqual([c[0] for c in fallback_model.calls], ['packed', 'padded'])
+            for a, b in zip(fallback_scores, ref_scores):
+                self.assertAlmostEqual(a, b, places=10)
+
+    def test_load_default_unchanged_and_opt_in_quantize_before_compile_warmup_and_funnel(self):
+        # 1. Default flags: exact baseline load path (no attn_implementation, no compile, no quant, no funnel).
+        default_mod, _ = load_entrypoint()
+        events = []
+
+        class FakeLayer:
+            def compile(self, **kwargs):
+                events.append(('layer.compile', kwargs))
+
+        class FakeModel:
+            def __init__(self, tag):
+                self.tag = tag
+                self.model = types.SimpleNamespace(layers=[FakeLayer(), FakeLayer()])
+
+            def to(self, _dev):
+                return self
+
+            def eval(self):
+                return self
+
+            def __call__(self, **kwargs):
+                events.append(('warmup', self.tag, 'cu_seq_lens_q' in kwargs,
+                               kwargs['input_ids'].shape))
+                return types.SimpleNamespace(logits=MiniTensor([[[0.0, 0.0, 0.0]]], dtype='float', device='cuda'))
+
+        class FakeTok:
+            padding_side = 'right'
+            pad_token_id = 0
+
+            def encode(self, _text, add_special_tokens=False):
+                return [1, 2]
+
+            def convert_tokens_to_ids(self, label):
+                return 1 if label == 'no' else 2
+
+        class FakeEmbedder:
+            tokenizer = None
+
+            def to(self, **kwargs):
+                return self
+
+        def make_fakes(licences):
+            fake_torch = fake_torch_module()
+            fake_torch.int32 = 'int32'
+            fake_torch.nn = types.SimpleNamespace(Linear=type('Linear', (), {}))
+            fake_torch.set_float32_matmul_precision = lambda prec: events.append(('matmul', prec))
+            fake_torch._dynamo = types.SimpleNamespace(
+                config=types.SimpleNamespace(cache_size_limit=64, recompile_limit=64))
+            fake_torch.cuda = types.SimpleNamespace(
+                is_available=lambda: True, synchronize=lambda: events.append(('cuda.sync',)))
+            card = types.SimpleNamespace(
+                load=lambda path: types.SimpleNamespace(data=types.SimpleNamespace(license=licences[path])))
+            auto_lm = types.SimpleNamespace(
+                from_pretrained=lambda directory, **kwargs: (
+                    events.append(('from_pretrained', directory, kwargs)) or FakeModel(directory)))
+            auto_tok = types.SimpleNamespace(from_pretrained=lambda *a, **kw: FakeTok())
+            ao_quant = types.SimpleNamespace(
+                Float8DynamicActivationFloat8WeightConfig=lambda **kw: ('fp8_cfg', kw),
+                PerTensor=lambda: 'PerTensor',
+                PerRow=lambda: (_ for _ in ()).throw(AssertionError('PerRow must NEVER be used for torchao FP8')),
+                quantize_=lambda model, cfg, filter_fn=None: events.append(('quantize_', model.tag, cfg)),
+            )
+            return {
+                'torch': fake_torch,
+                'huggingface_hub': types.SimpleNamespace(ModelCard=card),
+                'sentence_transformers': types.SimpleNamespace(SentenceTransformer=lambda *a, **kw: FakeEmbedder()),
+                'transformers': types.SimpleNamespace(AutoModelForCausalLM=auto_lm, AutoTokenizer=auto_tok),
+                'torchao': types.ModuleType('torchao'),
+                'torchao.quantization': ao_quant,
+            }
+
+        base_licences = {
+            '/models/embedder/README.md': default_mod.EMBEDDER[2],
+            '/models/reranker/README.md': default_mod.RERANKER_LICENSE,
+        }
+        w_default = object.__new__(default_mod.Inference)
+        with patch.dict(sys.modules, make_fakes(base_licences)):
+            default_mod.Inference.load(w_default)
+        self.addCleanup(w_default.gpu_thread.shutdown, wait=True)
+        self.addCleanup(w_default.cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_default.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_default.classify_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_default.mm_cpu_thread.shutdown, wait=True)
+        fp_calls = [e for e in events if e[0] == 'from_pretrained']
+        self.assertEqual(len(fp_calls), 1)
+        self.assertNotIn('attn_implementation', fp_calls[0][2])
+        self.assertFalse(any(e[0] in ('quantize_', 'layer.compile', 'warmup') for e in events))
+        self.assertIsNone(w_default.funnel_reranker)
+        self.assertIsNone(w_default._funnel_metrics)
+
+        # 2. All opt-in flags: fa2 + fp8 + compile + funnel.
+        events.clear()
+        opt_mod, _ = load_entrypoint({
+            'RERANKER_ATTN': 'fa2',
+            'RERANKER_QUANT': 'fp8',
+            'RERANKER_COMPILE': '1',
+            'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-0.6B:24:8',
+        })
+        opt_licences = {**base_licences, '/models/funnel_reranker/README.md': opt_mod.RERANKER_FUNNEL.license_id}
+        w_opt = object.__new__(opt_mod.Inference)
+        with patch.dict(sys.modules, make_fakes(opt_licences)):
+            opt_mod.Inference.load(w_opt)
+        self.addCleanup(w_opt.gpu_thread.shutdown, wait=True)
+        self.addCleanup(w_opt.cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_opt.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_opt.classify_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_opt.mm_cpu_thread.shutdown, wait=True)
+
+        # Quantize (PerTensor, NEVER PerRow) runs ONLY on primary 4B and strictly BEFORE layer.compile.
+        q_idx = [i for i, e in enumerate(events) if e[0] == 'quantize_']
+        c_idx = [i for i, e in enumerate(events) if e[0] == 'layer.compile']
+        self.assertEqual(len(q_idx), 1)
+        self.assertEqual(events[q_idx[0]], ('quantize_', '/models/reranker', ('fp8_cfg', {'granularity': 'PerTensor'})))
+        self.assertLess(q_idx[0], c_idx[0])
+        self.assertEqual(len(c_idx), 4)  # 2 layers on 4B + 2 layers on 0.6B
+        self.assertTrue(all(events[i][1] == {'mode': 'default', 'dynamic': True} for i in c_idx))
+        fp_opt = [e for e in events if e[0] == 'from_pretrained']
+        self.assertEqual([e[1] for e in fp_opt], ['/models/reranker', '/models/funnel_reranker'])
+        self.assertTrue(all(e[2]['attn_implementation'] == 'flash_attention_2' for e in fp_opt))
+        warmups = [e for e in events if e[0] == 'warmup']
+        self.assertEqual(len(warmups), 8)  # 4 buckets x 2 models (packed mode)
+        self.assertTrue(all(w[2] for w in warmups))
+        self.assertIsNotNone(w_opt.funnel_reranker)
+        self.assertIsNotNone(w_opt._funnel_metrics)
+
+        # 3. BF16 + RERANKER_COMPILE=1 (recommended H100 production mode): no torchao, mode='default', dynamic=True.
+        events.clear()
+        bf16_compile_mod, _ = load_entrypoint({'RERANKER_COMPILE': '1'})
+        w_bf16 = object.__new__(bf16_compile_mod.Inference)
+        with patch.dict(sys.modules, make_fakes(base_licences)):
+            bf16_compile_mod.Inference.load(w_bf16)
+        self.addCleanup(w_bf16.gpu_thread.shutdown, wait=True)
+        self.addCleanup(w_bf16.cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_bf16.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_bf16.classify_cpu_thread.shutdown, wait=True)
+        self.addCleanup(w_bf16.mm_cpu_thread.shutdown, wait=True)
+        self.assertEqual(bf16_compile_mod.RERANKER_QUANT, 'bf16')
+        self.assertFalse(any(e[0] == 'quantize_' for e in events))
+        bf16_compiles = [e for e in events if e[0] == 'layer.compile']
+        self.assertEqual(bf16_compiles, [
+            ('layer.compile', {'mode': 'default', 'dynamic': True}),
+            ('layer.compile', {'mode': 'default', 'dynamic': True}),
+        ])
+        bf16_warmups = [e for e in events if e[0] == 'warmup']
+        self.assertEqual(len(bf16_warmups), 4)  # 4 padded buckets under default sdpa
+        self.assertTrue(all(not w[2] for w in bf16_warmups))
+
+    async def test_neural_funnel_end_to_end_selection_tail_metrics_and_classify_bypass(self):
+        import concurrent.futures
+
+        fake_torch = fake_torch_module()
+        fake_torch.int32 = 'int32'
+        mod, _ = load_entrypoint({
+            'RERANKER_ATTN': 'fa2',
+            'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-0.6B:4:2',
+        })
+        import rerank_funnel as funnel
+
+        stage1_model = _CausalVarlenAttentionModel(bias_scale=0.8)
+        stage2_model = _CausalVarlenAttentionModel(bias_scale=1.5)
+
+        worker = object.__new__(mod.Inference)
+        worker.tokenizer = _SimpleCharTokenizer()
+        worker.prefix = [11, 12, 13]
+        worker.suffix = [14, 15]
+        worker.label_ids = [1, 2]
+        worker.reranker = stage2_model
+        worker.funnel_tokenizer = _SimpleCharTokenizer()
+        worker.funnel_prefix = [11, 12, 13]
+        worker.funnel_suffix = [14, 15]
+        worker.funnel_label_ids = [1, 2]
+        worker.funnel_reranker = stage1_model
+        worker._funnel_metrics = funnel.FunnelMetrics()
+        worker._init_preprocess_worker()
+        worker.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        worker.frontend = None
+        self.addCleanup(worker.gpu_thread.shutdown, wait=True)
+        self.addCleanup(worker.cpu_thread.shutdown, wait=True)
+        self.addCleanup(worker.score_cpu_thread.shutdown, wait=True)
+        self.addCleanup(worker.classify_cpu_thread.shutdown, wait=True)
+        self.addCleanup(worker.mm_cpu_thread.shutdown, wait=True)
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            # 1. Small request (n=3 <= keep=4): bypasses 0.6B completely!
+            small_docs = [
+                'passage alpha ' + ('ocean current climate ' * 5),
+                'passage beta ' + ('volcanic basalt crust ' * 6),
+                'passage gamma ' + ('chlorophyll leaf light ' * 4),
+            ]
+            small_req = core.ScoreRequest(tuple(('q', d) for d in small_docs), 'judge', False, 'right')
+            small_margins = worker._score(small_req)
+            self.assertEqual(len(small_margins), 3)
+            self.assertEqual(len(stage1_model.calls), 0)
+            self.assertEqual(len(stage2_model.calls), 1)
+            self.assertEqual(worker._funnel_metrics.snapshot(),
+                             {'requests': 0, 'bypassed': 1, 'kept_docs': 3, 'dropped_docs': 0})
+
+            # 2. Large request (n=10 > keep=4, protect=2): 0.6B scores all 10, 4B scores ONLY kept subset!
+            stage1_model.calls.clear()
+            stage2_model.calls.clear()
+            docs = [f'document-{i} ' + ('detailed neutral passage text ' * (i % 4 + 4)) for i in range(10)]
+            big_req = core.ScoreRequest(tuple(('query topic', d) for d in docs), 'judge', False, 'right')
+            merged = worker._score(big_req)
+            self.assertEqual(len(merged), 10)
+            # Stage-1 scored all 10 docs; Stage-2 scored strictly fewer than 10 (between 4 and 6).
+            stage1_seq_count = sum(len(c[2]) - 1 for c in stage1_model.calls if c[0] == 'packed')
+            stage2_seq_count = sum(len(c[2]) - 1 for c in stage2_model.calls if c[0] == 'packed')
+            self.assertEqual(stage1_seq_count, 10)
+            self.assertTrue(4 <= stage2_seq_count <= 6, msg=stage2_seq_count)
+
+            # Verify exact Stage-1 / Stage-2 equivalence against unfunneled runs.
+            ref_w1 = object.__new__(mod.Inference)
+            ref_w1.tokenizer, ref_w1.prefix, ref_w1.suffix, ref_w1.label_ids = (
+                worker.tokenizer, worker.prefix, worker.suffix, worker.label_ids)
+            ref_w1.reranker = _CausalVarlenAttentionModel(bias_scale=0.8)
+            ref_stage1 = ref_w1._score(big_req)
+            kept, dropped = funnel.select_funnel_candidates(ref_stage1, 4, 2)
+            self.assertEqual(len(kept), stage2_seq_count)
+            self.assertIn(0, kept)
+            self.assertIn(1, kept)
+
+            ref_w2 = object.__new__(mod.Inference)
+            ref_w2.tokenizer, ref_w2.prefix, ref_w2.suffix, ref_w2.label_ids = (
+                worker.tokenizer, worker.prefix, worker.suffix, worker.label_ids)
+            ref_w2.reranker = _CausalVarlenAttentionModel(bias_scale=1.5)
+            ref_kept_4b = ref_w2._score(
+                core.ScoreRequest(tuple(('query topic', docs[i]) for i in kept), 'judge', False, 'right'))
+            for idx, expected_m in zip(kept, ref_kept_4b):
+                self.assertAlmostEqual(merged[idx], expected_m, places=10)
+            min_kept = min(ref_kept_4b)
+            for idx in dropped:
+                self.assertLessEqual(merged[idx], min_kept - 1.0)
+            for a in dropped:
+                for b in dropped:
+                    if ref_stage1[a] > ref_stage1[b]:
+                        self.assertGreater(merged[a], merged[b])
+
+            # 3. /v1/classify (elastic != None) with n=10 > keep=4 MUST NEVER invoke the funnel!
+            stage1_model.calls.clear()
+            cls_req = core.ScoreRequest(
+                tuple(('article body', f'alert-{i}') for i in range(10)),
+                core.CLASSIFY_INSTRUCTION, True, 'right', elastic='query')
+            cls_margins = worker._score(cls_req)
+            self.assertEqual(len(cls_margins), 10)
+            self.assertEqual(len(stage1_model.calls), 0)
+
+            # 4. Overlong dropped doc with truncate=False returns None (HTTP 400 input_too_long).
+            with patch.object(mod, 'RERANKER_MAX_TOKENS', 25):
+                self.assertIsNone(worker._score(big_req))
+
+            # 5. /metrics exports valid Prometheus counters for kept & dropped docs.
+            metrics_text = await worker.metrics()
+            self.addCleanup(worker.frontend.close)
+            for line in metrics_text.splitlines():
+                self.assertRegex(line, MetricsTest.LINE)
+            self.assertIn(f'reranker_funnel_requests_total 1\n', metrics_text)
+            self.assertIn(f'reranker_funnel_bypassed_total 1\n', metrics_text)
+            self.assertIn(f'reranker_funnel_kept_docs_total {3 + len(kept)}\n', metrics_text)
+            self.assertIn(f'reranker_funnel_dropped_docs_total {len(dropped)}\n', metrics_text)
+
+    def test_vlm_post_fallback_clears_rope_deltas_and_extends_seed_cache_with_4d_position_ids(self):
+        """Regression test (P1-1): _mm_score_standard must not poison subsequent VLM prefix-cache RoPE."""
+        fake_torch = fake_torch_module()
+        mod, _ = load_entrypoint({'MM_RERANKER_MODEL': 'Qwen/Qwen3-VL-Reranker-2B', 'MM_PREFIX_CACHE': '1'})
+        image_pad = 9001
+
+        class Img:
+            def __init__(self, tag):
+                self.width, self.height = 512, 352
+                self.pixel_tag = tag
+                self.closed = False
+
+            def close(self):
+                self.closed = True
+
+        class VlmTokenizer:
+            padding_side = 'left'
+
+            def encode(self, text, add_special_tokens=False):
+                return [ord(c) + 10 for c in text]
+
+            def convert_tokens_to_ids(self, tok):
+                return image_pad if tok == '<|image_pad|>' else None
+
+        class VlmProcessor:
+            def __init__(self):
+                self.tokenizer = VlmTokenizer()
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                parts = []
+                for item in messages[1]['content']:
+                    parts.append('<IMG>' if item['type'] == 'image' else item['text'])
+                return 'SYS|' + ''.join(parts) + '|END'
+
+            def __call__(self, text, images=None, padding=True, do_resize=False, return_tensors='pt'):
+                rows, types_rows, grids = [], [], []
+                img_idx = 0
+                for prompt in text:
+                    ids, tts = [], []
+                    i = 0
+                    while i < len(prompt):
+                        if prompt.startswith('<IMG>', i):
+                            ids.extend([image_pad] * 4)
+                            tts.extend([1] * 4)
+                            grids.append([1, 2, 2])
+                            img_idx += 1
+                            i += 5
+                        else:
+                            ids.append(ord(prompt[i]) + 10)
+                            tts.append(0)
+                            i += 1
+                    rows.append(ids)
+                    types_rows.append(tts)
+                width = max(len(r) for r in rows)
+                padded_ids = [[0] * (width - len(r)) + r for r in rows]
+                padded_mask = [[0] * (width - len(r)) + [1] * len(r) for r in rows]
+                padded_types = [[0] * (width - len(t)) + t for t in types_rows]
+                out = {
+                    'input_ids': MiniTensor(padded_ids, dtype='long', device='cpu'),
+                    'attention_mask': MiniTensor(padded_mask, dtype='long', device='cpu'),
+                    'mm_token_type_ids': MiniTensor(padded_types, dtype='long', device='cpu'),
+                }
+                if images:
+                    out['pixel_values'] = MiniTensor([img.pixel_tag for img in images], dtype='float', device='cpu')
+                    out['image_grid_thw'] = MiniTensor(grids, dtype='long', device='cpu')
+                return out
+
+        class StrictRopeQwen3VLInner:
+            def __init__(self):
+                self.rope_deltas = None
+
+            def get_rope_index(self, input_ids, image_grid_thw=None, attention_mask=None, mm_token_type_ids=None):
+                id_rows = input_ids.tolist()
+                mask_rows = attention_mask.tolist()
+                t_rows, h_rows, w_rows = [], [], []
+                for ids, mask in zip(id_rows, mask_rows):
+                    tr, hr, wr = [], [], []
+                    pos, img_seen = 0, 0
+                    for tok, m in zip(ids, mask):
+                        if not m:
+                            tr.append(1); hr.append(1); wr.append(1)
+                        elif tok == image_pad:
+                            tr.append(pos); hr.append(pos + (img_seen // 2)); wr.append(pos + (img_seen % 2))
+                            img_seen += 1
+                            if img_seen == 4:
+                                pos += 2
+                                img_seen = 0
+                        else:
+                            tr.append(pos); hr.append(pos); wr.append(pos)
+                            pos += 1
+                    t_rows.append(tr); h_rows.append(hr); w_rows.append(wr)
+                return MiniTensor([t_rows, h_rows, w_rows], dtype='long', device='cuda'), None
+
+        class StrictRopeQwen3VL:
+            """Reproduces Qwen3-VL rope_deltas caching: stale deltas corrupt 2D position_ids or raise."""
+
+            def __init__(self):
+                self.config = types.SimpleNamespace(image_token_id=image_pad)
+                self.model = StrictRopeQwen3VLInner()
+                self.calls = []
+                self.fail_on_past = False
+
+            def __call__(self, *, input_ids, attention_mask=None, position_ids=None, past_key_values=None,
+                         pixel_values=None, image_grid_thw=None, mm_token_type_ids=None,
+                         use_cache=False, logits_to_keep=1):
+                id_rows = input_ids.tolist()
+                bs, seq_len = len(id_rows), len(id_rows[0])
+                self.calls.append({
+                    'bs': bs, 'seq_len': seq_len, 'has_past': past_key_values is not None,
+                    'use_cache': use_cache, 'pos_shape': position_ids.shape if position_ids is not None else None,
+                    'rope_deltas_at_entry': self.model.rope_deltas,
+                })
+                if self.fail_on_past and past_key_values is not None:
+                    raise RuntimeError('simulated vlm prefix cache failure')
+                mask_rows = [[1] * seq_len for _ in range(bs)] if attention_mask is None else attention_mask.tolist()
+                suffix_masks = [row[-seq_len:] for row in mask_rows]
+
+                if position_ids is None:
+                    # Standard forward caches rope_deltas of shape (bs, 1) with image compression shift -240.
+                    self.model.rope_deltas = [[-240] for _ in range(bs)]
+                    if image_grid_thw is not None:
+                        vis_pos, _ = self.model.get_rope_index(
+                            input_ids, image_grid_thw=image_grid_thw, attention_mask=attention_mask,
+                            mm_token_type_ids=mm_token_type_ids)
+                        vis_pos_list = vis_pos.tolist()
+                    else:
+                        txt = []
+                        for row in suffix_masks:
+                            p, acc = [], 0
+                            for m in row:
+                                p.append(acc if m else 1)
+                                acc += m
+                            txt.append(p)
+                        vis_pos_list = [txt, txt, txt]
+                elif position_ids.ndim == 3 and position_ids.shape[0] == 4:
+                    # Explicit 4-channel (4, B, S) M-RoPE bypasses rope_deltas completely.
+                    vis_pos_list = position_ids[1:].tolist()
+                elif position_ids.ndim == 2:
+                    # Mirrors Qwen3-VL bug: 2D position_ids adds stale self.model.rope_deltas!
+                    p2 = position_ids.tolist()
+                    if self.model.rope_deltas is not None:
+                        if len(self.model.rope_deltas) != bs:
+                            raise RuntimeError(f'rope_deltas shape mismatch: {len(self.model.rope_deltas)} vs {bs}')
+                        p2 = [[v + self.model.rope_deltas[b][0] for v in p2[b]] for b in range(bs)]
+                    vis_pos_list = [p2, p2, p2]
+                else:
+                    raise ValueError('unexpected position_ids shape')
+
+                pix_iter = iter(pixel_values.tolist() if pixel_values is not None else [])
+                k_data = []
+                for b in range(bs):
+                    row_kv = []
+                    cur_pix, img_left = None, 0
+                    for s in range(seq_len):
+                        if not suffix_masks[b][s]:
+                            row_kv.append([0.0, 0.0, 0.0, 0.0])
+                            continue
+                        tok = id_rows[b][s]
+                        if tok == image_pad:
+                            if img_left == 0:
+                                cur_pix = next(pix_iter)
+                                img_left = 4
+                            val = cur_pix * 100.0
+                            img_left -= 1
+                        else:
+                            val = float(tok)
+                        t, h, w = vis_pos_list[0][b][s], vis_pos_list[1][b][s], vis_pos_list[2][b][s]
+                        row_kv.append([val, float(t), float(h), float(w)])
+                    k_data.append([row_kv])
+                k_tensor = MiniTensor(k_data, dtype='float', device='cuda')
+                if past_key_values is None:
+                    cache = FakeDynamicCache([FakeDynamicLayer(k_tensor, k_tensor)]) if use_cache else None
+                    full_kv = k_data
+                else:
+                    cache = past_key_values
+                    merged_k, _ = cache.layers[0].update(k_tensor, k_tensor)
+                    full_kv = merged_k.tolist()
+
+                rows = []
+                for b in range(bs):
+                    yes_v, no_v = 0.0, 0.0
+                    for val, t, h, w in full_kv[b][0]:
+                        if val != 0.0:
+                            yes_v += val * (0.01 + 0.001 * t + 0.0007 * h + 0.0003 * w)
+                            no_v += val * 0.004
+                    vocab = [0.0] * (core.MM_YES_TOKEN_ID + 1)
+                    vocab[core.MM_YES_TOKEN_ID] = yes_v
+                    vocab[core.MM_NO_TOKEN_ID] = no_v
+                    rows.append([vocab])
+                return types.SimpleNamespace(logits=MiniTensor(rows, dtype='float', device='cuda'),
+                                             past_key_values=cache)
+
+        inference = object.__new__(mod.Inference)
+        inference.mm_processor = VlmProcessor()
+        inference.mm_reranker = StrictRopeQwen3VL()
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            # 1. Warm the static prefix cache.
+            req1 = core.MultimodalScoreRequest('storm surge', 'judge photos', (('cap 1', Img(2.0)), ('cap 2', Img(5.0))))
+            inference._mm_score(req1)
+            self.assertEqual(len(inference._mm_static_prefix_caches), 1)
+
+            # 2. Trigger fallback to _mm_score_standard (batch_size=3): rope_deltas MUST be cleared afterward!
+            inference.mm_reranker.fail_on_past = True
+            req2 = core.MultimodalScoreRequest(
+                'coastal fog', 'judge photos', (('c1', Img(1.0)), ('c2', Img(3.0)), ('c3', None)))
+            inference._mm_score(req2)
+            self.assertIsNone(inference.mm_reranker.model.rope_deltas)
+
+            # 3. Compute exact uncached use_cache=False reference for req3.
+            inference.mm_reranker.fail_on_past = False
+            docs3 = (('lighthouse photo', Img(4.25)), ('longer dock caption', Img(8.5)))
+            req3_ref = core.MultimodalScoreRequest('harbour sunset', 'judge photos', docs3)
+            raw_prompts = [inference.mm_processor.apply_chat_template(
+                core.mm_messages(req3_ref.instruction, req3_ref.query, t, img is not None),
+                tokenize=False, add_generation_prompt=True) for t, img in docs3]
+            raw_feats = dict(inference.mm_processor(text=raw_prompts, images=[d[1] for d in docs3],
+                                                    padding=True, do_resize=False, return_tensors='pt'))
+            ref3 = inference._mm_score_standard(raw_feats, len(docs3))
+            self.assertIsNone(inference.mm_reranker.model.rope_deltas)
+
+            # 4. Also poison rope_deltas explicitly to prove _build_prefix_cache_from_ids clears it on entry
+            #    AND passes 4D (4, 1, delta_len) position_ids when extending seed_cache!
+            inference.mm_reranker.model.rope_deltas = [[-240], [-240], [-240]]
+            inference.mm_reranker.calls.clear()
+            got3 = inference._mm_score(core.MultimodalScoreRequest(
+                'harbour sunset', 'judge photos', (('lighthouse photo', Img(4.25)), ('longer dock caption', Img(8.5)))))
+            self.assertEqual(len(inference.mm_reranker.calls), 2)  # query delta + suffix batch (static hit!)
+            delta_call = inference.mm_reranker.calls[0]
+            self.assertTrue(delta_call['has_past'])
+            self.assertIsNone(delta_call['rope_deltas_at_entry'])
+            self.assertEqual(delta_call['pos_shape'][:2], (4, 1))
+            for a, b in zip(got3, ref3):
+                self.assertAlmostEqual(a, b, places=8)
+
+    def test_vlm_prefix_cache_is_opt_in_off_by_default_while_text_4b_prefix_cache_stays_on(self):
+        """VLM prefix cache defaults off (MM_PREFIX_CACHE=0/off) for zero jitter; text-4B stays cached."""
+        fake_torch = fake_torch_module()
+        default_mod, rec = load_entrypoint({'MM_RERANKER_MODEL': 'Qwen/Qwen3-VL-Reranker-2B'})
+        self.assertFalse(default_mod.MM_PREFIX_CACHE_ENABLED)
+        self.assertEqual(default_mod.MM_PREFIX_CACHE, '0')
+        (gpu_cls,) = rec['cls']
+        (gateway,) = rec['function']
+        self.assertEqual(gpu_cls['image'].env_vars['MM_PREFIX_CACHE'], '0')
+        self.assertEqual(gateway['image'].env_vars['MM_PREFIX_CACHE'], '0')
+
+        for raw, expected in (('0', False), ('off', False), ('FALSE', False), ('1', True), ('on', True), ('true', True)):
+            mod, _ = load_entrypoint({'MM_PREFIX_CACHE': raw})
+            self.assertEqual(mod.MM_PREFIX_CACHE_ENABLED, expected, msg=raw)
+        with self.assertRaises(ValueError):
+            load_entrypoint({'MM_PREFIX_CACHE': 'maybe'})
+
+        # With default MM_PREFIX_CACHE=0, _mm_score runs direct use_cache=False (no prefix-KV calls)
+        # and clears rope_deltas, while text-4B _score still uses prefix KV!
+        mm_calls = []
+
+        class MmProc:
+            tokenizer = None
+
+            def apply_chat_template(self, messages, tokenize=False, add_generation_prompt=True):
+                return 'SYS<Query>:q<Doc>:' + str(len(messages[1]['content']))
+
+            def __call__(self, text, images=None, padding=True, do_resize=False, return_tensors='pt'):
+                return {
+                    'input_ids': MiniTensor([[10, 20, 30, 40 + i] for i in range(len(text))], dtype='long', device='cpu'),
+                    'attention_mask': MiniTensor([[1, 1, 1, 1] for _ in text], dtype='long', device='cpu'),
+                }
+
+        class MmModel:
+            def __init__(self):
+                self.model = types.SimpleNamespace(rope_deltas=None)
+
+            def __call__(self, **kwargs):
+                mm_calls.append((kwargs.get('use_cache'), kwargs.get('past_key_values') is not None))
+                self.model.rope_deltas = [[-240]] * len(kwargs['input_ids'].tolist())
+                bs = len(kwargs['input_ids'].tolist())
+                vocab = [0.0] * (core.MM_YES_TOKEN_ID + 1)
+                vocab[core.MM_NO_TOKEN_ID] = 1.0
+                vocab[core.MM_YES_TOKEN_ID] = 3.0
+                return types.SimpleNamespace(logits=MiniTensor([[vocab] for _ in range(bs)], dtype='float', device='cuda'))
+
+        worker = object.__new__(default_mod.Inference)
+        worker.mm_processor = MmProc()
+        worker.mm_reranker = MmModel()
+        worker.tokenizer = _SimpleCharTokenizer()
+        worker.prefix = [11, 12, 13]
+        worker.suffix = [14, 15]
+        worker.label_ids = [1, 2]
+        worker.reranker = _CausalVarlenAttentionModel()
+
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            mm_req = core.MultimodalScoreRequest('harbour', 'judge', (('doc a', None), ('doc b', None)))
+            mm_margins = worker._mm_score(mm_req)
+            self.assertEqual(mm_margins, [2.0, 2.0])
+            self.assertEqual(mm_calls, [(False, False)])
+            self.assertIsNone(worker.mm_reranker.model.rope_deltas)
+
+            # Text-4B prefix cache remains ENABLED by default!
+            txt_req = core.ScoreRequest((('harbour', 'doc a'), ('harbour', 'doc b longer')), 'judge', False, 'right')
+            worker._score(txt_req)
+            self.assertTrue(any(call[3] for call in worker.reranker.calls))
+
+
 if __name__ == '__main__':
     unittest.main()
