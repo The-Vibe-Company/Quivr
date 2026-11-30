@@ -42,8 +42,14 @@ type recordBundle struct {
 	DenseByModality      map[string]modDenseHit
 	Stage1Score          float64
 	FinalScore           float64
-	LegsMatched          int
-	Explanation          string
+	// RerankScore is the cross-encoder score (in rerank_score_space) when the
+	// Record was sent to the deep reranker; VisualProtected marks photos whose
+	// negative text score was damped by the visual-evidence protection.
+	RerankScore     float64
+	HasRerankScore  bool
+	VisualProtected bool
+	LegsMatched     int
+	Explanation     string
 }
 
 type modDenseHit struct {
@@ -568,48 +574,104 @@ func joinUniqueTrimmed(lists ...[]string) string {
 	return strings.Join(out, ", ")
 }
 
-// buildPhotoSurrogate formats a compact photo-aware surrogate for image Records
-// that carry caption or CommonMetadata evidence:
+// looksLikeFilename reports whether s is a bare media filename (for example
+// "IMG_0042.JPG" or "dsc-1234.jpeg"). Ingest pipelines often copy the blob name
+// into Title or segment text when a photo has no caption; such strings carry
+// no semantics and must never count as caption evidence.
+func looksLikeFilename(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || strings.ContainsAny(s, " \t\n") {
+		return false
+	}
+	dot := strings.LastIndexByte(s, '.')
+	if dot <= 0 || dot == len(s)-1 {
+		return false
+	}
+	switch strings.ToLower(s[dot+1:]) {
+	case "jpg", "jpeg", "png", "gif", "webp", "tif", "tiff", "heic", "heif", "bmp", "avif", "raw", "dng", "cr2", "nef":
+		return true
+	}
+	return false
+}
+
+// semanticPhotoText trims raw and drops non-semantic filename strings.
+func semanticPhotoText(raw string) string {
+	s := strings.TrimSpace(raw)
+	if looksLikeFilename(s) {
+		return ""
+	}
+	return s
+}
+
+// photoTitleAndCaption extracts the semantic title and caption of a photo
+// Record, ignoring bare filenames. The caption falls back from the best
+// segment to the lead segment, lead passage and second segment.
+func photoTitleAndCaption(b *recordBundle) (title, caption string) {
+	title = semanticPhotoText(b.Title)
+	if title == "" {
+		title = semanticPhotoText(b.BestSeg.Title)
+	}
+	if title == "" && b.LeadSeg != nil {
+		title = semanticPhotoText(b.LeadSeg.Title)
+	}
+
+	caption = semanticPhotoText(candidateBodyText(b.BestSeg))
+	if caption == "" && b.LeadSeg != nil {
+		_, leadBody := extractOpeningParts(*b.LeadSeg, title)
+		caption = semanticPhotoText(leadBody)
+		if caption == "" {
+			caption = semanticPhotoText(candidateBodyText(*b.LeadSeg))
+		}
+	}
+	if caption == "" && strings.TrimSpace(b.LeadPassage) != "" {
+		caption = semanticPhotoText(stripLeadingTitle(title, b.LeadPassage))
+	}
+	if caption == "" && b.SecondSeg != nil {
+		caption = semanticPhotoText(candidateBodyText(*b.SecondSeg))
+	}
+	caption = strings.TrimSpace(stripLeadingTitle(title, caption))
+	return title, caption
+}
+
+// photoCaptionRunes returns the caption length (in runes) of a photo Record;
+// 0 for captionless photos and for non-photo Records.
+func photoCaptionRunes(b *recordBundle) int {
+	if b == nil || !b.HasBestSeg || b.effectiveModality() != "image" {
+		return 0
+	}
+	_, caption := photoTitleAndCaption(b)
+	return utf8.RuneCountInString(caption)
+}
+
+// photoNoCaptionMarker is the reranker document of a photo Record without any
+// caption, title or structured metadata. It keeps the photo out of the text
+// surrogate path (which would label it a deep body excerpt) and gives the
+// cross-encoder an explicit "nothing to judge" document.
+const photoNoCaptionMarker = "[PHOTO] (no caption)"
+
+// buildPhotoSurrogate formats a compact photo-aware surrogate for image Records:
 //
 //	[TITLE] ...
 //	[CAPTION] ...
 //	[LOCATION] ...
 //	[DATE] ...
 //	[TOPICS] ...
+//	[AUTHOR] ...
 //
 // Empty sections are omitted and the result is strictly capped at maxChars
-// runes; the caption is kept ahead of the structured metadata, so overflow
-// trims the trailing sections first. Returns ("", false) for pure-text Records or
-// uncaptioned photos without structured metadata.
+// runes. The structured metadata lines get a guaranteed budget (each capped at
+// maxChars/8 runes) and only the caption is truncated to fit, so a long caption
+// never wipes [LOCATION] / [DATE] / [TOPICS] / [AUTHOR]. Photos without any
+// caption, title or metadata return photoNoCaptionMarker so they never fall
+// through to the text surrogate. Returns ("", false) only for non-photo
+// Records.
 func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
 	if b == nil || !b.HasBestSeg || maxChars <= 0 || b.effectiveModality() != "image" {
 		return "", false
 	}
-	title := strings.TrimSpace(b.Title)
-	if title == "" {
-		title = strings.TrimSpace(b.BestSeg.Title)
-	}
-	if title == "" && b.LeadSeg != nil {
-		title = strings.TrimSpace(b.LeadSeg.Title)
-	}
+	title, caption := photoTitleAndCaption(b)
 
-	caption := strings.TrimSpace(candidateBodyText(b.BestSeg))
-	if caption == "" && b.LeadSeg != nil {
-		_, leadBody := extractOpeningParts(*b.LeadSeg, title)
-		caption = strings.TrimSpace(leadBody)
-		if caption == "" {
-			caption = strings.TrimSpace(candidateBodyText(*b.LeadSeg))
-		}
-	}
-	if caption == "" && strings.TrimSpace(b.LeadPassage) != "" {
-		caption = strings.TrimSpace(stripLeadingTitle(title, b.LeadPassage))
-	}
-	if caption == "" && b.SecondSeg != nil {
-		caption = strings.TrimSpace(candidateBodyText(*b.SecondSeg))
-	}
-	caption = strings.TrimSpace(stripLeadingTitle(title, caption))
-
-	var location, dateStr, topics string
+	var location, dateStr, topics, author string
 	if m := b.CommonMetadata; m != nil {
 		location = joinUniqueTrimmed(m.Place, m.Country)
 		if t, ok := parsePublishedAt(m); ok {
@@ -618,50 +680,39 @@ func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
 			dateStr = raw
 		}
 		topics = joinUniqueTrimmed(m.Subjects, m.Tags)
+		author = joinUniqueTrimmed(m.Author)
 	}
 
-	hasStructuredMeta := location != "" || dateStr != "" || topics != ""
-	if !hasStructuredMeta && caption == "" {
-		return "", false
-	}
-
-	var headSection string
-	if title != "" {
-		headSection = "[TITLE] " + truncateRunes(title, min(300, maxChars))
-	}
-	var tailSections []string
-	if location != "" {
-		tailSections = append(tailSections, "[LOCATION] "+location)
-	}
-	if dateStr != "" {
-		tailSections = append(tailSections, "[DATE] "+dateStr)
-	}
-	if topics != "" {
-		tailSections = append(tailSections, "[TOPICS] "+topics)
+	if title == "" && caption == "" && location == "" && dateStr == "" && topics == "" && author == "" {
+		return truncateRunes(photoNoCaptionMarker, maxChars), true
 	}
 
 	var sections []string
-	if headSection != "" {
-		sections = append(sections, headSection)
+	if title != "" {
+		sections = append(sections, "[TITLE] "+truncateRunes(title, min(300, max(1, maxChars/4))))
+	}
+	lineCap := max(24, maxChars/8)
+	var tailSections []string
+	for _, kv := range [][2]string{{"[LOCATION] ", location}, {"[DATE] ", dateStr}, {"[TOPICS] ", topics}, {"[AUTHOR] ", author}} {
+		if kv[1] != "" {
+			tailSections = append(tailSections, truncateRunes(kv[0]+kv[1], lineCap))
+		}
 	}
 	if caption != "" {
-		// The caption outranks structured metadata: it is budgeted against the
-		// title only, so the final maxChars cap trims trailing [LOCATION] /
-		// [DATE] / [TOPICS] sections first and never starves the caption.
 		const captionPrefix = "[CAPTION] "
-		overhead := utf8.RuneCountInString(captionPrefix)
-		if headSection != "" {
-			overhead++
+		used := 0
+		for _, sec := range sections {
+			used += utf8.RuneCountInString(sec) + 1
 		}
-		budget := maxChars - utf8.RuneCountInString(headSection) - overhead
+		for _, sec := range tailSections {
+			used += utf8.RuneCountInString(sec) + 1
+		}
+		budget := maxChars - used - utf8.RuneCountInString(captionPrefix)
 		if budget > 0 {
 			sections = append(sections, captionPrefix+truncateRunes(caption, budget))
 		}
 	}
 	sections = append(sections, tailSections...)
-	if len(sections) == 0 {
-		return "", false
-	}
 	res := strings.Join(sections, "\n")
 	if utf8.RuneCountInString(res) > maxChars {
 		return truncateRunes(res, maxChars), true

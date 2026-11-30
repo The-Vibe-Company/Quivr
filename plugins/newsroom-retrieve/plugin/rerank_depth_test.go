@@ -22,7 +22,7 @@ func TestStage2ConfigDefaultsUseLiteralKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	const wantInstruction = "Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query"
-	if cfg.RerankInstruction != wantInstruction || cfg.RerankMaxDocChars != 2000 || cfg.RerankPhotoMaxChars != 400 ||
+	if cfg.RerankInstruction != wantInstruction || cfg.RerankMaxDocChars != 2000 || cfg.RerankPhotoMaxChars != 800 ||
 		cfg.RerankConfidenceGateLo != -2.2 || cfg.RerankConfidenceGateHi != 2.2 ||
 		cfg.RerankDepthPolicy != "fixed" || cfg.RerankVisualMode != "rerank_all" ||
 		cfg.RerankBimodalDivLambda != 0 || cfg.RerankBimodalGapLogits != 6.5 || cfg.RerankBimodalFloorLogits != -5.5 {
@@ -58,7 +58,7 @@ func TestStage2ConfigDefaultsUseLiteralKeys(t *testing.T) {
 	}
 }
 
-func TestPhotoSurrogateCapTrimsTailSectionsFirst(t *testing.T) {
+func TestPhotoSurrogateReservesMetadataBudget(t *testing.T) {
 	photo := func(caption string) *recordBundle {
 		return &recordBundle{
 			RecordID:   "rec_p",
@@ -71,34 +71,43 @@ func TestPhotoSurrogateCapTrimsTailSectionsFirst(t *testing.T) {
 				Country:     []string{"France"},
 				PublishedAt: "2026-03-14T18:30:00Z",
 				Subjects:    []string{strings.Repeat("distractor topic ", 30)},
+				Author:      []string{"Staff Photographer"},
 			},
 		}
 	}
 
-	// Short caption: title and caption intact, then metadata in order, with the
-	// last section (topics) trimmed by the 400-char cap.
+	// Short caption: title and caption intact, then metadata in order; the
+	// oversized topics line is capped at maxChars/8 runes so [AUTHOR] survives.
 	short := photo("Trawlers moored beside gantry cranes.")
 	got, ok := buildPhotoSurrogate(short, 400)
-	if !ok || len([]rune(got)) != 400 {
-		t.Fatalf("expected a surrogate trimmed to exactly 400 runes, ok=%v len=%d", ok, len([]rune(got)))
-	}
-	wantPrefix := "[TITLE] Harbour cranes at dusk\n[CAPTION] Trawlers moored beside gantry cranes.\n[LOCATION] Marseille, France\n[DATE] 2026-03-14\n[TOPICS] distractor topic"
-	if !strings.HasPrefix(got, wantPrefix) {
-		t.Fatalf("section order or content changed:\ngot:\n%s", got)
-	}
-
-	// Long caption: the caption fills the cap and every metadata section is trimmed.
-	long := photo(strings.Repeat("Detailed photographic description of harbour activity. ", 40))
-	got, ok = buildPhotoSurrogate(long, 400)
 	if !ok || len([]rune(got)) > 400 {
 		t.Fatalf("surrogate exceeds 400 runes: ok=%v len=%d", ok, len([]rune(got)))
 	}
-	if !strings.HasPrefix(got, "[TITLE] Harbour cranes at dusk\n[CAPTION] Detailed photographic") || strings.Contains(got, "[LOCATION]") || strings.Contains(got, "[TOPICS]") {
-		t.Fatalf("long caption must keep title and caption and drop the metadata tail:\n%s", got)
+	wantPrefix := "[TITLE] Harbour cranes at dusk\n[CAPTION] Trawlers moored beside gantry cranes.\n[LOCATION] Marseille, France\n[DATE] 2026-03-14\n[TOPICS] distractor topic"
+	if !strings.HasPrefix(got, wantPrefix) || !strings.HasSuffix(got, "\n[AUTHOR] Staff Photographer") {
+		t.Fatalf("section order or content changed:\ngot:\n%s", got)
+	}
+
+	// Long caption: only the caption is truncated; every metadata line survives.
+	for _, maxChars := range []int{400, 800} {
+		long := photo(strings.Repeat("Detailed photographic description of harbour activity. ", 40))
+		got, ok = buildPhotoSurrogate(long, maxChars)
+		if !ok || len([]rune(got)) > maxChars {
+			t.Fatalf("surrogate exceeds %d runes: ok=%v len=%d", maxChars, ok, len([]rune(got)))
+		}
+		if !strings.HasPrefix(got, "[TITLE] Harbour cranes at dusk\n[CAPTION] Detailed photographic") {
+			t.Fatalf("long caption must keep title and caption:\n%s", got)
+		}
+		for _, sec := range []string{"\n[LOCATION] Marseille, France", "\n[DATE] 2026-03-14", "\n[TOPICS] distractor", "\n[AUTHOR] Staff Photographer"} {
+			if !strings.Contains(got, sec) {
+				t.Fatalf("maxChars=%d: long caption wiped %q:\n%s", maxChars, sec, got)
+			}
+		}
 	}
 
 	// buildRerankDoc applies the photo cap to photos only; text keeps its own cap
 	// and a photo cap never exceeds the cap in force.
+	long := photo(strings.Repeat("Detailed photographic description of harbour activity. ", 40))
 	if doc := buildRerankDoc(long, 2000, 400, false); len([]rune(doc)) > 400 {
 		t.Fatalf("photo doc must honor rerank_photo_max_chars, got %d runes", len([]rune(doc)))
 	}
