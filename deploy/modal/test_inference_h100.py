@@ -241,7 +241,7 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_aimd_halves_the_bulk_budget_when_l0_waits_over_10ms_then_recovers(self):
         scheduler = self.make(bulk_token_budget_initial=8192, bulk_token_budget_min=640,
-                              bulk_token_budget_cap=8192)
+                              bulk_token_budget_cap=8192, l0_wait_target_ms=10.0)
         scheduler.submit_embed(Lane.L0, embed_entries(1, 20))
         self.clock.advance_ms(25)  # the live request waited behind an in-flight bulk slice
         piece = scheduler.next_slice()
@@ -261,6 +261,38 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
             scheduler.finish_slice(scheduler.next_slice(), [None], 0.001)
         self.assertEqual(scheduler.aimd.budget, int(int(int(4096 * 1.1) * 1.1) * 1.1))
         self.assertLessEqual(scheduler.aimd.budget, 8192)
+
+    async def test_l0_waiting_behind_l0_does_not_throttle_bulk_budget(self):
+        scheduler = self.make(bulk_token_budget_initial=16384, bulk_token_budget_min=8192,
+                              bulk_token_budget_cap=32768, l0_wait_target_ms=50.0)
+        # First L0 runs cleanly (0ms wait), second L0 waits 120ms behind that L0 rerank.
+        scheduler.submit_embed(Lane.L0, embed_entries(1, 20))
+        scheduler.finish_slice(scheduler.next_slice(), [None], 0.120)
+        scheduler.submit_embed(Lane.L0, embed_entries(1, 20))
+        self.clock.advance_ms(120)
+        scheduler.finish_slice(scheduler.next_slice(), [None], 0.010)
+        # Bulk budget must NOT be halved because L0 waited behind L0, not L2.
+        scheduler.submit_embed(Lane.L2, embed_entries(1, 100))
+        bulk = scheduler.next_slice()
+        self.assertGreaterEqual(scheduler.aimd.budget, 16384)
+        self.assertGreaterEqual(bulk.budget, 16384)
+
+    async def test_default_bulk_floor_prevents_single_passage_starvation(self):
+        scheduler = core.PriorityScheduler()
+        self.assertGreaterEqual(scheduler.config.bulk_token_budget_min, 8192)
+        self.assertGreaterEqual(scheduler.bulk_budget(), 8192)
+
+    async def test_sparse_l2_mixed_lengths_coalesce_within_budget(self):
+        scheduler = self.make(bulk_token_budget_initial=8192, bulk_token_budget_min=8192,
+                              bulk_token_budget_cap=8192)
+        scheduler.submit_embed(Lane.L2, [
+            ('text', 'a', 100), ('text', 'b', 220), ('text', 'c', 360),
+            ('text', 'd', 490), ('text', 'e', 600),
+        ])
+        piece = scheduler.next_slice()
+        self.assertEqual(len(piece.units), 5)
+        self.assertEqual(piece.padded_tokens, 5 * 640)
+        self.assertIsNone(scheduler.next_slice())
 
     async def test_budget_is_trimmed_to_the_micro_batch_time_target(self):
         scheduler = self.make(bulk_token_budget_initial=8192, bulk_token_budget_min=640,

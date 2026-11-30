@@ -146,7 +146,9 @@ class Inference:
         # The embedder is BF16 only: cosine fidelity against the BF16 reference must stay >= 0.9999.
         self.embedder = SentenceTransformer('/models/embedder', device='cuda', local_files_only=True,
                                             config_kwargs={'audio_config': None},
-                                            model_kwargs={'torch_dtype': torch.bfloat16})
+                                            model_kwargs={'dtype': torch.bfloat16})
+        self.embedder.to(dtype=torch.bfloat16)
+        torch.set_float32_matmul_precision('high')
         self.tokenizer = AutoTokenizer.from_pretrained('/models/reranker', local_files_only=True,
                                                        trust_remote_code=False)
         self.tokenizer.padding_side = 'left'
@@ -173,15 +175,11 @@ class Inference:
                 return await loop.run_in_executor(self.gpu_thread, self._run_slice, piece.kind, piece.key,
                                                   piece.payloads)
 
-            self.frontend = core.InferenceFrontend(execute, estimate_tokens=self._estimate_tokens)
+            self.frontend = core.InferenceFrontend(execute, estimate_tokens=core.estimate_tokens_by_bytes)
         return self.frontend
 
     def _estimate_tokens(self, texts):
-        try:
-            encoded = self.embed_tokenizer(texts, add_special_tokens=True, truncation=False)['input_ids']
-            return [max(1, len(ids)) for ids in encoded]
-        except Exception:  # noqa: BLE001 - a processor-style tokenizer falls back to the byte estimate
-            return core.estimate_tokens_by_bytes(texts)
+        return core.estimate_tokens_by_bytes(texts)
 
     # ---- GPU thread only: everything below runs inside the single CUDA thread -----------------
 
