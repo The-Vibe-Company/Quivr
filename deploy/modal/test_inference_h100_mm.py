@@ -7,6 +7,7 @@ import math
 import os
 import pathlib
 import random
+import subprocess
 import sys
 import types
 import unittest
@@ -962,10 +963,6 @@ class VlmPrefixCacheTest(unittest.TestCase):
             self.assertIsNotNone(docs_txt)
 
 
-if __name__ == '__main__':
-    unittest.main()
-
-
 ASPECTS = [{'text': 'Lena Varga', 'role': 'entity'}, {'text': 'portrait', 'role': 'descriptor'}]
 
 
@@ -1061,6 +1058,17 @@ class AspectConfigTest(unittest.TestCase):
         with patch.dict(os.environ, {'MM_WEAK_CAPTION_IMAGE_ONLY': 'maybe'}), self.assertRaises(ValueError):
             core.create_app(TOKEN, MultimodalBackend(), reranker_model=RERANKER, reranker_revision='rev')
 
+    def test_a_bad_aspect_env_fails_the_import_not_each_request(self):
+        def import_core(**env):
+            return subprocess.run([sys.executable, '-c', 'import inference_h100_core as c; print(c.MM_ASPECT_CONFIG)'],
+                                  cwd=HERE, env={**os.environ, **env}, capture_output=True, text=True, timeout=60)
+        ok = import_core(MM_ASPECT_VERIFY='on', MM_ASPECT_TOP_K='4')
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        self.assertIn('verify=True, top_k=4', ok.stdout)
+        bad = import_core(MM_ASPECT_VERIFY='yes')
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn('MM_ASPECT_VERIFY must be on or off', bad.stderr)
+
 
 class AspectMathTest(unittest.TestCase):
     def test_softplus_is_stable(self):
@@ -1151,8 +1159,8 @@ class AspectFrontendTest(unittest.IsolatedAsyncioTestCase):
                 margins, slices, decoded = await self.run_frontend(20, request_aspects, config)
                 self.assertEqual(margins, baseline)
                 self.assertEqual((len(slices), decoded), (1, [512] * 20))
-        with patch.dict(os.environ, {}, clear=True):
-            margins, slices, _ = await self.run_frontend(20, aspects, None)  # env default: off
+        self.assertFalse(core.MM_ASPECT_CONFIG.verify)  # read from the environment at import: off
+        margins, slices, _ = await self.run_frontend(20, aspects, None)
         self.assertEqual((margins, len(slices)), (baseline, 1))
 
     async def test_on_verifies_min_k_n_top_documents_at_the_aspect_edge(self):
@@ -1212,3 +1220,7 @@ class AspectRouteTest(RouteTest):
         self.assertEqual([r['mode'] for r in ranks], ['image', 'text'])
         status, _, error, _ = await self.call(core.MM_RERANK_ROUTE, {**body, 'aspects': [{'text': 'x'}]})
         self.assertEqual((status, error['error']['param']), (400, 'aspects'))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -1022,6 +1022,11 @@ def mm_aspect_config_from_env(env=None):
     )
 
 
+# Validated at import, so a bad MM_ASPECT_* value fails the container at startup rather than every
+# request of every route (the frontend is built lazily on the first one).
+MM_ASPECT_CONFIG = mm_aspect_config_from_env()
+
+
 @dataclasses.dataclass(frozen=True)
 class MultimodalDocument:
     text: str | None
@@ -1397,7 +1402,7 @@ class InferenceFrontend:
         self._prepare_mm = prepare_mm
         self._prepare_score = prepare_score
         self._prepare_mm_score = prepare_mm_score
-        self._mm_aspect = mm_aspect_config_from_env() if mm_aspect is None else mm_aspect
+        self._mm_aspect = MM_ASPECT_CONFIG if mm_aspect is None else mm_aspect
         self._scheduler = PriorityScheduler(execute, clock=clock, config=config, prefetch=prefetch)
         self._worker = None
 

@@ -166,3 +166,45 @@ func TestMultimodalAspectsBounded(t *testing.T) {
 		t.Fatalf("no descriptor: want nil, got %+v", b)
 	}
 }
+
+func TestMultimodalAspectsNameParticlesAndLeadingNames(t *testing.T) {
+	evidence := []string{
+		"La ministre Anne de Montclair visite une usine.",
+		"Portrait officiel d'Anne de Montclair, mardi.",
+		"Le député Paul Le Roux prononce un discours.",
+		"Discours de Paul Le Roux devant la presse.",
+		"Chancellor Ursel von der Brink meets Mayor Varga.",
+		"A portrait of Ursel von der Brink at her desk.",
+		"Talks between Varga and Brandt resumed on Monday.",
+		"Minister Brandt waves in Lisbon.",
+		"Mayor Varga in Lisbon.",
+		"Crowds in Lisbon.",
+		"A tram in Lisbon.",
+	}
+	for _, tc := range []struct {
+		name, query string
+		want        []multimodalAspect
+	}{
+		{"leading name followed by a verb and a second name", "Varga meets Brandt",
+			[]multimodalAspect{ent("Varga"), desc("meets"), ent("Brandt")}},
+		{"two names joined by a stopword", "Varga and Brandt portrait",
+			[]multimodalAspect{ent("Varga"), ent("Brandt"), desc("portrait")}},
+		{"interior particle attested as the name", "Anne de Montclair portrait",
+			[]multimodalAspect{ent("Anne de Montclair"), desc("portrait")}},
+		{"two-word particle", "Ursel von der Brink portrait",
+			[]multimodalAspect{ent("Ursel von der Brink"), desc("portrait")}},
+		{"leading capitalized particle", "Le Roux discours",
+			[]multimodalAspect{ent("Le Roux"), desc("discours")}},
+		{"lowercase query with particles", "discours de paul le roux",
+			[]multimodalAspect{desc("discours"), ent("paul le roux")}},
+		{"an attested but non-dominant interior word does not join", "Varga in Lisbon",
+			[]multimodalAspect{ent("Varga"), desc("Lisbon")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := multimodalAspects(tc.query, captionedPhotos(evidence...))
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("multimodalAspects(%q) = %+v, want %+v", tc.query, got, tc.want)
+			}
+		})
+	}
+}

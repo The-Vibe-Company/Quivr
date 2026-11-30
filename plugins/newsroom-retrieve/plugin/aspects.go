@@ -37,6 +37,9 @@ const (
 	// It rejects the whole request when the bound is exceeded, so a longer
 	// descriptor is cut and a longer entity drops the field.
 	maxMultimodalAspectTextBytes = 256
+	// maxNameParticles bounds a run of particles inside or before a name
+	// ("de", "von der", "Le").
+	maxNameParticles = 2
 )
 
 // multimodalAspect is one element of the request's `aspects` field.
@@ -188,12 +191,13 @@ func (ev aspectEvidence) df(stems []string) int {
 	return n
 }
 
-// hasPhrase reports whether some candidate's evidence holds forms as
-// consecutive words.
-func (ev aspectEvidence) hasPhrase(forms []string) bool {
+// phraseDF counts the candidates whose evidence holds forms as consecutive
+// words.
+func (ev aspectEvidence) phraseDF(forms []string) int {
 	if len(forms) == 0 {
-		return false
+		return 0
 	}
+	n := 0
 	for _, seq := range ev.seqs {
 	next:
 		for i := 0; i+len(forms) <= len(seq); i++ {
@@ -202,10 +206,11 @@ func (ev aspectEvidence) hasPhrase(forms []string) bool {
 					continue next
 				}
 			}
-			return true
+			n++
+			break
 		}
 	}
-	return false
+	return n
 }
 
 // splitAspectWords splits a query into words on spaces and punctuation, but
@@ -274,16 +279,14 @@ func stripElision(word string) string {
 // the VLM request, using the evidence of photos (the VLM candidates). It
 // returns nil unless the query has at least one entity and one descriptor.
 //
-// Entities are name-like contiguous spans:
+// Entities are name-like spans (see nameSpan). Names are:
 //   - When the query mixes cases, its capitalized words. A capitalized first
-//     word is sentence case unless it joins the next name or is the only
-//     capital, and it is never a name when the evidence mostly writes it in
-//     lower case.
+//     word may be sentence case. It is a name when it joins the next name, is
+//     the only capital, or the evidence writes it capitalized mid-sentence.
+//     It is never a name when the evidence mostly writes it in lower case.
 //   - When the query is all lower case (or all capitalized), the words the
 //     evidence mostly writes capitalized mid-sentence.
 //
-// A run of adjacent names is split into the longest phrases the evidence
-// attests, so "<person> <place>" yields two spans while a full name stays one.
 // At most two spans are entities, the rarest over the candidates. When nothing
 // else is left, only the rarest span is an entity and the others become
 // descriptors. Every other word is a descriptor.
@@ -307,7 +310,9 @@ func multimodalAspects(query string, photos []*recordBundle) []multimodalAspect 
 		for i, w := range words {
 			name[i] = w.content() && w.capital
 		}
-		if name[0] && (ev.mostlyLower(words[0].stems) || (capitals > 1 && !(len(words) > 1 && name[1]))) {
+		joinsNext := len(words) > 1 && name[1]
+		if name[0] && (ev.mostlyLower(words[0].stems) ||
+			(capitals > 1 && !joinsNext && !ev.nameLike(words[0].stems))) {
 			name[0] = false
 		}
 	} else {
@@ -317,18 +322,32 @@ func multimodalAspects(query string, photos []*recordBundle) []multimodalAspect 
 	}
 
 	var segs []aspectSegment
-	for i := 0; i < len(words); {
-		j := i
-		for j < len(words) && name[j] == name[i] {
-			j++
+	descStart := -1
+	flush := func(end int) {
+		if descStart >= 0 {
+			segs = append(segs, aspectSegment{words: words[descStart:end]})
+			descStart = -1
 		}
-		if !name[i] {
-			segs = append(segs, aspectSegment{words: words[i:j]})
-		} else {
-			segs = append(segs, segmentNames(words, i, j, ev)...)
-		}
-		i = j
 	}
+	for i := 0; i < len(words); {
+		if end := nameSpan(words, name, i, ev); end > i {
+			flush(i)
+			var stems []string
+			for k := i; k < end; k++ {
+				if name[k] { // particles do not count towards rarity
+					stems = append(stems, words[k].stems...)
+				}
+			}
+			segs = append(segs, aspectSegment{words: words[i:end], entity: true, df: ev.df(stems)})
+			i = end
+			continue
+		}
+		if descStart < 0 {
+			descStart = i
+		}
+		i++
+	}
+	flush(len(words))
 
 	var entities []int
 	descriptors := 0
@@ -377,31 +396,54 @@ func multimodalAspects(query string, photos []*recordBundle) []multimodalAspect 
 	return boundMultimodalAspects(out)
 }
 
-// segmentNames splits the name run words[i:j] greedily into the longest
-// phrases attested as consecutive words by some candidate's evidence; single
-// words always stand.
-func segmentNames(words []aspectWord, i, j int, ev aspectEvidence) []aspectSegment {
-	var out []aspectSegment
-	for i < j {
-		end := i + 1
-		for e := j; e > i+1; e-- {
-			var forms []string
-			for _, w := range words[i:e] {
-				forms = append(forms, w.forms...)
-			}
-			if ev.hasPhrase(forms) {
-				end = e
-				break
-			}
-		}
-		var stems []string
-		for _, w := range words[i:end] {
-			stems = append(stems, w.stems...)
-		}
-		out = append(out, aspectSegment{words: words[i:end], entity: true, df: ev.df(stems)})
-		i = end
+// nameSpan returns the end (exclusive) of the entity span that starts at word
+// i, or i when none starts there.
+//
+// A span starts at a name, or at a capitalized particle (a capitalized
+// stopword such as "Le" in "Le Pen"). It ends at a name. In between it holds
+// names and runs of at most maxNameParticles particles (any other words).
+// Adjacent names join when some candidate's evidence holds them as
+// consecutive words, so a full name stays one span while "<person> <place>"
+// splits. A span with particles joins only when its phrase is the dominant
+// context of its last name in the evidence, so "<name> de <name>" joins and
+// "<name> in <place>" does not. The longest joined span wins, and a lone name
+// always stands.
+func nameSpan(words []aspectWord, name []bool, i int, ev aspectEvidence) int {
+	if !name[i] && (!words[i].capital || words[i].content()) {
+		return i
 	}
-	return out
+	var ends []int
+	gap := 0
+	for k := i; k < len(words); k++ {
+		if name[k] {
+			gap = 0
+			ends = append(ends, k+1)
+			continue
+		}
+		if gap++; gap > maxNameParticles {
+			break
+		}
+	}
+	for e := len(ends) - 1; e >= 0; e-- {
+		end := ends[e]
+		if end == i+1 {
+			return end // a lone name
+		}
+		var forms []string
+		particles := false
+		for k := i; k < end; k++ {
+			forms = append(forms, words[k].forms...)
+			particles = particles || !name[k]
+		}
+		docs := ev.phraseDF(forms)
+		if docs > 0 && (!particles || 2*docs > ev.df(words[end-1].stems)) {
+			return end
+		}
+	}
+	if name[i] {
+		return i + 1
+	}
+	return i
 }
 
 // boundMultimodalAspects cuts descriptors to maxMultimodalAspectTextBytes,

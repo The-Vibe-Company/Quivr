@@ -431,6 +431,10 @@ func TestMultimodalRequestGoldens(t *testing.T) {
 func TestWeakPhotoCaption(t *testing.T) {
 	query := tokenSetOf("harbour storm")
 	long := "Fishermen repair their nets on the quay while the morning ferry leaves for the islands."
+	weak := func(b *recordBundle) bool {
+		text, _ := buildPhotoSurrogate(b, 2000)
+		return weakPhotoCaption(b, text, query)
+	}
 	for caption, want := range map[string]bool{
 		"":                        true,  // captionless
 		"A view.":                 true,  // short and generic
@@ -438,9 +442,19 @@ func TestWeakPhotoCaption(t *testing.T) {
 		"Harbours":                false, // stems match
 		long:                      false, // long enough to carry its own evidence
 	} {
-		if got := weakPhotoCaption(captionedPhoto(0, caption), query); got != want {
+		if got := weak(captionedPhoto(0, caption)); got != want {
 			t.Errorf("weakPhotoCaption(%q) = %v, want %v", caption, got, want)
 		}
+	}
+	// Metadata the endpoint would drop with the caption counts as evidence too.
+	tagged := captionedPhoto(0, "A view.")
+	tagged.CommonMetadata = &quivrplugin.CommonMetadata{Subjects: []string{"Harbour storm"}}
+	if weak(tagged) {
+		t.Fatal("a photo whose metadata matches the query must keep its text")
+	}
+	tagged.CommonMetadata = &quivrplugin.CommonMetadata{Subjects: []string{"Weather"}}
+	if !weak(tagged) {
+		t.Fatal("unrelated metadata does not make a generic caption informative")
 	}
 }
 
