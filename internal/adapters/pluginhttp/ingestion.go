@@ -131,9 +131,18 @@ func (i Ingestor) ResolveQueryEncoder(_ context.Context, space string) (retrieva
 	}
 	i.Live = nil
 	p := i.Pin
-	return i, content.StableID("query_encoder", p.Registration, p.Generation(), p.Manifest.ID, p.Manifest.Version,
+	// An owner that cannot receive target modalities encodes a targeted query
+	// as the plain one: the cache keeps a single vector for both.
+	var encoder retrieval.QueryEncoder = i
+	if !p.Manifest.SupportsQueryTargetModalities() {
+		encoder = untargetedQueryEncoder{i}
+	}
+	return encoder, content.StableID("query_encoder", p.Registration, p.Generation(), p.Manifest.ID, p.Manifest.Version,
 		p.ManifestDigest, p.Endpoint, string(p.Configuration)), nil
 }
+
+// untargetedQueryEncoder hides EncodeTargetedQuery from the query-vector cache.
+type untargetedQueryEncoder struct{ retrieval.QueryEncoder }
 
 // refused is content.ErrIngestionRefused for the reason message states, which
 // a Version quarantined for it shows with the plugin's name and version.
@@ -345,6 +354,24 @@ func (i Ingestor) EncodeQuery(ctx context.Context, org, key, text string) ([]flo
 		return nil, fmt.Errorf("%w: space %s is not declared by the pinned ingestion plugin", ErrUnavailable, key)
 	}
 	return i.encode(ctx, org, id, plugins.EmbedQuery{Modality: plugins.QueryModalityText, Text: text})
+}
+
+// EncodeTargetedQuery is EncodeQuery for a text query that will rank only
+// segments of targets (Plugin API 0.24, query_target_modalities). Only a
+// manifest whose plugin_api range admits only 0.24 or later receives them,
+// so the owner of a space shared by several modalities can encode a query
+// for image segments differently; any other plugin gets the plain query.
+func (i Ingestor) EncodeTargetedQuery(ctx context.Context, org, key, text string, targets []string) ([]float32, error) {
+	i = i.serving()
+	id, _, ok := i.declared(key)
+	if !ok {
+		return nil, fmt.Errorf("%w: space %s is not declared by the pinned ingestion plugin", ErrUnavailable, key)
+	}
+	query := plugins.EmbedQuery{Modality: plugins.QueryModalityText, Text: text}
+	if len(targets) > 0 && i.Pin.Manifest.SupportsQueryTargetModalities() {
+		query.TargetModalities = targets
+	}
+	return i.encode(ctx, org, id, query)
 }
 
 // EncodeImageQuery asks the plugin that owns a space for the vector of an

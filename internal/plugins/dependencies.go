@@ -116,6 +116,24 @@ func (m *Manifest) SupportsCandidateThumbnails() bool {
 	return m.strictlySpeaks(FeatureCandidateThumbnails)
 }
 
+// SupportsRegionFilters requires the declared range to exclude older
+// search response schemas that reject region label filters.
+func (m *Manifest) SupportsRegionFilters() bool {
+	return m.strictlySpeaks(FeatureRegionFilters)
+}
+
+// SupportsKeywordMatch requires the declared range to exclude older search
+// response schemas that reject a keyword match operator.
+func (m *Manifest) SupportsKeywordMatch() bool {
+	return m.strictlySpeaks(FeatureKeywordMatch)
+}
+
+// SupportsQueryTargetModalities requires the declared range to exclude older
+// embed_query request schemas that reject target modalities.
+func (m *Manifest) SupportsQueryTargetModalities() bool {
+	return m.strictlySpeaks(FeatureQueryTargetModalities)
+}
+
 // SupportsMultimodalQuery requires the declared range to exclude older
 // embed_query request schemas that reject an image query.
 func (m *Manifest) SupportsMultimodalQuery() bool {

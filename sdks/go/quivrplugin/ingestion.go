@@ -280,6 +280,13 @@ type QueryRequest struct {
 		Modality string     `json:"modality"`
 		Text     string     `json:"text,omitempty"`
 		Blob     *QueryBlob `json:"blob,omitempty"`
+		// TargetModalities, since Plugin API 0.24 and only to a plugin whose
+		// plugin_api range admits only 0.24 or later, names the segment
+		// modalities a text query's vector will rank when the candidate
+		// request filters on modalities, so a space shared by several
+		// modalities can encode a query for image segments differently.
+		// Empty, the query targets every modality.
+		TargetModalities []string `json:"target_modalities,omitempty"`
 	} `json:"query"`
 	logger *slog.Logger
 }

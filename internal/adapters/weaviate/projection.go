@@ -568,13 +568,28 @@ func modalityProperties() []map[string]any {
 	return []map[string]any{filterable(modalityProperty), list}
 }
 
-// ensureModalitySchema reconciles the modality properties before a
-// modality-projected generation writes or filters on them.
+// regionLabelProperty holds the label of the image region a segment object
+// addresses (for example a full frame or one crop of it), for filtering.
+// Only modality-projected generations write it; objects without a region
+// carry none.
+const regionLabelProperty = "regionLabel"
+
+var regionPropertyNames = []string{regionLabelProperty}
+
+func regionProperties() []map[string]any {
+	return []map[string]any{filterable(regionLabelProperty)}
+}
+
+// ensureModalitySchema reconciles the modality and region properties before
+// a modality-projected generation writes or filters on them.
 func (s *Store) ensureModalitySchema(ctx context.Context, g content.Generation) error {
 	if !g.ModalityProjected {
 		return nil
 	}
-	return s.ensurePropertiesLazy(ctx, g.Collection, modalityPropertyNames, modalityProperties)
+	if err := s.ensurePropertiesLazy(ctx, g.Collection, modalityPropertyNames, modalityProperties); err != nil {
+		return err
+	}
+	return s.ensurePropertiesLazy(ctx, g.Collection, regionPropertyNames, regionProperties)
 }
 
 // modalityFilter keeps segment objects (property modalityProperty) or item
@@ -594,6 +609,41 @@ func (s *Store) modalityFilter(ctx context.Context, routes []retrieval.Route, mo
 		}
 	}
 	return containsAny(property, modalities), nil
+}
+
+// regionFilter keeps segment and vector objects whose region label is one of
+// include and drops those whose label is one of exclude, so ranking and the
+// candidate limit apply after it. NotEqual matches through the inverse
+// equality bitmap in the pinned Weaviate, so an exclusion keeps objects
+// without a label: text segments and objects written before labels were
+// projected. Item anchors have no region and are never filtered. Every routed
+// collection declares the property first, since Weaviate rejects a filter on
+// an unknown one; a generation that never wrote labels then keeps everything
+// under an exclusion and nothing under an inclusion.
+func (s *Store) regionFilter(ctx context.Context, routes []retrieval.Route, include, exclude []string, kind string) (filter, error) {
+	if kind == "item" || len(include)+len(exclude) == 0 {
+		return filter{}, nil
+	}
+	ensured := map[string]bool{}
+	for _, r := range routes {
+		if collection := r.Generation.Collection; !ensured[collection] {
+			ensured[collection] = true
+			if err := s.ensurePropertiesLazy(ctx, collection, regionPropertyNames, regionProperties); err != nil {
+				return filter{}, err
+			}
+		}
+	}
+	operands := make([]filter, 0, 1+len(exclude))
+	if len(include) > 0 {
+		operands = append(operands, containsAny(regionLabelProperty, include))
+	}
+	for _, label := range exclude {
+		operands = append(operands, notEqual(regionLabelProperty, label))
+	}
+	if len(operands) == 1 {
+		return operands[0], nil
+	}
+	return and(operands...), nil
 }
 
 // segmentModalities lists the distinct modalities of a segmentation, sorted.
@@ -644,7 +694,7 @@ func enrichedID(org, generation, segment, payloadSHA string) string {
 	return uuidOf(content.StableID("projection-embedding", org, generation, segment, payloadSHA))
 }
 
-var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, modalityProperty}
+var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, modalityProperty, regionLabelProperty}
 
 type storedObject struct {
 	Properties map[string]any       `json:"properties"`
@@ -1032,7 +1082,7 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 				// since; their immutable bytes stay as written.
 				tolerated := []string{modalitiesProperty}
 				if !item {
-					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty}
+					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty, regionLabelProperty}
 				}
 				for _, key := range tolerated {
 					if stored.Properties[key] == nil {
@@ -1184,6 +1234,9 @@ func segmentAnchor(g content.Generation, org, corpusID, namespace string, v cont
 	}
 	if g.ModalityProjected {
 		properties[modalityProperty] = p.Derivation.InferredModality()
+		if r := p.Derivation.Region; r != nil && r.Label != "" {
+			properties[regionLabelProperty] = r.Label
+		}
 	}
 	return projectionObject{Class: g.Collection, ID: objectID(org, g.ID, p.ID), Properties: properties}
 }
@@ -1376,7 +1429,11 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 	if err != nil {
 		return nil, err
 	}
-	operands = append(operands, modality)
+	region, err := s.regionFilter(ctx, routes, q.RegionLabels, q.ExcludeRegionLabels, "")
+	if err != nil {
+		return nil, err
+	}
+	operands = append(operands, modality, region)
 	operands = append(operands, identityConditions(q)...)
 	where := and(operands...)
 	// For a vector search, every route names the space's vectors the same
@@ -1415,7 +1472,7 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 			return nil, err
 		}
 	}
-	branch := searchBranch{mode: q.Mode, query: q.Query, properties: properties, vector: vector, target: target, alpha: 0.5}
+	branch := searchBranch{mode: q.Mode, query: q.Query, properties: properties, vector: vector, target: target, alpha: 0.5, match: q.KeywordMatch}
 	if q.Hybrid != nil {
 		branch.alpha = q.Hybrid.Alpha
 		branch.ranked = q.Hybrid.Fusion == retrieval.FusionRanked

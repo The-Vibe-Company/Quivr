@@ -93,6 +93,20 @@ func servedImageIndexSpaces(req *quivrplugin.SearchRequest) []quivrplugin.Search
 	return out
 }
 
+// cropRegionLabels are the localized crop regions image ingestion writes
+// beside each whole image (visual_full) and its joint image+text segment.
+var cropRegionLabels = []string{"visual_crop_tl", "visual_crop_tr", "visual_crop_bl", "visual_crop_br"}
+
+// textToImageFilter keeps a Text->Image visual leg to whole-image segments.
+// Without it, four crops per photo fill an ungrouped pool, so k=50 yields
+// only about a quarter as many distinct photos. The engine applies the
+// exclusion before ranking and keeps segments without a region label,
+// including those projected before labels were. Image->Image legs keep the
+// crops, which match localized query content.
+func textToImageFilter() *quivrplugin.CandidateFilter {
+	return &quivrplugin.CandidateFilter{Modalities: []string{"image"}, ExcludeRegionLabels: slices.Clone(cropRegionLabels)}
+}
+
 // textToImageSpaces resolves target vector spaces for Text->Image searches
 // (scope.modalities == ["image"]), preferring served image-indexing spaces,
 // falling back to non-served image-indexing spaces, and finally req.ServedSpace
@@ -164,14 +178,16 @@ func applyVisualQueryPrefix(query, prefix string) string {
 }
 
 func filterModalitiesEqual(a, b *quivrplugin.CandidateFilter) bool {
-	var am, bm []string
+	var af, bf quivrplugin.CandidateFilter
 	if a != nil {
-		am = a.Modalities
+		af = *a
 	}
 	if b != nil {
-		bm = b.Modalities
+		bf = *b
 	}
-	return slices.Equal(am, bm)
+	return slices.Equal(af.Modalities, bf.Modalities) &&
+		slices.Equal(af.RegionLabels, bf.RegionLabels) &&
+		slices.Equal(af.ExcludeRegionLabels, bf.ExcludeRegionLabels)
 }
 
 func requestMatchesSpec(a, b quivrplugin.CandidateRequest) bool {

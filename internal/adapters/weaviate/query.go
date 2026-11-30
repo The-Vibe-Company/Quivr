@@ -3,12 +3,15 @@ package weaviate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"strconv"
 	"unicode/utf8"
 	"unsafe"
 
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
+
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
 type filter struct {
@@ -209,12 +212,73 @@ type searchBranch struct {
 	target     string
 	alpha      float64
 	ranked     bool
+	// match is the request's opt-in BM25 operator for lexical and hybrid
+	// branches; nil sends none and keeps Weaviate's default OR.
+	match *retrieval.KeywordMatch
+}
+
+// errKeywordMatch rejects a keyword match Weaviate cannot apply as asked.
+var errKeywordMatch = errors.New("invalid keyword match")
+
+// keywordOperator maps a request's keyword match to Weaviate's BM25 search
+// operator. Weaviate applies the minimum per keyword property, so an operator
+// is sent only when the request asks for one: nil yields nil.
+func keywordOperator(m *retrieval.KeywordMatch) (*pb.SearchOperatorOptions, error) {
+	if m == nil {
+		return nil, nil
+	}
+	if m.MinimumOrTokensMatch < 0 || m.MinimumOrTokensMatch > math.MaxInt32 {
+		return nil, errKeywordMatch
+	}
+	switch m.Operator {
+	case retrieval.KeywordOperatorAnd:
+		if m.MinimumOrTokensMatch != 0 {
+			return nil, errKeywordMatch
+		}
+		return &pb.SearchOperatorOptions{Operator: pb.SearchOperatorOptions_OPERATOR_AND}, nil
+	case retrieval.KeywordOperatorOr:
+		op := &pb.SearchOperatorOptions{Operator: pb.SearchOperatorOptions_OPERATOR_OR}
+		if m.MinimumOrTokensMatch > 0 {
+			minimum := int32(m.MinimumOrTokensMatch)
+			op.MinimumOrTokensMatch = &minimum
+		}
+		return op, nil
+	default:
+		return nil, errKeywordMatch
+	}
+}
+
+// appendKeywordOperator writes a validated keyword match as the GraphQL
+// operator argument named key; nil writes nothing.
+func appendKeywordOperator(dst []byte, key string, m *retrieval.KeywordMatch) []byte {
+	if m == nil {
+		return dst
+	}
+	dst = append(dst, ',')
+	dst = append(dst, key...)
+	if m.Operator == retrieval.KeywordOperatorAnd {
+		return append(dst, ":{operator:And}"...)
+	}
+	dst = append(dst, ":{operator:Or"...)
+	if m.MinimumOrTokensMatch > 0 {
+		dst = append(dst, ",minimumOrTokensMatch:"...)
+		dst = strconv.AppendInt(dst, int64(m.MinimumOrTokensMatch), 10)
+	}
+	return append(dst, '}')
+}
+
+// keywordOperatorLen bounds appendKeywordOperator's output.
+func (b searchBranch) keywordOperatorLen() int {
+	if b.match == nil {
+		return 0
+	}
+	return len(",bm25SearchOperator:{operator:And,minimumOrTokensMatch:}") + 20
 }
 
 func (b searchBranch) encodedLen() int {
 	switch b.mode {
 	case "lexical":
-		n := len("bm25:{query:,properties:[]},") + len(b.query) + 2
+		n := len("bm25:{query:,properties:[]},") + len(b.query) + 2 + b.keywordOperatorLen()
 		for _, p := range b.properties {
 			n += len(p) + 3
 		}
@@ -223,7 +287,7 @@ func (b searchBranch) encodedLen() int {
 		return len("nearVector:{vector:[],targetVectors:[]},") + len(b.vector)*10 + len(b.target) + 2
 	case "hybrid":
 		n := len("hybrid:{query:,vector:[],alpha:,fusionType:relativeScoreFusion,properties:[],targetVectors:[]},") +
-			len(b.query) + 2 + len(b.vector)*10 + 16 + len(b.target) + 2
+			len(b.query) + 2 + len(b.vector)*10 + 16 + len(b.target) + 2 + b.keywordOperatorLen()
 		for _, p := range b.properties {
 			n += len(p) + 3
 		}
@@ -240,6 +304,7 @@ func (b searchBranch) appendGraphQL(dst []byte) []byte {
 		dst = appendJSONString(dst, b.query)
 		dst = append(dst, ",properties:"...)
 		dst = appendJSONStrings(dst, b.properties)
+		dst = appendKeywordOperator(dst, "searchOperator", b.match)
 		return append(dst, "},"...)
 	case "semantic":
 		dst = append(dst, "nearVector:{vector:"...)
@@ -262,6 +327,7 @@ func (b searchBranch) appendGraphQL(dst []byte) []byte {
 		dst = append(dst, fusion...)
 		dst = append(dst, ",properties:"...)
 		dst = appendJSONStrings(dst, b.properties)
+		dst = appendKeywordOperator(dst, "bm25SearchOperator", b.match)
 		dst = append(dst, ",targetVectors:["...)
 		dst = appendJSONString(dst, b.target)
 		return append(dst, "]},"...)

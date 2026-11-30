@@ -340,6 +340,9 @@ func (s *Store) searchRows(ctx context.Context, collection string, branch search
 		}
 		return s.grpcSearchRows(ctx, collection, branch, where, order, limit, fields, responseLimit, true)
 	}
+	if _, err := keywordOperator(branch.match); err != nil {
+		return nil, err
+	}
 	body := buildSearchRowsRequestBody(ctx, collection, branch, where, order, limit, item, text)
 	client := s.Client
 	if _, bounded := ctx.Deadline(); bounded && client.Timeout != 0 {
@@ -1459,7 +1462,11 @@ func (s *Store) itemWhereMatched(ctx context.Context, routes []retrieval.Route, 
 	if err != nil {
 		return filter{}, false, err
 	}
-	all = append(all, modality)
+	region, err := s.regionFilter(ctx, routes, q.RegionLabels, q.ExcludeRegionLabels, kind)
+	if err != nil {
+		return filter{}, false, err
+	}
+	all = append(all, modality, region)
 	all = append(all, identityConditions(q)...)
 	return and(all...), true, nil
 }
@@ -1999,7 +2006,7 @@ func (s *Store) itemSparse(ctx context.Context, collection string, p *itemPartit
 	if err != nil || !matched {
 		return err
 	}
-	requests := itemBM25(p, q.Query)
+	requests := itemBM25(p, q.Query, q.KeywordMatch)
 	query := itemPassageTerms(q.Query, p.analyzers)
 	items := make(map[candidateID]content.Candidate, limit)
 	stopTarget := limit
@@ -2246,7 +2253,7 @@ func (s *Store) selectSparseGroupedPassages(ctx context.Context, collection stri
 	return selected, exhausted, nil
 }
 
-func itemBM25(p *itemPartition, query string) []searchBranch {
+func itemBM25(p *itemPartition, query string, match *retrieval.KeywordMatch) []searchBranch {
 	if strings.TrimSpace(query) == "" {
 		return nil
 	}
@@ -2268,7 +2275,7 @@ func itemBM25(p *itemPartition, query string) []searchBranch {
 	}
 	var branches []searchBranch
 	if len(rawProps) > 0 {
-		branches = append(branches, searchBranch{mode: "lexical", query: query, properties: rawProps})
+		branches = append(branches, searchBranch{mode: "lexical", query: query, properties: rawProps, match: match})
 	}
 	for _, a := range p.analyzers {
 		text := analyzedQuery[a.Name]
@@ -2283,7 +2290,7 @@ func itemBM25(p *itemPartition, query string) []searchBranch {
 			props = append(props, analyzedProperty(f, a)+"^"+strconv.Itoa(f.EffectiveBoost()))
 		}
 		if len(props) > 0 {
-			branches = append(branches, searchBranch{mode: "lexical", query: text, properties: props})
+			branches = append(branches, searchBranch{mode: "lexical", query: text, properties: props, match: match})
 		}
 	}
 	return branches

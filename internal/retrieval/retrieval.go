@@ -123,7 +123,17 @@ type Request struct {
 	// "image", "video", "audio") and items with at least one of them. The
 	// projection applies it before ranking; a generation that predates
 	// projected modalities refuses it until rebuilt.
-	Modalities            []string
+	Modalities []string
+	// RegionLabels, when set, keeps only segments whose image region label
+	// is one of these; ExcludeRegionLabels drops segments whose label is one
+	// of those and keeps segments without a label, including objects
+	// projected before region labels were (Plugin API 0.24). The projection
+	// applies both before ranking, so a visual leg can skip localized crops
+	// without starving its candidate pool.
+	RegionLabels, ExcludeRegionLabels []string
+	// KeywordMatch, when set, tightens how a keyword (BM25) query combines
+	// its tokens for this request only; nil keeps the engine's OR default.
+	KeywordMatch          *KeywordMatch
 	Metadata              []corpus.MetadataFilter
 	RecordIDs, VersionIDs []string
 	GroupBy               string
@@ -155,6 +165,22 @@ const (
 	FieldLexical        = plugins.FieldLexical
 	FusionRelativeScore = plugins.FusionRelativeScore
 	FusionRanked        = plugins.FusionRanked
+)
+
+// KeywordMatch is an opt-in BM25 token operator. Operator is
+// KeywordOperatorAnd (every token must match) or KeywordOperatorOr with
+// MinimumOrTokensMatch > 0 (at least that many tokens must match, a soft
+// AND). The index applies the minimum per keyword property, so it is opt-in
+// per request rather than a global default.
+type KeywordMatch struct {
+	Operator             string
+	MinimumOrTokensMatch int
+}
+
+// Keyword operators a KeywordMatch may name.
+const (
+	KeywordOperatorOr  = "or"
+	KeywordOperatorAnd = "and"
 )
 
 // HybridOptions weight and fuse the two sides of a hybrid query.
@@ -238,6 +264,16 @@ type QueryEncoder interface {
 	// query is content.ErrInvalid.
 	EncodeImageQuery(ctx context.Context, org, space, blobID string) ([]float32, error)
 }
+
+// TargetedQueryEncoder is a QueryEncoder that can encode a text query for a
+// candidate request filtered on segment modalities: targets, sorted and
+// unique, are the modalities the vector will rank (Plugin API 0.24). An
+// owner that cannot use them encodes the plain query. A search falls back to
+// EncodeQuery when the encoder does not implement it.
+type TargetedQueryEncoder interface {
+	EncodeTargetedQuery(ctx context.Context, org, space, query string, targets []string) ([]float32, error)
+}
+
 type Service struct {
 	// Embedder encodes queries into the legacy E5 space that generations
 	// built before the core.ingest plugin (THE-777) still serve, until their

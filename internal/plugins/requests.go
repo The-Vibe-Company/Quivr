@@ -103,11 +103,15 @@ const (
 
 // EmbedQuery is the query member of an EmbedQueryRequest: Text for a text
 // query, or Blob, a verified Blob passed by reference, for an image query
-// (Plugin API 0.23, multimodal_query).
+// (Plugin API 0.23, multimodal_query). TargetModalities names, for a text
+// query only, the segment modalities a modality-filtered candidate request
+// ranks (Plugin API 0.24, query_target_modalities); absent, the query targets
+// every modality.
 type EmbedQuery struct {
-	Modality string           `json:"modality"`
-	Text     string           `json:"text,omitempty"`
-	Blob     *NormalizerInput `json:"blob,omitempty"`
+	Modality         string           `json:"modality"`
+	Text             string           `json:"text,omitempty"`
+	Blob             *NormalizerInput `json:"blob,omitempty"`
+	TargetModalities []string         `json:"target_modalities,omitempty"`
 }
 
 // NewImageQuery is the embed_query query of an image search: the verified
@@ -132,7 +136,7 @@ func BuildEmbedQueryRequest(r EmbedQueryRequest) ([]byte, error) {
 	// Each modality carries exactly its own payload, as the schema requires.
 	switch q := r.Query; {
 	case q.Modality == QueryModalityText && q.Text != "" && q.Blob == nil:
-	case q.Modality == QueryModalityImage && q.Blob != nil && q.Text == "":
+	case q.Modality == QueryModalityImage && q.Blob != nil && q.Text == "" && len(q.TargetModalities) == 0:
 	default:
 		return nil, fmt.Errorf("embed_query %q query needs exactly its own payload", q.Modality)
 	}

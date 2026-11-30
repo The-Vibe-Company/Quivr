@@ -44,6 +44,9 @@ Latest Plugin API: `0.24.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3
 | Image query_modalities and embed_query, Blob Part dimensions, and segment modality and temporal anchors | `0.23.0` |
 | Retrieval query modality and query Blob, modality scope and filters, and candidate modality | `0.23.0` |
 | Opt-in bounded thumbnail bytes on the top image candidates of a retrieval request | `0.24.0` |
+| Retrieval candidate filters on segment image region labels | `0.24.0` |
+| Opt-in keyword match operator on bm25 and hybrid candidate requests | `0.24.0` |
+| embed_query target modalities of a text query from a modality-filtered candidate request | `0.24.0` |
 <!-- /plugin-api -->
 
 | Schema | Describes |

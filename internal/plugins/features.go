@@ -36,6 +36,9 @@ const (
 	FeatureMultimodalQuery                Feature = "multimodal_query"
 	FeatureMultimodalRetrieval            Feature = "multimodal_retrieval"
 	FeatureCandidateThumbnails            Feature = "candidate_thumbnails"
+	FeatureRegionFilters                  Feature = "region_filters"
+	FeatureKeywordMatch                   Feature = "keyword_match"
+	FeatureQueryTargetModalities          Feature = "query_target_modalities"
 )
 
 // FeatureDefinition records the public history and manifest admission rules.
@@ -78,6 +81,9 @@ var featureTable = []FeatureDefinition{
 	{FeatureMultimodalQuery, "0.23.0", "Image query_modalities and embed_query, Blob Part dimensions, and segment modality and temporal anchors", "", ""},
 	{FeatureMultimodalRetrieval, "0.23.0", "Retrieval query modality and query Blob, modality scope and filters, and candidate modality", "", ""},
 	{FeatureCandidateThumbnails, "0.24.0", "Opt-in bounded thumbnail bytes on the top image candidates of a retrieval request", "", ""},
+	{FeatureRegionFilters, "0.24.0", "Retrieval candidate filters on segment image region labels", "", ""},
+	{FeatureKeywordMatch, "0.24.0", "Opt-in keyword match operator on bm25 and hybrid candidate requests", "", ""},
+	{FeatureQueryTargetModalities, "0.24.0", "embed_query target modalities of a text query from a modality-filtered candidate request", "", ""},
 }
 
 // FeatureTable returns the introduction history, oldest first.

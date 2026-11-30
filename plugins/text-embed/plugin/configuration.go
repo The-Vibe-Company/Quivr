@@ -80,6 +80,12 @@ type configuration struct {
 	// segments per eligible image Blob Part for cropped Image-to-Image search.
 	// Strictly opt-in (default ""; allowed: "", "none", "quads_70").
 	ImageCropMode string `json:"image_crop_mode,omitempty"`
+	// QueryTemplateVisual renders a text query whose embed_query targets only
+	// image segments (Plugin API 0.24 target_modalities), such as a visual
+	// leg filtered on modality image, instead of QueryTemplate. It must
+	// contain {query} and may omit {prefix}, so "{query}" sends the raw
+	// query. Strictly opt-in (default ""), and it requires enable_images.
+	QueryTemplateVisual string `json:"query_template_visual,omitempty"`
 }
 
 // Image settings. The bounds match the hosted EmbeddingGemma 2 service: at
@@ -160,6 +166,13 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if err := validateTemplate(c.QueryTemplate, "query", c.QueryPrefix); err != nil {
 		return c, fmt.Errorf("query_template: %w", err)
 	}
+	// The visual template may leave out the prefix: an empty prefix argument
+	// keeps {prefix} allowed without requiring it.
+	if c.QueryTemplateVisual != "" {
+		if err := validateTemplate(c.QueryTemplateVisual, "query", ""); err != nil {
+			return c, fmt.Errorf("query_template_visual: %w", err)
+		}
+	}
 	if len(c.TitleContextParts) == 0 {
 		c.TitleContextParts = nil
 	}
@@ -211,7 +224,8 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	}
 	// Without a tokenizer, UTF-8 bytes conservatively count as tokens. The
 	// actual expanded title and source input are checked during packing/querying.
-	if c.Tokenizer == nil && (len(c.documentInput("", ""))+specialTokens >= c.MaxTokens || len(c.queryInput(""))+specialTokens >= c.MaxTokens) {
+	if c.Tokenizer == nil && (len(c.documentInput("", ""))+specialTokens >= c.MaxTokens || len(c.queryInput(""))+specialTokens >= c.MaxTokens ||
+		len(c.queryInputFor("", []string{"image"}))+specialTokens >= c.MaxTokens) {
 		return c, fmt.Errorf("templates and prefixes leave no text budget")
 	}
 	if c.RequestTimeoutMS < 100 || c.RequestTimeoutMS > 30000 || c.CallBudgetMS < 100 || c.CallBudgetMS > 90000 || c.MaxRetries < 0 || c.MaxRetries > 5 {
@@ -242,6 +256,9 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	}
 	if !c.EnableImages && c.ImageCropMode != "" {
 		return c, fmt.Errorf("image_crop_mode requires enable_images")
+	}
+	if !c.EnableImages && c.QueryTemplateVisual != "" {
+		return c, fmt.Errorf("query_template_visual requires enable_images")
 	}
 	if c.EnableImages {
 		if c.ImageMaxEdge == 0 {
@@ -295,6 +312,9 @@ func (c configuration) spaceID() string {
 				opts["image_crop_mode"] = c.ImageCropMode
 			}
 			semantics = append(semantics, opts)
+		}
+		if c.QueryTemplateVisual != "" {
+			semantics = append(semantics, map[string]any{"query_template_visual": c.QueryTemplateVisual})
 		}
 	}
 	raw, _ := json.Marshal(semantics)
@@ -361,6 +381,11 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	if c.EnableImages {
 		modalities = []string{"text", "image"}
 		pluginAPI = ">=0.23.0 <0.24.0"
+		// The engine sends target_modalities only to a range admitting only
+		// Plugin API 0.24 or later.
+		if c.QueryTemplateVisual != "" {
+			pluginAPI = ">=0.24.0 <0.25.0"
+		}
 	}
 	space := map[string]any{"version": c.Revision, "model": c.Model, "dimensions": c.Dimensions, "metric": c.Metric, "indexes": modalities, "query_modalities": modalities}
 	if c.InputPrice != nil {

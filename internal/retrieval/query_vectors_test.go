@@ -691,7 +691,7 @@ func TestQueryVectorCacheKeysImageQueriesApart(t *testing.T) {
 		if v, err := s.encodeImageQuery(ctx, "org", "space@1", "blob-1"); err != nil || v[1] != 1 {
 			t.Fatalf("image vector = %v, %v", v, err)
 		}
-		if v, err := s.encodeQuery(ctx, "org", "space@1", "blob-1"); err != nil || v[0] != 1 {
+		if v, err := s.encodeQuery(ctx, "org", "space@1", "blob-1", nil); err != nil || v[0] != 1 {
 			t.Fatalf("text vector = %v, %v; an image vector answered a text query", v, err)
 		}
 		if v, err := s.encodeImageQuery(ctx, "other-org", "space@1", "blob-1"); err != nil || v[1] != 1 {

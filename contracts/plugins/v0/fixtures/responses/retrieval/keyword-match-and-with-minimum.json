@@ -1,0 +1,13 @@
+{
+  "requests": [
+    {
+      "primitive": "bm25",
+      "query_text": "harbor at dawn",
+      "k": 5,
+      "keyword_match": {
+        "operator": "and",
+        "minimum_or_tokens_match": 2
+      }
+    }
+  ]
+}
