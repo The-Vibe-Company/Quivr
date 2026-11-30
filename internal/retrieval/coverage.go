@@ -52,9 +52,7 @@ func (c *CoverageCache) spaces(ctx context.Context, registry SpaceRegistry, org 
 		_, spaces, total, err := registry.VectorSpaces(ctx, org, r.CorpusID)
 		return spaces, total, err
 	}
-	roles, _ := json.Marshal(r.Generation.Spaces)
-	routing, _ := json.Marshal(r.Generation.IngestionRouting)
-	key := strings.Join(append([]string{org, r.CorpusID, r.Generation.ID, r.Generation.SpaceID, string(roles), string(routing)}, r.Generation.VectorSpaces()...), "\x00")
+	key := coverageKey(org, r.CorpusID, r.Generation)
 	c.mu.Lock()
 	e, ok := c.entries[key]
 	c.mu.Unlock()
@@ -67,9 +65,7 @@ func (c *CoverageCache) spaces(ctx context.Context, registry SpaceRegistry, org 
 	}
 	// Routing or its served space moved between the two reads: serve this
 	// answer, keep nothing.
-	currentRoles, _ := json.Marshal(g.Spaces)
-	currentRouting, _ := json.Marshal(g.IngestionRouting)
-	if g.ID != r.Generation.ID || g.SpaceID != r.Generation.SpaceID || string(currentRoles) != string(roles) || string(currentRouting) != string(routing) {
+	if coverageKey(org, r.CorpusID, g) != key {
 		return spaces, total, nil
 	}
 	c.mu.Lock()
@@ -79,4 +75,16 @@ func (c *CoverageCache) spaces(ctx context.Context, registry SpaceRegistry, org 
 	}
 	c.entries[key] = coverageEntry{spaces: spaces, total: total, expires: c.clock().Add(c.TTL)}
 	return spaces, total, nil
+}
+
+// coverageKey identifies a Corpus's routed generation and everything that
+// decides its coverage: its served space, its spaces' roles and owners, and
+// its ingestion routing. The spaces and the routing are encoded together, in
+// one marshal, and each field is separated by a byte no identifier contains.
+func coverageKey(org, corpusID string, g content.Generation) string {
+	shape, _ := json.Marshal(struct {
+		Spaces  []content.GenerationSpace
+		Routing *content.IngestionRouting
+	}{g.Spaces, g.IngestionRouting})
+	return strings.Join(append([]string{org, corpusID, g.ID, g.SpaceID, string(shape)}, g.VectorSpaces()...), "\x00")
 }

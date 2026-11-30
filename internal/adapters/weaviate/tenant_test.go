@@ -184,10 +184,19 @@ func TestNativeTenantLifecycleAndSearch(t *testing.T) {
 			}
 
 			q.K = 2
+			// Keyword and hybrid lists merge by rank. Semantic scores of one
+			// space keep 1 - distance: both beacons match the query exactly,
+			// within the error of a quantized index, so either may lead.
 			for _, neighbor := range []retrieval.Route{second, old} {
 				mixed, err := reader.Search(ctx, []retrieval.Route{neighbor, first}, scope, q)
-				if err != nil || len(mixed) != 2 || mixed[0].SegmentID != "first-beacon" ||
-					mixed[1].SegmentID != neighbor.CorpusID+"-beacon" || mixed[0].Score != 1./61 || mixed[1].Score != 1./61 {
+				ok := err == nil && len(mixed) == 2
+				if ok && mode == "semantic" {
+					segments := map[string]bool{mixed[0].SegmentID: true, mixed[1].SegmentID: true}
+					ok = segments["first-beacon"] && segments[neighbor.CorpusID+"-beacon"] && math.Abs(mixed[0].Score-1) < .05 && math.Abs(mixed[1].Score-1) < .05
+				} else if ok {
+					ok = mixed[0].SegmentID == "first-beacon" && mixed[1].SegmentID == neighbor.CorpusID+"-beacon" && mixed[0].Score == 1./61 && mixed[1].Score == 1./61
+				}
+				if !ok {
 					t.Fatalf("%s across first and %s: %v (%v)", mode, neighbor.CorpusID, mixed, err)
 				}
 			}

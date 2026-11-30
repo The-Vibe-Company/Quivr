@@ -211,13 +211,19 @@ func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest
 		}
 		admitted = true
 	}
-	cost, err := encoder.queryInputCost(ctx, input)
-	if err != nil {
-		if admitted {
-			encoder.gate.release()
-			return nil, quivrplugin.RetryableIngestError("provider_unavailable", "query tokenization failed or timed out")
+	// A query whose token bound fits the limit is admitted without a
+	// tokenizer exchange; only a longer one is counted exactly.
+	cost := queryTokenBound(input)
+	if cost > c.MaxTokens {
+		var err error
+		cost, err = encoder.queryInputCost(ctx, input)
+		if err != nil {
+			if admitted {
+				encoder.gate.release()
+				return nil, quivrplugin.RetryableIngestError("provider_unavailable", "query tokenization failed or timed out")
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 	if cost > c.MaxTokens {
 		if admitted {
@@ -230,6 +236,27 @@ func (i *ingester) EmbedQuery(ctx context.Context, req *quivrplugin.QueryRequest
 		return nil, err
 	}
 	return vectors[0], nil
+}
+
+// maxNormalizedExpansion is the most a Unicode normalization multiplies the
+// UTF-8 bytes of non-ASCII text by: NFKC turns U+FDFA's 3 bytes into 33.
+// NFC and NFKC leave ASCII text unchanged.
+const maxNormalizedExpansion = 11
+
+// queryTokenBound bounds from above the tokens a tokenizer makes of input with
+// its special tokens: every other token spans at least one byte of the
+// normalized text, as byte-level and byte-fallback pieces are at least a byte
+// and word pieces at least a character. ASCII bytes count once, other bytes
+// as their largest normalized expansion, and the special-token reserve covers
+// the specials and a prepended word marker.
+func queryTokenBound(input string) int {
+	bound := len(input) + specialTokens
+	for i := 0; i < len(input); i++ {
+		if input[i] >= utf8.RuneSelf {
+			bound += maxNormalizedExpansion - 1
+		}
+	}
+	return bound
 }
 
 func (c configuration) queryInput(query string) string {

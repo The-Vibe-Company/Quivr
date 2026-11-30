@@ -72,7 +72,7 @@ The manifest validates these settings and refuses unknown keys, wrong types and 
 
 `QuivrTextV5` gives each projection generation its own Weaviate tenant. In hybrid mode, `dense_weight` and `hybrid_fusion` determine the ranking inside each corpus.
 
-When a search spans multiple corpora and includes a native tenant, Quivr combines the independently ranked corpus lists with reciprocal rank fusion (constant 60) in lexical, semantic, and hybrid modes. This step uses the rank positions, including for corpora on an older index layout. Tenant-local BM25 scores and independently built vector indexes can produce different score distributions, so the cross-corpus step uses one consistent combination in every mode.
+When a search spans multiple corpora and includes a native tenant, Quivr combines the independently ranked corpus lists with reciprocal rank fusion (constant 60) in lexical and hybrid modes. This step uses the rank positions, including for corpora on an older index layout, because tenant-local BM25 and hybrid scores describe different populations. A semantic search whose corpora all rank in one vector space with one metric instead keeps each hit's similarity (1 minus its distance) and orders the corpora's hits by it, so a weak best match in an unrelated corpus does not tie a strong match in another. Semantic corpora in different vector spaces, and a semantic leg merged with keyword results for corpora without its vectors, still use rank fusion.
 
 The engine fetches at least `max(150, 3 * candidate_count)` index objects, then hydrates readable candidates up to that depth.
 Candidate depth is the returned shortlist size, not the size of each input list inside Weaviate's fusion.
