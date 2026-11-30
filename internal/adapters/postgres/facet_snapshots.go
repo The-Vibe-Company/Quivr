@@ -155,34 +155,55 @@ func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content
 }
 
 // boundedFieldRows counts every field of a query with no predicate in one
-// repeatable-read snapshot, as a single statement would, but each field that
-// the filter-values index can count by itself as a statement of its own. One
-// statement for all of them reads and detoasts every Record's metadata,
-// where such a field needs only its own rows of the index; the other fields
-// still share one statement.
+// repeatable-read snapshot, as a single statement would. The fields that the
+// filter-values index can count share one statement over that index, which
+// joins the current Records and their Versions once for all of them: one
+// statement per field would read and hash both tables again for each field.
+// One statement over projection_metadata reads and detoasts every Record's
+// metadata, where such a field needs only its own rows of the index; the
+// other fields still share that one statement.
 func (s RecordStore) boundedFieldRows(ctx context.Context, org string, q content.FacetQuery, limit time.Duration, workMem string) ([][]rawBucket, error) {
 	out := make([][]rawBucket, len(q.Fields))
 	err := s.bounded(ctx, limit, workMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
-		var rest []int
+		var indexed, rest []int
 		for i, f := range q.Fields {
 			one := q
 			one.Fields = []content.FacetField{f}
-			sql, args, indexed, err := planFacetRows(ctx, tx, org, one, "")
-			if err != nil {
-				return err
-			}
-			if !indexed {
+			if canUseFilterValuesFacets(one) {
+				indexed = append(indexed, i)
+			} else {
 				rest = append(rest, i)
-				continue
 			}
-			if err = hashJoinsOnly(ctx, tx); err != nil {
-				return err
-			}
-			counted, err := scanFacetRows(ctx, tx, 1, sql, args)
+		}
+		if len(indexed) > 0 {
+			ready, err := filterValuesReady(ctx, tx, org, q.Records.FilterRoutes)
 			if err != nil {
 				return err
 			}
-			out[i] = counted[0]
+			if !ready {
+				indexed, rest = nil, nil
+				for i := range q.Fields {
+					rest = append(rest, i)
+				}
+			}
+		}
+		if len(indexed) > 0 {
+			if err := hashJoinsOnly(ctx, tx); err != nil {
+				return err
+			}
+			these := q
+			these.Fields = make([]content.FacetField, len(indexed))
+			for j, i := range indexed {
+				these.Fields[j] = q.Fields[i]
+			}
+			sql, args := filterValuesFacetRowsSQL(ctx, org, these, "")
+			counted, err := scanFacetRows(ctx, tx, len(indexed), sql, args)
+			if err != nil {
+				return err
+			}
+			for j, i := range indexed {
+				out[i] = counted[j]
+			}
 		}
 		if len(rest) == 0 {
 			return nil

@@ -196,13 +196,56 @@ func filterValuesReady(ctx context.Context, db querier, org string, routes []con
 func filterValuesFacetRowsSQL(ctx context.Context, org string, q content.FacetQuery, below string) (string, []any) {
 	args := []any{org, q.Records.CorpusIDs}
 	bind := func(v any) string { args = append(args, v); return fmt.Sprintf("$%d", len(args)) }
-	rangeQuery := q.Records
-	rangeQuery.Metadata = nil
-	where := catalogRange(rangeQuery, &args)
-	where += visibilityPredicate(ctx, &args, "records")
+	records, values := filterValuesScope(ctx, q, below, &args)
+	if len(q.Fields) > 1 {
+		return filterValuesFieldsSQL(q.Fields, records, values, &args), args
+	}
 
 	f := q.Fields[0]
-	where += " AND fv.organization=$1 AND fv.field=" + bind(f.Field) + "::text"
+	where := records + " AND " + values + " AND fv.field=" + bind(f.Field) + "::text"
+	// record_versions stays joined: eligibleVersionSQL reads v.baseline_ready
+	// and v.quarantined, which no other table holds.
+	const from = ` FROM projection_metadata_filter_values fv` +
+		` JOIN records ON records.organization=fv.organization AND records.corpus_id=fv.corpus_id AND records.current_version_id=fv.version_id` +
+		` JOIN record_versions v ON v.organization=records.organization AND v.id=records.current_version_id` +
+		` WHERE `
+	if f.Type == "datetime" {
+		// Count per UTC day first, in integers, straight from the dates index:
+		// a day, month or year bucket is a whole number of days, so converting
+		// the few distinct days afterwards gives the same buckets as truncating
+		// every instant, and a million dates never go through timestamp code.
+		// Epochs outside years 1-9999 cannot be formatted as a bucket.
+		where += " AND " + filterDatesSQL
+		interval := bind(f.Interval)
+		limit := bind(f.Limit)
+		sql := `SELECT idx,value,count FROM (SELECT ` + bind(0) + `::int AS idx,bucket.value AS value,sum(bucket.documents)::bigint AS count FROM (SELECT ` +
+			`to_jsonb(to_char(date_trunc(` + interval + `::text,(date '0001-01-01'+days.day::int)::timestamp),'YYYY-MM-DD"T"HH24:MI:SS"Z"')) AS value,days.documents` +
+			` FROM (SELECT ` + filterDaySQL + ` AS day,count(*) AS documents` + from + where + ` GROUP BY 1) days) bucket` +
+			` GROUP BY bucket.value ORDER BY count DESC,bucket.value::text COLLATE "C" LIMIT ` + limit + `) counted ORDER BY value::text COLLATE "C"`
+		return sql, args
+	}
+	sql := `SELECT ` + bind(0) + `::int AS idx,fv.value AS value,count(*)::bigint AS count` + from + where +
+		` GROUP BY fv.value ORDER BY count DESC,fv.value::text COLLATE "C" LIMIT ` + bind(f.Limit)
+	return sql, args
+}
+
+// The UTC day of a filter date, counted from 0001-01-01, and the dates that
+// can be formatted as a bucket.
+var (
+	filterDaySQL   = fmt.Sprintf("(fv.date_epoch_ms+%d)/86400000", -minFacetEpochMS)
+	filterDatesSQL = fmt.Sprintf("fv.date_epoch_ms IS NOT NULL AND fv.date_epoch_ms BETWEEN %d AND %d", minFacetEpochMS, maxFacetEpochMS)
+)
+
+// filterValuesScope returns the predicates a filter-values count shares by
+// every field: those on the Records it counts (alias records, joined with
+// their current Version v), and those on the filter values (alias fv) that
+// route each Corpus to its generation and keep its AnyOf filters.
+func filterValuesScope(ctx context.Context, q content.FacetQuery, below string, args *[]any) (records, values string) {
+	bind := func(v any) string { *args = append(*args, v); return fmt.Sprintf("$%d", len(*args)) }
+	rangeQuery := q.Records
+	rangeQuery.Metadata = nil
+	records = catalogRange(rangeQuery, args)
+	records += visibilityPredicate(ctx, args, "records")
 
 	branches := make([]string, 0, len(q.Records.FilterRoutes))
 	for _, route := range q.Records.FilterRoutes {
@@ -220,39 +263,56 @@ func filterValuesFacetRowsSQL(ctx context.Context, org string, q content.FacetQu
 		}
 		branches = append(branches, "("+strings.Join(conds, " AND ")+")")
 	}
-	where += " AND (" + strings.Join(branches, " OR ") + ")"
+	values = "fv.organization=$1 AND (" + strings.Join(branches, " OR ") + ")"
 	if len(q.SourceNamespaces) > 0 {
-		where += " AND records.namespace=ANY(" + bind(q.SourceNamespaces) + "::text[])"
+		records += " AND records.namespace=ANY(" + bind(q.SourceNamespaces) + "::text[])"
 	}
 	if below != "" {
-		where += ` AND records.id COLLATE "C" >= ` + bind(recordIDPrefix) + ` AND records.id COLLATE "C" < ` + bind(below)
+		records += ` AND records.id COLLATE "C" >= ` + bind(recordIDPrefix) + ` AND records.id COLLATE "C" < ` + bind(below)
 	}
-	where += " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.")
+	records += " AND " + strings.ReplaceAll(eligibleVersionSQL, "r.", "records.")
+	return records, values
+}
 
-	// record_versions stays joined: eligibleVersionSQL reads v.baseline_ready
-	// and v.quarantined, which no other table holds.
-	const from = ` FROM projection_metadata_filter_values fv` +
+// filterValuesFieldsSQL counts several fields in one statement. The filter
+// values of every field, read from the values index and, for dates, from the
+// dates index, join the eligible Records and their Versions once: a statement
+// per field would hash every current Record and Version once per field.
+// Each field then keeps its buckets as its own statement would: the most
+// frequent first, ties by JSON text in byte order, date periods in time order.
+func filterValuesFieldsSQL(fields []content.FacetField, records, values string, args *[]any) string {
+	bind := func(v any) string { *args = append(*args, v); return fmt.Sprintf("$%d", len(*args)) }
+	var plain, dated []string
+	idx, names, isDate, units, limits := make([]int, len(fields)), make([]string, len(fields)), make([]bool, len(fields)), make([]string, len(fields)), make([]int, len(fields))
+	for i, f := range fields {
+		idx[i], names[i], isDate[i], units[i], limits[i] = i, f.Field, f.Type == "datetime", "day", f.Limit
+		if isDate[i] {
+			dated = append(dated, f.Field)
+			units[i] = f.Interval
+		} else {
+			plain = append(plain, f.Field)
+		}
+	}
+	// A value row has no day and a date row no value, so one field counted as
+	// both keeps two sets of buckets.
+	arms := []string{}
+	if len(plain) > 0 {
+		arms = append(arms, `SELECT fv.organization,fv.corpus_id,fv.version_id,fv.field,NULL::bigint AS day,fv.value FROM projection_metadata_filter_values fv WHERE `+
+			values+` AND fv.field=ANY(`+bind(plain)+`::text[])`)
+	}
+	if len(dated) > 0 {
+		arms = append(arms, `SELECT fv.organization,fv.corpus_id,fv.version_id,fv.field,`+filterDaySQL+` AS day,NULL::jsonb AS value FROM projection_metadata_filter_values fv WHERE `+
+			values+` AND fv.field=ANY(`+bind(dated)+`::text[]) AND `+filterDatesSQL)
+	}
+	return `WITH counted AS MATERIALIZED (SELECT fv.field,fv.day,fv.value,count(*) AS documents FROM (` + strings.Join(arms, " UNION ALL ") + `) fv` +
 		` JOIN records ON records.organization=fv.organization AND records.corpus_id=fv.corpus_id AND records.current_version_id=fv.version_id` +
 		` JOIN record_versions v ON v.organization=records.organization AND v.id=records.current_version_id` +
-		` WHERE `
-	if f.Type == "datetime" {
-		// Count per UTC day first, in integers, straight from the dates index:
-		// a day, month or year bucket is a whole number of days, so converting
-		// the few distinct days afterwards gives the same buckets as truncating
-		// every instant, and a million dates never go through timestamp code.
-		// Epochs outside years 1-9999 cannot be formatted as a bucket.
-		where += fmt.Sprintf(" AND fv.date_epoch_ms IS NOT NULL AND fv.date_epoch_ms BETWEEN %d AND %d", minFacetEpochMS, maxFacetEpochMS)
-		interval := bind(f.Interval)
-		limit := bind(f.Limit)
-		sql := `SELECT idx,value,count FROM (SELECT ` + bind(0) + `::int AS idx,bucket.value AS value,sum(bucket.documents)::bigint AS count FROM (SELECT ` +
-			`to_jsonb(to_char(date_trunc(` + interval + `::text,(date '0001-01-01'+days.day::int)::timestamp),'YYYY-MM-DD"T"HH24:MI:SS"Z"')) AS value,days.documents` +
-			` FROM (SELECT (fv.date_epoch_ms+` + fmt.Sprint(-minFacetEpochMS) + `)/86400000 AS day,count(*) AS documents` + from + where + ` GROUP BY 1) days) bucket` +
-			` GROUP BY bucket.value ORDER BY count DESC,bucket.value::text COLLATE "C" LIMIT ` + limit + `) counted ORDER BY value::text COLLATE "C"`
-		return sql, args
-	}
-	sql := `SELECT ` + bind(0) + `::int AS idx,fv.value AS value,count(*)::bigint AS count` + from + where +
-		` GROUP BY fv.value ORDER BY count DESC,fv.value::text COLLATE "C" LIMIT ` + bind(f.Limit)
-	return sql, args
+		` WHERE ` + records + ` GROUP BY 1,2,3),` +
+		` buckets AS (SELECT spec.idx,spec.is_date,spec.lim,CASE WHEN spec.is_date THEN to_jsonb(to_char(date_trunc(spec.unit,(date '0001-01-01'+c.day::int)::timestamp),'YYYY-MM-DD"T"HH24:MI:SS"Z"')) ELSE c.value END AS value,sum(c.documents)::bigint AS count` +
+		` FROM unnest(` + bind(idx) + `::int[],` + bind(names) + `::text[],` + bind(isDate) + `::bool[],` + bind(units) + `::text[],` + bind(limits) + `::int[]) spec(idx,field,is_date,unit,lim)` +
+		` JOIN counted c ON c.field=spec.field AND (c.day IS NOT NULL)=spec.is_date GROUP BY 1,2,3,4)` +
+		` SELECT idx,value,count FROM (SELECT b.idx,b.is_date,b.value,b.count,b.lim,row_number() OVER (PARTITION BY b.idx ORDER BY b.count DESC,b.value::text COLLATE "C") AS rank FROM buckets b) ranked` +
+		` WHERE rank<=lim ORDER BY idx,CASE WHEN is_date THEN value::text END COLLATE "C",count DESC,value::text COLLATE "C"`
 }
 
 // Epoch milliseconds of 0001-01-01T00:00:00Z and 9999-12-31T23:59:59.999Z.
