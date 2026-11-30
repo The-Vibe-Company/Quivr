@@ -1168,7 +1168,7 @@ class CudaTransferTest(unittest.TestCase):
         self.assertIsInstance(moved['vision']['grid'], tuple)
         self.assertEqual(ids.moved, ('cuda', None, True))
         self.assertEqual(grid.moved, ('cuda', None, True))
-        self.assertEqual(pixels.moved, ('cuda', 'bfloat16', True))
+        self.assertEqual(pixels.moved, ('cuda', None, True))
 
 
 if __name__ == '__main__':
