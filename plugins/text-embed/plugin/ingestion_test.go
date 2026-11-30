@@ -152,6 +152,11 @@ func (c *queryBudgetCounter) Encode(ctx context.Context, _ []tokenInput) ([]toke
 	<-c.release
 	return nil, ctx.Err()
 }
+
+// longQuery exceeds the default max_tokens_per_segment in bytes, so only an
+// exact token count can admit it.
+var longQuery = strings.Repeat("A library opens. ", 40)
+
 func TestLocalQueryTokenizationSharesDeadlineAndAdmission(t *testing.T) {
 	c := testConfig("openai", "http://127.0.0.1:9")
 	i := newIngester(c, "", slog.New(slog.DiscardHandler))
@@ -173,7 +178,7 @@ func TestLocalQueryTokenizationSharesDeadlineAndAdmission(t *testing.T) {
 	for range 4 {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancels = append(cancels, cancel)
-		go func() { _, err := i.EmbedQuery(ctx, queryRequest(c, "A library opens.")); completed <- err }()
+		go func() { _, err := i.EmbedQuery(ctx, queryRequest(c, longQuery)); completed <- err }()
 		select {
 		case <-counter.started:
 		case <-t.Context().Done():
@@ -184,7 +189,7 @@ func TestLocalQueryTokenizationSharesDeadlineAndAdmission(t *testing.T) {
 	defer cancel()
 	waiting := &queryWaitContext{Context: ctx, started: make(chan struct{})}
 	queued := make(chan error, 1)
-	go func() { _, err := i.EmbedQuery(waiting, queryRequest(c, "A library opens.")); queued <- err }()
+	go func() { _, err := i.EmbedQuery(waiting, queryRequest(c, longQuery)); queued <- err }()
 	select {
 	case <-waiting.started:
 	case <-t.Context().Done():
@@ -237,18 +242,20 @@ func TestLocalQueryRouting(t *testing.T) {
 					t.Errorf("wrong local path, credential or deadline: %s", r.URL.Path)
 				}
 				var body struct {
-					Model      string
-					Input      []string
-					Dimensions int
+					Model          string
+					Input          []string
+					Dimensions     int
+					EncodingFormat string `json:"encoding_format"`
 				}
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "test-model" || body.Dimensions != 8 || len(body.Input) != 1 || body.Input[0] != "query: A library opens downtown." {
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "test-model" || body.Dimensions != 8 || len(body.Input) != 1 || body.Input[0] != "query: A library opens downtown." || body.EncodingFormat != "base64" {
 					t.Errorf("wrong local model input: %+v, %v", body, err)
 				}
 				if unavailable.Load() {
 					w.WriteHeader(503)
 					return
 				}
-				_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":[1,0,0,0,0,0,0,0]}]}`))
+				// The loopback encoder answers the packed float32 it was asked for.
+				_, _ = w.Write([]byte(`{"data":[{"index":0,"embedding":"` + base64Vector([]float32{1, 0, 0, 0, 0, 0, 0, 0}) + `"}]}`))
 			}))
 			defer local.Close()
 			c := testConfig("openai", remoteServer.URL)
@@ -297,8 +304,9 @@ func TestLocalQueryRouting(t *testing.T) {
 			if got := invoke("embed_query", queryRequest(c, "A library opens downtown.")); got.Code != 200 {
 				t.Fatalf("query: %d %s", got.Code, got.Body.String())
 			}
-			if enabled && counts.Load() != 1 {
-				t.Fatalf("query tokenization repeated: %d", counts.Load())
+			// A query within the byte bound is admitted without counting.
+			if counts.Load() != 0 {
+				t.Fatalf("short query tokenized: %d", counts.Load())
 			}
 			wantRemote, wantLocal := 2, int32(0)
 			if enabled {

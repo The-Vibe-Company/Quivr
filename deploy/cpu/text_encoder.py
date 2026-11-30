@@ -16,6 +16,7 @@ from deploy.modal.embedding_api import (
     MODEL,
     InvalidRequest,
     encode_batch,
+    request_encoding_format,
     request_texts,
     response_vectors,
     unique_members,
@@ -709,12 +710,18 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
         return bytes(body)
 
     def _parse_body(self, raw):
+        """Return the texts and the requested OpenAI `encoding_format`.
+
+        'base64' answers each vector as its packed little-endian float32
+        bytes: about a quarter of the decimal JSON, and no float formatting.
+        """
         try:
-            return request_texts(json.loads(
+            body = json.loads(
                 raw,
                 object_pairs_hook=unique_members,
                 parse_constant=_reject_json_constant,
-            ))
+            )
+            return request_texts(body), request_encoding_format(body)
         except (InvalidRequest, ValueError, UnicodeError, RecursionError):
             raise RequestFailure(400, 'invalid_request') from None
 
@@ -741,7 +748,7 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
         admitted = True
         running = False
         try:
-            texts = self._parse_body(self._read_body(deadline))
+            texts, encoding_format = self._parse_body(self._read_body(deadline))
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise RequestFailure(504, 'deadline_exceeded')
@@ -761,7 +768,7 @@ class EncoderHandler(http.server.BaseHTTPRequestHandler):
             if deadline <= time.monotonic():
                 raise RequestFailure(504, 'deadline_exceeded')
             try:
-                result = response_vectors(vectors, len(texts))
+                result = response_vectors(vectors, len(texts), encoding_format)
             except Exception:
                 self._error(503, 'encoding_failed', deadline=deadline)
                 return

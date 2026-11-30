@@ -110,7 +110,10 @@ func (i *ingester) localQueries(ctx context.Context, endpoint string) error {
 	c := i.config
 	c.BaseURL, c.Auth = strings.TrimRight(endpoint, "/"), "none"
 	c.RequestTimeoutMS, c.MaxRetries = 1000, 0
-	c.EncodingFormat = "" // the loopback encoder is not the hosted provider; keep its wire as is
+	// The loopback encoder answers base64 float32 when asked: a quarter of the
+	// decimal JSON to format and parse. An encoder that predates it answers
+	// floats, which decodeEmbedding reads all the same.
+	c.EncodingFormat = "base64"
 	counter := i.provider.counter
 	if local, ok := counter.(*localTokenizer); ok {
 		counter = local.queryCounter()

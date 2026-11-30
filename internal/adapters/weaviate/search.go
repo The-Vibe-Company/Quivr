@@ -16,7 +16,10 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const maxTenantSearches = 4
+// maxTenantSearches bounds the tenant queries one search has in flight. It
+// matches the route cap of Search, so a multi-corpus search waits for its
+// slowest tenant instead of for rounds of them.
+const maxTenantSearches = 16
 
 // logRecoveredPanic records the panic type and stack without logging raw panic
 // values, which could contain tenant text, queries, or credentials.
@@ -56,7 +59,7 @@ func (s *Store) UsesRouteRankFusion(routes []retrieval.Route) bool {
 func (s *Store) AcceptsPendingVector() bool { return true }
 
 func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
-	if len(routes) == 0 || len(routes) > 16 {
+	if len(routes) == 0 || len(routes) > maxTenantSearches {
 		return nil, errors.New("invalid projection route count")
 	}
 	principals, enforced := visibility.Principals(ctx)
@@ -66,7 +69,11 @@ func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corp
 	if s.Visibility == nil {
 		return nil, retrieval.ErrUnavailable
 	}
-	q.RankAcrossRoutes = q.RankAcrossRoutes || s.UsesRouteRankFusion(routes)
+	// Decide the score scale on every route, before visibility narrows them,
+	// so one or several admitted routes answer on the same scale.
+	if !comparableSemanticScores(routes, q) {
+		q.RankAcrossRoutes = q.RankAcrossRoutes || s.UsesRouteRankFusion(routes)
+	}
 	for range 2 {
 		allowed, filters, revisions, err := s.resolveVisibility(ctx, routes, scope, principals)
 		if err != nil {
@@ -127,9 +134,66 @@ func (s *Store) searchRouted(ctx context.Context, routes []retrieval.Route, scop
 	if err != nil {
 		return nil, err
 	}
-	// Tenant-local scores only rank their own candidate lists. Use the
-	// same cross-corpus merge in every mode, including semantic search.
-	return fuseRouteRanks(results, cmp.Or(q.K, retrieval.CandidateLimit)), nil
+	limit := cmp.Or(q.K, retrieval.CandidateLimit)
+	if comparableSemanticScores(routes, q) {
+		return mergeRouteScores(results, limit), nil
+	}
+	// Tenant-local BM25 and hybrid scores only rank their own candidate
+	// lists, and vectors of different spaces are not comparable: merge them
+	// by rank.
+	return fuseRouteRanks(results, limit), nil
+}
+
+// comparableSemanticScores reports whether every route ranks a semantic query
+// in one vector space with one index distance and the caller did not ask for
+// ranks. A semantic score is 1 minus the query's distance to the object's
+// vector, so in one space it does not depend on the tenant or the index that
+// found the object, as searchCollection already relies on across named
+// vectors.
+func comparableSemanticScores(routes []retrieval.Route, q retrieval.Request) bool {
+	if q.Mode != "semantic" || q.RankAcrossRoutes || len(routes) == 0 {
+		return false
+	}
+	space, metric := routeSpace(routes[0], q.Space)
+	for _, r := range routes[1:] {
+		if other, otherMetric := routeSpace(r, q.Space); other != space || otherMetric != metric {
+			return false
+		}
+	}
+	return true
+}
+
+// routeSpace is the space a route's vector query ranks in and the distance
+// its index uses for it: a generation recorded before named spaces records no
+// metric, and its index measures cosine.
+func routeSpace(r retrieval.Route, requested string) (string, string) {
+	space := cmp.Or(requested, r.Generation.SpaceID)
+	for _, sp := range r.Generation.Spaces {
+		if sp.ID == space {
+			return space, distance(sp.Metric)
+		}
+	}
+	return space, distance("")
+}
+
+// mergeRouteScores merges tenant lists whose scores share one scale: each
+// segment keeps its best object and the merged list is ordered by score.
+func mergeRouteScores(results [][]content.Candidate, limit int) []content.Candidate {
+	total := 0
+	for _, rows := range results {
+		total += len(rows)
+	}
+	pool := make(map[candidateID]content.Candidate, total)
+	for _, rows := range results {
+		for _, row := range rows {
+			keepBest(pool, row, false)
+		}
+	}
+	out := ordered(pool)
+	if limit > 0 && len(out) > limit {
+		return out[:limit]
+	}
+	return out
 }
 
 func (s *Store) searchRoute(ctx context.Context, route retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
