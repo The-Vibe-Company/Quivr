@@ -3,6 +3,7 @@ package signals
 import (
 	"context"
 	"errors"
+	"time"
 )
 
 // ReportSchemaVersion is the version of the SignalReport JSON layout. It is
@@ -39,22 +40,39 @@ const (
 //	{
 //	  "schema_version": 1,
 //	  "record_id": "a1",
-//	  "signals": {"relation": "breaking_new", ...},
-//	  "framing": {"tone": "neutral", ...},      // only when framing was applied
-//	  "framing_status": "applied"               // only when a Framer was supplied
+//	  "signals": {"relation": "independent_corroboration", ...},
+//	  "reference_record_id": "a0",                 // only when slots were compared
+//	  "discrepancies": [{"kind": "numeric", ...}], // only when some differ
+//	  "framing": {"tone": "neutral", ...},         // only when framing was applied
+//	  "framing_status": "applied"                  // only when a Framer was supplied
 //	}
 //
 // Everything in it is an observable fact about text, vectors, timestamps,
 // emitters and wording. It carries no truth, credibility or bias verdict.
+//
+// Discrepancies compares the record with the lead of the event it joined: the
+// earliest (PublishedAt, ID) in-window neighbor committed under
+// Signals.EventID. It runs only when Config.Discrepancies is set and the
+// record is a corroboration, a rewritten relay or a same-emitter update; a
+// breaking_new record has no lead, and a wire_relay or same_emitter_repost
+// carries text already in the event, so both skip it. ReferenceRecordID names
+// the lead whenever the comparison ran, so an empty Discrepancies with a
+// ReferenceRecordID means nothing differed. Each Discrepancy has side A in the
+// record and side B in the lead; spans are byte offsets into Title + "\n" +
+// LeadText of that side. A discrepancy says two records state different
+// values, never which one is right.
 type SignalReport struct {
-	SchemaVersion int            `json:"schema_version"`
-	RecordID      string         `json:"record_id"`
-	Signals       Result         `json:"signals"`
-	Framing       *FramingResult `json:"framing,omitempty"`
-	FramingStatus FramingStatus  `json:"framing_status,omitempty"`
+	SchemaVersion     int            `json:"schema_version"`
+	RecordID          string         `json:"record_id"`
+	Signals           Result         `json:"signals"`
+	ReferenceRecordID string         `json:"reference_record_id,omitempty"`
+	Discrepancies     []Discrepancy  `json:"discrepancies,omitempty"`
+	Framing           *FramingResult `json:"framing,omitempty"`
+	FramingStatus     FramingStatus  `json:"framing_status,omitempty"`
 }
 
-// BuildReport runs Evaluate, then, when framer is not nil, asks it for the
+// BuildReport runs Evaluate, compares the record with its event lead when
+// cfg.Discrepancies is set, then, when framer is not nil, asks it for the
 // record's framing. A framing failure never fails the report: the signals are
 // returned without Framing and FramingStatus says why, so a caller keeps its
 // pure CPU path when the endpoint is down. Only an Evaluate error (invalid
@@ -65,6 +83,12 @@ func BuildReport(ctx context.Context, rec Record, neighbors []Neighbor, cfg Conf
 		return SignalReport{}, err
 	}
 	report := SignalReport{SchemaVersion: ReportSchemaVersion, RecordID: rec.ID, Signals: res}
+	if cfg.Discrepancies {
+		if lead := eventLead(&rec, neighbors, &res, &cfg); lead != nil {
+			report.ReferenceRecordID = lead.ID
+			report.Discrepancies = DetectDiscrepancies(slotText(&rec), slotText(&lead.Record), cfg.Discrepancy)
+		}
+	}
 	if framer == nil {
 		return report, nil
 	}
@@ -90,3 +114,28 @@ func framingStatus(err error) FramingStatus {
 		return FramingUnavailable
 	}
 }
+
+// eventLead is the earliest (PublishedAt, ID) in-window neighbor of the event
+// res joined, or nil when the relation does not call for a slot comparison.
+func eventLead(rec *Record, neighbors []Neighbor, res *Result, cfg *Config) *Neighbor {
+	switch res.Relation {
+	case RelationBreakingNew, RelationWireRelay, RelationSameEmitterRepost:
+		return nil
+	}
+	window := time.Duration(cfg.WindowHours) * time.Hour
+	var lead *Neighbor
+	for i := range neighbors {
+		n := &neighbors[i]
+		if n.ID == rec.ID || n.PublishedAt.Sub(rec.PublishedAt).Abs() > window || n.event() != res.EventID {
+			continue
+		}
+		// The total order of windowed, so caller order never picks the lead.
+		if lead == nil || compareNeighbors(n, lead) < 0 {
+			lead = n
+		}
+	}
+	return lead
+}
+
+// slotText is the text whose byte offsets a Discrepancy span refers to.
+func slotText(r *Record) string { return r.Title + "\n" + r.LeadText }

@@ -35,6 +35,7 @@ package signals
 
 import (
 	"cmp"
+	"encoding/json"
 	"math"
 	"slices"
 	"strconv"
@@ -80,16 +81,50 @@ const maxSlotsPerText = 256
 // Span is a half-open byte range [Start, End) of the analysed text, so
 // text[Span.Start:Span.End] is the covered substring.
 type Span struct {
-	Start int
-	End   int
+	Start int `json:"start"`
+	End   int `json:"end"`
 }
 
 // Interval is a closed range of values. Low may be -Inf and High +Inf. For
 // dates the values are days since 1970-01-01 (or the day of a leap year when
-// the year is unknown); for times of day, minutes since midnight.
+// the year is unknown); for times of day, minutes since midnight. In JSON an
+// unbounded side is null ({"low":20,"high":null} is "more than 20"), because
+// JSON has no infinity.
 type Interval struct {
-	Low  float64
-	High float64
+	Low  float64 `json:"low"`
+	High float64 `json:"high"`
+}
+
+type intervalJSON struct {
+	Low  *float64 `json:"low"`
+	High *float64 `json:"high"`
+}
+
+// MarshalJSON writes an infinite bound as null.
+func (iv Interval) MarshalJSON() ([]byte, error) {
+	finite := func(v float64) *float64 {
+		if math.IsInf(v, 0) {
+			return nil
+		}
+		return &v
+	}
+	return json.Marshal(intervalJSON{finite(iv.Low), finite(iv.High)})
+}
+
+// UnmarshalJSON reads a null low bound as -Inf and a null high bound as +Inf.
+func (iv *Interval) UnmarshalJSON(data []byte) error {
+	var raw intervalJSON
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*iv = Interval{Low: math.Inf(-1), High: math.Inf(1)}
+	if raw.Low != nil {
+		iv.Low = *raw.Low
+	}
+	if raw.High != nil {
+		iv.High = *raw.High
+	}
+	return nil
 }
 
 // Slot is one numeric or date mention.
@@ -117,23 +152,24 @@ type Slot struct {
 // only observable facts: where each text says it, what it says and how similar
 // the surrounding words are. It deliberately has no field that ranks the two
 // sides.
+// The JSON names are part of the SignalReport wire contract.
 type Discrepancy struct {
 	// Kind is KindNumeric or KindDate.
-	Kind string
+	Kind string `json:"kind"`
 	// Unit is the shared slot unit.
-	Unit string
+	Unit string `json:"unit"`
 	// SpanA and SpanB are the byte spans in the first and second text.
-	SpanA Span
-	SpanB Span
+	SpanA Span `json:"span_a"`
+	SpanB Span `json:"span_b"`
 	// RawA and RawB are the values as written.
-	RawA string
-	RawB string
+	RawA string `json:"raw_a"`
+	RawB string `json:"raw_b"`
 	// IntervalA and IntervalB are the parsed value ranges.
-	IntervalA Interval
-	IntervalB Interval
+	IntervalA Interval `json:"interval_a"`
+	IntervalB Interval `json:"interval_b"`
 	// ContextSimilarity is the Jaccard similarity of the value-masked context
 	// windows that aligned the two slots, in [0, 1].
-	ContextSimilarity float64
+	ContextSimilarity float64 `json:"context_similarity"`
 }
 
 // DiscrepancyConfig tunes extraction and alignment. The zero value selects the

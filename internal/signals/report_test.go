@@ -3,6 +3,8 @@ package signals
 import (
 	"context"
 	"encoding/json"
+	"math"
+	"math/rand/v2"
 	"net/http"
 	"reflect"
 	"strings"
@@ -60,6 +62,19 @@ func TestSignalReportJSONGolden(t *testing.T) {
 		`"independent_emitters":2,"earliest_record_id":"m1","distinct_emitters_window":2,"burst":false,` +
 		`"noise":"substantive","noise_score":0.5}}`
 
+	// Discrepancies are optional too; an unbounded interval side is null.
+	differing := SignalReport{SchemaVersion: ReportSchemaVersion, RecordID: "r4", Signals: bare.Signals,
+		ReferenceRecordID: "m0", Discrepancies: []Discrepancy{{
+			Kind: KindNumeric, Unit: UnitCount, SpanA: Span{5, 17}, SpanB: Span{9, 11}, RawA: "50", RawB: "41",
+			IntervalA: Interval{50, math.Inf(1)}, IntervalB: Interval{41, 41}, ContextSimilarity: 0.5,
+		}}}
+	const wantDiffering = `{"schema_version":1,"record_id":"r4","signals":{"relation":"breaking_new","event_id":"r2",` +
+		`"cosine":0,"score":0,"cross_language":false,"same_emitter":false,"containment":0,"ratio":0,` +
+		`"independent_emitters":1,"earliest_record_id":"r2","distinct_emitters_window":1,"burst":false,` +
+		`"noise":"agenda","noise_score":0},"reference_record_id":"m0","discrepancies":[{"kind":"numeric","unit":"count",` +
+		`"span_a":{"start":5,"end":17},"span_b":{"start":9,"end":11},"raw_a":"50","raw_b":"41",` +
+		`"interval_a":{"low":50,"high":null},"interval_b":{"low":41,"high":41},"context_similarity":0.5}]}`
+
 	for name, tc := range map[string]struct {
 		report SignalReport
 		want   string
@@ -67,6 +82,7 @@ func TestSignalReportJSONGolden(t *testing.T) {
 		"with match and framing":   {full, wantFull},
 		"without match or framing": {bare, wantBare},
 		"with a rewritten relay":   {rewritten, wantRewritten},
+		"with discrepancies":       {differing, wantDiffering},
 	} {
 		for run := range 3 {
 			got, err := json.Marshal(tc.report)
@@ -79,7 +95,7 @@ func TestSignalReportJSONGolden(t *testing.T) {
 		}
 	}
 
-	for want, report := range map[string]SignalReport{wantFull: full, wantRewritten: rewritten} {
+	for want, report := range map[string]SignalReport{wantFull: full, wantRewritten: rewritten, wantDiffering: differing} {
 		var back SignalReport
 		if err := json.Unmarshal([]byte(want), &back); err != nil || !reflect.DeepEqual(back, report) {
 			t.Errorf("round trip = %+v, %v; want the original report", back, err)
@@ -195,9 +211,10 @@ func TestReportCarriesOnlyObservableFacts(t *testing.T) {
 		}
 	}
 	stub := newStub(t, answer([4]float64{1, 2, 3, 4}))
-	report, err := BuildReport(context.Background(), framingRecord(), nil, DefaultConfig(), newFramer(t, stub.URL))
-	if err != nil || report.Framing == nil {
-		t.Fatalf("BuildReport: %+v, %v", report, err)
+	rec, neighbors := floodEvent(conflictingLead)
+	report, err := BuildReport(context.Background(), rec, neighbors, DefaultConfig(), newFramer(t, stub.URL))
+	if err != nil || report.Framing == nil || len(report.Discrepancies) == 0 {
+		t.Fatalf("BuildReport must carry framing and discrepancies: %+v, %v", report, err)
 	}
 	js, _ := json.Marshal(report)
 	var generic any
@@ -215,5 +232,165 @@ func TestReportCarriesOnlyObservableFacts(t *testing.T) {
 				t.Errorf("%q contains %q: signals must stay observable facts, never a verdict", text, word)
 			}
 		}
+	}
+}
+
+const (
+	floodLeadText   = "Rising water forced 40 families out of Northvale overnight on 14 March, and Governor Reed declared a state of emergency."
+	conflictingLead = "Rising water forced 12 families out of Northvale overnight on 15 March, as Governor Reed declared an emergency."
+	consistentLead  = "Rising water forced more than 20 families out of Northvale overnight on 14 March, as Governor Reed declared an emergency."
+)
+
+// floodEvent is an event whose lead (earliest record) is not the incoming
+// record's best match, followed by an incoming record from a third emitter
+// with the given lead text.
+func floodEvent(lead string) (Record, []Neighbor) {
+	first := doc{id: "lead", emitter: "Agency A", lang: "en", title: floodTitle, lead: floodLeadText, at: t0, vec: vec(0, 0.9)}
+	best := doc{id: "match", emitter: "Daily Ledger", lang: "en", title: "Governor Reed declares emergency in Northvale",
+		lead: "Officials in the river basin said shelters opened across the region as the water kept rising.",
+		at:   t0.Add(30 * time.Minute), vec: ref()}
+	rec := doc{id: "rec", emitter: "Morning Post", lang: "en", title: floodAltT, lead: lead, at: t0.Add(time.Hour), vec: ref()}
+	return rec.record(), []Neighbor{best.in("lead"), first.in("")}
+}
+
+// TestBuildReportDiscrepancies owns when a report compares slots with the
+// event lead, which record that lead is, and the exact discrepancies.
+func TestBuildReportDiscrepancies(t *testing.T) {
+	report := func(t *testing.T, rec Record, neighbors []Neighbor, cfg Config) SignalReport {
+		t.Helper()
+		r, err := BuildReport(context.Background(), rec, neighbors, cfg, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+
+	t.Run("conflicting figures and dates against the lead", func(t *testing.T) {
+		rec, neighbors := floodEvent(conflictingLead)
+		got := report(t, rec, neighbors, DefaultConfig())
+		if got.Signals.Relation != RelationIndependentCorroboration || got.Signals.MatchID != "match" {
+			t.Fatalf("fixture must corroborate via a non-lead match: %+v", got.Signals)
+		}
+		js, _ := json.Marshal(got)
+		const want = `,"reference_record_id":"lead","discrepancies":[` +
+			`{"kind":"numeric","unit":"count","span_a":{"start":73,"end":75},"span_b":{"start":77,"end":79},` +
+			`"raw_a":"12","raw_b":"40","interval_a":{"low":12,"high":12},"interval_b":{"low":40,"high":40},` +
+			`"context_similarity":0.8666666666666667},` +
+			`{"kind":"date","unit":"date","span_a":{"start":115,"end":123},"span_b":{"start":119,"end":127},` +
+			`"raw_a":"15 March","raw_b":"14 March","interval_a":{"low":75,"high":75},"interval_b":{"low":74,"high":74},` +
+			`"context_similarity":0.6111111111111112}]}`
+		if !strings.HasSuffix(string(js), want) {
+			t.Fatalf("report JSON =\n%s\nwant suffix\n%s", js, want)
+		}
+		// Spans index Title + "\n" + LeadText of each side.
+		a, b := rec.Title+"\n"+rec.LeadText, neighbors[1].Title+"\n"+neighbors[1].LeadText
+		for _, d := range got.Discrepancies {
+			if a[d.SpanA.Start:d.SpanA.End] != d.RawA || b[d.SpanB.Start:d.SpanB.End] != d.RawB {
+				t.Errorf("spans %+v / %+v do not cover %q / %q", d.SpanA, d.SpanB, d.RawA, d.RawB)
+			}
+		}
+
+		// Neighbor order never changes the bytes.
+		rng := rand.New(rand.NewPCG(1, 2))
+		for range 8 {
+			rng.Shuffle(len(neighbors), func(i, j int) { neighbors[i], neighbors[j] = neighbors[j], neighbors[i] })
+			again, _ := json.Marshal(report(t, rec, neighbors, DefaultConfig()))
+			if string(again) != string(js) {
+				t.Fatalf("shuffled neighbors changed the report:\n%s\nwant\n%s", again, js)
+			}
+		}
+	})
+
+	t.Run("approximate but consistent figures are compared and agree", func(t *testing.T) {
+		rec, neighbors := floodEvent(consistentLead)
+		got := report(t, rec, neighbors, DefaultConfig())
+		if got.ReferenceRecordID != "lead" || got.Discrepancies != nil {
+			t.Errorf("reference %q, discrepancies %+v; want lead and none for more than 20 vs 40", got.ReferenceRecordID, got.Discrepancies)
+		}
+	})
+
+	skipped := map[string]struct {
+		mutate func(rec *Record, neighbors []Neighbor) []Neighbor
+		cfg    func(*Config)
+		want   Relation
+	}{
+		"verbatim wire relay": {
+			mutate: func(rec *Record, n []Neighbor) []Neighbor {
+				n[0].Title, n[0].LeadText = rec.Title, rec.LeadText
+				return n
+			},
+			want: RelationWireRelay,
+		},
+		"same-emitter repost": {
+			mutate: func(rec *Record, n []Neighbor) []Neighbor {
+				n[0].Title, n[0].LeadText, n[0].Emitter = rec.Title, rec.LeadText, rec.Emitter
+				return n
+			},
+			want: RelationSameEmitterRepost,
+		},
+		"breaking news": {
+			mutate: func(*Record, []Neighbor) []Neighbor { return nil },
+			want:   RelationBreakingNew,
+		},
+		"discrepancies disabled": {
+			mutate: func(_ *Record, n []Neighbor) []Neighbor { return n },
+			cfg:    func(c *Config) { c.Discrepancies = false },
+			want:   RelationIndependentCorroboration,
+		},
+	}
+	for name, tc := range skipped {
+		t.Run("skips "+name, func(t *testing.T) {
+			rec, neighbors := floodEvent(conflictingLead)
+			neighbors = tc.mutate(&rec, neighbors)
+			cfg := DefaultConfig()
+			if tc.cfg != nil {
+				tc.cfg(&cfg)
+			}
+			got := report(t, rec, neighbors, cfg)
+			if got.Signals.Relation != tc.want || got.ReferenceRecordID != "" || got.Discrepancies != nil {
+				t.Errorf("relation %s, reference %q, discrepancies %+v; want %s and no comparison",
+					got.Signals.Relation, got.ReferenceRecordID, got.Discrepancies, tc.want)
+			}
+			if js, _ := json.Marshal(got); strings.Contains(string(js), "discrepancies") || strings.Contains(string(js), "reference_record_id") {
+				t.Errorf("JSON mentions the comparison: %s", js)
+			}
+		})
+	}
+
+	t.Run("a same-emitter update is compared", func(t *testing.T) {
+		rec, neighbors := floodEvent(conflictingLead)
+		rec.Emitter = neighbors[1].Emitter
+		neighbors = neighbors[1:]
+		got := report(t, rec, neighbors, DefaultConfig())
+		if got.Signals.Relation != RelationUpdate || got.ReferenceRecordID != "lead" || len(got.Discrepancies) != 2 {
+			t.Errorf("relation %s, reference %q, %d discrepancies; want update against lead with 2",
+				got.Signals.Relation, got.ReferenceRecordID, len(got.Discrepancies))
+		}
+	})
+}
+
+// BenchmarkBuildReportWithDiscrepancies is BenchmarkEvaluateSignals through
+// BuildReport with numbers and dates in the record and its event lead, and
+// fails above 1 ms per record.
+func BenchmarkBuildReportWithDiscrepancies(b *testing.B) {
+	rec, neighbors := benchFixture()
+	neighbors[3].LeadText += " " + benchA // n003 leads evt-3
+	// Own wording, so the record corroborates evt-3 instead of relaying it.
+	rec.Title, rec.LeadText = "Protest near the central station", benchB
+	cfg := DefaultConfig()
+	ctx := context.Background()
+	if r, err := BuildReport(ctx, rec, neighbors, cfg, nil); err != nil || r.ReferenceRecordID != "n003" || len(r.Discrepancies) == 0 {
+		b.Fatalf("fixture must compare with n003 and differ: %+v, %v", r, err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := BuildReport(ctx, rec, neighbors, cfg, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+	perDoc := float64(b.Elapsed().Nanoseconds()) / float64(b.N) / 1e6
+	b.ReportMetric(perDoc, "ms/doc")
+	if perDoc >= 1 {
+		b.Fatalf("%.3f ms/doc, want under 1 ms/doc", perDoc)
 	}
 }
