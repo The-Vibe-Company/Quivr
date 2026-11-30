@@ -621,15 +621,13 @@ func TestEmitJointImageVectorPayloadWireTagStripAndDistinctCacheKey(t *testing.T
 		t.Fatalf("joint segment must be full-frame [0,0,1,1], got %+v", imageSegs[1].Region)
 	}
 
-	// Verify provider received 2 image items: pure (no text field) and joint (with cleaned text + <|image|>).
-	if len(provider.images) != 1 || len(provider.images[0]) != 2 {
-		t.Fatalf("expected 1 batch of 2 image items, got %v", provider.images)
+	// Verify provider received 2 image items, each in a request of its own
+	// kind: pure (no text field) and joint (with cleaned text + <|image|>).
+	pure, joint := imageItemsByKind(t, provider)
+	if len(provider.images) != 2 || len(pure) != 1 || len(joint) != 1 {
+		t.Fatalf("expected one pure and one joint request of one item each, got %v", provider.images)
 	}
-	pureItem := provider.images[0][0]
-	jointItem := provider.images[0][1]
-	if _, hasText := pureItem["text"]; hasText {
-		t.Fatalf("pure visual item must not include text: %v", pureItem)
-	}
+	jointItem := joint[0]
 	jointText, ok := jointItem["text"].(string)
 	if !ok || jointText == "" {
 		t.Fatalf("joint item missing text field: %v", jointItem)
@@ -767,32 +765,55 @@ func TestImageCropModeQuads70EmitsCornerCropsWithDistinctKeysAndWebPFallback(t *
 		seenKeys[k] = sp.segment.Region.Label
 	}
 
-	// Flatten provider items and verify PNG crops were actually cropped to 140x70 while WebP fell back gracefully.
-	var allItems []map[string]any
-	for _, batch := range provider.images {
-		allItems = append(allItems, batch...)
+	// Verify PNG crops were actually cropped to 140x70 while WebP fell back
+	// gracefully. Requests of different kinds may arrive in either order, so
+	// items are recognized by their bytes.
+	pure, joint := imageItemsByKind(t, provider)
+	if len(pure) != 10 || len(joint) != 2 {
+		t.Fatalf("expected 10 pure and 2 joint image items (6 per blob), got %d and %d", len(pure), len(joint))
 	}
-	if len(allItems) != 12 {
-		t.Fatalf("expected 12 image items sent to provider (6 per blob), got %d", len(allItems))
-	}
-	for cropIdx := 1; cropIdx <= 4; cropIdx++ {
-		raw, err := base64.StdEncoding.DecodeString(allItems[cropIdx]["data"].(string))
+	var pngFull, pngCrops, webp int
+	for n, item := range pure {
+		raw, err := base64.StdEncoding.DecodeString(item["data"].(string))
 		if err != nil {
 			t.Fatal(err)
 		}
-		cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
-		if err != nil {
-			t.Fatalf("crop %d not decodable PNG: %v", cropIdx, err)
-		}
-		if cfg.Width != 140 || cfg.Height != 70 {
-			t.Fatalf("crop %d dimensions = %dx%d, want 140x70", cropIdx, cfg.Width, cfg.Height)
-		}
-	}
-	// WebP crops (indices 7..10) gracefully fell back to the original WebP bytes.
-	for webpCropIdx := 7; webpCropIdx <= 10; webpCropIdx++ {
-		raw, err := base64.StdEncoding.DecodeString(allItems[webpCropIdx]["data"].(string))
-		if err != nil || !bytes.Equal(raw, webpBytes) {
-			t.Fatalf("webp crop %d did not fall back to raw webp bytes (err=%v)", webpCropIdx, err)
+		switch {
+		case bytes.Equal(raw, pngBytes):
+			pngFull++
+		case bytes.Equal(raw, webpBytes):
+			webp++ // the full frame, and every crop's fallback to the raw bytes
+		default:
+			cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
+			if err != nil || cfg.Width != 140 || cfg.Height != 70 {
+				t.Fatalf("pure item %d is neither a source image nor a 140x70 PNG crop (%v, %dx%d)", n, err, cfg.Width, cfg.Height)
+			}
+			pngCrops++
 		}
 	}
+	if pngFull != 1 || pngCrops != 4 || webp != 5 {
+		t.Fatalf("png full=%d crops=%d, webp=%d; want 1, 4 and 5", pngFull, pngCrops, webp)
+	}
+}
+
+// imageItemsByKind splits the image items a provider received into pure and
+// joint ones, failing when one request mixes the two kinds.
+func imageItemsByKind(t *testing.T, p *imageProvider) (pure, joint []map[string]any) {
+	t.Helper()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for n, batch := range p.images {
+		_, first := batch[0]["text"]
+		for _, item := range batch {
+			if _, hasText := item["text"]; hasText != first {
+				t.Fatalf("request %d mixes pure and joint image items", n)
+			}
+			if first {
+				joint = append(joint, item)
+			} else {
+				pure = append(pure, item)
+			}
+		}
+	}
+	return pure, joint
 }

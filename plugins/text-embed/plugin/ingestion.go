@@ -21,6 +21,7 @@ type ingester struct {
 	provider  provider
 	queries   *provider
 	documents *documentBatcher
+	images    *imageBatcher
 	mu        sync.Mutex
 	cache     map[[32]byte]*list.Element
 	order     *list.List
@@ -53,6 +54,7 @@ func newIngester(c configuration, key string, log *slog.Logger) *ingester {
 		i.provider.counter = i.tokenizer
 	}
 	i.documents = newDocumentBatcher(i.provider)
+	i.images = newImageBatcher(&i.provider)
 	return i
 }
 func (i *ingester) get(key [32]byte) []float32 {

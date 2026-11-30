@@ -150,3 +150,32 @@ func BenchmarkLocalTokenizerSpecialIPC(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkPackedSegmentsLocalTokenizer packs a 16-paragraph article through
+// the real helper protocol, where body offsets dominate the answer size.
+func BenchmarkPackedSegmentsLocalTokenizer(b *testing.B) {
+	c := testConfig("openai", "http://127.0.0.1:9")
+	c.Model = "google/embeddinggemma-2"
+	c.DocumentTemplate = "title: {title} | text: {text}"
+	c.BodyTokens = 512
+	c.MaxTokens = 1024
+	c.MaxChunks = 32
+	c.RebalanceTail = false
+	parts := []quivrplugin.IngestPart{{Key: "title", Role: "title", Text: "Throughput Benchmark Article"}}
+	for i := range 16 {
+		parts = append(parts, quivrplugin.IngestPart{
+			Key:  fmt.Sprintf("p%02d", i),
+			Role: "body",
+			Text: fmt.Sprintf("Paragraph %02d %s", i, strings.Repeat("distributed vector search indexing ", 40)),
+		})
+	}
+	tok := newFakeLocalTokenizer(b)
+	ctx := context.Background()
+	b.ReportAllocs()
+	for b.Loop() {
+		segs, _, _, err := c.packedSegments(ctx, parts, tok)
+		if err != nil || len(segs) == 0 {
+			b.Fatalf("packedSegments: len=%d err=%v", len(segs), err)
+		}
+	}
+}

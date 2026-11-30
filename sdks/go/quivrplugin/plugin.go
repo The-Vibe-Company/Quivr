@@ -6,6 +6,7 @@ package quivrplugin
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +19,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -71,6 +73,10 @@ type Plugin struct {
 	retriever       Retriever
 	normalizer      Normalizer
 	subscriber      Subscriber
+	// configValid remembers digests of configurations configSch accepted, so
+	// the identical configuration sent with every call is validated once.
+	configMu    sync.Mutex
+	configValid map[[32]byte]struct{}
 }
 
 type kind struct {
@@ -656,11 +662,9 @@ func (p *Plugin) decode(w http.ResponseWriter, r *http.Request, schema string, i
 		refuse(w, 400, "unknown_kind", fmt.Sprintf("kind %q is not declared by %s", c.Connector.Kind, p.m.ID), credential)
 		return nil, credential
 	}
-	if p.configSch != nil {
-		if err := validateWith(p.configSch, c.Configuration); err != nil {
-			refuse(w, 400, "invalid_configuration", "configuration "+err.Error(), credential)
-			return nil, credential
-		}
+	if err := p.validateConfiguration(c.Configuration); err != nil {
+		refuse(w, 400, "invalid_configuration", "configuration "+err.Error(), credential)
+		return nil, credential
 	}
 	if err := validateWith(k.config, c.Connector.Config); err != nil {
 		refuse(w, 400, "invalid_config", "connector config "+err.Error(), credential)
@@ -868,4 +872,33 @@ func (p *Plugin) serveCheckCredential(w http.ResponseWriter, r *http.Request) {
 		out.ExpiresAt = &t
 	}
 	writeJSON(w, 200, out)
+}
+
+// maxCachedConfigurations bounds configValid; a plugin normally sees a handful.
+const maxCachedConfigurations = 256
+
+// validateConfiguration checks a request's configuration against the declared
+// schema. Only accepted documents are cached, by SHA-256 of their exact bytes,
+// so a refusal always reports its own first failing leaf.
+func (p *Plugin) validateConfiguration(raw []byte) error {
+	if p.configSch == nil {
+		return nil
+	}
+	key := sha256.Sum256(raw)
+	p.configMu.Lock()
+	_, ok := p.configValid[key]
+	p.configMu.Unlock()
+	if ok {
+		return nil
+	}
+	if err := validateWith(p.configSch, raw); err != nil {
+		return err
+	}
+	p.configMu.Lock()
+	if p.configValid == nil || len(p.configValid) >= maxCachedConfigurations {
+		p.configValid = map[[32]byte]struct{}{}
+	}
+	p.configValid[key] = struct{}{}
+	p.configMu.Unlock()
+	return nil
 }

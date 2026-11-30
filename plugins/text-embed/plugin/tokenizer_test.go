@@ -251,13 +251,14 @@ func TestTokenizerSpecialOmitsOffsetsAndJSONSizeExact(t *testing.T) {
 	inputs := []tokenInput{
 		{Text: "hello world body passage", Special: false},
 		{Text: "title: Doc | text: hello world body passage", Special: true},
+		{Text: "hello world body passage", NoOffsets: true},
 	}
 	out, err := encodeBatch(t.Context(), tok, inputs)
 	if err != nil {
 		t.Fatalf("encodeBatch: %v", err)
 	}
-	if len(out) != 2 {
-		t.Fatalf("len(out) = %d, want 2", len(out))
+	if len(out) != 3 {
+		t.Fatalf("len(out) = %d, want 3", len(out))
 	}
 	if out[0].Tokens <= 0 || len(out[0].Offsets) != out[0].Tokens {
 		t.Fatalf("non-special row must return full offsets: %+v", out[0])
@@ -265,14 +266,24 @@ func TestTokenizerSpecialOmitsOffsetsAndJSONSizeExact(t *testing.T) {
 	if out[1].Tokens <= 0 || len(out[1].Offsets) != 0 {
 		t.Fatalf("special row must omit offsets: %+v", out[1])
 	}
+	if out[2].Tokens != out[0].Tokens || len(out[2].Offsets) != 0 {
+		t.Fatalf("count-only row must keep the count and omit offsets: %+v", out[2])
+	}
 
-	// Verify byteCounter also omits offsets on Special=true rows.
+	// Verify byteCounter also omits offsets on Special=true and count-only rows,
+	// counting the same as with offsets, invalid UTF-8 included.
+	inputs = append(inputs, tokenInput{Text: "caf\xc3\xa9 \xff"}, tokenInput{Text: "caf\xc3\xa9 \xff", NoOffsets: true})
 	bcOut, err := (byteCounter{}).Encode(t.Context(), inputs)
 	if err != nil {
 		t.Fatalf("byteCounter.Encode: %v", err)
 	}
 	if bcOut[1].Tokens != len(inputs[1].Text)+specialTokens || len(bcOut[1].Offsets) != 0 {
 		t.Fatalf("byteCounter special row: %+v", bcOut[1])
+	}
+	for _, pair := range [][2]int{{0, 2}, {3, 4}} {
+		if full, count := bcOut[pair[0]], bcOut[pair[1]]; count.Tokens != full.Tokens || len(count.Offsets) != 0 {
+			t.Fatalf("byteCounter count-only row %+v, offsets row %d tokens", count, full.Tokens)
+		}
 	}
 
 	// Verify tokenInputJSONSize matches json.Marshal across every ASCII byte,
@@ -293,14 +304,13 @@ func TestTokenizerSpecialOmitsOffsetsAndJSONSizeExact(t *testing.T) {
 	}
 	samples = append(samples, string(allASCII))
 	for _, s := range samples {
-		for _, special := range []bool{false, true} {
-			in := tokenInput{Text: s, Special: special}
+		for _, in := range []tokenInput{{Text: s}, {Text: s, Special: true}, {Text: s, NoOffsets: true}, {Text: s, Special: true, NoOffsets: true}} {
 			raw, err := json.Marshal(in)
 			if err != nil {
 				t.Fatalf("json.Marshal: %v", err)
 			}
 			if got := tokenInputJSONSize(in); got != len(raw) {
-				t.Fatalf("tokenInputJSONSize(%q, %v) = %d, want %d (raw=%q)", s, special, got, len(raw), raw)
+				t.Fatalf("tokenInputJSONSize(%+v) = %d, want %d (raw=%q)", in, got, len(raw), raw)
 			}
 		}
 	}

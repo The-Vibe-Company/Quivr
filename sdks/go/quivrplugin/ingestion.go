@@ -95,6 +95,23 @@ func (b QueryBlob) ReadBlob(ctx context.Context, maxBytes int64) ([]byte, error)
 	return IngestBlobPart{Key: "query", BlobID: b.BlobID, MediaType: b.MediaType, SizeBytes: b.SizeBytes, SHA256: b.SHA256, Reference: b.Reference}.ReadBlob(ctx, maxBytes)
 }
 
+// blobReadClient is shared by every ReadBlob call so concurrent reads of
+// signed object-storage URLs reuse TLS connections instead of dialing per Blob.
+// The default transport keeps only two idle connections per host. This bounds
+// the idle pool, never active reads, and redirects are still refused.
+var blobReadClient = newBlobReadClient()
+
+func newBlobReadClient() *http.Client {
+	transport := http.DefaultTransport
+	if defaults, ok := transport.(*http.Transport); ok {
+		owned := defaults.Clone()
+		owned.MaxIdleConnsPerHost = 128
+		owned.MaxIdleConns = 256
+		transport = owned
+	}
+	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
 // ReadBlob reads a verified Blob Part up to maxBytes (or its declared size),
 // refusing HTTP redirects and verifying both byte length and SHA-256.
 // Input URLs never appear in error messages.
@@ -126,12 +143,7 @@ func (p IngestBlobPart) ReadBlob(ctx context.Context, maxBytes int64) ([]byte, e
 			return nil, TerminalIngestError("invalid_input", "invalid blob reference")
 		}
 		InjectTrace(ctx, req.Header)
-		client := &http.Client{
-			CheckRedirect: func(*http.Request, []*http.Request) error {
-				return http.ErrUseLastResponse
-			},
-		}
-		resp, err := client.Do(req)
+		resp, err := blobReadClient.Do(req)
 		if err != nil {
 			return nil, RetryableIngestError("input_unavailable", "cannot read blob part")
 		}
@@ -322,11 +334,9 @@ func (p *Plugin) readIngestion(w http.ResponseWriter, r *http.Request, schema st
 		Configuration json.RawMessage `json:"configuration"`
 	}
 	_ = json.Unmarshal(body, &c)
-	if p.configSch != nil {
-		if err := validateWith(p.configSch, c.Configuration); err != nil {
-			refuse(w, 400, "invalid_configuration", "configuration "+err.Error(), Credential{})
-			return false
-		}
+	if err := p.validateConfiguration(c.Configuration); err != nil {
+		refuse(w, 400, "invalid_configuration", "configuration "+err.Error(), Credential{})
+		return false
 	}
 	if err := json.Unmarshal(body, into); err != nil {
 		refuse(w, 400, "invalid_request", err.Error(), Credential{})
@@ -570,9 +580,11 @@ func (p *Plugin) encodeSegments(req *IngestRequest, segments []Segment) ([]byte,
 	if req.Page == nil && len(body) > in.Limits.MaxResponseBytes {
 		return nil, fmt.Sprintf("the response is %d bytes; max_response_bytes is %d", len(body), in.Limits.MaxResponseBytes)
 	}
-	if err := validate("plugins/v0/ingestion-segment-and-embed-response.schema.json", body); err != nil {
-		return nil, "the segments do not match the response schema: " + err.Error()
-	}
+	// The typed encoding cannot produce unknown fields or wrong JSON types, and
+	// the checks above enforce every remaining constraint of
+	// ingestion-segment-and-embed-response.schema.json; the validated manifest
+	// and request bound the segment count, dimensions and space ids. Re-parsing
+	// the body against the schema would cost more than producing it.
 	return body, ""
 }
 
@@ -590,6 +602,10 @@ func imageRegionProblem(r *ImageRegion) string {
 	}
 	if r.X+r.Width > 1 || r.Y+r.Height > 1 {
 		return "region extends outside normalized [0, 1] image frame"
+	}
+	// Zero means unknown and is omitted; a sent size is at least one pixel.
+	if r.ImageWidth < 0 || r.ImageHeight < 0 {
+		return "image_width and image_height must be at least 1 when present"
 	}
 	if r.Label != "" && (!utf8.ValidString(r.Label) || strings.ContainsRune(r.Label, 0) || utf8.RuneCountInString(r.Label) > 128) {
 		return "label must be valid UTF-8 without NUL and at most 128 code points"

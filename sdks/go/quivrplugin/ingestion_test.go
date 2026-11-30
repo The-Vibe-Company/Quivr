@@ -265,4 +265,39 @@ func TestMultimodalBlobPartsAndRegions(t *testing.T) {
 	if status != 500 || out["code"] != "invalid_response" {
 		t.Fatalf("out-of-bounds region accepted: status=%d body=%s", status, raw)
 	}
+
+	// A sent intrinsic size is at least one pixel; zero means unknown and is omitted.
+	for _, region := range []ImageRegion{{ImageWidth: -1, ImageHeight: 10}, {ImageWidth: 10, ImageHeight: -1}} {
+		region.CoordinateSystem, region.Width, region.Height = "normalized_bbox", 1, 1
+		_ = p.Ingestion(ingestionAnswer{segments: []Segment{{
+			PartKey: "image",
+			Region:  &region,
+			Vectors: map[string][]float32{"example.vision.image": {0.5, 0.5, 0.5, 0.5}},
+		}}})
+		status, out, raw = callIngestion(t, p, h, "/v0/contributions/ingestion/segment_and_embed", body)
+		if status != 500 || out["code"] != "invalid_response" {
+			t.Fatalf("negative image size %dx%d accepted: status=%d body=%s", region.ImageWidth, region.ImageHeight, status, raw)
+		}
+	}
+}
+
+// The configuration cache keys on exact bytes and stores only accepted
+// documents, so a refused configuration is refused on every call.
+func TestConfigurationValidationIsCachedOnlyWhenAccepted(t *testing.T) {
+	schema, err := compileDeclared([]byte(`{"type":"object","additionalProperties":false,"properties":{"max_pages":{"type":"integer","minimum":1}},"required":["max_pages"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &Plugin{configSch: schema}
+	for range 2 {
+		if err := p.validateConfiguration([]byte(`{"max_pages":2}`)); err != nil {
+			t.Fatalf("valid configuration refused: %v", err)
+		}
+		if err := p.validateConfiguration([]byte(`{"max_pages":0}`)); err == nil {
+			t.Fatal("invalid configuration accepted")
+		}
+	}
+	if len(p.configValid) != 1 {
+		t.Fatalf("cached %d configurations, want only the accepted one", len(p.configValid))
+	}
 }
