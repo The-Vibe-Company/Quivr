@@ -19,9 +19,22 @@ const (
 // QueueTracker owns the durable document-attempt lease used by queue
 // observations. A zero Lease uses the bounded default; larger values are
 // capped so a dead worker cannot hide active work for an unbounded interval.
+// A tracker from NewQueueTracker coalesces the lease writes of its concurrent
+// Track calls; a literal QueueTracker writes each attempt's alone.
 type QueueTracker struct {
 	Pool  *pgxpool.Pool
 	Lease time.Duration
+
+	attempts *attemptBatcher
+}
+
+// NewQueueTracker returns a tracker whose concurrent Track calls share their
+// claim, renewal and release statements: a 48-worker rebuild then commits a
+// few lease statements per batch instead of two or more per Version.
+func NewQueueTracker(pool *pgxpool.Pool, lease time.Duration) QueueTracker {
+	t := QueueTracker{Pool: pool, Lease: lease}
+	t.attempts = newAttemptBatcher(pool, t.leaseDuration())
+	return t
 }
 
 var _ workqueue.Tracker = QueueTracker{}
@@ -79,49 +92,27 @@ func (t QueueTracker) Track(ctx context.Context, org, kind, workID, documentID s
 		failed("lookup", err)
 		return run(ctx)
 	}
-	lease := t.leaseDuration()
-	token, err := t.claim(ctx, org, kind, workID, documentID, lease)
+	attempts := t.attempts
+	if attempts == nil {
+		attempts = newAttemptBatcher(t.Pool, t.leaseDuration())
+	}
+	key := attemptKey{organization: org, kind: kind, workID: workID, documentID: documentID}
+	token, err := attempts.claims.do(ctx, key)
 	if err != nil {
 		failed("claim", err)
 		return run(ctx)
 	}
-
-	renewal, stopRenewal := context.WithCancel(ctx)
-	renewed := make(chan struct{})
-	go func() {
-		defer close(renewed)
-		ticker := time.NewTicker(max(lease/3, 10*time.Millisecond))
-		defer ticker.Stop()
-		for {
-			select {
-			case <-renewal.Done():
-				return
-			case <-ticker.C:
-			}
-			next, err := t.renew(renewal, org, kind, workID, documentID, token, lease)
-			switch {
-			case renewal.Err() != nil:
-				return
-			case err != nil:
-				failed("renew", err)
-				if errors.Is(err, errLeaseLost) {
-					return
-				}
-			default:
-				token = next
-			}
-		}
-	}()
+	held := &trackedAttempt{held: heldAttempt{key: key, token: token}, failed: failed}
+	attempts.hold(held)
 	defer func() {
-		stopRenewal()
-		<-renewed
-		timeout := lease
+		attempts.drop(held)
+		timeout := attempts.lease
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) > 0 {
 			timeout = min(timeout, time.Until(deadline))
 		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 		defer cancel()
-		if err := t.release(cleanup, org, kind, workID, documentID, token); err != nil {
+		if _, err := attempts.releases.do(cleanup, held.held); err != nil {
 			failed("release", err)
 		}
 	}()
@@ -152,35 +143,37 @@ WHERE rc.organization=$1 AND rc.id=$2 AND rc.route_family='ingestion'`, org, wor
 }
 
 func (t QueueTracker) claim(ctx context.Context, org, kind, workID, documentID string, lease time.Duration) (int64, error) {
-	var token int64
-	err := t.Pool.QueryRow(ctx, `INSERT INTO queue_document_attempts(organization,kind,work_id,document_id,token,lease_until)
-VALUES($1,$2,$3,$4,nextval('queue_document_attempt_tokens'),clock_timestamp()+make_interval(secs => $5::double precision))
-ON CONFLICT (organization,kind,work_id,document_id) DO UPDATE
-SET token=EXCLUDED.token,
-    lease_until=clock_timestamp()+make_interval(secs => $5::double precision)
-RETURNING token`, org, kind, workID, documentID, lease.Seconds()).Scan(&token)
-	return token, err
+	key := attemptKey{organization: org, kind: kind, workID: workID, documentID: documentID}
+	tokens, err := claimQueueAttempts(ctx, t.Pool, []attemptKey{key}, lease)
+	if err != nil {
+		return 0, err
+	}
+	token, ok := tokens[key]
+	if !ok {
+		return 0, pgx.ErrNoRows
+	}
+	return token, nil
 }
 
 func (t QueueTracker) renew(ctx context.Context, org, kind, workID, documentID string, token int64, lease time.Duration) (int64, error) {
-	var next int64
-	err := t.Pool.QueryRow(ctx, `UPDATE queue_document_attempts
-SET lease_until=clock_timestamp()+make_interval(secs => $6::double precision)
-WHERE organization=$1 AND kind=$2 AND work_id=$3 AND document_id=$4 AND token=$5
-RETURNING token`, org, kind, workID, documentID, token, lease.Seconds()).Scan(&next)
-	if errors.Is(err, pgx.ErrNoRows) {
+	held := heldAttempt{key: attemptKey{organization: org, kind: kind, workID: workID, documentID: documentID}, token: token}
+	renewed, err := renewQueueAttempts(ctx, t.Pool, []heldAttempt{held}, lease)
+	if err != nil {
+		return 0, err
+	}
+	if _, ok := renewed[held.key]; !ok {
 		return token, errLeaseLost
 	}
-	return next, err
+	return token, nil
 }
 
 func (t QueueTracker) release(ctx context.Context, org, kind, workID, documentID string, token int64) error {
-	tag, err := t.Pool.Exec(ctx, `DELETE FROM queue_document_attempts
-WHERE organization=$1 AND kind=$2 AND work_id=$3 AND document_id=$4 AND token=$5`, org, kind, workID, documentID, token)
+	held := heldAttempt{key: attemptKey{organization: org, kind: kind, workID: workID, documentID: documentID}, token: token}
+	released, err := releaseQueueAttempts(ctx, t.Pool, []heldAttempt{held})
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() != 1 {
+	if _, ok := released[held.key]; !ok {
 		return errLeaseLost
 	}
 	return nil
