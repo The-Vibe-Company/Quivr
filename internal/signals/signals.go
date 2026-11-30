@@ -11,12 +11,19 @@
 //     best neighbor whose cosine similarity, adjusted by a name/number anchor
 //     overlap boost, reaches a language-conditional threshold. Otherwise it
 //     opens a new event whose ID is the record's own ID.
-//   - Relation: breaking_new, update, wire_relay, same_emitter_repost or
-//     independent_corroboration, from word 5-gram containment against the best
-//     neighbor (see shingle.go) and emitter identity.
+//   - Relation: breaking_new, update, wire_relay, rewritten_relay,
+//     same_emitter_repost or independent_corroboration, from word 5-gram
+//     containment against the best neighbor (see shingle.go), emitter identity
+//     and, when the caller supplies sentence embeddings, directional sentence
+//     coverage. Quoted spans are left out of the 5-grams by default, so two
+//     outlets quoting one statement are not read as a relay.
 //   - Corroboration: the number of distinct emitters in the event, the earliest
 //     record, and a burst flag for many distinct emitters inside a short span.
 //   - Editorial noise: a structural classifier (see noise.go).
+//   - Slot discrepancy: DetectDiscrepancies (discrepancy.go) compares two texts
+//     and reports aligned numeric and date mentions whose approximation-aware
+//     intervals are disjoint ("12" against "41", never "more than 20" against
+//     "23"). It states what differs, never which text is right.
 //
 // Two optional layers sit on top. A Framer (framing.go) asks a /v1/classify
 // endpoint for the observable tone of the wording (supportive, critical,
@@ -51,11 +58,27 @@ const (
 	// RelationSameEmitterRepost: the same emitter republished its own text,
 	// typically on another channel. It never counts as corroboration.
 	RelationSameEmitterRepost Relation = "same_emitter_repost"
-	// RelationWireRelay: another emitter carried the matched text.
+	// RelationWireRelay: another emitter carried the matched text (RelayKind
+	// is "verbatim").
 	RelationWireRelay Relation = "wire_relay"
+	// RelationRewrittenRelay: another emitter carried the matched story in
+	// other words or another language: little text in common, but most of its
+	// sentences have a close counterpart in the match (RelayKind is
+	// "rewritten"). Only reported when both records carry SentenceEmbeddings.
+	RelationRewrittenRelay Relation = "rewritten_relay"
 	// RelationIndependentCorroboration: another emitter covered the event in
 	// its own words.
 	RelationIndependentCorroboration Relation = "independent_corroboration"
+)
+
+// RelayKind says how a relay carried its source. It is empty unless the
+// relation is wire_relay or rewritten_relay.
+type RelayKind string
+
+// Relay kinds.
+const (
+	RelayKindVerbatim  RelayKind = "verbatim"
+	RelayKindRewritten RelayKind = "rewritten"
 )
 
 // Record is the incoming document and, for Neighbor, a committed one.
@@ -76,6 +99,13 @@ type Record struct {
 	// Vector is the record embedding. An empty vector, or one whose length
 	// differs from a neighbor's, yields cosine 0 with that neighbor.
 	Vector []float32
+	// SentenceEmbeddings is optional: one embedding per sentence of the record,
+	// in any order, all of one dimension. The caller splits and embeds; the
+	// package never does. When both the record and its best match carry them,
+	// Evaluate measures sentence coverage and can report rewritten_relay. Nil
+	// or empty means the signals are exactly those computed without them, at no
+	// extra cost.
+	SentenceEmbeddings [][]float32
 }
 
 // Neighbor is an already-committed record and the event it belongs to.
@@ -111,9 +141,18 @@ type Result struct {
 	// SameEmitter reports that the best match has the record's emitter.
 	SameEmitter bool `json:"same_emitter"`
 	// Containment is the share of the record's word 5-grams found in the best
-	// match; Ratio = Containment / (Containment + RelayCosineWeight*Cosine).
+	// match, with quoted spans left out when Config.StripQuotesForRelay is set;
+	// Ratio = Containment / (Containment + RelayCosineWeight*Cosine).
 	Containment float64 `json:"containment"`
 	Ratio       float64 `json:"ratio"`
+	// RelayKind is "verbatim" for wire_relay and "rewritten" for
+	// rewritten_relay, omitted for every other relation.
+	RelayKind RelayKind `json:"relay_kind,omitempty"`
+	// SentenceCoverage is the share of the record's sentences with a counterpart
+	// at cosine >= Config.SentenceCosine in the best match. It is omitted when
+	// the best match is from the same emitter, when either side has no
+	// SentenceEmbeddings, and when it is 0.
+	SentenceCoverage float64 `json:"sentence_coverage,omitempty"`
 	// IndependentEmitters counts distinct emitters in the event, the record
 	// included.
 	IndependentEmitters int `json:"independent_emitters"`
@@ -166,6 +205,21 @@ type Config struct {
 	// emitters; RelayCosineWeight is the cosine weight inside Ratio.
 	RelayRatio        float64
 	RelayCosineWeight float64
+	// StripQuotesForRelay leaves quoted spans ("...", «...», “...”, „...“) out
+	// of the 5-grams behind Containment, so independent articles that share a
+	// long verbatim quote are not read as a relay. It also applies to
+	// RepostContainment. A text made only of quotes keeps them.
+	StripQuotesForRelay bool
+
+	// Three-way relay, used instead of RelayRatio only when the record and its
+	// best match both carry SentenceEmbeddings: Containment >= VerbatimContainment
+	// is wire_relay, else SentenceCoverage >= RewrittenCoverage is
+	// rewritten_relay, else independent_corroboration. SentenceCosine is the
+	// minimum cosine for a sentence to count as covered. All three are in [0, 1];
+	// start from DefaultConfig.
+	VerbatimContainment float64
+	SentenceCosine      float64
+	RewrittenCoverage   float64
 
 	// Burst: BurstMinEmitters distinct emitters within BurstWindowMinutes.
 	BurstMinEmitters   int
@@ -188,6 +242,10 @@ func DefaultConfig() Config {
 		RepostContainment:     0.50,
 		RelayRatio:            0.0852,
 		RelayCosineWeight:     0.25,
+		StripQuotesForRelay:   true,
+		VerbatimContainment:   0.50,
+		SentenceCosine:        0.80,
+		RewrittenCoverage:     0.82,
 		BurstMinEmitters:      5,
 		BurstWindowMinutes:    60,
 		Noise:                 DefaultNoiseConfig(),
@@ -215,6 +273,12 @@ func (c Config) Validate() error {
 		return invalidConfig("RelayRatio must be in [0, 1], got %v", c.RelayRatio)
 	case !inRange(c.RelayCosineWeight, 0, math.MaxFloat64):
 		return invalidConfig("RelayCosineWeight must be a non-negative number, got %v", c.RelayCosineWeight)
+	case !inRange(c.VerbatimContainment, 0, 1):
+		return invalidConfig("VerbatimContainment must be in [0, 1], got %v", c.VerbatimContainment)
+	case !inRange(c.SentenceCosine, 0, 1):
+		return invalidConfig("SentenceCosine must be in [0, 1], got %v", c.SentenceCosine)
+	case !inRange(c.RewrittenCoverage, 0, 1):
+		return invalidConfig("RewrittenCoverage must be in [0, 1], got %v", c.RewrittenCoverage)
 	case c.BurstMinEmitters < 1:
 		return invalidConfig("BurstMinEmitters must be at least 1, got %d", c.BurstMinEmitters)
 	case c.BurstWindowMinutes < 1:
@@ -242,6 +306,13 @@ func (r *Record) validate() error {
 	for i, x := range r.Vector {
 		if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
 			return fmt.Errorf("%w: record %q vector[%d] is not finite", ErrInvalidRecord, r.ID, i)
+		}
+	}
+	for i, s := range r.SentenceEmbeddings {
+		for j, x := range s {
+			if math.IsNaN(float64(x)) || math.IsInf(float64(x), 0) {
+				return fmt.Errorf("%w: record %q sentence embedding [%d][%d] is not finite", ErrInvalidRecord, r.ID, i, j)
+			}
 		}
 	}
 	return nil
@@ -275,23 +346,40 @@ func Evaluate(rec Record, neighbors []Neighbor, cfg Config) (Result, error) {
 		res.Score = m.score
 		res.CrossLanguage = crossLanguage(rec.Language, m.n.Language)
 		res.SameEmitter = normEmitter(rec.Emitter) == normEmitter(m.n.Emitter)
-		res.Containment = containment(shingles(rec.Title, rec.LeadText), shingles(m.n.Title, m.n.LeadText))
+		res.Containment = containment(
+			relayShingles(rec.Title, rec.LeadText, cfg.StripQuotesForRelay),
+			relayShingles(m.n.Title, m.n.LeadText, cfg.StripQuotesForRelay))
 		res.Ratio = relayRatio(res.Containment, m.cos, cfg.RelayCosineWeight)
-		res.Relation = classifyRelation(&res, &cfg)
+		res.Relation = classifyRelation(&res, &rec, m.n, &cfg)
 	}
 	summarizeEvent(&res, &rec, sorted, &cfg)
 	return res, nil
 }
 
-// classifyRelation applies the same-emitter precedence, then the relay ratio.
-func classifyRelation(res *Result, cfg *Config) Relation {
+// classifyRelation applies the same-emitter precedence, then the three-way
+// relay when both sides carry sentence embeddings, else the relay ratio. It
+// sets res.RelayKind and res.SentenceCoverage.
+func classifyRelation(res *Result, rec *Record, match *Neighbor, cfg *Config) Relation {
 	if cfg.SameEmitterPrecedence && res.SameEmitter {
 		if res.Containment >= cfg.RepostContainment {
 			return RelationSameEmitterRepost
 		}
 		return RelationUpdate
 	}
+	if len(rec.SentenceEmbeddings) > 0 && len(match.SentenceEmbeddings) > 0 {
+		res.SentenceCoverage = sentenceCoverage(rec.SentenceEmbeddings, match.SentenceEmbeddings, cfg.SentenceCosine)
+		switch {
+		case res.Containment >= cfg.VerbatimContainment:
+			res.RelayKind = RelayKindVerbatim
+			return RelationWireRelay
+		case res.SentenceCoverage >= cfg.RewrittenCoverage:
+			res.RelayKind = RelayKindRewritten
+			return RelationRewrittenRelay
+		}
+		return RelationIndependentCorroboration
+	}
 	if res.Ratio >= cfg.RelayRatio {
+		res.RelayKind = RelayKindVerbatim
 		return RelationWireRelay
 	}
 	return RelationIndependentCorroboration
@@ -482,4 +570,19 @@ func cosine(a []float32, aNorm float64, b []float32) float64 {
 		return 0
 	}
 	return math.Max(-1, math.Min(1, dot/(aNorm*math.Sqrt(bb))))
+}
+
+// cosineNorms is cosine with both norms already known, so a caller comparing
+// many pairs computes each norm once (one pass instead of two). Both norms must
+// be those of a and b. It agrees with cosine to the last bit: same products,
+// same summation order, same final division.
+func cosineNorms(a []float32, aNorm float64, b []float32, bNorm float64) float64 {
+	if len(a) == 0 || len(a) != len(b) || aNorm == 0 || bNorm == 0 {
+		return 0
+	}
+	var dot float64
+	for i, x := range a {
+		dot += float64(float64(x) * float64(b[i]))
+	}
+	return math.Max(-1, math.Min(1, dot/(aNorm*bNorm)))
 }

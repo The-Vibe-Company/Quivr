@@ -300,6 +300,26 @@ test("one field is counted alone, once, fast when asked, and says how its counts
   const exact = await ask({ field: "metadata.language" });
   assert.equal(sent.at(-1).accuracy, undefined);
   assert.deepEqual([exact.as_of, exact.approximate], [undefined, undefined]);
+  // A deployment may make fast the default; a request's own accuracy still wins, and anything but "fast" stays exact.
+  const accuracies = async (facetAccuracy, params) => {
+    const asked = [];
+    const configured = createExplorer({
+      upstream: async (path, method, body) => {
+        if (path !== "/v0/facets") return { status: 200, data: { name: "Example corpus", effective_retrieval: { fields: [] } } };
+        asked.push(body.accuracy);
+        return { status: 200, data: { items: body.fields.map((f) => ({ field: f.field, buckets: [at("fr", 3)] })) } };
+      },
+      picked: async () => ["c1"],
+      demo: () => "c1",
+      facetAccuracy,
+    });
+    await configured.facets(new URLSearchParams({ field: "metadata.language", ...params }));
+    return asked;
+  };
+  assert.deepEqual(await accuracies("fast", {}), ["fast"]);
+  assert.deepEqual(await accuracies("fast", { accuracy: "exact" }), [undefined]);
+  for (const configured of [undefined, "", "exact", "approximate"])
+    assert.deepEqual(await accuracies(configured, {}), [undefined], String(configured));
   // A corpus's own field is counted once too.
   const before = sent.length;
   await ask({ field: "desk" });

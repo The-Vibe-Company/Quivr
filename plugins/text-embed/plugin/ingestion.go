@@ -52,7 +52,7 @@ func newIngester(c configuration, key string, log *slog.Logger) *ingester {
 		i.tokenizer = newLocalTokenizer(*c.Tokenizer, c.TokenizerProcesses, log)
 		i.provider.counter = i.tokenizer
 	}
-	i.documents = &documentBatcher{provider: i.provider, slots: make(chan struct{}, min(256, c.MaxConcurrentRequests*c.BatchSize)), pending: map[string]*documentBatch{}}
+	i.documents = newDocumentBatcher(i.provider)
 	return i
 }
 func (i *ingester) get(key [32]byte) []float32 {

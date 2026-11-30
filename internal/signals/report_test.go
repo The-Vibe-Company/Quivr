@@ -45,10 +45,29 @@ func TestSignalReportJSONGolden(t *testing.T) {
 		`"independent_emitters":1,"earliest_record_id":"r2","distinct_emitters_window":1,"burst":false,` +
 		`"noise":"agenda","noise_score":0}}`
 
+	// The relay fields are optional: the two reports above stay byte-identical
+	// to schema version 1 and only a relay that sets them mentions them.
+	rewritten := SignalReport{SchemaVersion: ReportSchemaVersion, RecordID: "r3",
+		Signals: Result{
+			Relation: RelationRewrittenRelay, EventID: "e1", MatchID: "m1", Cosine: 0.75, Score: 0.875,
+			CrossLanguage: true, Containment: 0.125, Ratio: 0.25, RelayKind: RelayKindRewritten, SentenceCoverage: 0.875,
+			IndependentEmitters: 2, EarliestRecordID: "m1", DistinctEmittersWindow: 2,
+			Noise: NoiseSubstantive, NoiseScore: 0.5,
+		}}
+	const wantRewritten = `{"schema_version":1,"record_id":"r3","signals":{"relation":"rewritten_relay","event_id":"e1","match_id":"m1",` +
+		`"cosine":0.75,"score":0.875,"cross_language":true,"same_emitter":false,"containment":0.125,"ratio":0.25,` +
+		`"relay_kind":"rewritten","sentence_coverage":0.875,` +
+		`"independent_emitters":2,"earliest_record_id":"m1","distinct_emitters_window":2,"burst":false,` +
+		`"noise":"substantive","noise_score":0.5}}`
+
 	for name, tc := range map[string]struct {
 		report SignalReport
 		want   string
-	}{"with match and framing": {full, wantFull}, "without match or framing": {bare, wantBare}} {
+	}{
+		"with match and framing":   {full, wantFull},
+		"without match or framing": {bare, wantBare},
+		"with a rewritten relay":   {rewritten, wantRewritten},
+	} {
 		for run := range 3 {
 			got, err := json.Marshal(tc.report)
 			if err != nil {
@@ -60,9 +79,11 @@ func TestSignalReportJSONGolden(t *testing.T) {
 		}
 	}
 
-	var back SignalReport
-	if err := json.Unmarshal([]byte(wantFull), &back); err != nil || !reflect.DeepEqual(back, full) {
-		t.Errorf("round trip = %+v, %v; want the original report", back, err)
+	for want, report := range map[string]SignalReport{wantFull: full, wantRewritten: rewritten} {
+		var back SignalReport
+		if err := json.Unmarshal([]byte(want), &back); err != nil || !reflect.DeepEqual(back, report) {
+			t.Errorf("round trip = %+v, %v; want the original report", back, err)
+		}
 	}
 }
 

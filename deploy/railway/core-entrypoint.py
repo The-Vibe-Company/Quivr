@@ -210,6 +210,14 @@ def selected_hosted_configuration(env):
     return gemma_configuration(env) if embedding_selection(env) == 'gemma' else hosted_configuration(env)
 
 
+def encoding_format(env):
+    """Optional EMBED_ENCODING_FORMAT; an execution key, so it never changes the vector space."""
+    value = env.get('EMBED_ENCODING_FORMAT', '').strip()
+    if value not in ('', 'float', 'base64'):
+        raise ValueError('EMBED_ENCODING_FORMAT must be float or base64')
+    return value
+
+
 def gemma_configuration(env):
     endpoint = env.get('EMBED_URL', '').strip().rstrip('/')
     try:
@@ -245,6 +253,9 @@ def gemma_configuration(env):
             'usd_per_million_tokens': 0}
     if private_cpu:
         configuration.update(batch_size=1, max_batch_tokens=2048, max_concurrent_requests=1)
+    # Sent only when set: base64 shrinks responses ~75% with identical values (OpenAI format only).
+    if encoding_format(env):
+        configuration['encoding_format'] = encoding_format(env)
     # Opt-in image indexing and image queries in a new multimodal space; unset
     # or 0 keeps the text-only configuration, manifest and space unchanged.
     if env.get('QUIVR_DEMO_ENABLE_IMAGES') == '1':
@@ -255,6 +266,8 @@ def gemma_configuration(env):
 
 
 def hosted_configuration(env):
+    if encoding_format(env) == 'base64':
+        raise ValueError('EMBED_ENCODING_FORMAT=base64 needs QUIVR_DEMO_EMBEDDING=gemma (OpenAI format)')
     for name in ('AZURE_FOUNDRY_ENDPOINT', 'AZURE_FOUNDRY_KEY'):
         if not env.get(name, '').strip():
             raise ValueError('Missing runtime variable: ' + name)

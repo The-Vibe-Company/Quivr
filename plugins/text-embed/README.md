@@ -225,7 +225,7 @@ until its pinned work drains; Quivr cannot substitute a different output identit
 | `tokenizer` | absent | Local `python`, `model` path and `sha256` for pinned tokenizers 0.23.2 |
 | `tokenizer_processes` | `0` (auto) | Persistent local tokenizer helpers per plugin process, 0–32; auto uses `min(GOMAXPROCS, 4)` |
 | `batch_size` | `16` | Most document inputs per provider request, across Versions, 1–128 (1–96 for `cohere`) |
-| `batch_wait_ms` | `25` | Document collection window, 0–100 ms and less than `call_budget_ms`; 0 disables cross-Version batching |
+| `batch_wait_ms` | `25` | Document collection window, 0–100 ms and less than `call_budget_ms`; 0 disables cross-Version batching. While an Organization has a call in flight and more than two full batches of inputs outstanding, a batch keeps collecting until full, a call completes, or `min(call_budget_ms/4, max(4 × window, 150 ms))` |
 | `max_batch_tokens` | `8192` | Maximum summed input estimate per request; at least the segment limit |
 | `request_timeout_ms` | `4000` | Per-request timeout, 100–30000 ms |
 | `call_budget_ms` | `30000` | Document invocation budget, 100–90000 ms |

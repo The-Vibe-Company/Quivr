@@ -468,7 +468,13 @@ func TestFastFacets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	publishFaceted(t, ctx, pool, svc, scope, g.ID, broken.ID, "bad-date", map[string]any{"metadata.published_at": "not-a-timestamp"})
+	badRecord := publishFaceted(t, ctx, pool, svc, scope, g.ID, broken.ID, "bad-date", map[string]any{"metadata.published_at": "not-a-timestamp"})
+	// A malformed date reaches the failing cast only when the count reads
+	// projection_metadata: the filter-values index holds no epoch for it, and
+	// publication never writes one. Leave this version unindexed.
+	if _, err = pool.Exec(ctx, `UPDATE projection_metadata SET filter_indexed=false WHERE organization=$1 AND version_id=(SELECT current_version_id FROM records WHERE organization=$1 AND id=$2)`, scope.Organization, badRecord); err != nil {
+		t.Fatal(err)
+	}
 	err = rs.RefreshFacetSnapshot(ctx, scope.Organization, broken.ID, g.ID, []content.FacetField{{Field: "metadata.published_at", Type: "datetime"}})
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "22007" {
