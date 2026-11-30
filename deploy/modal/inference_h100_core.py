@@ -180,12 +180,12 @@ class AimdThrottle:
 class SchedulerConfig:
     l0_token_budget: int = 4096
     l1_token_budget: int = 8192
-    bulk_token_budget_initial: int = 8192
-    bulk_token_budget_min: int = 640  # one maximum-length bucket must always fit
-    bulk_token_budget_cap: int = 16384
-    l0_wait_target_ms: float = 10.0
+    bulk_token_budget_initial: int = 16384
+    bulk_token_budget_min: int = 8192  # keep >=12-16 passages per H100 slice so eager overhead never traps L2 at batch=1
+    bulk_token_budget_cap: int = 32768
+    l0_wait_target_ms: float = 50.0
     l2_queue_cap_units: int = 4096
-    slice_target_ms: float = 50.0  # bulk micro-batch wall time the budget is trimmed to
+    slice_target_ms: float = 120.0  # bulk micro-batch wall time the budget is trimmed to
     classify_chunk_alerts: int = 16  # canonical pairs are all full length: bound one slice
     l1_starvation_ms: float = 500.0  # an L1 head this old goes ahead of L0 (once)
     l2_starvation_ms: float = 2000.0  # an L2 head this old goes ahead of L0 (once)
@@ -253,6 +253,7 @@ class PriorityScheduler:
         self._started = clock()
         self._tokens_per_ms = None
         self._just_promoted = False
+        self._last_slice_lane = None
         self._slice_s = 0.02
         self.backpressure_429_total = 0
         self._wake = asyncio.Event()
@@ -342,23 +343,37 @@ class PriorityScheduler:
                 padded = head.tokens
             else:
                 budget = self._budget(lane)
-                bucket = head.key[1]
+                modality, bucket = head.key
                 chosen = []
+                max_bucket = bucket
                 for unit in queue:
                     if unit.key != head.key:
                         continue
-                    if chosen and (len(chosen) + 1) * bucket > budget:
+                    if chosen and (len(chosen) + 1) * max_bucket > budget:
                         break
                     chosen.append(unit)
+                if lane is Lane.L2:
+                    taken = {id(unit) for unit in chosen}
+                    # Top up sparse L2 slices with nearby same-modality buckets within budget so
+                    # mixed-length requests never shatter into many tiny GPU calls.
+                    nearby = [u for u in queue if id(u) not in taken and u.key is not None and u.key[0] == modality]
+                    nearby.sort(key=lambda u: abs(u.key[1] - bucket))
+                    for unit in nearby:
+                        next_bucket = max(max_bucket, unit.key[1])
+                        if (len(chosen) + 1) * next_bucket > budget:
+                            continue
+                        chosen.append(unit)
+                        max_bucket = next_bucket
                 taken = {id(unit) for unit in chosen}
                 self._queues[lane] = collections.deque(u for u in queue if id(u) not in taken)
                 chosen.sort(key=lambda unit: unit.tokens)
-                padded = len(chosen) * bucket
+                padded = len(chosen) * max_bucket
             now = self._clock()
             wait_ms = max((now - unit.enqueued) * 1000.0 for unit in chosen)
             self._waits[lane].append(wait_ms)
-            if lane is Lane.L0:
+            if lane is Lane.L0 and (self._last_slice_lane is None or self._last_slice_lane is Lane.L2):
                 self.aimd.observe(wait_ms)
+            self._last_slice_lane = lane
             return Slice(lane, 'embed' if head.key is not None else 'score',
                          head.key, chosen, padded, budget)
         return None
