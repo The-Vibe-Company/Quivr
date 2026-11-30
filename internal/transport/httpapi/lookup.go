@@ -3,7 +3,10 @@ package httpapi
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"sync"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -55,7 +58,7 @@ func (a *API) handleLookupRecords(w http.ResponseWriter, r *http.Request, scope 
 	for range min(lookupConcurrency, len(request.Items)) {
 		wg.Go(func() {
 			for i := range next {
-				items[i] = a.lookupEntry(ctx, scope, i, request.Items[i])
+				items[i] = a.recoveredLookupEntry(ctx, scope, i, request.Items[i])
 			}
 		})
 	}
@@ -67,16 +70,39 @@ func (a *API) handleLookupRecords(w http.ResponseWriter, r *http.Request, scope 
 	send(w, 200, transport.RecordLookupResult{Items: items})
 }
 
-// lookupEntry reads one entry; its refusal is audited like the single read's.
-func (a *API) lookupEntry(ctx context.Context, scope corpus.Scope, index int, entry transport.RecordLookupEntry) transport.RecordLookupItem {
-	fail := func(err error) transport.RecordLookupItem {
-		status, e := errorResponse(err, publicerr.ContentUnavailable)
-		if auditErr := a.auditEmbeddedRefusal(ctx, status, e.Code); auditErr != nil {
-			_, e = errorResponse(publicerr.StorageUnavailable, nil)
+// recoveredLookupEntry runs lookupEntry on a worker goroutine, where no
+// net/http recovery applies: a panic answers that entry content_unavailable
+// instead of crashing the process, and the worker goes on with the next entry.
+func (a *API) recoveredLookupEntry(ctx context.Context, scope corpus.Scope, index int, entry transport.RecordLookupEntry) (item transport.RecordLookupItem) {
+	defer func() {
+		if r := recover(); r != nil {
+			// Never log the panic value itself: it may quote Record
+			// identifiers, content or credentials. Log only its type and stack.
+			slog.ErrorContext(ctx, "record lookup entry panicked",
+				"component", "lookup",
+				"panic_type", fmt.Sprintf("%T", r),
+				"stack", string(debug.Stack()),
+			)
+			item = a.lookupFailure(ctx, index, publicerr.ContentUnavailable)
 		}
-		correlateError(ctx, &e)
-		return transport.RecordLookupItem{Index: index, Error: &e}
+	}()
+	return a.lookupEntry(ctx, scope, index, entry)
+}
+
+// lookupFailure answers one entry with err; its refusal is audited like the
+// single read's.
+func (a *API) lookupFailure(ctx context.Context, index int, err error) transport.RecordLookupItem {
+	status, e := errorResponse(err, publicerr.ContentUnavailable)
+	if auditErr := a.auditEmbeddedRefusal(ctx, status, e.Code); auditErr != nil {
+		_, e = errorResponse(publicerr.StorageUnavailable, nil)
 	}
+	correlateError(ctx, &e)
+	return transport.RecordLookupItem{Index: index, Error: &e}
+}
+
+// lookupEntry reads one entry.
+func (a *API) lookupEntry(ctx context.Context, scope corpus.Scope, index int, entry transport.RecordLookupEntry) transport.RecordLookupItem {
+	fail := func(err error) transport.RecordLookupItem { return a.lookupFailure(ctx, index, err) }
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}

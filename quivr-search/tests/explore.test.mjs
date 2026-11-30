@@ -1634,3 +1634,73 @@ test("Explorer browse reads a page's Versions with one lookup", async () => {
   const single = lookupEngine({ lookup: "405" });
   assert.deepEqual(page, await single.explorer.page(new URLSearchParams()));
 });
+
+// A fake engine whose search hits `ids` in c1 and whose lookup answers through
+// `answer(body)`; every other Record read answers 404.
+function cachedVersionEngine(ids, answer) {
+  const lookups = [];
+  const gets = [];
+  const upstream = async (path, method = "GET", body) => {
+    if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+    if (path === "/v0/search")
+      return { status: 200, data: { items: ids.map((id, i) => ({ record_id: id, version_id: `ver_${id}`, rank: i + 1 })) } };
+    if (path === "/v0/records/lookup") {
+      lookups.push(body);
+      return { status: 200, data: { items: answer(body) } };
+    }
+    gets.push(`${method} ${path}`);
+    return { status: 404, data: { code: "not_found", message: "not found", retryable: false } };
+  };
+  const explorer = createExplorer({ upstream, picked: async () => ["c1"], demo: () => "c1", history: createHistory() });
+  return { explorer, lookups, gets };
+}
+
+const lookupVersion = (id) => imageVersion(id, `Title ${id}`, "2026-10-01T08:00:00Z", { withBlob: false });
+
+// A Version kept already is not read again when only its Record's source is
+// missing: the lookup entry names the Record alone.
+test("Explorer lookup omits version_id for a Version it keeps when only the Record's source is missing", async () => {
+  let withRecord = false;
+  const engine = cachedVersionEngine(["rec_a"], (body) =>
+    body.items.map((entry, index) => ({
+      index,
+      ...(withRecord ? { record: imageRecord(entry.record_id, "c1") } : {}),
+      ...(entry.version_id ? { version: lookupVersion(entry.record_id) } : {}),
+    })),
+  );
+  // The first lookup keeps the Version but not the source, whose single read
+  // then answers 404: the row is left out.
+  const first = await engine.explorer.page(new URLSearchParams({ q: "a" }));
+  assert.equal(first.items.length, 0);
+  assert.deepEqual(engine.lookups[0].items, [{ record_id: "rec_a", version_id: "ver_rec_a" }]);
+  assert.deepEqual(engine.gets, ["GET /v0/records/rec_a"]);
+
+  withRecord = true;
+  const second = await engine.explorer.page(new URLSearchParams({ q: "b" }));
+  assert.deepEqual(engine.lookups[1].items, [{ record_id: "rec_a" }], "a Version kept must not be read again");
+  assert.deepEqual(engine.gets, ["GET /v0/records/rec_a"], "the lookup answers the source, so no single read follows");
+  assert.deepEqual(
+    second.items.map((item) => item.record_id),
+    ["rec_a"],
+  );
+});
+
+// An answer whose index is not an in-range integer is matched by its position,
+// never to an Array property such as toString.
+test("Explorer lookup matches an answer with an invalid index by its position", async () => {
+  const ids = ["rec_a", "rec_b", "rec_c", "rec_d", "rec_e", "rec_f"];
+  const invalid = ["toString", "__proto__", "1", 99, -1, 1.5];
+  const engine = cachedVersionEngine(ids, (body) =>
+    body.items.map((entry, position) => ({
+      index: invalid[position],
+      record: imageRecord(entry.record_id, "c1"),
+      version: lookupVersion(entry.record_id),
+    })),
+  );
+  const page = await engine.explorer.page(new URLSearchParams({ q: "a" }));
+  assert.deepEqual(engine.gets, [], "every answer must fill the caches of its own entry");
+  assert.deepEqual(
+    page.items.map((item) => item.record_id),
+    ids,
+  );
+});
