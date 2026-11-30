@@ -54,14 +54,30 @@ func (c configuration) multimodalSendCaption() bool {
 	return c.RerankMultimodalSendCaption == nil || *c.RerankMultimodalSendCaption
 }
 
-// thumbnailsFor is the candidate-request thumbnails count for a photo leg:
-// zero (the field is omitted, the request is unchanged) unless multimodal
-// reranking is configured.
-func (c configuration) thumbnailsFor() int {
-	if !c.multimodalEnabled() {
+// thumbnailsFor is the candidate-request thumbnails count for a photo leg of
+// req: zero (the field is omitted, the request is unchanged) unless multimodal
+// reranking is configured and req will run the deep rerank that consumes them,
+// so the default profile, lexical mode and skip_rerank photo searches never
+// make the core fetch thumbnails only to discard them.
+func (c configuration) thumbnailsFor(req *quivrplugin.SearchRequest) int {
+	if !c.multimodalEnabled() || !deepRerankActive(req, c) {
 		return 0
 	}
 	return c.RerankMultimodalTopK
+}
+
+// multimodalBridgeEnabled reports whether VLM margins are mapped onto the text
+// reranker's scale by the configured affine bridge.
+func (c configuration) multimodalBridgeEnabled() bool { return c.RerankMultimodalScale > 0 }
+
+// multimodalReplacesText reports whether a successful multimodal call fully
+// determines the scores of its photos, whatever the text reranker said about
+// them: either every document of the scored set is a VLM photo and scores are
+// in logit space (the margins are used as they are), or the affine bridge is
+// configured. The text reranker pass over those photos is then redundant and
+// is skipped (they are text-scored only if the multimodal call fails).
+func (c configuration) multimodalReplacesText(allScoredAreVLMPhotos bool) bool {
+	return (allScoredAreVLMPhotos && c.RerankScoreSpace == "logit") || c.multimodalBridgeEnabled()
 }
 
 // validateMultimodal applies defaults and bounds to the multimodal knobs.
@@ -223,8 +239,23 @@ func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration
 // text reranker gave those same photos, which keeps the pooled distribution
 // (and the articles' scores) unchanged in scale while the photos' order and
 // relative strength come from the pixels. Fewer than two photos, or photos the
-// VLM cannot tell apart, keep their text scores in the mixed case.
+// VLM cannot tell apart, keep their text scores in the mixed case. When
+// rerank_multimodal_scale is set, the mixed case instead maps every VLM margin
+// m to scale*m + bias, a calibrated bridge that needs no text score at all.
+// Every replaced photo is marked MultimodalScored.
 func applyMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, margins map[*recordBundle]float64) int {
+	n := overlayMultimodalMargins(cfg, scored, scores, margins)
+	if n > 0 {
+		for _, b := range scored {
+			if _, ok := margins[b]; ok {
+				b.MultimodalScored = true
+			}
+		}
+	}
+	return n
+}
+
+func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, margins map[*recordBundle]float64) int {
 	if len(margins) == 0 || len(scored) != len(scores) {
 		return 0
 	}
@@ -240,6 +271,12 @@ func applyMultimodalMargins(cfg configuration, scored []*recordBundle, scores []
 	if len(idx) == len(scored) && cfg.RerankScoreSpace == "logit" {
 		for _, i := range idx {
 			scores[i] = margins[scored[i]]
+		}
+		return len(idx)
+	}
+	if cfg.multimodalBridgeEnabled() {
+		for _, i := range idx {
+			scores[i] = cfg.RerankMultimodalScale*margins[scored[i]] + cfg.RerankMultimodalBias
 		}
 		return len(idx)
 	}

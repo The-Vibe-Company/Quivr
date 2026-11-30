@@ -1,5 +1,5 @@
 id: newsroom.retrieve
-version: 0.4.0
+version: 0.5.0
 description: High-performance editorial hybrid and multimodal retrieval (Plugin API 0.24) supporting Text-to-Text, Text-to-Image, Image-to-Image, and mixed corpora with per-modality min-max calibration, visual query prefixing, rich candidate metadata, hydrated lead passages, deep candidate pools, optional HTTP cross-encoder reranking with pure-visual rank protection, inverted-pyramid aboutness signals, multi-view query expansion, and calibrated recall-band support.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
@@ -442,10 +442,86 @@ configuration:
         description: Minimum top-1 reranker score for the relevance floor to apply.
       relevance_cutoff_min_keep:
         type: integer
-        minimum: 1
+        minimum: 0
         maximum: 400
         default: 3
-        description: Number of leading Records the relevance floor never removes, so results are never emptied.
+        description: Number of leading Records the relevance floor never removes. 0 lets the floor empty the result when every reranked Record falls below it.
+      abstention_logit_floor:
+        type: number
+        minimum: -30
+        maximum: 30
+        description: Opt-in zero-relevance abstention in rerank_score_space. When set and every Record the deep reranker scored falls below it, the search returns no results, unless a photo the text reranker could not judge (a near-captionless photo not scored by the multimodal reranker) has a Stage-1 visual CARZ z-score of at least abstention_carz_floor. It reads the raw reranker scores, independently of the confidence-gated blend and of relevance_cutoff_conf, so a genuine hit scoring above the floor keeps the whole result. Unset disables it.
+      abstention_carz_floor:
+        type: number
+        minimum: 0
+        maximum: 20
+        default: 4.2
+        description: Stage-1 visual CARZ z-score from which a near-captionless photo vetoes zero-relevance abstention (the default matches moor_peakness_tau, the peakness of a real visual match).
+      rerank_multimodal_scale:
+        type: number
+        minimum: 0
+        maximum: 10
+        default: 0
+        description: Opt-in calibrated affine bridge for mixed text+photo pools. Above 0, every multimodal margin m becomes rerank_multimodal_scale * m + rerank_multimodal_bias on the text reranker's scale (instead of being z-scored onto the text scores of the same photos), so those photos are no longer sent to the text reranker. 0 keeps the per-reranker z-score mapping.
+      rerank_multimodal_bias:
+        type: number
+        minimum: -30
+        maximum: 30
+        default: 0
+        description: Offset of the multimodal affine bridge (see rerank_multimodal_scale).
+      rerank_query_snippets:
+        type: boolean
+        default: false
+        description: Opt-in query-focused text surrogates for the deep reranker. A text zone longer than its budget keeps its opening plus the window with the most distinct query aspects instead of being cut at its end, and the budget is split across [LEAD] and the matched passage so a long lead never pushes the matched passage out.
+      rerank_metadata_header:
+        type: boolean
+        default: false
+        description: Opt-in compact CommonMetadata line ([DATE], [LOCATION], [TOPICS]) after the [TITLE] of text reranker documents, within the same rerank_max_doc_chars budget. Photo documents already carry this metadata.
+      bm25_soft_and_ratio:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0
+        description: Opt-in soft-AND for the text BM25 legs (Plugin API 0.24 keyword_match). When the lexical query has at least bm25_soft_and_min_aspects distinct tokens, a Record must match at least ceil(ratio * tokens) of them in one keyword property. 0 keeps the plain or.
+      bm25_soft_and_min_aspects:
+        type: integer
+        minimum: 2
+        maximum: 32
+        default: 3
+        description: Fewest distinct lexical query tokens for bm25_soft_and_ratio to apply.
+      split_visual_joint_buckets:
+        type: boolean
+        default: false
+        description: Opt-in separate calibration buckets for whole-image (visual_full) and joint image+text segments, whose cosine scales differ, instead of one raw-max image bucket. The joint bucket uses carz_joint_mu and carz_joint_sigma under the CARZ calibrations; both buckets remain the image modality.
+      carz_joint_mu:
+        type: number
+        minimum: -1
+        maximum: 1
+        default: 0.53
+        description: Static null mean of joint image+text dense scores when split_visual_joint_buckets is set.
+      carz_joint_sigma:
+        type: number
+        exclusiveMinimum: 0
+        maximum: 1
+        default: 0.032
+        description: Static null standard deviation of joint image+text dense scores; also the floor of the query-conditioned estimate.
+      entity_gate_mode:
+        type: string
+        enum: [single, multi]
+        default: single
+        description: Entity gate variant (with entity_gate_strength above 0). "single" requires the rarest query aspect. "multi" requires up to the two rarest discriminating query terms (named entities first), matches named entities on their exact folded form so the light stemmer never conflates a name with another word, and penalizes a Record by the share of those terms it lacks.
+      entity_gate_proximity:
+        type: number
+        minimum: 0
+        maximum: 2
+        default: 0
+        description: With entity_gate_mode "multi", the extra penalty (in units of entity_gate_strength) for a Record that does not hold adjacent query terms within 3 content tokens of each other, scaled by the share of such pairs it breaks; pairs every or no Record holds are ignored. 0 disables it.
+      near_dup_jaccard:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0
+        description: Opt-in pre-rerank near-duplicate folding. A text Record whose title+lead token set has at least this Jaccard similarity with a higher-ranked Record of the rerank window moves past everything the reranker scores (the rerank window and, on the full tier, the Recall Band), so the reranker scores distinct stories; folded Records stay in the result. Photos are never folded. 0 disables it.
       rerank_visual_mode:
         type: string
         enum: [preserve_rank, rerank_all, skip_rerank]
@@ -467,7 +543,7 @@ configuration:
         minimum: 1
         maximum: 10000
         default: 500
-        description: Timeout of the multimodal reranker call, which runs concurrently with the text reranker; on error or timeout the photos keep their text-reranker margins.
+        description: Timeout of the multimodal reranker call, which runs concurrently with the text reranker; on error or timeout the photos keep (or, when their text pass was skipped, get) their text-reranker margins.
       rerank_multimodal_instruction:
         type: string
         maxLength: 2048
