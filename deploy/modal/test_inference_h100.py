@@ -1171,5 +1171,34 @@ class CudaTransferTest(unittest.TestCase):
         self.assertEqual(pixels.moved, ('cuda', None, True))
 
 
+class EmbedderLoadTest(unittest.TestCase):
+    def test_load_builds_the_bf16_embedder_with_the_torchvision_image_processor(self):
+        class Stop(Exception):
+            pass
+
+        calls = []
+
+        def sentence_transformer(*args, **kwargs):
+            calls.append((args, kwargs))
+            raise Stop  # the embedder kwargs are all this test needs; skip the reranker load
+
+        module, _ = load_entrypoint()
+        licences = {'/models/embedder/README.md': module.EMBEDDER[2],
+                    '/models/reranker/README.md': module.RERANKER_LICENSE}
+        card = types.SimpleNamespace(
+            load=lambda path: types.SimpleNamespace(data=types.SimpleNamespace(license=licences[path])))
+        fakes = {
+            'torch': types.SimpleNamespace(bfloat16='bfloat16'),
+            'huggingface_hub': types.SimpleNamespace(ModelCard=card),
+            'sentence_transformers': types.SimpleNamespace(SentenceTransformer=sentence_transformer),
+            'transformers': types.SimpleNamespace(AutoModelForCausalLM=None, AutoTokenizer=None),
+        }
+        with patch.dict(sys.modules, fakes), self.assertRaises(Stop):
+            module.Inference.load(object.__new__(module.Inference))
+        self.assertEqual(calls, [(('/models/embedder',), {
+            'device': 'cuda', 'local_files_only': True, 'config_kwargs': {'audio_config': None},
+            'model_kwargs': {'dtype': 'bfloat16'}, 'processor_kwargs': {'backend': 'torchvision'}})])
+
+
 if __name__ == '__main__':
     unittest.main()
