@@ -2,13 +2,20 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
+	"os"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // Owns the single-round-trip SQL merge and corpus scope fencing in Hydrate:
@@ -190,4 +197,184 @@ func TestHydrateSQLMasksEmbeddingCoverage(t *testing.T) {
 	if strings.Replace(strings.ReplaceAll(masked, " AND NOT coalesce(($10::boolean[])[n::integer],false)", ""), " AND NOT coalesce(($10::boolean[])[c.n::integer],false)", "", 1) != hydrateSQL(acl) {
 		t.Fatal("the mask must change nothing but the embedding-coverage gates")
 	}
+}
+
+// stallingProxy forwards TCP connections to a PostgreSQL server until
+// stall is called, after which its open connections forward nothing more, as
+// a backend or network path that stops answering, and new ones are refused.
+type stallingProxy struct {
+	listener net.Listener
+	upstream string
+	stalled  chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	conns    []net.Conn
+}
+
+func newStallingProxy(t *testing.T, upstream string) *stallingProxy {
+	t.Helper()
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := &stallingProxy{listener: l, upstream: upstream, stalled: make(chan struct{})}
+	t.Cleanup(func() { _ = l.Close(); p.closeAll() })
+	go func() {
+		for {
+			client, err := l.Accept()
+			if err != nil {
+				return
+			}
+			select {
+			case <-p.stalled:
+				_ = client.Close()
+				continue
+			default:
+			}
+			server, err := net.Dial("tcp", upstream)
+			if err != nil {
+				_ = client.Close()
+				continue
+			}
+			p.mu.Lock()
+			p.conns = append(p.conns, client, server)
+			p.mu.Unlock()
+			go p.pipe(client, server)
+			go p.pipe(server, client)
+		}
+	}()
+	return p
+}
+
+// pipe copies from src to dst until either closes or the proxy stalls.
+func (p *stallingProxy) pipe(src, dst net.Conn) {
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := src.Read(buf)
+		select {
+		case <-p.stalled:
+			return
+		default:
+		}
+		if n > 0 {
+			if _, werr := dst.Write(buf[:n]); werr != nil {
+				return
+			}
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (p *stallingProxy) stall() { p.once.Do(func() { close(p.stalled) }) }
+
+// closeAll closes every proxied connection, so whatever still waits on a
+// stalled one fails at once.
+func (p *stallingProxy) closeAll() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.conns {
+		_ = c.Close()
+	}
+	p.conns = nil
+}
+
+// Owns the end of a hydration shard's snapshot transaction: it rolls back
+// even after the search's context ended and returns the clean connection to
+// the pool, and a ROLLBACK that stalls gives up after snapshotRollbackTimeout
+// and closes its connection, never holding it or pooling it in an unknown
+// transaction state.
+func TestSnapshotRollbackNeverPoolsAPoisonedConnection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	path := os.Getenv("QUIVR_ADAPTER_CONFIG")
+	if path == "" {
+		t.Skip("real PostgreSQL suite runs inside make adapter-postgres")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		DatabaseURL string `json:"database_url"`
+	}
+	if err = json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := newStallingProxy(t, net.JoinHostPort(poolCfg.ConnConfig.Host, strconv.Itoa(int(poolCfg.ConnConfig.Port))))
+	poolCfg.ConnConfig.Host, poolCfg.ConnConfig.Port = "127.0.0.1", uint16(proxy.listener.Addr().(*net.TCPAddr).Port)
+	poolCfg.ConnConfig.Fallbacks = nil
+	newPool := func() *pgxpool.Pool {
+		t.Helper()
+		pool, err := pgxpool.NewWithConfig(ctx, poolCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(pool.Close)
+		return pool
+	}
+	snapshotConn := func(pool *pgxpool.Pool) *pgxpool.Conn {
+		t.Helper()
+		conn, err := pool.Acquire(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err = exportSnapshot(ctx, conn); err != nil {
+			t.Fatal(err)
+		}
+		return conn
+	}
+
+	// The search's context has ended: the rollback still runs, and the idle
+	// connection goes back to the pool.
+	pool := newPool()
+	conn := snapshotConn(pool)
+	pid := conn.Conn().PgConn().PID()
+	ended, end := context.WithCancel(ctx)
+	end()
+	endSnapshot(ended, conn)
+	reused, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reused.Conn().PgConn().PID() != pid || reused.Conn().PgConn().TxStatus() != 'I' {
+		t.Fatalf("after a rolled-back snapshot the pool handed out backend %d in transaction state %q; want backend %d idle", reused.Conn().PgConn().PID(), reused.Conn().PgConn().TxStatus(), pid)
+	}
+	reused.Release()
+	pool.Close()
+
+	// The backend stops answering inside the snapshot: ROLLBACK gives up
+	// after its timeout and the connection is closed, not pooled.
+	defer func(timeout time.Duration) { snapshotRollbackTimeout = timeout }(snapshotRollbackTimeout)
+	snapshotRollbackTimeout = 100 * time.Millisecond
+	pool = newPool()
+	conn = snapshotConn(pool)
+	raw := conn.Conn()
+	proxy.stall()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		endSnapshot(ctx, conn)
+	}()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		// Unblock the ROLLBACK, so the pool can close.
+		proxy.closeAll()
+		<-done
+		t.Fatal("ROLLBACK on a stalled backend did not give up")
+	}
+	if !raw.IsClosed() {
+		t.Fatal("a connection whose ROLLBACK failed stayed open")
+	}
+	if idle := pool.Stat().IdleConns(); idle != 0 {
+		t.Fatalf("pool holds %d idle connections; want the failed one never pooled", idle)
+	}
+	// The closed connection's goodbye waits on the stalled socket otherwise.
+	proxy.closeAll()
 }

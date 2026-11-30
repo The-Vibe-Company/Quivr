@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -1071,7 +1072,7 @@ func exportSnapshot(ctx context.Context, conn *pgxpool.Conn) (string, error) {
 		err = fmt.Errorf("postgres: unexpected snapshot identifier %q", snapshot)
 	}
 	if err != nil {
-		_, _ = conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+		rollbackSnapshot(ctx, conn)
 	}
 	return snapshot, err
 }
@@ -1079,8 +1080,24 @@ func exportSnapshot(ctx context.Context, conn *pgxpool.Conn) (string, error) {
 // endSnapshot ends a shard's read-only transaction and releases its
 // connection; the pool closes a connection left inside a transaction.
 func endSnapshot(ctx context.Context, conn *pgxpool.Conn) {
-	_, _ = conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+	rollbackSnapshot(ctx, conn)
 	conn.Release()
+}
+
+// snapshotRollbackTimeout bounds the ROLLBACK that ends a shard's
+// transaction, so a stalled backend cannot hold its connection forever.
+var snapshotRollbackTimeout = 2 * time.Second
+
+// rollbackSnapshot rolls conn's transaction back within
+// snapshotRollbackTimeout, even after ctx ends. When the rollback fails,
+// conn is closed, so releasing it destroys it instead of returning a
+// connection in an unknown transaction state to the pool.
+func rollbackSnapshot(ctx context.Context, conn *pgxpool.Conn) {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), snapshotRollbackTimeout)
+	defer cancel()
+	if _, err := conn.Exec(cleanup, "ROLLBACK"); err != nil {
+		_ = conn.Conn().Close(cleanup)
+	}
 }
 
 // errShardPanicked reports a shard that panicked; the panic is logged.

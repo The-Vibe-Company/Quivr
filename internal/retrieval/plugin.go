@@ -1347,9 +1347,11 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 			}
 			wave := unique[st.next:min(len(unique), st.next+size)]
 			st.next += len(wave)
-			// Only a vector leg reads a hit's embedding coverage (below); a
-			// segment that no leg of the wave asks it of skips its seeks.
-			needsEmbedding := c.Primitive == plugins.PrimitiveNearVector || q.EvaluationPlugin != ""
+			// Only a purely lexical leg never reports a hit's embedding
+			// identity: a hybrid or vector hit carries its vector space and
+			// embedding artifact. A segment that only bm25 legs of the wave
+			// ask for skips its embedding-coverage seeks.
+			needsEmbedding := c.Primitive != plugins.PrimitiveBM25 || q.EvaluationPlugin != ""
 			idxs := make([]int, len(wave))
 			for j, f := range wave {
 				key := hydrateKey{
