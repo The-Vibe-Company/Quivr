@@ -187,7 +187,9 @@ def decide(evaluations: list[Evaluation], record: dict[str, Any], configuration:
     ``sigmoid(joint_wz * raw_margin + joint_wc * max_cosine + joint_b)`` instead of by the classifier's own score.
     When the classifier has ``article_polarity_probes`` on, its two article probes are asked once for the whole batch
     (never per alert, and not at all when no pair is jointly scored) and add ``w_neg * z_neg + w_down * z_down``
-    to that logit. A probe failure propagates like any classifier failure.
+    to that logit. When the classifier has a ``title_nli`` scorer, the (title, description) pairs of the jointly
+    scored alerts are judged in one call for the batch, and ``w_lpC * log(p_contradiction) + w_lpE * log(p_entailment)``
+    joins the logit; an article without a title skips it. A probe or NLI failure propagates like any classifier failure.
     """
     state = article_state(record, configuration)
     who = f"{classifier.name} ({classifier.model})"
@@ -210,13 +212,16 @@ def decide(evaluations: list[Evaluation], record: dict[str, Any], configuration:
     margins: dict[str, tuple[float, float]] = {}
     scores: dict[str, float] = {}
     probe_term: float | None = None
+    nli_terms: dict[str, float] = {}
     if asked and hasattr(classifier, "judge_with_margins") and any(joint_calibration(e, configuration) for e in asked):
         margins = classifier.judge_with_margins(state.value, descriptions)  # type: ignore[attr-defined]
         scores = {description: score for description, (score, _) in margins.items()}
-        if getattr(classifier, "article_polarity_probes", False) and any(
-                joint_calibration(e, configuration) and e.id in cosines for e in asked):
+        joint_descriptions = sorted({description_of(e) for e in asked if joint_calibration(e, configuration) and e.id in cosines})
+        if getattr(classifier, "article_polarity_probes", False) and joint_descriptions:
             probes = classifier.article_polarity_margins(state.value)  # type: ignore[attr-defined]
             probe_term = sum(w * z for w, z in zip(classifier.article_probe_weights, probes))  # type: ignore[attr-defined]
+        if getattr(classifier, "title_nli", None) is not None and joint_descriptions:
+            nli_terms = classifier.title_nli_terms(state.value, joint_descriptions)  # type: ignore[attr-defined]
     elif asked:
         scores = classifier.judge(state.value, descriptions)
     decisions = []
@@ -229,7 +234,8 @@ def decide(evaluations: list[Evaluation], record: dict[str, Any], configuration:
         joint = joint_calibration(evaluation, configuration)
         cosine = cosines.get(evaluation.id)
         if joint is not None and cosine is not None and description in margins:
-            score = sigmoid(joint[0] * margins[description][1] + joint[1] * cosine + (probe_term or 0.0) + joint[2])
+            score = sigmoid(joint[0] * margins[description][1] + joint[1] * cosine + (probe_term or 0.0)
+                            + nli_terms.get(description, 0.0) + joint[2])
         score = round(score, 4)
         threshold = threshold_of(evaluation, configuration)
         if score < threshold:
@@ -242,6 +248,8 @@ def decide(evaluations: list[Evaluation], record: dict[str, Any], configuration:
             details["joint"] = joint is not None
             if joint is not None and probe_term is not None:
                 details["article_probes"] = True
+            if joint is not None and description in nli_terms:
+                details["title_nli"] = True
         explanation = f"{who} judged that the article fits the description: score {score:.2f}, threshold {threshold:.2f}."
         decisions.append(match(evaluation, explanation, part_keys=state.part_keys or None, details=details))
     return decisions

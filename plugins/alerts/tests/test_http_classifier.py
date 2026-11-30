@@ -9,9 +9,11 @@ Run: python3 -m unittest discover -s tests
 import json
 import math
 import os
+import sys
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from quivr_plugin import RetryableError, TerminalError
@@ -19,6 +21,7 @@ from quivr_plugin import RetryableError, TerminalError
 from alerts import rule
 from alerts.http_classifier import HTTPClassifier
 from alerts.jev import Jev
+from alerts.title_nli import ONNXTitleNLIScorer
 from support import handler_decisions, reply
 
 STRIKE = "Dockers on strike at a harbour"
@@ -457,6 +460,114 @@ class Probes(Endpoint):
         decisions = self.ask([(STRIKE, self.PLAIN)], Margins(), self.near([4, 3]))
         self.assertEqual(self.score(decisions), 0.9814)
         self.assertEqual(self.requests, [])
+
+
+class FakeNLI:
+    """A TitleNLIScorer that answers fixed (p_contradiction, p_entailment) per description and records its calls."""
+
+    name = "fake NLI"
+
+    def __init__(self, answers=None, error=None, raw=None):
+        self.answers, self.error, self.raw, self.calls = answers or {}, error, raw, []
+
+    def score(self, pairs):
+        self.calls.append(list(pairs))
+        if self.error:
+            raise self.error
+        return self.raw if self.raw is not None else [self.answers.get(hypothesis, (0.1, 0.1)) for _, hypothesis in pairs]
+
+
+class TitleNLI(Endpoint):
+    """Title NLI soft features: one scorer call per article, log-probabilities added to the joint logit; off unless set."""
+
+    # Reference full-fit joint values of the title NLI model, with w_lpC, w_lpE = -0.3580, 0.3528.
+    JOINT = {"stage1_gate_threshold": 0.6, "joint_wz": 0.7013, "joint_wc": 22.8464, "joint_b": -16.9639}
+
+    def ask(self, evaluations, classifier, query_vectors, parts=PARTS):
+        with patch.object(rule, "classifier", lambda: classifier):
+            return handler_decisions(
+                [({"kind": "described", "description": d, "meaning_check": "classifier"}, c) for d, c in evaluations],
+                parts=parts, query_vectors=[{"vector_space_id": SPACE, "vector": v} for v in query_vectors],
+                record={"vector_space_id": SPACE, "vectors_ready": True})
+
+    def details(self, decisions, index=0):
+        return decisions[index]["evidence"]["details"]
+
+    def test_title_nli_is_off_by_default_and_keeps_the_joint_score(self):
+        client = HTTPClassifier.from_environment({"ALERTS_CLASSIFY_URL": self.url})
+        self.assertIsNone(client.title_nli)
+        self.assertEqual(client.title_nli_weights, (-0.3580, 0.3528))
+        decisions = self.ask([(STRIKE, self.JOINT)], client, [[4, 3]])
+        # 0.7013 * 3 + 22.8464 * 0.8 - 16.9639 = 3.41712, cosine 0.8 against the stored [1, 0].
+        self.assertEqual(self.details(decisions)["score"], 0.9682)
+        self.assertNotIn("title_nli", self.details(decisions))
+        self.assertEqual(len(self.requests), 1)
+
+    def test_one_call_judges_every_gated_pair_and_a_contradicting_title_flips_the_decision(self):
+        nli = FakeNLI({STRIKE: (0.05, 0.80), STRIKE + " today": (0.97, 0.0)})
+        decisions = self.ask([(STRIKE, self.JOINT), (STRIKE + " today", self.JOINT), (VISAS, self.JOINT)],
+                             self.client(title_nli=nli), [[4, 3], [4, 3], [-1, 0]])
+        title = STATE["title"]
+        self.assertEqual(nli.calls, [[(title, STRIKE), (title, STRIKE + " today")]])  # VISAS is pruned by the gate
+        # 3.41712 - 0.3580 * ln(0.05) + 0.3528 * ln(0.80) = 4.41087
+        self.assertEqual((decisions[0]["decision"], self.details(decisions)["score"]), ("match", 0.988))
+        self.assertTrue(self.details(decisions)["title_nli"])
+        # p_entailment 0 is clamped to 1e-6: 3.41712 - 0.3580 * ln(0.97) + 0.3528 * ln(1e-6) = -1.44609, a no_match
+        # although the classifier alone (raw margin +3) and the plain joint score (0.9682) say match.
+        self.assertEqual(decisions[1]["decision"], "no_match")
+        self.assertIn("0.19", decisions[1]["evidence"]["explanation"])
+        self.assertEqual(decisions[2]["decision"], "no_match")
+
+    def test_no_call_without_a_jointly_scored_pair_or_without_a_title(self):
+        nli = FakeNLI()
+        client = self.client(title_nli=nli)
+        self.ask([(STRIKE, {})], client, [[4, 3]])                                                  # no joint values
+        self.ask([(STRIKE, {"joint_wz": 1, "joint_wc": 1, "joint_b": 0})], client, [[4, 3]])          # no gate: no cosine
+        self.ask([(STRIKE, {**self.JOINT, "stage1_gate_threshold": 0.9})], client, [[4, 3]])          # pruned
+        decisions = self.ask([(STRIKE, self.JOINT)], client, [[4, 3]], parts=PARTS[1:])             # no title Part
+        self.assertEqual(nli.calls, [])
+        self.assertEqual(self.details(decisions)["score"], 0.9682)
+        self.assertNotIn("title_nli", self.details(decisions))
+
+    def test_a_scorer_failure_or_invalid_answer_is_reported_and_never_neutral(self):
+        cases = [(FakeNLI(error=RetryableError("classifier_unavailable", "busy")), RetryableError, "classifier_unavailable"),
+                 (FakeNLI(error=TerminalError("classifier_misconfigured", "bad")), TerminalError, "classifier_misconfigured"),
+                 *((FakeNLI(raw=raw), TerminalError, "classifier_invalid_answer")
+                   for raw in ([], [(0.5, 0.5), (0.5, 0.5)], [(1.5, 0.1)], [(float("nan"), 0.1)], [(0.5,)], "0.5"))]
+        for nli, error, code in cases:
+            with self.subTest(raw=nli.raw, error=nli.error), self.assertRaises(error) as caught:
+                self.ask([(STRIKE, self.JOINT)], self.client(title_nli=nli), [[4, 3]])
+            self.assertEqual(caught.exception.code, code)
+
+    def test_the_environment_configures_the_onnx_scorer_and_refuses_invalid_settings(self):
+        env = {"ALERTS_CLASSIFY_URL": self.url}
+        model = {"ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH": "/nonexistent/model.onnx"}
+        fakes = {name: SimpleNamespace() for name in ("onnxruntime", "numpy", "tokenizers")}
+        weights = "ALERTS_CLASSIFY_TITLE_NLI_WEIGHTS"
+        with patch.object(ONNXTitleNLIScorer, "__init__", lambda self, *a, **k: setattr(self, "args", (a, k))):
+            client = HTTPClassifier.from_environment({**env, **model, "ALERTS_CLASSIFY_TITLE_NLI_TOKENIZER_PATH": " /t/tokenizer.json ",
+                                                      "ALERTS_CLASSIFY_TITLE_NLI_LABELS": "contradiction, neutral, entailment",
+                                                      weights: "-0.5, 0.25"})
+            for value in ("1", "1,2,3", "a,b", "nan,1", "1e9,0"):
+                with self.subTest(weights=value), self.assertRaises(TerminalError) as caught:
+                    HTTPClassifier.from_environment({**env, **model, weights: value})
+                self.assertEqual(caught.exception.code, "classifier_misconfigured")
+                self.assertIn("w_lpC and w_lpE", caught.exception.message)
+        self.assertEqual(client.title_nli.args, (("/nonexistent/model.onnx", "/t/tokenizer.json"),
+                                                 {"labels": ["contradiction", "neutral", "entailment"]}))
+        self.assertEqual(client.title_nli_weights, (-0.5, 0.25))
+        invalid = [({name: "x"}, "needs ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH") for name in (
+            "ALERTS_CLASSIFY_TITLE_NLI_TOKENIZER_PATH", "ALERTS_CLASSIFY_TITLE_NLI_LABELS", weights)]
+        invalid += [(model, "/nonexistent/model.onnx is not a file")]
+        for extra, reason in invalid:
+            with self.subTest(extra=extra), patch.dict(sys.modules, fakes), self.assertRaises(TerminalError) as caught:
+                HTTPClassifier.from_environment({**env, **extra})
+            self.assertEqual(caught.exception.code, "classifier_misconfigured")
+            self.assertIn(reason, caught.exception.message)
+        # Enabled without the runtime installed fails clearly instead of scoring without the title terms.
+        with patch.dict(sys.modules, {"onnxruntime": None}), self.assertRaises(TerminalError) as caught:
+            HTTPClassifier.from_environment({**env, **model})
+        self.assertIn("onnxruntime is not installed", caught.exception.message)
 
 
 if __name__ == "__main__":
