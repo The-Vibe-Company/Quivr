@@ -125,7 +125,15 @@ if MM_RERANKER_ENABLED:
     gpu_image = gpu_image.run_function(
         cache_model, args=(MM_RERANKER_MODEL, MM_RERANKER_REVISION, MM_RERANKER_LICENSE, '/models/mm_reranker',
                            None, ['README.md', '*.json', '*.txt', '*.jinja', '*.safetensors', '1_LogitScore/*']))
-gpu_image = gpu_image.env({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'TOKENIZERS_PARALLELISM': 'true'})
+DEPLOY_ENV = {
+    'RERANKER_MODEL': RERANKER_MODEL,
+    'RERANKER_QUANT': RERANKER_QUANT,
+    'MM_RERANKER_MODEL': MM_RERANKER_MODEL,
+}
+gpu_image = gpu_image.env({
+    'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'TOKENIZERS_PARALLELISM': 'true',
+    **DEPLOY_ENV,
+})
 
 
 def _cache_seq_length(cache):
@@ -528,7 +536,7 @@ class Inference:
 
 
 # Authentication and validation run on CPU before any GPU dispatch; GPU containers never see the key.
-web_image = _local_files(modal.Image.debian_slim(python_version='3.12'))
+web_image = _local_files(modal.Image.debian_slim(python_version='3.12')).env(DEPLOY_ENV)
 
 
 @app.function(image=web_image,

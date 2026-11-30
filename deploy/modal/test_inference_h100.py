@@ -62,6 +62,13 @@ def load_entrypoint(env=None):
     recorded = {'cls': [], 'function': [], 'concurrent': [], 'method': []}
 
     class FakeImage:
+        def __init__(self):
+            self.env_vars = {}
+
+        def env(self, mapping):
+            self.env_vars.update(mapping)
+            return self
+
         def __getattr__(self, _name):
             return lambda *args, **kwargs: self
 

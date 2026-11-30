@@ -54,6 +54,11 @@ class EntrypointTest(unittest.TestCase):
         (cls,) = recorded['cls']  # still exactly one GPU class: co-located, never a second container
         self.assertEqual((cls['gpu'], cls['max_containers']), ('H100', 1))
         self.assertEqual(module.EMBEDDER[0], 'google/embeddinggemma-2')
+        (gateway,) = recorded['function']
+        for image in (cls['image'], gateway['image']):
+            self.assertEqual(image.env_vars['MM_RERANKER_MODEL'], MM_MODEL)
+            self.assertEqual(image.env_vars['RERANKER_MODEL'], RERANKER)
+            self.assertEqual(image.env_vars['RERANKER_QUANT'], 'bf16')
 
     def test_unknown_model_is_refused_at_import(self):
         for model in ('Qwen/Qwen3-VL-Reranker-8B', 'some/other-model', ''):
