@@ -75,6 +75,10 @@ const MODALITY_ONLY_REJECTION_CODES = new Set([
 const MAX_CORPORA = 16;
 const MAX_FALLBACK_PAGES = 5;
 const NO_MODALITY_TTL_MS = 30_000;
+// How long past its TTL a rejection still leaves its corpus out of a mixed
+// search while one background probe re-checks it: an expired entry no longer
+// costs the user a refused search, a per-corpus fan-out and a re-search.
+const NO_MODALITY_STALE_MS = 10 * 60_000;
 const IMAGE_SOURCE_TYPES = ["image", "photo"];
 const TEXT_SOURCE_TYPES = [
   "news_item",
@@ -760,20 +764,63 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     }
   }
 
-  function splitModalityCache(ids) {
+  // Splits the corpora of a mixed image search into those to search and those
+  // a cached rejection leaves out. A rejection past its TTL but within
+  // NO_MODALITY_STALE_MS still leaves its corpus out, and one background probe
+  // of that corpus alone refreshes or clears it (a corpus rebuilt since is
+  // searched again from the next request). When stale rejections alone would
+  // leave nothing to search, they are dropped and the corpora probed in line.
+  function splitModalityCache(ids, probeBody) {
     const now = Date.now();
     const candidates = [];
     const skipped = [];
+    const stale = [];
     for (const id of ids) {
       const cached = noModalityUntil.get(id);
       if (cached && cached.until > now) {
         skipped.push({ corpus_id: id, fields: [], reason: cached.reason });
+      } else if (cached && probeBody && cached.until + NO_MODALITY_STALE_MS > now) {
+        stale.push({ corpus_id: id, fields: [], reason: cached.reason });
       } else {
         if (cached) noModalityUntil.delete(id);
         candidates.push(id);
       }
     }
+    if (stale.length && candidates.length) {
+      for (const entry of stale) revalidateModality(entry.corpus_id, probeBody);
+      skipped.push(...stale);
+    } else {
+      for (const { corpus_id: id } of stale) {
+        noModalityUntil.delete(id);
+        candidates.push(id);
+      }
+    }
     return { candidates, skipped };
+  }
+
+  // One probe at a time per corpus, detached from any browser request: the
+  // smallest image search of that corpus alone. A refusal is cached again; an
+  // answer, or a failure that says nothing of the filter, clears the entry.
+  const modalityProbes = new Set();
+  function revalidateModality(id, body) {
+    if (modalityProbes.has(id)) return;
+    modalityProbes.add(id);
+    const probe = {
+      query: body.query,
+      corpus_ids: [id],
+      limit: 1,
+      ...(body.include_media ? { include_media: true } : {}),
+      filter: { modalities: ["image"] },
+    };
+    (async () => upstream("/v0/search", "POST", probe, READ_TIMEOUT_MS))()
+      .then(
+        (response) => {
+          if (isModalitySearchIsolated(response)) rememberNoModality(id, modalityExclusionReason(response));
+          else noModalityUntil.delete(id);
+        },
+        () => noModalityUntil.delete(id),
+      )
+      .finally(() => modalityProbes.delete(id));
   }
 
   // Fallback for image browse on corpora without metadata filtering: scan
@@ -1311,7 +1358,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
 
       // Fast path across mixed corpora: skip corpora recently cached as lacking modality support.
       if (ids.length > 1) {
-        const { candidates, skipped } = splitModalityCache(ids);
+        const { candidates, skipped } = splitModalityCache(ids, body);
         if (candidates.length === 0) {
           response = { status: 200, data: { items: [] } };
           left = skipped;

@@ -9,6 +9,7 @@ import (
 	"runtime/debug"
 	"sync"
 
+	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 	transport "github.com/The-Vibe-Company/quivr/internal/transport/generated"
@@ -106,16 +107,47 @@ func (a *API) lookupEntry(ctx context.Context, scope corpus.Scope, index int, en
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
+	// The Version read runs beside the Record read, so an entry costs the
+	// slower of the two instead of their sum. The Record answer still decides
+	// first: a refused or absent Record cancels the Version read and its
+	// result is never sent.
+	type versionRead struct {
+		version content.Version
+		err     error
+	}
+	var versionDone chan versionRead
+	versionCtx, cancelVersion := context.WithCancel(ctx)
+	defer cancelVersion()
+	if entry.VersionId != nil {
+		versionDone = make(chan versionRead, 1)
+		versionID := *entry.VersionId
+		go func() {
+			// No caller's recovery reaches this goroutine: a panic fails the entry.
+			defer func() {
+				if r := recover(); r != nil {
+					slog.ErrorContext(ctx, "record lookup version read panicked",
+						"component", "lookup",
+						"panic_type", fmt.Sprintf("%T", r),
+						"stack", string(debug.Stack()),
+					)
+					versionDone <- versionRead{err: publicerr.ContentUnavailable}
+				}
+			}()
+			v, err := a.Content.Version(versionCtx, scope, entry.RecordId, versionID)
+			versionDone <- versionRead{v, err}
+		}()
+	}
 	record, err := a.Content.Record(ctx, scope, entry.RecordId)
 	if err != nil {
 		return fail(err)
 	}
 	wire := recordToTransport(record)
 	item := transport.RecordLookupItem{Index: index, Record: &wire}
-	if entry.VersionId == nil {
+	if versionDone == nil {
 		return item
 	}
-	version, err := a.Content.Version(ctx, scope, entry.RecordId, *entry.VersionId)
+	read := <-versionDone
+	version, err := read.version, read.err
 	if err != nil {
 		return fail(err)
 	}
