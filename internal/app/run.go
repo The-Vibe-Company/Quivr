@@ -1088,12 +1088,15 @@ func Run(command string, args ...string) error {
 			servers = append(servers, &http.Server{Addr: cfg.Listen, Handler: handler, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16384})
 		}
 	} else {
+		// Every worker loop shares one tracker, so concurrent document attempts
+		// share their lease statements.
+		attemptTracker := postgres.NewQueueTracker(pool, 0)
 		if workerSettings.Serves(workqueue.Live) {
 			// Monitoring evaluation keeps its durable state in PostgreSQL and runs
 			// independently of Temporal availability.
 			loops.Go(func(ctx context.Context) {
 				evaluation := postgres.EvaluationStore{Pool: pool}
-				monitoring.Engine{Store: evaluation, Versions: versionParts{content: contents, metadata: evaluation, vectors: baseline}, Evaluators: evaluators, Workers: 4, Lease: time.Minute, Metrics: evaluationMetrics, Matched: recorder.Matched}.Run(workqueue.WithTracker(ctx, postgres.QueueTracker{Pool: pool}))
+				monitoring.Engine{Store: evaluation, Versions: versionParts{content: contents, metadata: evaluation, vectors: baseline}, Evaluators: evaluators, Workers: 4, Lease: time.Minute, Metrics: evaluationMetrics, Matched: recorder.Matched}.Run(workqueue.WithTracker(ctx, attemptTracker))
 			})
 			// Webhook delivery is a separate PostgreSQL-leased loop: admission and
 			// outcome facts commit around, never inside, the network attempt.
@@ -1123,7 +1126,7 @@ func Run(command string, args ...string) error {
 				rt, err := orchestration.Start(ctx, cfg.TemporalAddress, processor, rebuilder, struct {
 					orchestration.ReceiptDispatchStore
 					orchestration.OperationDispatchStore
-				}{materialization, operationStore}, acquisition, backfiller, reprocessor, workPinner, cfg.IngestionEvaluationConcurrency, tlsSettings.temporal, orchestration.RuntimeOptions{Routing: &routingOperations, ShutdownGrace: grace, Queues: workerSettings, Tracker: postgres.QueueTracker{Pool: pool}})
+				}{materialization, operationStore}, acquisition, backfiller, reprocessor, workPinner, cfg.IngestionEvaluationConcurrency, tlsSettings.temporal, orchestration.RuntimeOptions{Routing: &routingOperations, ShutdownGrace: grace, Queues: workerSettings, Tracker: attemptTracker})
 				if err == nil {
 					runtime.Store(rt)
 					<-ctx.Done()
