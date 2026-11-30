@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"image"
 	"image/color"
@@ -27,10 +28,50 @@ type thumbnail struct {
 // pixels are flattened onto white.
 func renderThumbnail(img image.Image, orientation, maxEdge, maxBytes int) (thumbnail, error) {
 	b := img.Bounds()
-	src := img
 	w, h := fit(b.Dx(), b.Dy(), maxEdge)
+	return encodeRendition(flatten(img, w, h), orientation, maxBytes)
+}
+
+// renditions are an image's thumbnail and, when it has one, its preview,
+// each with the reason it was skipped.
+type renditions struct {
+	thumbnail, preview       thumbnail
+	thumbnailErr, previewErr error
+	hasPreview               bool
+}
+
+// renderRenditions renders the thumbnail and, when wanted, the preview of
+// img. The preview is resampled from the full image first and the thumbnail
+// from that un-oriented preview buffer, so a 12-40 MP image is resampled
+// only once. The thumbnail's size still follows the full image's bounds:
+// fitting the rounded preview size again could be one pixel off. Its only
+// error is ctx's, once the thumbnail is rendered.
+func renderRenditions(ctx context.Context, img image.Image, orientation int, cfg pluginConfig) (renditions, error) {
+	var r renditions
+	b := img.Bounds()
+	source := img
+	var preview *image.RGBA
+	if r.hasPreview = wantsPreview(img, cfg.ThumbnailMaxEdge); r.hasPreview {
+		pw, ph := fit(b.Dx(), b.Dy(), previewMaxEdge)
+		preview = flatten(img, pw, ph)
+		source = preview
+	}
+	tw, th := fit(b.Dx(), b.Dy(), cfg.ThumbnailMaxEdge)
+	r.thumbnail, r.thumbnailErr = encodeRendition(flatten(source, tw, th), orientation, cfg.ThumbnailMaxBytes)
+	if preview != nil {
+		if err := ctx.Err(); err != nil {
+			return r, err
+		}
+		r.preview, r.previewErr = encodeRendition(preview, orientation, previewMaxBytes)
+	}
+	return r, nil
+}
+
+// encodeRendition encodes an already resampled rendition upright, lowering
+// the JPEG quality and then the edge until it fits maxBytes.
+func encodeRendition(scaled *image.RGBA, orientation, maxBytes int) (thumbnail, error) {
+	w, h := scaled.Bounds().Dx(), scaled.Bounds().Dy()
 	for {
-		scaled := flatten(src, w, h)
 		upright := orient(scaled, orientation)
 		for _, q := range thumbnailQualities {
 			var buf bytes.Buffer
@@ -47,8 +88,8 @@ func renderThumbnail(img image.Image, orientation, maxEdge, maxBytes int) (thumb
 			return thumbnail{}, fmt.Errorf("no thumbnail fits in %d bytes", maxBytes)
 		}
 		// Later rounds shrink the previous rendition, not the full image.
-		src = scaled
 		w, h = fit(w, h, edge)
+		scaled = flatten(scaled, w, h)
 	}
 }
 
@@ -65,17 +106,34 @@ func fit(w, h, edge int) (int, int) {
 }
 
 // flatten draws img onto an opaque white w x h canvas, resampling with
-// Catmull-Rom when the size changes.
+// Catmull-Rom when the size changes. An image that cannot hold transparency,
+// or holds none, is drawn directly: compositing it over white changes nothing.
 func flatten(img image.Image, w, h int) *image.RGBA {
 	dst := image.NewRGBA(image.Rect(0, 0, w, h))
-	xdraw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, xdraw.Src)
+	op := xdraw.Src
+	if !opaque(img) {
+		xdraw.Draw(dst, dst.Bounds(), image.NewUniform(color.White), image.Point{}, xdraw.Src)
+		op = xdraw.Over
+	}
 	b := img.Bounds()
 	if b.Dx() == w && b.Dy() == h {
-		xdraw.Draw(dst, dst.Bounds(), img, b.Min, xdraw.Over)
+		xdraw.Draw(dst, dst.Bounds(), img, b.Min, op)
 	} else {
-		xdraw.CatmullRom.Scale(dst, dst.Bounds(), img, b, xdraw.Over, nil)
+		xdraw.CatmullRom.Scale(dst, dst.Bounds(), img, b, op, nil)
 	}
 	return dst
+}
+
+// opaque reports whether every pixel of img is fully opaque: always for the
+// models without alpha, otherwise as the image itself reports it.
+func opaque(img image.Image) bool {
+	switch img := img.(type) {
+	case *image.YCbCr, *image.Gray, *image.Gray16, *image.CMYK:
+		return true
+	case interface{ Opaque() bool }:
+		return img.Opaque()
+	}
+	return false
 }
 
 // orient applies an EXIF orientation (1-8) so the result displays upright:

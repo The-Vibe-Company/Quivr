@@ -102,23 +102,23 @@ func (imageMetadataPlugin) Normalize(ctx context.Context, req *quivrplugin.Norma
 		return nil, quivrplugin.RetryableError("deadline_exceeded", "normalization ran out of time")
 	}
 	resp := buildResponse(req, meta)
-	thumb, err := renderThumbnail(img, meta.orientation, cfg.ThumbnailMaxEdge, cfg.ThumbnailMaxBytes)
+	r, err := renderRenditions(ctx, img, meta.orientation, cfg)
 	if err != nil {
-		resp.Warnings = append(resp.Warnings, quivrplugin.NormalizerWarning{Code: "thumbnail_skipped", Message: err.Error()})
+		return nil, quivrplugin.RetryableError("deadline_exceeded", "normalization ran out of time")
+	}
+	// The thumbnail comes first, then the preview.
+	if r.thumbnailErr != nil {
+		resp.Warnings = append(resp.Warnings, quivrplugin.NormalizerWarning{Code: "thumbnail_skipped", Message: r.thumbnailErr.Error()})
 	} else {
 		resp.Derivatives = append(resp.Derivatives,
-			quivrplugin.ImageRendition(imagePartKey, "thumbnail", "image/jpeg", thumb.width, thumb.height, thumb.data))
+			quivrplugin.ImageRendition(imagePartKey, "thumbnail", "image/jpeg", r.thumbnail.width, r.thumbnail.height, r.thumbnail.data))
 	}
-	if wantsPreview(img, cfg.ThumbnailMaxEdge) {
-		if err := ctx.Err(); err != nil {
-			return nil, quivrplugin.RetryableError("deadline_exceeded", "normalization ran out of time")
-		}
-		preview, err := renderThumbnail(img, meta.orientation, previewMaxEdge, previewMaxBytes)
-		if err != nil {
-			resp.Warnings = append(resp.Warnings, quivrplugin.NormalizerWarning{Code: "preview_skipped", Message: err.Error()})
+	if r.hasPreview {
+		if r.previewErr != nil {
+			resp.Warnings = append(resp.Warnings, quivrplugin.NormalizerWarning{Code: "preview_skipped", Message: r.previewErr.Error()})
 		} else {
 			resp.Derivatives = append(resp.Derivatives,
-				quivrplugin.ImageRendition(imagePartKey, "preview", "image/jpeg", preview.width, preview.height, preview.data))
+				quivrplugin.ImageRendition(imagePartKey, "preview", "image/jpeg", r.preview.width, r.preview.height, r.preview.data))
 		}
 	}
 	return resp, nil

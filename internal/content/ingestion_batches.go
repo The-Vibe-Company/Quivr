@@ -153,11 +153,17 @@ func (b *ingestionBatch) run() {
 
 // PreparePublication writes external immutable objects and constructs the
 // Version from accepted work. Already published and routed-Blob receipts use
-// Materialize, including normalization and quarantine handling.
-func (s Service) PreparePublication(ctx context.Context, org, receiptID string) (PublicationCommit, Version, bool, error) {
+// Materialize, including normalization and quarantine handling. prepares,
+// when set, reports whether the source media type's ingestion owner can
+// prepare segments before publication; a receipt it refuses is ineligible
+// before any object is written, so the ordinary path writes them only once.
+func (s Service) PreparePublication(ctx context.Context, org, receiptID string, prepares func(sourceMediaType string) bool) (PublicationCommit, Version, bool, error) {
 	w, done, err := s.Materialization.Work(ctx, org, receiptID)
 	if err != nil || done || w.Command.Content.Kind == "blob" {
 		return PublicationCommit{}, Version{}, false, err
+	}
+	if prepares != nil && !prepares(w.Command.SourceMediaType) {
+		return PublicationCommit{}, Version{}, false, nil
 	}
 	if s.Supersession != nil {
 		withdrawn, superseded, err := s.Supersession.Superseded(ctx, org, w.RecordID, w.VersionID)

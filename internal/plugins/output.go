@@ -2,11 +2,13 @@ package plugins
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/The-Vibe-Company/quivr/contracts"
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -191,10 +193,70 @@ type declaredExtensions struct {
 	errs    map[string]error
 }
 
-// newDeclaredExtensions compiles the manifest's declared extension schemas and
+// maxCompiledExtensions bounds the compiled-schema cache. Only the manifests
+// a process has loaded fill it, so it rarely holds more than a few entries.
+const maxCompiledExtensions = 256
+
+// compiledExtensions caches each manifest's compiled extension schemas. A
+// validator is read-only once built and every compiled schema is safe for
+// concurrent use, so one validator serves every check of its manifest.
+var compiledExtensions = struct {
+	sync.Mutex
+	byKey map[[sha256.Size]byte]*declaredExtensions
+}{byKey: map[[sha256.Size]byte]*declaredExtensions{}}
+
+// newDeclaredExtensions returns the validator of the manifest's declared
+// extension schemas, compiling it on first use. Its key is the SHA-256 of
+// the plugin ID and the canonical JSON of the declared schemas, never the
+// manifest's address or its ID and version alone: a manifest reloaded with
+// other schemas under the same version compiles its own.
+func newDeclaredExtensions(m *Manifest) *declaredExtensions {
+	key, ok := extensionsKey(m)
+	if !ok {
+		return compileDeclaredExtensions(m)
+	}
+	compiledExtensions.Lock()
+	d, hit := compiledExtensions.byKey[key]
+	compiledExtensions.Unlock()
+	if hit {
+		return d
+	}
+	d = compileDeclaredExtensions(m)
+	compiledExtensions.Lock()
+	if len(compiledExtensions.byKey) >= maxCompiledExtensions {
+		clear(compiledExtensions.byKey)
+	}
+	compiledExtensions.byKey[key] = d
+	compiledExtensions.Unlock()
+	return d
+}
+
+// extensionsKey identifies everything a compiled validator depends on: no
+// manifest, or the plugin ID its violations name and its declared schemas.
+// Map keys marshal sorted and each raw schema compacted.
+func extensionsKey(m *Manifest) ([sha256.Size]byte, bool) {
+	h := sha256.New()
+	if m == nil {
+		h.Write([]byte{0})
+	} else {
+		declared, err := json.Marshal(m.Extensions)
+		if err != nil {
+			return [sha256.Size]byte{}, false
+		}
+		id, _ := json.Marshal(m.ID)
+		h.Write([]byte{1})
+		h.Write(id)
+		h.Write(declared)
+	}
+	var key [sha256.Size]byte
+	h.Sum(key[:0])
+	return key, true
+}
+
+// compileDeclaredExtensions compiles the manifest's declared extension schemas and
 // always installs the reserved common metadata schema. A nil manifest declares
 // no plugin-owned namespaces, but common metadata remains available.
-func newDeclaredExtensions(m *Manifest) *declaredExtensions {
+func compileDeclaredExtensions(m *Manifest) *declaredExtensions {
 	d := &declaredExtensions{schemas: map[string]map[string]*jsonschema.Schema{}, errs: map[string]error{}}
 	schema, err := contracts.CompileCommonMetadata()
 	d.schemas[content.CommonMetadataNamespace] = map[string]*jsonschema.Schema{}

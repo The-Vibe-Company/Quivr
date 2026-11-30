@@ -329,12 +329,22 @@ func (d PluginDeriver) segmentsFirst(v content.Version) bool {
 	return !d.descriptor.Paged || d.wholeImageItem(v)
 }
 
+// PreparesSegments reports whether the owner routed for a source media type
+// is segments-only and unpaged, the owners PrepareSegments supports.
+func (d PluginDeriver) PreparesSegments(ctx context.Context, sourceMediaType string) bool {
+	return d.forVersion(ctx, content.Version{SourceMediaType: sourceMediaType}).preparesSegments()
+}
+
+func (d PluginDeriver) preparesSegments() bool {
+	return d.Plugin != nil && d.descriptor.SegmentsOnly && !d.descriptor.Paged
+}
+
 // PrepareSegments invokes a segments-only owner without persisting facts for
 // a Version which has not been published yet. Paged and combined providers
 // retain their existing materialize-first path.
 func (d PluginDeriver) PrepareSegments(ctx context.Context, org, corpusID string, v content.Version) (seg content.Segmentation, supported bool, err error) {
 	d = d.forVersion(ctx, v)
-	if d.Plugin == nil || !d.descriptor.SegmentsOnly || d.descriptor.Paged {
+	if !d.preparesSegments() {
 		return seg, false, nil
 	}
 	if err = d.bind(ctx); err != nil {

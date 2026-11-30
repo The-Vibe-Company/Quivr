@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -140,15 +141,27 @@ func (r *workRepository) Publish(_ context.Context, w content.Work, p content.Pu
 	return nil
 }
 
-type memoryBlobs map[string][]byte
+// memoryBlobs is a content-addressed object store; publication writes its
+// objects concurrently.
+type memoryBlobs struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+}
 
-func (m memoryBlobs) Put(_ context.Context, org string, data []byte) (content.Blob, error) {
+func (m *memoryBlobs) Put(_ context.Context, org string, data []byte) (content.Blob, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	b := content.Blob{Key: org + "/" + content.Hash(data), SHA256: content.Hash(data), Size: int64(len(data))}
-	m[b.Key] = data
+	if m.objects == nil {
+		m.objects = map[string][]byte{}
+	}
+	m.objects[b.Key] = data
 	return b, nil
 }
-func (m memoryBlobs) Read(_ context.Context, b content.Blob) ([]byte, error) {
-	data, ok := m[b.Key]
+func (m *memoryBlobs) Read(_ context.Context, b content.Blob) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	data, ok := m.objects[b.Key]
 	if !ok {
 		return nil, content.ErrArtifactMissing
 	}
@@ -165,7 +178,7 @@ func (n normalizations) Normalized(_ context.Context, _, versionID string) (cont
 func TestMaterializePublishesTheNormalizedManifestWithProvenance(t *testing.T) {
 	for _, invocationID := range []string{"inv_1", ""} {
 		t.Run("invocation="+invocationID, func(t *testing.T) {
-			blobs := memoryBlobs{}
+			blobs := &memoryBlobs{}
 			manifest := content.Manifest{Kind: "manifest", Parts: []content.Part{{Key: "title", Role: "title", Content: content.Text{Kind: "text", Text: "Title"}}, {Key: "section-1", Role: "section", Content: content.Text{Kind: "text", Text: "Body"}}}}
 			raw, _ := json.Marshal(manifest)
 			stored, _ := blobs.Put(context.Background(), "org_a", raw)
@@ -202,7 +215,7 @@ func TestMaterializePublishesTheNormalizedManifestWithProvenance(t *testing.T) {
 			// The published Manifest and Part text come from the normalizer
 			// output, each Part addressed by its exact range of the text.
 			publication := repo.publications[0]
-			normalized := blobs[publication.Normalized.Key]
+			normalized := blobs.objects[publication.Normalized.Key]
 			if string(normalized) != "Title\nBody" || publication.Normalized.Size != int64(len(normalized)) || len(publication.Parts) != 2 {
 				t.Fatalf("normalized text not published: %q %+v", normalized, publication)
 			}
@@ -219,7 +232,7 @@ func TestMaterializePublishesTheNormalizedManifestWithProvenance(t *testing.T) {
 // Plugin output extensions are published on the Version beside the submitted
 // ones; the accepted Command is not mutated.
 func TestMaterializePublishesNormalizerExtensions(t *testing.T) {
-	blobs := memoryBlobs{}
+	blobs := &memoryBlobs{}
 	manifest := content.Manifest{Kind: "manifest", Parts: []content.Part{{Key: "section-1", Role: "body", Content: content.Text{Kind: "text", Text: "Body"}}}}
 	raw, _ := json.Marshal(manifest)
 	stored, _ := blobs.Put(context.Background(), "org_a", raw)
@@ -250,7 +263,7 @@ func TestMaterializePublishesNormalizerExtensions(t *testing.T) {
 func TestMaterializeWaitsForNormalization(t *testing.T) {
 	command := routedCommand("text/markdown")
 	repo := &workRepository{work: content.Work{Organization: "org_a", ReceiptID: "receipt_1", VersionID: "version_1", Command: command}}
-	service := content.Service{Submissions: repo, Receipts: repo, RecordStore: repo, Versions: repo, Materialization: repo, Blobs: memoryBlobs{}, Routes: routes{"text/markdown": true}, Normalizations: normalizations{}}
+	service := content.Service{Submissions: repo, Receipts: repo, RecordStore: repo, Versions: repo, Materialization: repo, Blobs: &memoryBlobs{}, Routes: routes{"text/markdown": true}, Normalizations: normalizations{}}
 	if err := service.Materialize(context.Background(), "org_a", "receipt_1"); err == nil {
 		t.Fatal("published without a normalized Manifest")
 	}
@@ -279,7 +292,7 @@ func TestMaterializeQuarantinesAFailedNormalization(t *testing.T) {
 	failed := content.Normalized{Outcome: content.OutcomeFailed, InputBlobID: "blob_md",
 		Provenance: content.Normalization{PluginID: "acme.markdown", PluginVersion: "1.0.0", PluginAPI: "0.1.0", Contribution: "normalizer", InvocationID: "inv_9", IdempotencyKey: "key", InputSHA256: content.Hash(markdownBytes)},
 		Failure:    &content.NormalizationFailure{Code: "normalizer_invalid_output", Message: "duplicate Part key"}}
-	service := content.Service{Submissions: repo, Receipts: repo, RecordStore: repo, Versions: repo, Materialization: repo, Blobs: memoryBlobs{}, Routes: routes{"text/markdown": true}, Normalizations: normalizations{"version_1": failed}}
+	service := content.Service{Submissions: repo, Receipts: repo, RecordStore: repo, Versions: repo, Materialization: repo, Blobs: &memoryBlobs{}, Routes: routes{"text/markdown": true}, Normalizations: normalizations{"version_1": failed}}
 	if err := service.Materialize(context.Background(), "org_a", "receipt_1"); err != nil {
 		t.Fatal(err)
 	}
@@ -301,7 +314,7 @@ func TestMaterializeQuarantinesAFailedNormalization(t *testing.T) {
 
 func TestMaterializePublishesAFallbackWithItsProvenance(t *testing.T) {
 	repo := routedWork()
-	blobs := memoryBlobs{}
+	blobs := &memoryBlobs{}
 	raw, _ := json.Marshal(content.ManifestFor(content.Command{Content: content.Text{Kind: "text", Text: string(markdownBytes)}}))
 	stored, _ := blobs.Put(context.Background(), "org_a", raw)
 	fallback := content.Normalized{Outcome: content.OutcomeFallback, Manifest: stored,

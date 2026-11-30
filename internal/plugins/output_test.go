@@ -121,3 +121,41 @@ func TestMaxResponseBytesIsBoundedByTheEngine(t *testing.T) {
 		t.Fatalf("capped: %d", got)
 	}
 }
+
+// Compiled extension schemas are reused across checks, but a manifest
+// reloaded with other schemas under the same ID and version is judged by its
+// own: the cache keys on the declared schemas, never the identity alone.
+func TestExtensionSchemasFollowTheLoadedManifest(t *testing.T) {
+	body := `{"manifest":{"kind":"manifest","parts":[{"key":"a","role":"r","content":{"kind":"text","text":"x"}}]},
+		"extensions":{"acme.pages.stats":{"schema_version":"1","data":{"pages":-1}}}}`
+	strict := outputContext(t)
+	relaxed := plugins.Validate([]byte(strings.Replace(outputManifest, "pages: {type: integer, minimum: 0}", "pages: {type: integer}", 1)))
+	if !relaxed.Valid {
+		t.Fatalf("manifest: %+v", relaxed.Errors)
+	}
+	for i, want := range []int{1, 0, 1} {
+		oc := strict
+		if want == 0 {
+			oc.Manifest = relaxed.Manifest
+		} else {
+			oc = outputContext(t) // the same schemas reloaded at another address
+		}
+		if issues := plugins.CheckNormalizerOutput(context.Background(), []byte(body), oc); len(issues) != want {
+			t.Fatalf("check %d: %+v, want %d issues", i, issues, want)
+		}
+	}
+}
+
+func BenchmarkCheckNormalizerOutputExtensions(b *testing.B) {
+	report := plugins.Validate([]byte(outputManifest))
+	oc := plugins.OutputContext{Manifest: report.Manifest}
+	body := []byte(`{"manifest":{"kind":"manifest","parts":[{"key":"a","role":"r","content":{"kind":"text","text":"x"},
+		"extensions":{"acme.pages.stats":{"schema_version":"1","data":{"pages":1}}}}]},
+		"extensions":{"acme.pages.stats":{"schema_version":"1","data":{"pages":1}},"quivr.metadata":{"schema_version":"1","data":{"language":"en"}}}}`)
+	b.ReportAllocs()
+	for b.Loop() {
+		if issues := plugins.CheckNormalizerOutput(context.Background(), body, oc); len(issues) > 0 {
+			b.Fatal(issues)
+		}
+	}
+}
