@@ -1,5 +1,39 @@
 # Changelog
 
+## [2.9.0](https://github.com/The-Vibe-Company/quivr/compare/v2.8.0...v2.9.0) (2026-11-30)
+
+
+### Features
+
+* **alerts:** add opt-in CPU FP32 ONNX title-NLI soft features to classify backend ([#4156](https://github.com/The-Vibe-Company/quivr/issues/4156)) ([2a6ab3e](https://github.com/The-Vibe-Company/quivr/commit/2a6ab3eb357e6197c46dbca4f269e54922b74518))
+* **alerts:** default to polarity-aware classify rubric and add optional article probes ([#4145](https://github.com/The-Vibe-Company/quivr/issues/4145)) ([596a3dd](https://github.com/The-Vibe-Company/quivr/commit/596a3dd875436035345b9862f866d957067acc7c))
+* **newsroom-retrieve:** add gap-gated MOOR, joint/CV progressive depth, and opt-in bimodal interleaving ([#4151](https://github.com/The-Vibe-Company/quivr/issues/4151)) ([5eaeedf](https://github.com/The-Vibe-Company/quivr/commit/5eaeedfdfc79bea3cb0be1dc25a465dd0f18b040))
+* **newsroom-retrieve:** add zscore/asinh_rrf fusion, Stage-3 cross-modal symmetry, and CARZ calibration ([#4136](https://github.com/The-Vibe-Company/quivr/issues/4136)) ([6fd1cbf](https://github.com/The-Vibe-Company/quivr/commit/6fd1cbf548da158e22a075ff9b78c6c3955e78e3))
+* **railway:** forward EMBED_ENCODING_FORMAT to text.embed ([#4144](https://github.com/The-Vibe-Company/quivr/issues/4144)) ([afd5458](https://github.com/The-Vibe-Company/quivr/commit/afd54589f2705d5c95a7b8e2f05ca5a148940309))
+* **signals:** add a pure-Go streaming ingestion signals engine ([#4137](https://github.com/The-Vibe-Company/quivr/issues/4137)) ([0fe989a](https://github.com/The-Vibe-Company/quivr/commit/0fe989a2361591d658431622f7b72d9e6559eaa9))
+* **signals:** add approximation-aware numeric and date slot discrepancy detector ([#4148](https://github.com/The-Vibe-Company/quivr/issues/4148)) ([80b74ff](https://github.com/The-Vibe-Company/quivr/commit/80b74ffca984aab38f5740cd8f73bdd28fee2807))
+* **signals:** add multilingual quoted-source attribution and Arabic anchor normalization ([#4155](https://github.com/The-Vibe-Company/quivr/issues/4155)) ([5fe4a3c](https://github.com/The-Vibe-Company/quivr/commit/5fe4a3cb68932852f0633a938237d117394078f8))
+* **signals:** add quote-stripped and rewritten relay detection ([#4147](https://github.com/The-Vibe-Company/quivr/issues/4147)) ([a8efeef](https://github.com/The-Vibe-Company/quivr/commit/a8efeef9712ec1dfbf651711c88cd3fe1082f6a6))
+* **signals:** add shared-prefix framing tone adapter and JSON signal report ([#4141](https://github.com/The-Vibe-Company/quivr/issues/4141)) ([fbb6864](https://github.com/The-Vibe-Company/quivr/commit/fbb686419cb38a76623c1837ffc687dcaa7a3671))
+* **signals:** attach cluster lead numeric and date discrepancies to SignalReport ([#4152](https://github.com/The-Vibe-Company/quivr/issues/4152)) ([9e6170f](https://github.com/The-Vibe-Company/quivr/commit/9e6170f99db08fcad63b23a8fec27a198832bb35))
+
+
+### Bug Fixes
+
+* **modal,text-embed,railway:** fit long classify articles, age L1/L2 past L0, send base64 embeddings, forward classify env ([#4135](https://github.com/The-Vibe-Company/quivr/issues/4135)) ([fda9a57](https://github.com/The-Vibe-Company/quivr/commit/fda9a57c8cbfa185791d7cd5339814b73ce9084c))
+* **text-embed:** eliminate flake in batching_disabled_is_never_held test ([#4149](https://github.com/The-Vibe-Company/quivr/issues/4149)) ([67db703](https://github.com/The-Vibe-Company/quivr/commit/67db7039bc250fc7cae67d1492487e1b3239f02b))
+
+
+### Performance Improvements
+
+* **cpu-embeddings,text-embed:** bound query token cap, warm encoder, pool loopback ([#4140](https://github.com/The-Vibe-Company/quivr/issues/4140)) ([fb24153](https://github.com/The-Vibe-Company/quivr/commit/fb2415344eb00839e32cd318bbb004ec7a269481))
+* **postgres:** count dates from the index and keep facet plans on hashes ([#4146](https://github.com/The-Vibe-Company/quivr/issues/4146)) ([bce1bf4](https://github.com/The-Vibe-Company/quivr/commit/bce1bf441ff115a8bb59ea1c145bed58119bb762))
+* **postgres:** sync metadata filter entries per statement ([#4139](https://github.com/The-Vibe-Company/quivr/issues/4139)) ([ec46321](https://github.com/The-Vibe-Company/quivr/commit/ec46321c4766edb4eb1e5fe0d94b30be01ea4ced))
+* **rebuild:** coalesce per-Version work-lease writes into shared statements ([#4157](https://github.com/The-Vibe-Company/quivr/issues/4157)) ([263fd50](https://github.com/The-Vibe-Company/quivr/commit/263fd504b6b21b5fb4ee3c05d409ead8385416c6))
+* **retrieval:** overlap search authorization with routing reads (one fewer Postgres RTT per warm search) ([#4153](https://github.com/The-Vibe-Company/quivr/issues/4153)) ([89cafcf](https://github.com/The-Vibe-Company/quivr/commit/89cafcfbc79eb31d8efd27275f831c676fe7cbe1))
+* **search:** read multi-corpus routing concurrently and time the search queue ([#4154](https://github.com/The-Vibe-Company/quivr/issues/4154)) ([6489d41](https://github.com/The-Vibe-Company/quivr/commit/6489d41e80a2e0697368cc2580eb26d2ad939942))
+* **text-embed:** coalesce document batches under bulk load ([#4143](https://github.com/The-Vibe-Company/quivr/issues/4143)) ([d355b49](https://github.com/The-Vibe-Company/quivr/commit/d355b495b773bf064a0e145eced38673242880ae))
+
 ## [2.8.0](https://github.com/The-Vibe-Company/quivr/compare/v2.7.1...v2.8.0) (2026-11-29)
 
 
