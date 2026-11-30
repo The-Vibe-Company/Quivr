@@ -133,9 +133,10 @@ func (a *API) facetRoutes(ctx context.Context, scope corpus.Scope, q content.Fac
 	}
 	var excluded []corpus.CorpusExclusion
 	types := map[string]string{}
-	for _, id := range q.Records.CorpusIDs {
-		g, err := a.Retrieval.Routing.Generation(ctx, scope.Organization, id)
-		if err != nil {
+	generations, errs := a.routedGenerations(ctx, scope.Organization, q.Records.CorpusIDs)
+	for i, id := range q.Records.CorpusIDs {
+		g := generations[i]
+		if errs[i] != nil {
 			return q, nil, publicerr.ContentUnavailable
 		}
 		filters, missing, err := corpus.ResolveFilters(q.Records.Metadata, g.Fields)

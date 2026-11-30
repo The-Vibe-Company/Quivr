@@ -88,6 +88,7 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 		}
 	}()
 
+	entered := time.Now()
 	payload, ok := readPayload(w, r, maxRequestBytes)
 	if !ok {
 		wroteResponse = true
@@ -112,6 +113,7 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 	// LIFO defer order guarantees the admission slot returns to 0 before the
 	// outer panic recovery writes the 503 response.
 	defer lease.Release(false, true)
+	queued := time.Since(started)
 	result, err := a.Retrieval.Search(r.Context(), scope, q)
 	overload := isSearchOverload(err)
 	skipObserve := errors.Is(r.Context().Err(), context.Canceled) ||
@@ -125,7 +127,7 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 	a.recordSearch(scope.Organization, q, result, started, err)
 	if err != nil {
 		if u := result.Usage; u != nil {
-			w.Header().Set("Server-Timing", serverTiming(u.Phases))
+			w.Header().Set("Server-Timing", serverTiming(u.Phases, requestTiming{queue: queued, app: time.Since(entered)}))
 		}
 		if errors.Is(err, retrieval.ErrPanicked) {
 			a.panicHeaders(w)
@@ -198,7 +200,7 @@ func (a *API) search(w http.ResponseWriter, r *http.Request, scope corpus.Scope)
 	}
 	if u := result.Usage; u != nil {
 		response.Usage = usageToTransport(*u)
-		w.Header().Set("Server-Timing", serverTiming(u.Phases))
+		w.Header().Set("Server-Timing", serverTiming(u.Phases, requestTiming{queue: queued, app: time.Since(entered)}))
 	}
 	wroteResponse = true
 	send(w, 200, response)
@@ -1070,18 +1072,34 @@ func usageToTransport(u retrieval.Usage) *transport.SearchUsage {
 	return out
 }
 
-// serverTiming renders the phases as a Server-Timing header value, each metric
-// in milliseconds with microsecond precision.
-func serverTiming(p retrieval.Phases) string {
-	metrics := []struct {
+// requestTiming is what the search handler spent around retrieval: queue is
+// the wait for a search admission slot, app the handler's wall time from the
+// request's arrival to its headers, the body read and decoded, the queue,
+// retrieval and the answer's mapping included. app minus queue and the phases
+// approximates the time no phase names; the client's time minus app is the
+// answer's encoding and the network.
+type requestTiming struct {
+	queue, app time.Duration
+}
+
+// serverTiming renders the phases, then the handler's queue and app times, as
+// a Server-Timing header value, each metric in milliseconds with microsecond
+// precision. It carries numbers only, never request content.
+func serverTiming(p retrieval.Phases, t requestTiming) string {
+	metrics := [...]struct {
 		name string
 		d    time.Duration
-	}{{"routing", p.Routing}, {"coverage", p.Coverage}, {"plugin", p.PluginRounds}, {"encode", p.QueryEncoding}, {"index", p.IndexQuery}, {"hydrate", p.Hydration}}
-	parts := make([]string, len(metrics))
+	}{{"routing", p.Routing}, {"coverage", p.Coverage}, {"plugin", p.PluginRounds}, {"encode", p.QueryEncoding}, {"index", p.IndexQuery}, {"hydrate", p.Hydration}, {"queue", t.queue}, {"app", t.app}}
+	b := make([]byte, 0, 160)
 	for i, m := range metrics {
-		parts[i] = m.name + ";dur=" + strconv.FormatFloat(float64(m.d.Microseconds())/1000, 'f', -1, 64)
+		if i > 0 {
+			b = append(b, ", "...)
+		}
+		b = append(b, m.name...)
+		b = append(b, ";dur="...)
+		b = strconv.AppendFloat(b, float64(m.d.Microseconds())/1000, 'f', -1, 64)
 	}
-	return strings.Join(parts, ", ")
+	return string(b)
 }
 
 // searchProfiles lists the search profiles this deployment answers.

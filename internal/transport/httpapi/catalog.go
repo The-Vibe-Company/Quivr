@@ -257,9 +257,10 @@ func (a *API) catalogFilters(ctx context.Context, s corpus.Scope, q content.Reco
 		return q, nil, publicerr.ContentUnavailable
 	}
 	var excluded []corpus.CorpusExclusion
-	for _, id := range q.CorpusIDs {
-		g, err := a.Retrieval.Routing.Generation(ctx, s.Organization, id)
-		if err != nil {
+	generations, errs := a.routedGenerations(ctx, s.Organization, q.CorpusIDs)
+	for i, id := range q.CorpusIDs {
+		g := generations[i]
+		if errs[i] != nil {
 			return q, nil, publicerr.ContentUnavailable
 		}
 		filters, missing, err := corpus.ResolveFilters(q.Metadata, g.Fields)
