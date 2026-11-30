@@ -1881,7 +1881,11 @@ func (s *Store) PurgeGeneration(ctx context.Context, collection, org, corpusID, 
 		}
 		return retrieval.PurgeResult{Complete: err == nil}, err
 	}
-	return s.purgeGenerationWindow(ctx, collection, org, corpusID, generationID)
+	result, err := s.purgeGenerationWindow(ctx, collection, org, corpusID, generationID)
+	if s.collectionRetired(ctx, collection, err) {
+		return retrieval.PurgeResult{Complete: true}, nil
+	}
+	return result, err
 }
 
 // PurgeVersion deletes every object of one Record Version, lexical and
@@ -1890,8 +1894,12 @@ func (s *Store) PurgeVersion(ctx context.Context, collection, org, versionID str
 	if collection == InitialCollection || org == "" || versionID == "" {
 		return retrieval.PurgeResult{}, errors.New("incomplete version purge filter")
 	}
-	return s.deleteWhere(ctx, s.purgeClient(), collection, map[string]any{"operator": "And", "operands": []any{
+	result, err := s.deleteWhere(ctx, s.purgeClient(), collection, map[string]any{"operator": "And", "operands": []any{
 		equalText("organization", org), equalText("versionId", versionID)}})
+	if s.collectionRetired(ctx, collection, err) {
+		return retrieval.PurgeResult{Complete: true}, nil
+	}
+	return result, err
 }
 
 // PurgeVersionInGeneration deletes one dead Version within a live tenant.
