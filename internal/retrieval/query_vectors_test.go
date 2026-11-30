@@ -529,7 +529,6 @@ func testQueryVectorCancelledLookupsReleaseFlights(t *testing.T) {
 		<-ctx.Done()
 		return nil, ErrUnavailable
 	}
-	baseline := runtime.NumGoroutine()
 	for b := range batches {
 		ctx, cancel := context.WithCancel(t.Context())
 		var wg sync.WaitGroup
@@ -552,13 +551,40 @@ func testQueryVectorCancelledLookupsReleaseFlights(t *testing.T) {
 	}
 	// Every flight goroutine has exited once the bubble settles.
 	synctest.Wait()
-	delta := runtime.NumGoroutine() - baseline
 	cache.mu.Lock()
 	flights, failures := len(cache.flights), len(cache.failures)
 	cache.mu.Unlock()
-	if delta > 2 || flights != 0 || failures != 0 {
-		t.Fatalf("after %d canceled lookups: %d extra goroutines, %d flights, %d remembered failures; want <= 2, 0, 0", batches*batch, delta, flights, failures)
+	running, trace := cacheGoroutines()
+	if running != 0 || flights != 0 || failures != 0 {
+		t.Fatalf("after %d canceled lookups: %d cache goroutines, %d flights, %d remembered failures; want 0, 0, 0\n%s", batches*batch, running, flights, failures, trace)
 	}
+}
+
+// cacheGoroutines counts the live goroutines that are inside a QueryVectorCache
+// method and returns their stacks. runtime.NumGoroutine is no substitute: it
+// counts every goroutine in the process, including other tests', and it is
+// read without stopping the world, so it is off by dozens while a burst of
+// goroutines exits.
+func cacheGoroutines() (int, string) {
+	buf := make([]byte, 1<<20)
+	for {
+		n := runtime.Stack(buf, true)
+		if n < len(buf) {
+			buf = buf[:n]
+			break
+		}
+		buf = make([]byte, 2*len(buf))
+	}
+	var stacks []string
+	for _, stack := range strings.Split(string(buf), "\n\n") {
+		// Match the frames, not the "created by" line, so a goroutine counts
+		// only while it runs cache code.
+		frames, _, _ := strings.Cut(stack, "created by ")
+		if strings.Contains(frames, ").encode(") || strings.Contains(frames, ").fly(") || strings.Contains(frames, ").finish(") {
+			stacks = append(stacks, stack)
+		}
+	}
+	return len(stacks), strings.Join(stacks, "\n\n")
 }
 
 // Hits race with evictions; every lookup must still return its own key's vector.
