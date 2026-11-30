@@ -518,16 +518,93 @@ class TitleNLI(Endpoint):
         self.assertIn("0.19", decisions[1]["evidence"]["explanation"])
         self.assertEqual(decisions[2]["decision"], "no_match")
 
-    def test_no_call_without_a_jointly_scored_pair_or_without_a_title(self):
+    def test_no_call_for_a_pruned_pair_or_without_a_title(self):
         nli = FakeNLI()
         client = self.client(title_nli=nli)
-        self.ask([(STRIKE, {})], client, [[4, 3]])                                                  # no joint values
-        self.ask([(STRIKE, {"joint_wz": 1, "joint_wc": 1, "joint_b": 0})], client, [[4, 3]])          # no gate: no cosine
         self.ask([(STRIKE, {**self.JOINT, "stage1_gate_threshold": 0.9})], client, [[4, 3]])          # pruned
         decisions = self.ask([(STRIKE, self.JOINT)], client, [[4, 3]], parts=PARTS[1:])             # no title Part
         self.assertEqual(nli.calls, [])
         self.assertEqual(self.details(decisions)["score"], 0.9682)
         self.assertNotIn("title_nli", self.details(decisions))
+
+    def standalone(self, evaluations, classifier, parts=PARTS):
+        """Described alerts without a query vector: no cosine, so never jointly scored."""
+        with patch.object(rule, "classifier", lambda: classifier):
+            return handler_decisions([({"kind": "described", "description": d, **({"meaning_check": m} if m else {})}, c)
+                                      for d, c, m in evaluations], parts=parts)
+
+    def test_a_standalone_alert_adds_the_title_terms_to_the_calibrated_margin(self):
+        nli = FakeNLI({STRIKE: (0.05, 0.80), VISAS: (0.97, 0.0)})
+        # The reference full-fit standalone values.
+        client = self.client(title_nli=nli, calibration_a=0.7375, calibration_b=-0.6591, title_nli_weights=(-0.3479, 0.3216))
+        for check in (None, "classifier", "jev"):
+            nli.calls.clear()
+            with self.subTest(meaning_check=check):
+                decisions = self.standalone([(STRIKE, {}, check), (VISAS, {}, check)], client)
+                title = STATE["title"]
+                self.assertEqual(nli.calls, [[(title, VISAS), (title, STRIKE)]])
+                # 0.7375 * 3 - 0.3479 * ln(0.05) + 0.3216 * ln(0.80) - 0.6591 = 2.53158
+                expected = sigmoid(0.7375 * 3 - 0.3479 * math.log(0.05) + 0.3216 * math.log(0.80) - 0.6591)
+                details = self.details(decisions)
+                self.assertEqual((decisions[0]["decision"], details["score"]), ("match", round(expected, 4)))
+                self.assertTrue(details["title_nli"])
+                self.assertNotIn("stage1_similarity", details)
+                self.assertNotIn("joint", details)
+                self.assertEqual(decisions[1]["decision"], "no_match")
+        self.assertEqual((client.cal_a, client.cal_b), (0.7375, -0.6591))
+        env = HTTPClassifier.from_environment({"ALERTS_CLASSIFY_URL": self.url, "ALERTS_CLASSIFY_CAL_A": "0.7375",
+                                               "ALERTS_CLASSIFY_CAL_B": "-0.6591"})
+        self.assertEqual((env.cal_a, env.cal_b), (0.7375, -0.6591))
+        default = HTTPClassifier.from_environment({"ALERTS_CLASSIFY_URL": self.url})
+        self.assertEqual((default.cal_a, default.cal_b), (1.0, 0.0))
+
+    def test_a_mixed_batch_makes_one_title_nli_call_for_joint_and_standalone_alerts(self):
+        nli = FakeNLI({STRIKE: (0.05, 0.80), STRIKE + " today": (0.05, 0.80)})
+        client = self.client(title_nli=nli)
+        decisions = self.ask([(STRIKE, self.JOINT), (STRIKE + " today", {})], client, [[4, 3], None])
+        title = STATE["title"]
+        self.assertEqual(nli.calls, [[(title, STRIKE), (title, STRIKE + " today")]])
+        self.assertEqual(len(self.requests), 1)
+        joint, standalone = self.details(decisions), self.details(decisions, 1)
+        # The joint formula is unchanged: 3.41712 - 0.3580 * ln(0.05) + 0.3528 * ln(0.80) = 4.41087.
+        self.assertEqual((joint["score"], joint["joint"], joint["title_nli"]), (0.988, True, True))
+        self.assertEqual(standalone["score"], round(sigmoid(3 - 0.3580 * math.log(0.05) + 0.3528 * math.log(0.80)), 4))
+        self.assertTrue(standalone["title_nli"])
+        self.assertNotIn("joint", standalone)
+
+    def test_a_standalone_alert_without_a_title_keeps_the_endpoint_score(self):
+        nli = FakeNLI()
+        decisions = self.standalone([(STRIKE, {}, None)], self.client(title_nli=nli, calibration_a=2.0, calibration_b=-1.0),
+                                    parts=PARTS[1:])
+        self.assertEqual(nli.calls, [])
+        details = self.details(decisions)
+        self.assertEqual(details["score"], round(sigmoid(2.0 * 3 - 1.0), 4))
+        self.assertNotIn("title_nli", details)
+
+    def test_without_title_nli_or_with_jev_a_standalone_alert_is_unchanged(self):
+        decisions = self.standalone([(STRIKE, {}, None)], self.client(calibration_a=2.0, calibration_b=-1.0))
+        self.assertEqual(self.details(decisions)["score"], round(sigmoid(2.0 * 3 - 1.0), 4))
+        self.assertNotIn("title_nli", self.details(decisions))
+        self.assertIsNone(getattr(Jev, "title_nli", None))
+        self.assertFalse(hasattr(Jev, "judge_with_margins"))
+
+        class JevLike:
+            name, model = "Jev", "jev"
+            title_nli = None
+
+            def __init__(self):
+                self.calls = []
+
+            def judge(self, state, descriptions):
+                self.calls.append(descriptions)
+                return {d: 0.7 for d in descriptions}
+
+        jev_like, sent = JevLike(), len(self.requests)
+        decisions = self.standalone([(STRIKE, {}, "jev")], jev_like)
+        self.assertEqual(jev_like.calls, [[STRIKE]])
+        self.assertEqual(self.details(decisions)["score"], 0.7)
+        self.assertNotIn("title_nli", self.details(decisions))
+        self.assertEqual(len(self.requests), sent)
 
     def test_a_scorer_failure_or_invalid_answer_is_reported_and_never_neutral(self):
         cases = [(FakeNLI(error=RetryableError("classifier_unavailable", "busy")), RetryableError, "classifier_unavailable"),

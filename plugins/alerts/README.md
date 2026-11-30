@@ -411,22 +411,29 @@ Reference values measured on a polarity evaluation set (re-fit them on your own 
 
 **Title NLI (optional, off by default).** With `ALERTS_CLASSIFY_TITLE_NLI_MODEL_PATH` set, the plugin runs an
 NLI cross-encoder (for example an ONNX export of mDeBERTa-v3-base-mnli-fever-anli) on the CPU of the plugin
-process, never on a GPU, with the article title as premise and each jointly scored alert description as
-hypothesis. All the pairs of an article go in one call. The softmax probabilities, clamped to `[1e-6, 1]`,
-join the joint logit, so a title that reports the opposite outcome pushes the alert down:
+process, never on a GPU, with the article title as premise and each asked alert description as
+hypothesis. All the pairs of an article, jointly scored or not, go in one call. The softmax probabilities,
+clamped to `[1e-6, 1]`, join the logit, so a title that reports the opposite outcome pushes the alert down.
+A jointly scored alert (query vector, gate and `joint_*` values) keeps the joint logit; any other described
+alert, with no query vector needed, is scored standalone on the endpoint's raw margin with
+`ALERTS_CLASSIFY_CAL_A` and `ALERTS_CLASSIFY_CAL_B`:
 
 ```text
-logit = joint_wz * z + joint_wc * c_max + [probe terms] + w_lpC * log(p_contradiction) + w_lpE * log(p_entailment) + joint_b
+joint:      logit = joint_wz * z + joint_wc * c_max + [probe terms] + w_lpC * log(p_contradiction) + w_lpE * log(p_entailment) + joint_b
+standalone: logit = cal_a * z + w_lpC * log(p_contradiction) + w_lpE * log(p_entailment) + cal_b
 ```
 
 Install them with `pip install -e '.[title-nli]'` (`onnxruntime`, `numpy`, `tokenizers`). Missing packages,
 an unreadable model or tokenizer, or a quantized (INT8) graph fail described checks with
-`classifier_misconfigured`. Use the FP32 export: INT8 collapses the model towards "neutral". As for the probes, no call is made without a pair scored
-jointly, and a failure raises (`classifier_unavailable` when out of memory, else terminal) and is never
-replaced by a neutral value. An article without a title makes no call and keeps the logit without the title
-terms; the evidence then has no `title_nli: true`. Reference full-fit values (re-fit them on your own data):
+`classifier_misconfigured`. Use the FP32 export: INT8 collapses the model towards "neutral". No call is made
+when every alert is pruned by the gate, and a failure raises (`classifier_unavailable` when out of memory, else
+terminal) and is never replaced by a neutral value. An article without a title makes no call: a joint alert
+keeps the logit without the title terms, a standalone one keeps the endpoint's score, and the evidence then has
+no `title_nli: true`. Reference full-fit values (re-fit them on your own data): joint mode,
 `stage1_gate_threshold` `0.60`, `joint_wz` `0.7013`, `joint_wc` `22.8464`, `joint_b` `-16.9639`, with the
-default `w_lpC, w_lpE`.
+default `w_lpC, w_lpE`; standalone mode, `ALERTS_CLASSIFY_CAL_A=0.7375`, `ALERTS_CLASSIFY_CAL_B=-0.6591`,
+`ALERTS_CLASSIFY_TITLE_NLI_WEIGHTS='-0.3479, 0.3216'`. The weights are shared, so pick the pair of the mode
+most of your alerts use.
 
 Nothing changes for existing settings: `role_order: canonical`, your own instruction, your own
 calibration and Jev behave as before. Jev never uses the probes or the title NLI. The built-in rubric is the only changed default; to keep the
