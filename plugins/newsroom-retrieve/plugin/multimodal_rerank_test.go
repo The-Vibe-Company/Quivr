@@ -489,3 +489,78 @@ func TestCallMultimodalRerankerSendsAspects(t *testing.T) {
 		t.Fatalf("a query without an entity aspect must omit the field: %v", mm.bodies[1])
 	}
 }
+
+func TestMultimodalBridgeIsTheSameScaleForPhotoOnlyAndMixedPools(t *testing.T) {
+	const scale, bias = 0.5, -1.0
+	vlm := []float64{7, -4, 0.5}
+	for _, space := range []string{"logit", "prob"} {
+		cfg, err := readConfig(json.RawMessage(fmt.Sprintf(`{"rerank_score_space":%q,"rerank_multimodal_scale":%v,"rerank_multimodal_bias":%v}`, space, scale, bias)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := make([]float64, len(vlm))
+		for i, m := range vlm {
+			want[i] = scale*m + bias
+			if space == "prob" {
+				want[i] = 1 / (1 + math.Exp(-want[i]))
+			}
+		}
+		photos := []*recordBundle{photoBundle(0, true, 1), photoBundle(1, true, 1), photoBundle(2, true, 1)}
+		margins := map[*recordBundle]float64{photos[0]: vlm[0], photos[1]: vlm[1], photos[2]: vlm[2]}
+		text := textBundles(2)
+		textScores := map[string][]float64{"logit": {5, -3}, "prob": {0.9, 0.1}}[space]
+		for _, pool := range []struct {
+			name   string
+			scored []*recordBundle
+			photo  []int // positions of photos[0..2] in scored
+			text   []int // positions of the articles
+		}{
+			{"photo-only", photos, []int{0, 1, 2}, nil},
+			{"mixed", []*recordBundle{text[0], photos[0], text[1], photos[1], photos[2]}, []int{1, 3, 4}, []int{0, 2}},
+		} {
+			t.Run(space+"/"+pool.name, func(t *testing.T) {
+				if !cfg.multimodalReplacesText(len(pool.text) == 0) {
+					t.Fatal("a bridged VLM score must replace the text pass")
+				}
+				scores := make([]float64, len(pool.scored))
+				for j, i := range pool.text {
+					scores[i] = textScores[j]
+				}
+				if n := applyMultimodalMargins(cfg, pool.scored, scores, margins); n != len(vlm) {
+					t.Fatalf("replaced %d photos, want %d", n, len(vlm))
+				}
+				for j, i := range pool.photo {
+					if math.Abs(scores[i]-want[j]) > 1e-12 {
+						t.Fatalf("photo %d = %v, want bridged %v (scores %v)", j, scores[i], want[j], scores)
+					}
+					if space == "prob" && !(scores[i] > 0 && scores[i] < 1) {
+						t.Fatalf("probability-space photo score %v outside (0, 1)", scores[i])
+					}
+				}
+				for j, i := range pool.text {
+					if scores[i] != textScores[j] {
+						t.Fatalf("article %d changed to %v", j, scores[i])
+					}
+				}
+			})
+		}
+	}
+
+	// Without the bridge, a logit photo-only pool still uses raw margins and a
+	// probability-space photo-only pool still z-maps onto the text scores.
+	for space, wantRaw := range map[string]bool{"logit": true, "prob": false} {
+		cfg, err := readConfig(json.RawMessage(fmt.Sprintf(`{"rerank_score_space":%q}`, space)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		photos := []*recordBundle{photoBundle(0, true, 1), photoBundle(1, true, 1)}
+		scores := []float64{0.2, 0.4}
+		applyMultimodalMargins(cfg, photos, scores, map[*recordBundle]float64{photos[0]: 6, photos[1]: -6})
+		if raw := scores[0] == 6 && scores[1] == -6; raw != wantRaw {
+			t.Fatalf("%s without bridge: scores %v (raw=%v, want raw=%v)", space, scores, raw, wantRaw)
+		}
+		if !wantRaw && !(scores[0] > scores[1]) {
+			t.Fatalf("%s without bridge must follow the VLM order: %v", space, scores)
+		}
+	}
+}

@@ -77,8 +77,8 @@ func (c configuration) multimodalBridgeEnabled() bool { return c.RerankMultimoda
 // multimodalReplacesText reports whether a successful multimodal call fully
 // determines the scores of its photos, whatever the text reranker said about
 // them: either every document of the scored set is a VLM photo and scores are
-// in logit space (the margins are used as they are), or the affine bridge is
-// configured. The text reranker pass over those photos is then redundant and
+// in logit space (the margins are used as they are, or bridged when the bridge
+// is set), or the affine bridge is configured. The text reranker pass over those photos is then redundant and
 // is skipped (they are text-scored only if the multimodal call fails).
 func (c configuration) multimodalReplacesText(allScoredAreVLMPhotos bool) bool {
 	return (allScoredAreVLMPhotos && c.RerankScoreSpace == "logit") || c.multimodalBridgeEnabled()
@@ -293,8 +293,10 @@ func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration
 // (and the articles' scores) unchanged in scale while the photos' order and
 // relative strength come from the pixels. Fewer than two photos, or photos the
 // VLM cannot tell apart, keep their text scores in the mixed case. When
-// rerank_multimodal_scale is set, the mixed case instead maps every VLM margin
-// m to scale*m + bias, a calibrated bridge that needs no text score at all.
+// rerank_multimodal_scale is set, every VLM margin m instead maps to
+// scale*m + bias in every case, photo-only or mixed: a calibrated bridge that
+// needs no text score at all. In probability score space the bridged logit
+// goes through a sigmoid, so it shares the [0, 1] scale of the text scores.
 // Every replaced photo is marked MultimodalScored.
 func applyMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, margins map[*recordBundle]float64) int {
 	n := overlayMultimodalMargins(cfg, scored, scores, margins)
@@ -321,15 +323,22 @@ func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores 
 	if len(idx) == 0 {
 		return 0
 	}
-	if len(idx) == len(scored) && cfg.RerankScoreSpace == "logit" {
+	// The bridge comes first: a calibrated scale must be the same whether or not
+	// the query also scored articles, or the shared floors (relevance_floor,
+	// abstention_logit_floor) would read photo-only searches on another scale.
+	if cfg.multimodalBridgeEnabled() {
 		for _, i := range idx {
-			scores[i] = margins[scored[i]]
+			bridged := cfg.RerankMultimodalScale*margins[scored[i]] + cfg.RerankMultimodalBias
+			if cfg.RerankScoreSpace != "logit" {
+				bridged = sigmoid(bridged) // probability space: the text scores are probabilities
+			}
+			scores[i] = bridged
 		}
 		return len(idx)
 	}
-	if cfg.multimodalBridgeEnabled() {
+	if len(idx) == len(scored) && cfg.RerankScoreSpace == "logit" {
 		for _, i := range idx {
-			scores[i] = cfg.RerankMultimodalScale*margins[scored[i]] + cfg.RerankMultimodalBias
+			scores[i] = margins[scored[i]]
 		}
 		return len(idx)
 	}

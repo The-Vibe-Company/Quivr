@@ -207,6 +207,36 @@ class ImageGridTest(unittest.TestCase):
                 self.assertLessEqual(h * w, 512 * 512)
                 self.assertGreaterEqual(h * w, 4 * 32 * 32)
 
+    def test_extreme_aspect_ratio_strips_stay_within_the_visual_token_budget(self):
+        # Clamping the short side up to one 32 px cell used to leave the long side scaled for the
+        # original area: 2 x 100000 at edge 512 became 32 x 114464 (3,577 tokens, 14x the budget).
+        for height, width in ((2, 100000), (10, 10000), (100000, 2), (10000, 10), (1, 50000), (33, 9000)):
+            for edge in (core.MM_MIN_IMAGE_EDGE, 512, 640, core.MM_MAX_IMAGE_EDGE):
+                with self.subTest(size=(height, width), edge=edge):
+                    h, w = core.smart_resize(height, width, max_pixels=edge * edge)
+                    self.assertEqual((h % 32, w % 32), (0, 0))
+                    self.assertGreaterEqual(min(h, w), 32)
+                    self.assertLessEqual(h * w, edge * edge)
+                    self.assertLessEqual((h // 32) * (w // 32), (edge // 32) ** 2)
+                    self.assertLessEqual(max(h, w), max(height, width))  # never grows the long side
+        self.assertEqual(core.smart_resize(2, 100000, max_pixels=512 * 512), (32, 8192))
+        self.assertEqual(core.smart_resize(10000, 10, max_pixels=512 * 512), (8192, 32))
+
+    def test_smart_resize_area_bound_holds_for_any_shape_and_keeps_ordinary_photos(self):
+        rng = random.Random(7672)
+        for _ in range(3000):
+            height, width = rng.randint(1, 120000), rng.randint(1, 120000)
+            if height * width > 50_000_000:
+                continue
+            edge = rng.choice((256, 320, 384, 448, 512, 640, 768, 1024))
+            h, w = core.smart_resize(height, width, max_pixels=edge * edge)
+            self.assertTrue(h % 32 == 0 and w % 32 == 0 and 32 <= min(h, w) and h * w <= edge * edge,
+                            (height, width, edge, h, w))
+        # Ordinary photos resize exactly as before the strict bound.
+        for (height, width), expected in {(4000, 3000): (576, 416), (1067, 1600): (416, 608),
+                                          (512, 512): (512, 512), (341, 512): (352, 512)}.items():
+            self.assertEqual(core.smart_resize(height, width), expected)
+
     def test_prepare_mm_image_single_pass_smart_resize_and_env_edge(self):
         resize_calls = []
         closed = []

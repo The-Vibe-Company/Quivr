@@ -1180,7 +1180,12 @@ def mm_messages(instruction, query, text, has_image):
 
 def smart_resize(height, width, factor=MM_GRID, min_pixels=4 * MM_GRID * MM_GRID,
                  max_pixels=MM_DEFAULT_IMAGE_EDGE * MM_DEFAULT_IMAGE_EDGE):
-    """Qwen-VL resize rule: both sides multiples of `factor`, area within [min_pixels, max_pixels]."""
+    """Qwen-VL resize rule: both sides multiples of `factor`, area within [min_pixels, max_pixels].
+
+    The area bound is strict. Clamping the short side of an extreme strip up to `factor` (a 2 x 100000
+    photo) would otherwise leave the long side scaled for the original area and grow the image far
+    past the budget (3,577 visual tokens at max_pixels 512^2). The long side is then cut to fit.
+    """
     hb, wb = max(factor, round(height / factor) * factor), max(factor, round(width / factor) * factor)
     if hb * wb > max_pixels:
         beta = math.sqrt(height * width / max_pixels)
@@ -1189,6 +1194,11 @@ def smart_resize(height, width, factor=MM_GRID, min_pixels=4 * MM_GRID * MM_GRID
     elif hb * wb < min_pixels:
         beta = math.sqrt(min_pixels / (height * width))
         hb, wb = math.ceil(height * beta / factor) * factor, math.ceil(width * beta / factor) * factor
+    if hb * wb > max_pixels:
+        if wb >= hb:
+            wb = max(factor, max_pixels // hb // factor * factor)
+        else:
+            hb = max(factor, max_pixels // wb // factor * factor)
     return hb, wb
 
 
