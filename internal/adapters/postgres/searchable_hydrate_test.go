@@ -116,9 +116,9 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 		t.Fatalf("hydrateSQL must resolve manifest_blob before gating primary content_blobs on mb.blob_id IS NULL")
 	}
 
-	// Shard sizing keeps search pages (up to hydrateAtomicMax candidates) and
-	// tiny pools single-statement, so HydrateIsAtomic holds for them, while
-	// capping larger batches to at most 4 shards and a quarter of MaxConns.
+	// Shard sizing keeps small batches and tiny pools single-statement, gives
+	// each shard at least hydrateShardMin candidates, and caps fan-out at 4
+	// shards and a quarter of MaxConns.
 	for _, tc := range []struct {
 		candidates int
 		maxConns   int32
@@ -127,14 +127,14 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 		{candidates: 1, maxConns: 16, want: 1},
 		{candidates: 12, maxConns: 16, want: 1},
 		{candidates: 50, maxConns: 16, want: 1},
-		{candidates: 200, maxConns: 100, want: 1},
-		{candidates: 256, maxConns: 100, want: 1},
-		{candidates: 257, maxConns: 1, want: 1},
-		{candidates: 257, maxConns: 3, want: 1},
-		{candidates: 257, maxConns: 4, want: 1},
-		{candidates: 257, maxConns: 8, want: 2},
-		{candidates: 257, maxConns: 12, want: 3},
-		{candidates: 257, maxConns: 16, want: 4},
+		{candidates: 63, maxConns: 16, want: 1},
+		{candidates: 64, maxConns: 16, want: 2},
+		{candidates: 96, maxConns: 16, want: 3},
+		{candidates: 200, maxConns: 100, want: 4},
+		{candidates: 200, maxConns: 1, want: 1},
+		{candidates: 200, maxConns: 7, want: 1},
+		{candidates: 200, maxConns: 8, want: 2},
+		{candidates: 200, maxConns: 12, want: 3},
 		{candidates: 1000, maxConns: 100, want: 4},
 	} {
 		if got := hydrateShards(tc.candidates, tc.maxConns); got != tc.want {
