@@ -193,9 +193,12 @@ func spaceMetadataTargets(c *content.SpaceCoverage) []any {
 // generation selects the space for a current eligible Record of Corpus $2;
 // generations is the relation the generation's routing settings come from.
 // Short-circuit before scanning records when the generation neither selects
-// the space for that owner nor holds a rollback gap targeting it; otherwise
-// start at this Corpus's Records with correlated point reads so an absent
-// owner cannot scan another Corpus's coverage, even with stale statistics.
+// the space for that owner nor holds a rollback gap targeting it, or when the
+// generation has no coverage rows at all for that owner plugin (e.g. a
+// text-only Corpus whose generation also declares a served image space);
+// otherwise start at this Corpus's Records with correlated point reads so an
+// absent owner cannot scan another Corpus's coverage, even with stale
+// statistics.
 func spaceOwnerPresence(generations, generation, owner, space string) string {
 	return `SELECT EXISTS(
  SELECT 1 FROM records r
@@ -226,6 +229,11 @@ func spaceOwnerPresence(generations, generation, owner, space string) string {
    )
   )
  )
+ AND (
+  SELECT any_pc.version_id FROM projection_coverage any_pc
+  WHERE any_pc.organization=$1 AND any_pc.generation_id=` + generation + ` AND any_pc.plugin_id=` + owner + `
+  ORDER BY any_pc.version_id LIMIT 1
+ ) IS NOT NULL
  AND r.organization=$1 AND r.corpus_id=$2 AND ` + eligibleVersionPointSQL + `)`
 }
 

@@ -256,7 +256,8 @@ func TestManagedLookupIndexesAndAcceptedRevisionReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := map[string]string{
-		"projection_metadata_by_generation":   "CREATE INDEX projection_metadata_by_generation ON public.projection_metadata USING btree (organization, generation_id, version_id)",
+		"projection_metadata_by_generation":        "CREATE INDEX projection_metadata_by_generation ON public.projection_metadata USING btree (organization, generation_id, version_id)",
+		"projection_coverage_by_generation_plugin": "CREATE INDEX projection_coverage_by_generation_plugin ON public.projection_coverage USING btree (organization, generation_id, plugin_id, version_id)",
 		"ingestion_receipts_by_version":       "CREATE INDEX ingestion_receipts_by_version ON public.ingestion_receipts USING btree (organization, version_id, accepted_at)",
 		"ingestion_receipts_pending_revision": "CREATE INDEX ingestion_receipts_pending_revision ON public.ingestion_receipts USING btree (organization, record_id, slot) WHERE (state = 'pending'::text)",
 		"evaluation_intents_decided_pair":     "CREATE INDEX evaluation_intents_decided_pair ON public.evaluation_intents USING btree (organization, subscription_version_id, record_version_id, sequence) WHERE ((kind = 'evaluation'::text) AND (state = 'done'::text) AND (outcome = ANY (ARRAY['matched'::text, 'duplicate'::text, 'no_match'::text, 'no_longer_matches'::text])))",

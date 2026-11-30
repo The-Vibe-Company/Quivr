@@ -18,6 +18,9 @@ func TestVectorSpaceDescriptionWorkIsBoundedByCorpus(t *testing.T) {
 	if err := Migrate(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
+	if err := EnsureIndexes(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	exec := func(sql string, args ...any) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, sql, args...); err != nil {
@@ -75,7 +78,9 @@ INSERT INTO tombstones(organization,record_id) VALUES('example','target-4')`)
 		t.Helper()
 		bound := float64(100)
 		if corpus == "empty" {
-			bound = 0
+			// An empty Corpus visits 0 records and at most 1 index-only row
+			// for the O(1) generation-plugin coverage gate.
+			bound = 1
 		}
 		_, spaces, err := (SpaceStore{Pool: pool}).DescribeVectorSpaces(ctx, "example", corpus)
 		if err != nil {
@@ -156,6 +161,34 @@ SELECT 'example','neighbour-'||i FROM generate_series(1,10000) i WHERE i%2=0`)
 VALUES('example','target-current-100','generation','target-current-100');
 UPDATE record_versions SET baseline_ready=false WHERE organization='example' AND record_id LIKE 'target-%'`)
 	check(t, "target", false, false)
+
+	// A served space whose owner plugin has no coverage rows anywhere in the
+	// generation (for example, an image space on a text-only Corpus) must
+	// short-circuit via the O(1) generation-plugin index probe without
+	// scanning the Corpus's 10,000 records.
+	exec(`INSERT INTO vector_spaces(id,manifest,owner_plugin_id,role)
+VALUES('served-absent','{}','example.absent_served','served');
+INSERT INTO projection_generations(id,collection,profile_version,active,space_id,spaces_projected,spaces)
+VALUES('generation-multi','generation-multi','fixture',false,'served',true,
+ '[{"id":"served","role":"served","owner_plugin_id":"example.owner"},
+   {"id":"served-absent","role":"served","owner_plugin_id":"example.absent_served"}]');
+INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id)
+VALUES('example','neighbour','generation-multi')`)
+	t.Run("absent-served-owner-on-large-corpus", func(t *testing.T) {
+		var present bool
+		args := []any{"example", "neighbour", "generation-multi", "example.absent_served", "served-absent"}
+		if err := pool.QueryRow(ctx, spaceOwnerPresenceSQL, args...).Scan(&present); err != nil {
+			t.Fatal(err)
+		}
+		if present {
+			t.Fatal("absent served owner unexpectedly reported present")
+		}
+		var raw []byte
+		if err := pool.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+spaceOwnerPresenceSQL, args...).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		assertSpaceDescriptionRowBound(t, raw, 0)
+	})
 }
 
 func assertSpaceDescriptionRowBound(t *testing.T, raw []byte, bound float64) {
