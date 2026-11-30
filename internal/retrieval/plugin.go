@@ -198,10 +198,24 @@ const maxControlPlaneReads = 4
 // index's error. A failure cancels only the reads of higher indexes, so the
 // lowest failing index keeps the error a serial loop would have returned.
 func readEach(ctx context.Context, n int, site string, read func(context.Context, int) error) []error {
+	errs, _ := readEachBeside(ctx, "", nil, n, site, read)
+	return errs
+}
+
+// readEachBeside is readEach while lead runs, when set, on the calling
+// goroutine, which joins the reads once lead returns; lead counts as one of
+// the maxControlPlaneReads. A failed lead cancels every read and is returned
+// with no read error, so the caller judges lead before any read.
+func readEachBeside(ctx context.Context, leadSite string, lead func(context.Context) error, n int, site string, read func(context.Context, int) error) ([]error, error) {
 	errs := make([]error, n)
-	if n == 1 {
+	if lead == nil && n == 1 {
 		errs[0] = guard(ctx, site, func() error { return read(ctx, 0) })
-		return errs
+		return errs, nil
+	}
+	cancelAll := context.CancelFunc(func() {})
+	if lead != nil {
+		ctx, cancelAll = context.WithCancel(ctx)
+		defer cancelAll()
 	}
 	ctxs := make([]context.Context, n)
 	cancels := make([]context.CancelFunc, n)
@@ -228,12 +242,25 @@ func readEach(ctx context.Context, n int, site string, read func(context.Context
 		return nil
 	}
 	var wg sync.WaitGroup
-	for range min(n, maxControlPlaneReads) - 1 {
+	workers := min(n, maxControlPlaneReads)
+	if lead != nil {
+		workers = min(n+1, maxControlPlaneReads)
+	}
+	for range workers - 1 {
 		recoverGo(ctx, &wg, site, work, nil)
+	}
+	var leadErr error
+	if lead != nil {
+		if leadErr = guard(ctx, leadSite, func() error { return lead(ctx) }); leadErr != nil {
+			cancelAll()
+		}
 	}
 	_ = work()
 	wg.Wait()
-	return errs
+	if leadErr != nil {
+		return make([]error, n), leadErr
+	}
+	return errs, nil
 }
 
 func fallbackDisabledByConfig(raw json.RawMessage) bool {

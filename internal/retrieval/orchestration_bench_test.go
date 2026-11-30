@@ -28,9 +28,10 @@ type latentControlPlane struct {
 	// the spaces offered to the ranker shows the order routes were resolved in.
 	evaluation bool
 	// refuse fails a Corpus's routing read; stale routes it to a generation of
-	// another recipe.
+	// another recipe; forbid refuses the authorization.
 	refuse map[string]bool
 	stale  map[string]bool
+	forbid bool
 
 	authorizations, generations, coverage atomic.Int64
 	inFlight, peak                        atomic.Int64
@@ -56,7 +57,13 @@ func (c *latentControlPlane) wait(ctx context.Context, id string) error {
 
 func (c *latentControlPlane) Authorize(ctx context.Context, _ corpus.Scope, _ []string) error {
 	c.authorizations.Add(1)
-	return c.wait(ctx, "")
+	if err := c.wait(ctx, ""); err != nil {
+		return err
+	}
+	if c.forbid {
+		return corpus.ErrForbidden
+	}
+	return nil
 }
 
 func (c *latentControlPlane) generation(id string) content.Generation {
@@ -112,20 +119,21 @@ func corpusIDs(n int) []string {
 	return ids
 }
 
-// A search reads each Corpus's routing and space coverage. Those reads are
-// independent, so with 2 ms of storage latency each, a 16-Corpus search must
-// not pay 33 serial round trips (authorization, then routing and coverage
-// per Corpus), while issuing exactly as many reads, at
-// most four at once, and offering the ranker routes in request order however
-// the reads interleave. The fake clock makes the latency budget exact.
+// A search reads its authorization and each Corpus's routing and space
+// coverage. Authorization and routing are independent, so with 2 ms of
+// storage latency each, a one-Corpus search pays two round trips, not three,
+// and a 16-Corpus search not 33, while issuing exactly as many reads, at most
+// four at once, and offering the ranker routes in request order however the
+// reads interleave. The fake clock makes the latency budget exact.
 func TestControlPlaneFanOut(t *testing.T) {
 	const latency = 2 * time.Millisecond
 	for _, tc := range []struct {
 		corpora int
 		budget  time.Duration
 	}{
-		// One Corpus: authorize, route, cover; the fan-out must add nothing.
-		{corpora: 1, budget: 3*latency + time.Millisecond},
+		// One Corpus: authorize beside routing, then cover.
+		{corpora: 1, budget: 2*latency + time.Millisecond},
+		{corpora: 3, budget: 2*latency + time.Millisecond},
 		{corpora: 4, budget: 12 * time.Millisecond},
 		{corpora: 16, budget: 25 * time.Millisecond},
 	} {
@@ -185,21 +193,32 @@ func TestControlPlaneFanOut(t *testing.T) {
 		for _, tc := range []struct {
 			name          string
 			refuse, stale string
+			forbid        bool
 			want          error
 		}{
 			{name: "unavailable before stale", refuse: "c1", stale: "c3", want: retrieval.ErrUnavailable},
 			{name: "stale before unavailable", refuse: "c3", stale: "c1", want: retrieval.ErrUnsupported},
+			// Routing reads answer before authorization does; its refusal
+			// still decides, and no route reaches the ranker.
+			{name: "forbidden before routing", forbid: true, refuse: "c1", stale: "c3", want: corpus.ErrForbidden},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				synctest.Test(t, func(t *testing.T) {
 					ids := corpusIDs(6)
-					cp := &latentControlPlane{refuse: map[string]bool{tc.refuse: true}, stale: map[string]bool{tc.stale: true}, delay: func(id string) time.Duration {
+					cp := &latentControlPlane{forbid: tc.forbid, refuse: map[string]bool{tc.refuse: true}, stale: map[string]bool{tc.stale: true}, delay: func(id string) time.Duration {
+						if id == "" {
+							return time.Duration(len(ids)+1) * time.Millisecond
+						}
 						i, _ := strconv.Atoi(strings.TrimPrefix(id, "c"))
 						return time.Duration(len(ids)-i) * time.Millisecond
 					}}
-					_, err := controlPlaneService(cp, &scriptedRanker{answer: passthrough}).Search(t.Context(), searchScope, retrieval.Request{Query: "lanterne", CorpusIDs: ids})
+					r := &scriptedRanker{answer: passthrough}
+					_, err := controlPlaneService(cp, r).Search(t.Context(), searchScope, retrieval.Request{Query: "lanterne", CorpusIDs: ids})
 					if !errors.Is(err, tc.want) {
-						t.Fatalf("search error %v, want %v from the lowest failing corpus", err, tc.want)
+						t.Fatalf("search error %v, want %v from the first failing read", err, tc.want)
+					}
+					if len(r.sent) != 0 {
+						t.Fatalf("ranker received %d rounds, want none after a failed read", len(r.sent))
 					}
 				})
 			})
@@ -367,27 +386,39 @@ func (*quietRanker) Round(ctx context.Context, q plugins.SearchRequest) ([]byte,
 }
 
 // BenchmarkOrchestration measures a search's control plane (authorization,
-// then routing and space coverage per Corpus) with no and with 2 ms of
-// latency per storage read. Benchmarks run outside the unit lane, so the
-// latency is real.
+// routing and space coverage per Corpus) with no and with 2 ms of latency per
+// storage read, cold and with the api's coverage cache warm. Benchmarks run
+// outside the unit lane, so the latency is real.
 func BenchmarkOrchestration(b *testing.B) {
 	for _, latency := range []time.Duration{0, 2 * time.Millisecond} {
 		for _, n := range []int{1, 4, 16} {
-			b.Run(fmt.Sprintf("latency=%v/corpora=%d", latency, n), func(b *testing.B) {
-				cp := &latentControlPlane{}
-				if latency > 0 {
-					cp.delay = func(string) time.Duration { return latency }
-				}
-				s := controlPlaneService(cp, nil)
-				s.Ranker = &quietRanker{}
-				q := retrieval.Request{Query: "lanterne", CorpusIDs: corpusIDs(n)}
-				b.ReportAllocs()
-				for b.Loop() {
-					if _, err := s.Search(context.Background(), searchScope, q); err != nil {
-						b.Fatal(err)
-					}
-				}
-			})
+			for _, warm := range []bool{false, true} {
+				b.Run(fmt.Sprintf("latency=%v/corpora=%d/warm=%v", latency, n, warm), func(b *testing.B) {
+					benchmarkOrchestration(b, latency, n, warm)
+				})
+			}
+		}
+	}
+}
+
+func benchmarkOrchestration(b *testing.B, latency time.Duration, n int, warm bool) {
+	cp := &latentControlPlane{}
+	if latency > 0 {
+		cp.delay = func(string) time.Duration { return latency }
+	}
+	s := controlPlaneService(cp, nil)
+	s.Ranker = &quietRanker{}
+	q := retrieval.Request{Query: "lanterne", CorpusIDs: corpusIDs(n)}
+	if warm {
+		s.Coverage = &retrieval.CoverageCache{TTL: time.Hour}
+		if _, err := s.Search(context.Background(), searchScope, q); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := s.Search(context.Background(), searchScope, q); err != nil {
+			b.Fatal(err)
 		}
 	}
 }
