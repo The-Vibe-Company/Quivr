@@ -25,6 +25,10 @@
 //     intervals are disjoint ("12" against "41", never "more than 20" against
 //     "23"). It states what differs, never which text is right. BuildReport
 //     runs it between the record and its event's lead record.
+//   - Sourcing: ExtractAttributions (attribution.go) lists the direct quotes
+//     and reported sources of a record ("according to X", "X said", "selon
+//     X", "laut X", "قال X"): who the text says speaks, never whether the
+//     source holds. BuildReport attaches them to the record's report.
 //
 // Two optional layers sit on top. A Framer (framing.go) asks a /v1/classify
 // endpoint for the observable tone of the wording (supportive, critical,
@@ -44,6 +48,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // Relation says how a record relates to the event it joined.
@@ -190,8 +196,9 @@ type Config struct {
 
 	// Anchor overlap adjusts the score of the AnchorTopK neighbors with the
 	// highest cosine by AnchorWeight * (Jaccard - AnchorCenter), where Jaccard
-	// is over capitalized tokens and numbers of title plus lead. A record or
-	// neighbor without anchors gets no adjustment.
+	// is over capitalized tokens and numbers of title plus lead, and also over
+	// normalized Arabic content words when both sides have some (see
+	// normalizeArabic). A pair without comparable anchors gets no adjustment.
 	AnchorEnabled bool
 	AnchorWeight  float64
 	AnchorCenter  float64
@@ -234,6 +241,10 @@ type Config struct {
 	// DefaultDiscrepancyConfig. Evaluate ignores both.
 	Discrepancies bool
 	Discrepancy   DiscrepancyConfig
+
+	// Attributions makes BuildReport list the record's direct quotes and
+	// reported sources (see SignalReport.AttributedSources). Evaluate ignores it.
+	Attributions bool
 }
 
 // DefaultConfig returns the reference configuration.
@@ -259,6 +270,7 @@ func DefaultConfig() Config {
 		Noise:                 DefaultNoiseConfig(),
 		Discrepancies:         true,
 		Discrepancy:           DefaultDiscrepancyConfig(),
+		Attributions:          true,
 	}
 }
 
@@ -455,7 +467,7 @@ func score(rec *Record, sorted []*Neighbor, cfg *Config) []candidate {
 		return cands
 	}
 	recAnchors := anchors(rec.Title, rec.LeadText)
-	if len(recAnchors) == 0 {
+	if len(recAnchors.base) == 0 && len(recAnchors.arabic) == 0 {
 		return cands
 	}
 	order := make([]int, len(cands))
@@ -464,11 +476,11 @@ func score(rec *Record, sorted []*Neighbor, cfg *Config) []candidate {
 	}
 	slices.SortStableFunc(order, func(a, b int) int { return cmp.Compare(cands[b].cos, cands[a].cos) })
 	for _, i := range order[:min(cfg.AnchorTopK, len(order))] {
-		other := anchors(cands[i].n.Title, cands[i].n.LeadText)
-		if len(other) == 0 {
+		overlap, ok := anchorOverlap(recAnchors, anchors(cands[i].n.Title, cands[i].n.LeadText))
+		if !ok {
 			continue
 		}
-		cands[i].score += cfg.AnchorWeight * (jaccard(recAnchors, other) - cfg.AnchorCenter)
+		cands[i].score += cfg.AnchorWeight * (overlap - cfg.AnchorCenter)
 	}
 	return cands
 }
@@ -596,3 +608,98 @@ func cosineNorms(a []float32, aNorm float64, b []float32, bNorm float64) float64
 	}
 	return math.Max(-1, math.Min(1, dot/(aNorm*bNorm)))
 }
+
+// Arabic anchor normalization. Arabic has no letter case, so the capitalized
+// token rule behind anchors never fires on it; instead every Arabic content
+// word of three runes or more is an anchor once it is folded to one spelling
+// across outlets. foldText already drops the tashkeel (harakat, shadda,
+// sukun, tanwin, dagger alef), tatweel and the hamza and madda marks that NFKD
+// splits off أ إ آ ؤ ئ. normalizeArabic then maps the letter variants left:
+// alef wasla ٱ to ا, teh marbuta ة to ه and alef maksura ى to ي.
+//
+// arabicStem then removes the proclitics و ف ب ل ك and the article ال one
+// at a time from the left, each only while at least minArabicStem runes stay,
+// and never past a word of arabicRadicalStems. Because a removal never depends
+// on what was already removed, a word and the same word with any proclitic
+// chain end on one stem: والمجلس, بالمجلس, للمجلس and المجلس all give مجلس,
+// while short words such as قال or فوز keep their first letter.
+const minArabicStem = 4
+
+var arabicLetters = strings.NewReplacer("ٱ", "ا", "أ", "ا", "إ", "ا", "آ", "ا", "ة", "ه", "ى", "ي")
+
+// normalizeArabic folds an Arabic word: diacritics and tatweel out, letter
+// variants mapped. Latin text goes through foldText unchanged.
+func normalizeArabic(s string) string { return arabicLetters.Replace(foldText(s)) }
+
+// arabicStem strips proclitics from a word already passed through
+// normalizeArabic.
+func arabicStem(w string) string {
+	for {
+		if _, keep := arabicRadicalStems[w]; keep {
+			return w
+		}
+		switch {
+		case strings.HasPrefix(w, "ال") && utf8.RuneCountInString(w) >= minArabicStem+2:
+			w = w[len("ال"):]
+		case utf8.RuneCountInString(w) >= minArabicStem+1 && strings.ContainsRune("وفبلك", firstRune(w)):
+			_, size := utf8.DecodeRuneInString(w)
+			w = w[size:]
+		default:
+			return w
+		}
+	}
+}
+
+func firstRune(s string) rune {
+	r, _ := utf8.DecodeRuneInString(s)
+	return r
+}
+
+func isArabicRune(r rune) bool { return unicode.Is(unicode.Arabic, r) && unicode.IsLetter(r) }
+
+// arabicKey is the anchor key of an Arabic token, or "" when the token is a
+// function word or shorter than three runes once stemmed.
+func arabicKey(tok string) string {
+	stem := arabicStem(normalizeArabic(tok))
+	if utf8.RuneCountInString(stem) < 3 {
+		return ""
+	}
+	if _, stop := arabicStopwords[stem]; stop {
+		return ""
+	}
+	return stem
+}
+
+// arabicRadicalStems are frequent news words and names whose first letter
+// looks like a proclitic but is part of the word (وزارة, بيروت, لبنان):
+// stripping stops on them, so والوزارة and الوزارة give وزاره, not زاره.
+// Stored after normalizeArabic.
+var arabicRadicalStems = func() map[string]struct{} {
+	words := []string{
+		"وزارة", "وزير", "وزيرة", "وكالة", "ولاية", "واشنطن", "وفد", "وفاة", "وسط", "وضع", "وقت",
+		"فرنسا", "فلسطين", "فريق", "بريطانيا", "برلين", "بغداد", "بيروت", "بلدية", "بيان", "برلمان", "بنك",
+		"لبنان", "لندن", "ليبيا", "لجنة", "كندا", "كوريا", "كابول", "كييف", "كلمة",
+	}
+	out := make(map[string]struct{}, len(words))
+	for _, w := range words {
+		out[normalizeArabic(w)] = struct{}{}
+	}
+	return out
+}()
+
+// arabicStopwords are frequent function words and reporting verbs, stored in
+// their arabicStem form so a proclitic never lets one through.
+var arabicStopwords = func() map[string]struct{} {
+	words := []string{
+		"إلى", "على", "عن", "مع", "هذا", "هذه", "ذلك", "تلك", "التي", "الذي", "الذين", "كان", "كانت",
+		"يكون", "تكون", "ليس", "أن", "إن", "أنه", "أنها", "إنه", "إنها", "أو", "ثم", "بعد", "قبل", "حتى",
+		"عند", "بين", "كل", "يوم", "خلال", "حيث", "منذ", "غير", "أيضا", "لكن", "لدى", "نحو", "ضد", "عبر",
+		"قال", "قالت", "وقال", "وقالت", "أعلن", "أعلنت", "أكد", "أكدت", "أضاف", "أضافت", "حسب", "بحسب",
+		"اليوم", "أمس", "الثلاثاء", "الاثنين", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد",
+	}
+	out := make(map[string]struct{}, len(words))
+	for _, w := range words {
+		out[arabicStem(normalizeArabic(w))] = struct{}{}
+	}
+	return out
+}()

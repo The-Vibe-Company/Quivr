@@ -83,17 +83,36 @@ var quoteMarks = [...]struct {
 
 const quoteOpeners = "\"«“„"
 
-// stripQuotes replaces every balanced quoted span, marks included, with one
-// space. An opening mark with no closing mark after it is plain text, so a
-// stray quote character never swallows the rest of the article. The closer is
-// the next matching mark (spans do not nest), and one failed search settles all
-// later openers of the same style, so the scan is linear.
+// stripQuotes replaces every balanced quoted span (see quoteSpans), marks
+// included, with one space.
 func stripQuotes(text string) string {
-	if !strings.ContainsAny(text, quoteOpeners) {
+	spans := quoteSpans(text)
+	if len(spans) == 0 {
 		return text
 	}
 	var out strings.Builder
 	out.Grow(len(text))
+	last := 0
+	for _, sp := range spans {
+		out.WriteString(text[last:sp.Start])
+		out.WriteByte(' ')
+		last = sp.End
+	}
+	out.WriteString(text[last:])
+	return out.String()
+}
+
+// quoteSpans returns the byte spans of the balanced quoted spans of text,
+// marks included, in text order. An opening mark with no closing mark after it
+// is plain text, so a stray quote character never swallows the rest of the
+// article. The closer is the next matching mark (spans do not nest), and one
+// failed search settles all later openers of the same style, so the scan is
+// linear.
+func quoteSpans(text string) []Span {
+	if !strings.ContainsAny(text, quoteOpeners) {
+		return nil
+	}
+	var spans []Span
 	var unclosed [len(quoteMarks)]bool
 	for i := 0; i < len(text); {
 		r, size := utf8.DecodeRuneInString(text[i:])
@@ -108,17 +127,13 @@ func stripQuotes(text string) string {
 				break
 			}
 			_, closeSize := utf8.DecodeRuneInString(rest[j:])
-			out.WriteByte(' ')
-			i += size + j + closeSize
-			size = 0
+			spans = append(spans, Span{i, i + size + j + closeSize})
+			size += j + closeSize
 			break
 		}
-		if size > 0 {
-			out.WriteString(text[i : i+size])
-			i += size
-		}
+		i += size
 	}
-	return out.String()
+	return spans
 }
 
 // relayShingles is the shingle set behind the relay signal. With strip set it
@@ -190,27 +205,56 @@ func containment(newSet, oldSet []uint64) float64 {
 	return float64(intersectCount(newSet, oldSet)) / float64(len(newSet))
 }
 
-// anchors returns the sorted, de-duplicated hashes of the capitalized tokens
+// anchorSet holds the anchors of one record. base has the capitalized tokens
 // (two letters or more, so "NATO" and "Paris" count, "A" does not) and the
-// numbers (any token holding a digit) of title and lead. Numbers keep their
-// digits only in ASCII form, so Arabic-Indic and ASCII digits agree.
-func anchors(title, lead string) []uint64 {
-	var out []uint64
+// numbers (any token holding a digit); numbers keep their digits only in ASCII
+// form, so Arabic-Indic and ASCII digits agree. arabic has the Arabic content
+// words in their arabicKey form. Both are sorted and de-duplicated.
+type anchorSet struct {
+	base, arabic []uint64
+}
+
+// anchors collects the anchorSet of title and lead.
+func anchors(title, lead string) anchorSet {
+	var out anchorSet
 	collect := func(text string) {
 		for _, tok := range strings.FieldsFunc(text, isSeparator) {
 			first, _ := utf8.DecodeRuneInString(tok)
 			switch {
 			case hasDigit(tok):
-				out = append(out, hashString(asciiDigits(foldText(tok))))
+				out.base = append(out.base, hashString(asciiDigits(foldText(tok))))
 			case unicode.IsUpper(first) && utf8.RuneCountInString(tok) >= 2:
-				out = append(out, hashString(foldText(tok)))
+				out.base = append(out.base, hashString(foldText(tok)))
+			case isArabicRune(first):
+				if key := arabicKey(tok); key != "" {
+					out.arabic = append(out.arabic, hashString(key))
+				}
 			}
 		}
 	}
 	collect(title)
 	collect(lead)
-	slices.Sort(out)
-	return slices.Compact(out)
+	slices.Sort(out.base)
+	slices.Sort(out.arabic)
+	out.base, out.arabic = slices.Compact(out.base), slices.Compact(out.arabic)
+	return out
+}
+
+// anchorOverlap is the Jaccard index of two anchor sets, and false when they
+// cannot be compared. Arabic words take part only when both sides have some:
+// an Arabic record against a Latin-script one is compared on numbers and
+// capitalized tokens alone, exactly as if Arabic had no anchors, so its
+// untranslated words never dilute the overlap.
+func anchorOverlap(a, b anchorSet) (float64, bool) {
+	if len(a.arabic) > 0 && len(b.arabic) > 0 {
+		inter := intersectCount(a.base, b.base) + intersectCount(a.arabic, b.arabic)
+		union := len(a.base) + len(b.base) + len(a.arabic) + len(b.arabic) - inter
+		return float64(inter) / float64(union), true
+	}
+	if len(a.base) == 0 || len(b.base) == 0 {
+		return 0, false
+	}
+	return jaccard(a.base, b.base), true
 }
 
 func hasDigit(s string) bool {
