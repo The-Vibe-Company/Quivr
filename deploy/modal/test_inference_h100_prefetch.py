@@ -1,0 +1,510 @@
+"""Deterministic tests for the 1-deep CPU preprocess prefetch of the single-H100 scheduler.
+
+Real threads stand in for the CUDA thread and the CPU preprocess thread. Synchronisation uses
+`threading.Barrier`/`threading.Event` only (their timeouts merely turn a regression into a failure
+instead of a hang); there is no wall-clock sleep anywhere.
+"""
+import asyncio
+import concurrent.futures
+import pathlib
+import sys
+import threading
+import unittest
+
+HERE = pathlib.Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+
+import inference_h100_core as core  # noqa: E402
+from inference_h100_core import Lane  # noqa: E402
+from test_inference_h100 import FakeClock, load_entrypoint  # noqa: E402
+
+TIMEOUT_S = 3  # only reached when a regression would otherwise deadlock
+
+
+class FakeImage:
+    """PIL stand-in: counts `close` calls and wakes the test when every watched image is closed."""
+
+    def __init__(self, name, on_close=None):
+        self.name = name
+        self.closes = 0
+        self._on_close = on_close
+
+    @property
+    def closed(self):
+        return self.closes > 0
+
+    def close(self):
+        self.closes += 1
+        if self._on_close is not None:
+            self._on_close()
+
+
+def config():
+    return core.SchedulerConfig(bulk_token_budget_initial=4096, bulk_token_budget_min=1024,
+                                bulk_token_budget_cap=4096)
+
+
+def names(payloads):
+    return [payload.name if isinstance(payload, FakeImage) else
+            payload['image'].name if isinstance(payload, dict) else payload for payload in payloads]
+
+
+async def in_thread(event):
+    """Wait (without sleeping) until a threading.Event is set by a worker thread."""
+    if not await asyncio.get_running_loop().run_in_executor(None, event.wait, TIMEOUT_S):
+        raise AssertionError('event was never set')
+
+
+class Harness:
+    """A scheduler whose execute/prefetch run on two single-thread pools like the Modal server."""
+
+    def __init__(self, gpu_fn, cpu_fn, *, clock=None):
+        self.gpu = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
+        self.cpu = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='preprocess')
+        self.executed = []  # (payload names, prepared) in GPU order
+        self.prefetched = []  # payload names in CPU order
+
+        async def execute(piece):
+            def run():
+                self.executed.append((names(piece.payloads), piece.prepared))
+                gpu_fn(piece)
+                return [('vec', name) for name in names(piece.payloads)]
+            return await asyncio.get_running_loop().run_in_executor(self.gpu, run)
+
+        async def prefetch(piece):
+            def run():
+                self.prefetched.append(names(piece.payloads))
+                return cpu_fn(piece)
+            return await asyncio.get_running_loop().run_in_executor(self.cpu, run)
+
+        kwargs = {'clock': clock} if clock is not None else {}
+        self.scheduler = core.PriorityScheduler(execute, prefetch=prefetch, config=config(), **kwargs)
+        self.worker = None
+
+    def start(self):
+        self.worker = asyncio.get_running_loop().create_task(self.scheduler.run())
+
+    async def stop(self):
+        self.scheduler.close()
+        if self.worker is not None:
+            await asyncio.wait_for(self.worker, TIMEOUT_S)
+        self.gpu.shutdown(wait=True)
+        self.cpu.shutdown(wait=True)
+
+
+class PrefetchOverlapTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cpu_preprocess_of_the_next_slice_overlaps_the_gpu_forward(self):
+        # Both sides wait on one 2-party barrier: it only opens if the GPU forward of slice N and
+        # the CPU preprocess of slice N+1 are running at the same time.
+        barrier = threading.Barrier(2, timeout=TIMEOUT_S)
+
+        def gpu(piece):
+            if names(piece.payloads) == ['n0']:
+                barrier.wait()
+
+        def cpu(piece):
+            barrier.wait()
+            return ('features', tuple(names(piece.payloads)))
+
+        harness = Harness(gpu, cpu)
+        first = harness.scheduler.submit_embed(Lane.L2, [('text', 'n0', 100)])
+        second = harness.scheduler.submit_embed(Lane.L2, [('image', FakeImage('n1'), 256)])
+        harness.start()
+        self.assertEqual(await asyncio.wait_for(first, TIMEOUT_S), [('vec', 'n0')])
+        self.assertEqual(await asyncio.wait_for(second, TIMEOUT_S), [('vec', 'n1')])
+        await harness.stop()
+        self.assertEqual(harness.prefetched, [['n1']])
+        # Slice N had nothing to prefetch from; slice N+1 reuses the CPU features, no re-preprocess.
+        self.assertEqual(harness.executed, [(['n0'], None), (['n1'], ('features', ('n1',)))])
+
+    async def test_without_prefetch_the_run_loop_is_unchanged(self):
+        executed = []
+
+        async def execute(piece):
+            executed.append((piece.lane, piece.prepared))
+            return [None] * len(piece.units)
+
+        scheduler = core.PriorityScheduler(execute, config=config())
+        futures = [scheduler.submit_embed(Lane.L2, [('text', 'a', 100)]),
+                   scheduler.submit_embed(Lane.L0, [('text', 'b', 10)])]
+        worker = asyncio.get_running_loop().create_task(scheduler.run())
+        await asyncio.gather(*futures)
+        scheduler.close()
+        await worker
+        self.assertEqual(executed, [(Lane.L0, None), (Lane.L2, None)])
+
+
+class L0PreemptionTest(unittest.IsolatedAsyncioTestCase):
+    async def test_l0_jumps_ahead_of_an_already_preprocessed_l2_slice(self):
+        gpu_release, prefetched = threading.Event(), threading.Event()
+
+        def gpu(piece):
+            if names(piece.payloads) == ['bulk-0']:
+                assert gpu_release.wait(TIMEOUT_S)
+
+        def cpu(piece):
+            prefetched.set()
+            return 'bulk-1-features'
+
+        harness = Harness(gpu, cpu)
+        bulk0 = harness.scheduler.submit_embed(Lane.L2, [('text', 'bulk-0', 100)])
+        bulk1 = harness.scheduler.submit_embed(Lane.L2, [('image', FakeImage('bulk-1'), 256)])
+        harness.start()
+        await in_thread(prefetched)  # slice N+1 is preprocessed and held while slice N runs
+        live = harness.scheduler.submit_embed(Lane.L0, [('text', 'live', 10)])
+        gpu_release.set()
+        await asyncio.wait_for(asyncio.gather(bulk0, live, bulk1), TIMEOUT_S)
+        await harness.stop()
+        self.assertEqual([batch for batch, _ in harness.executed], [['bulk-0'], ['live'], ['bulk-1']])
+        self.assertEqual(harness.executed[1], (['live'], None))  # L0 preprocesses inline
+        self.assertEqual(harness.executed[2], (['bulk-1'], 'bulk-1-features'))  # cache kept, reused
+        self.assertEqual(harness.prefetched, [['bulk-1']])  # never preprocessed twice
+
+    async def test_l0_never_waits_for_an_unfinished_l2_prefetch(self):
+        gpu_release, cpu_release, prefetch_started = threading.Event(), threading.Event(), threading.Event()
+        cpu_blocked_while_live_ran = []
+
+        def gpu(piece):
+            batch = names(piece.payloads)
+            if batch == ['bulk-0']:
+                assert gpu_release.wait(TIMEOUT_S)
+            if batch == ['live']:
+                cpu_blocked_while_live_ran.append(not cpu_release.is_set())
+
+        def cpu(piece):
+            prefetch_started.set()
+            assert cpu_release.wait(TIMEOUT_S)
+            return 'bulk-1-features'
+
+        harness = Harness(gpu, cpu)
+        bulk0 = harness.scheduler.submit_embed(Lane.L2, [('text', 'bulk-0', 100)])
+        bulk1 = harness.scheduler.submit_embed(Lane.L2, [('image', FakeImage('bulk-1'), 256)])
+        harness.start()
+        await in_thread(prefetch_started)
+        live = harness.scheduler.submit_embed(Lane.L0, [('text', 'live', 10)])
+        gpu_release.set()
+        # L0 completes while the L2 CPU preprocess is still blocked: it never waited behind it.
+        self.assertEqual(await asyncio.wait_for(live, TIMEOUT_S), [('vec', 'live')])
+        self.assertEqual(cpu_blocked_while_live_ran, [True])
+        self.assertFalse(bulk1.done())
+        cpu_release.set()
+        await asyncio.wait_for(asyncio.gather(bulk0, bulk1), TIMEOUT_S)
+        await harness.stop()
+        self.assertEqual(harness.executed[-1], (['bulk-1'], 'bulk-1-features'))
+
+    async def test_l0_arriving_while_the_held_slice_awaits_its_prefetch_goes_first(self):
+        # The GPU is idle and the held L2 slice is next, but its preprocess is still running: the
+        # worker waits for it OR new work, so an L0 arrival is dispatched at once.
+        gpu_release, cpu_release, prefetch_started = threading.Event(), threading.Event(), threading.Event()
+        order = []
+
+        def gpu(piece):
+            order.append(names(piece.payloads))
+            if names(piece.payloads) == ['bulk-0']:
+                assert gpu_release.wait(TIMEOUT_S)
+
+        def cpu(piece):
+            prefetch_started.set()
+            assert cpu_release.wait(TIMEOUT_S)
+            return 'features'
+
+        harness = Harness(gpu, cpu)
+        bulk0 = harness.scheduler.submit_embed(Lane.L2, [('text', 'bulk-0', 100)])
+        bulk1 = harness.scheduler.submit_embed(Lane.L2, [('image', FakeImage('bulk-1'), 256)])
+        harness.start()
+        await in_thread(prefetch_started)
+        gpu_release.set()
+        await asyncio.wait_for(bulk0, TIMEOUT_S)  # GPU now idle, held slice still preprocessing
+        live = harness.scheduler.submit_embed(Lane.L0, [('text', 'live', 10)])
+        self.assertEqual(await asyncio.wait_for(live, TIMEOUT_S), [('vec', 'live')])
+        self.assertFalse(cpu_release.is_set())
+        cpu_release.set()
+        await asyncio.wait_for(bulk1, TIMEOUT_S)
+        await harness.stop()
+        self.assertEqual(order, [['bulk-0'], ['live'], ['bulk-1']])
+
+    def test_held_slice_is_the_head_of_its_lane_for_priority_and_aging(self):
+        async def scenario():
+            clock = FakeClock()
+            scheduler = core.PriorityScheduler(clock=clock, config=config())
+            scheduler.submit_embed(Lane.L2, [('text', 'bulk', 100)])
+            held = scheduler.take_prefetch_slice()
+            self.assertEqual(held.payloads, ['bulk'])
+            self.assertEqual(scheduler.queue_depth(Lane.L2), 0)
+            self.assertEqual(scheduler.wait_p95_ms(Lane.L2), 0.0)  # not dispatched yet: no sample
+            self.assertTrue(scheduler.held_runs_next(held))
+            scheduler.submit_score(Lane.L0, ['search-1'])
+            self.assertFalse(scheduler.held_runs_next(held))
+            self.assertEqual(scheduler.next_slice(held).lane, Lane.L0)
+            clock.advance_ms(2000)  # the held bulk head has aged past l2_starvation_ms
+            scheduler.submit_score(Lane.L0, ['search-2'])
+            scheduler.submit_score(Lane.L0, ['search-3'])
+            self.assertTrue(scheduler.held_runs_next(held))
+            self.assertIs(scheduler.next_slice(held), held)  # promoted once, like a queued head
+            self.assertAlmostEqual(scheduler.wait_p95_ms(Lane.L2), 2000.0)  # wait sampled at dispatch
+            self.assertEqual(scheduler.next_slice().payloads, ['search-2'])
+
+        asyncio.run(scenario())
+
+    def test_scoring_work_is_never_prefetched(self):
+        async def scenario():
+            scheduler = core.PriorityScheduler(clock=FakeClock(), config=config())
+            scheduler.submit_score(Lane.L0, ['rerank'])
+            scheduler.submit_embed(Lane.L2, [('text', 'bulk', 100)])
+            self.assertIsNone(scheduler.take_prefetch_slice())
+            self.assertEqual(scheduler.queue_depth(Lane.L0), 1)
+
+        asyncio.run(scenario())
+
+
+class PrefetchCleanupTest(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_request_in_a_held_slice_closes_its_images_after_cpu_work(self):
+        gpu_release, cpu_release, prefetch_started = threading.Event(), threading.Event(), threading.Event()
+        all_closed = asyncio.Event()
+        images = []
+
+        def closed():
+            if all(image.closed for image in images):
+                all_closed.set()
+
+        images.extend([FakeImage('img-a', closed), FakeImage('img-b', closed)])
+        closed_while_preprocessing = []
+
+        def gpu(piece):
+            if names(piece.payloads) == ['bulk-0']:
+                assert gpu_release.wait(TIMEOUT_S)
+
+        def cpu(piece):
+            prefetch_started.set()
+            assert cpu_release.wait(TIMEOUT_S)
+            closed_while_preprocessing.append(any(image.closed for image in images))
+            return 'features'
+
+        harness = Harness(gpu, cpu)
+        bulk0 = harness.scheduler.submit_embed(Lane.L2, [('text', 'bulk-0', 100)])
+        doomed = harness.scheduler.submit_embed(
+            Lane.L2, [('image', images[0], 256), ('joint', {'text': 'caption', 'image': images[1]}, 300)])
+        harness.start()
+        await in_thread(prefetch_started)
+        doomed.cancel()  # the request goes away while its slice is held and preprocessing
+        cpu_release.set()
+        gpu_release.set()
+        await asyncio.wait_for(bulk0, TIMEOUT_S)
+        await asyncio.wait_for(all_closed.wait(), TIMEOUT_S)
+        await harness.stop()
+        self.assertEqual(closed_while_preprocessing, [False])  # never closed under the CPU thread
+        self.assertEqual([image.closes for image in images], [1, 1])  # closed exactly once
+        self.assertEqual([batch for batch, _ in harness.executed], [['bulk-0']])  # never run
+
+    async def test_a_failed_prefetch_falls_back_to_inline_preprocessing(self):
+        def cpu(piece):
+            raise RuntimeError('Already borrowed')
+
+        harness = Harness(lambda piece: None, cpu)
+        first = harness.scheduler.submit_embed(Lane.L2, [('text', 'n0', 100)])
+        second = harness.scheduler.submit_embed(Lane.L2, [('image', FakeImage('n1'), 256)])
+        harness.start()
+        await asyncio.wait_for(asyncio.gather(first, second), TIMEOUT_S)
+        await harness.stop()
+        self.assertEqual(harness.prefetched, [['n1']])
+        self.assertEqual(harness.executed, [(['n0'], None), (['n1'], None)])
+
+    async def test_a_gpu_error_fails_the_slice_and_closes_images_of_cancelled_requests(self):
+        gpu_entered, gpu_release = threading.Event(), threading.Event()
+        image = FakeImage('img')
+        kept = FakeImage('kept')
+
+        def gpu(piece):
+            gpu_entered.set()
+            assert gpu_release.wait(TIMEOUT_S)
+            raise RuntimeError('cuda error')
+
+        harness = Harness(gpu, lambda piece: 'features')
+        doomed = harness.scheduler.submit_embed(Lane.L2, [('image', image, 256)])
+        alive = harness.scheduler.submit_embed(Lane.L2, [('image', kept, 256)])
+        harness.start()
+        await in_thread(gpu_entered)
+        doomed.cancel()
+        gpu_release.set()
+        with self.assertRaisesRegex(RuntimeError, 'cuda error'):
+            await asyncio.wait_for(alive, TIMEOUT_S)
+        await harness.stop()
+        self.assertEqual(image.closes, 1)  # abandoned: closed by the scheduler once the GPU let go
+        self.assertEqual(kept.closes, 0)  # a live request closes its own images (the frontend)
+
+    async def test_worker_exit_returns_the_held_slice_to_its_queue(self):
+        gpu_release, prefetched = threading.Event(), threading.Event()
+
+        def gpu(piece):
+            if names(piece.payloads) == ['bulk-0']:
+                assert gpu_release.wait(TIMEOUT_S)
+
+        def cpu(piece):
+            prefetched.set()
+            return 'features'
+
+        harness = Harness(gpu, cpu)
+        harness.scheduler.submit_embed(Lane.L2, [('text', 'bulk-0', 100)])
+        doomed_image = FakeImage('doomed')
+        doomed = harness.scheduler.submit_embed(Lane.L2, [('image', doomed_image, 256)])
+        kept = harness.scheduler.submit_embed(Lane.L2, [('image', FakeImage('kept'), 256)])
+        harness.start()
+        await in_thread(prefetched)
+        doomed.cancel()
+        harness.worker.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await harness.worker
+        gpu_release.set()
+        harness.worker = None
+        await harness.stop()
+        # The live unit is queued again (nothing lost); the cancelled one is closed, not requeued.
+        self.assertEqual(harness.scheduler.queue_depth(Lane.L2), 1)
+        self.assertFalse(kept.done())
+        self.assertEqual(doomed_image.closes, 1)
+
+    async def test_frontend_cancellation_while_held_leaks_no_image(self):
+        gpu_release, cpu_release, prefetch_started = threading.Event(), threading.Event(), threading.Event()
+        decoded = []
+        all_closed = asyncio.Event()
+
+        def prepare(data, max_edge):
+            def closed():
+                if len(decoded) == 2 and all(image.closed for image in decoded):
+                    all_closed.set()
+            decoded.append(FakeImage(data.decode(), closed))
+            return decoded[-1]
+
+        gpu = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        cpu = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        executed = []
+
+        async def execute(piece):
+            def run():
+                executed.append(names(piece.payloads))
+                if names(piece.payloads) == ['bulk-0']:
+                    assert gpu_release.wait(TIMEOUT_S)
+                return [None] * len(piece.units)
+            return await asyncio.get_running_loop().run_in_executor(gpu, run)
+
+        async def prefetch(piece):
+            def run():
+                prefetch_started.set()
+                assert cpu_release.wait(TIMEOUT_S)
+                return 'features'
+            return await asyncio.get_running_loop().run_in_executor(cpu, run)
+
+        frontend = core.InferenceFrontend(execute, prepare=prepare, prefetch=prefetch, config=config())
+        first = asyncio.get_running_loop().create_task(
+            frontend.embed([{'type': 'text', 'text': 'bulk-0'}], Lane.L2))
+        images = [{'type': 'image_base64', 'bytes': b'a', 'max_edge': 512},
+                  {'type': 'image_base64', 'bytes': b'b', 'max_edge': 512, 'text': 'caption'}]
+        doomed = asyncio.get_running_loop().create_task(frontend.embed(images, Lane.L2))
+        await in_thread(prefetch_started)
+        doomed.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await doomed
+        self.assertFalse(any(image.closed for image in decoded))  # the CPU thread still reads them
+        cpu_release.set()
+        gpu_release.set()
+        await asyncio.wait_for(first, TIMEOUT_S)
+        await asyncio.wait_for(all_closed.wait(), TIMEOUT_S)
+        frontend.close()
+        gpu.shutdown(wait=True)
+        cpu.shutdown(wait=True)
+        self.assertEqual([image.closes for image in decoded], [1, 1])
+        self.assertEqual(executed, [['bulk-0']])
+
+
+class ModalWiringTest(unittest.IsolatedAsyncioTestCase):
+    def make(self, embedder):
+        module, _ = load_entrypoint()
+        inference = module.Inference()
+        inference.embedder = embedder
+        inference._init_preprocess_worker()
+        inference.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
+        inference.frontend = None
+        self.addCleanup(inference.gpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.cpu_thread.shutdown, wait=True)
+        return inference
+
+    async def test_prefetch_runs_on_the_cpu_thread_and_hands_features_to_the_gpu_thread(self):
+        barrier = threading.Barrier(2, timeout=TIMEOUT_S)
+        seen = []
+
+        class Embedder:
+            def preprocess(self, payloads):
+                seen.append(('preprocess', threading.current_thread().name, payloads))
+                barrier.wait()  # opens only while the GPU thread is inside slice N
+                return {'features': len(payloads)}
+
+        inference = self.make(Embedder())
+
+        def run_slice(kind, key, payloads, prepared=None):
+            if payloads == ['n0']:
+                barrier.wait()
+            seen.append(('gpu', threading.current_thread().name, prepared))
+            return [b'v'] * len(payloads)
+
+        inference._run_slice = run_slice
+        frontend = inference._frontend()
+        first = asyncio.get_running_loop().create_task(frontend.embed([{'type': 'text', 'text': 'n0'}], Lane.L2))
+        image = FakeImage('img')
+        frontend._prepare = lambda data, max_edge: image
+        second = asyncio.get_running_loop().create_task(frontend.embed(
+            [{'type': 'image_base64', 'bytes': b'x', 'max_edge': 512, 'text': 'caption'}], Lane.L2))
+        await asyncio.wait_for(asyncio.gather(first, second), TIMEOUT_S)
+        frontend.close()
+        gpu_calls = [entry for entry in seen if entry[0] == 'gpu']
+        cpu_calls = [entry for entry in seen if entry[0] == 'preprocess']
+        self.assertTrue(all(name.startswith('cuda') for _, name, _ in gpu_calls))
+        self.assertEqual(len(cpu_calls), 1)
+        self.assertTrue(cpu_calls[0][1].startswith('preprocess'))
+        # Joint payloads reach preprocess with `text` strictly before `image`.
+        self.assertEqual([list(payload) for payload in cpu_calls[0][2]], [['text', 'image']])
+        self.assertEqual([prepared for _, _, prepared in gpu_calls], [None, {'features': 1}])
+        self.assertEqual(image.closes, 1)  # closed by the request once it had its vectors
+
+    def test_prefetch_miss_and_errors_defer_to_the_inline_path(self):
+        class Embedder:
+            def preprocess(self, payloads):
+                if payloads == ['bad']:
+                    raise ValueError('bad text')
+                return ['not', 'a', 'mapping']
+
+        inference = self.make(Embedder())
+        with self.assertRaises(LookupError):  # image features unsupported: inline -> encode()
+            inference._prefetch_slice('image', [FakeImage('img')])
+        with self.assertRaises(ValueError):  # text errors surface later from the inline path
+            inference._prefetch_slice('text', ['bad'])
+        self.assertIsNone(inference._preprocess('image', [FakeImage('img')]))
+        self.assertFalse(inference.preprocess_lock.locked())
+
+    def test_inline_preprocess_skips_the_lock_and_retries_under_it_only_on_a_tokenizer_clash(self):
+        calls = []
+
+        class Embedder:
+            def __init__(self, owner):
+                self.owner = owner
+
+            def preprocess(self, payloads):
+                calls.append(self.owner.preprocess_lock.locked())
+                if len(calls) == 1 and payloads == ['clash']:
+                    raise RuntimeError('Already borrowed')
+                return {'ids': payloads}
+
+        holder = type('Holder', (), {})()
+        inference = self.make(Embedder(holder))
+        holder.preprocess_lock = inference.preprocess_lock
+        self.assertEqual(inference._preprocess_inline('text', ['ok']), {'ids': ['ok']})
+        self.assertEqual(calls, [False])  # no lock: a live slice never waits on the CPU prefetch
+        calls.clear()
+        self.assertEqual(inference._preprocess_inline('text', ['clash']), {'ids': ['clash']})
+        self.assertEqual(calls, [False, True])
+        with self.assertRaisesRegex(RuntimeError, 'other'):
+            inference.embedder.preprocess = lambda payloads: (_ for _ in ()).throw(RuntimeError('other'))
+            inference._preprocess_inline('text', ['x'])
+
+
+if __name__ == '__main__':
+    unittest.main()
