@@ -1035,12 +1035,21 @@ func (s Service) objects(ctx context.Context, org string, manifest Manifest) (Pu
 			Key: part.Key, Role: part.Role, Pack: PackRange{Offset: &offset, Length: &length},
 		})
 	})
+	// The two objects are independent: write them concurrently, then report
+	// a normalized text failure first.
+	var manifestBlob Blob
+	var manifestErr error
+	manifestStored := make(chan struct{})
+	go func() {
+		defer close(manifestStored)
+		manifestBlob, manifestErr = s.Blobs.Put(ctx, org, manifestBytes)
+	}()
 	normalized, err := s.Blobs.Put(ctx, org, text)
+	<-manifestStored
 	if err != nil {
 		return Publication{}, errors.New("canonical text publication unavailable")
 	}
-	manifestBlob, err := s.Blobs.Put(ctx, org, manifestBytes)
-	if err != nil {
+	if manifestErr != nil {
 		return Publication{}, errors.New("canonical manifest publication unavailable")
 	}
 	publication.Normalized, publication.Manifest = normalized, manifestBlob

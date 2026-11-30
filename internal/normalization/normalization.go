@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -248,13 +249,22 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 	if len(raw) > MaxManifestBytes {
 		return s.fail(ctx, inv, CodeInvalidOutput, fmt.Sprintf("the normalized Manifest exceeds %d bytes", MaxManifestBytes), false)
 	}
-	blob, err := s.Content.Blobs.Put(ctx, org, raw)
-	if err != nil {
-		return s.retry(ctx, org, receiptID, "blob_verification_unavailable", err)
+	// The Manifest and the derivatives are independent immutable objects:
+	// write them concurrently, then report a Manifest failure first.
+	var blob content.Blob
+	var blobErr error
+	manifestStored := make(chan struct{})
+	go func() {
+		defer close(manifestStored)
+		blob, blobErr = s.Content.Blobs.Put(ctx, org, raw)
+	}()
+	media, mediaErr := s.storeMedia(ctx, org, pin, response)
+	<-manifestStored
+	if blobErr != nil {
+		return s.retry(ctx, org, receiptID, "blob_verification_unavailable", blobErr)
 	}
-	media, err := s.storeMedia(ctx, org, pin, response)
-	if err != nil {
-		return s.retry(ctx, org, receiptID, "derivative_storage_unavailable", err)
+	if mediaErr != nil {
+		return s.retry(ctx, org, receiptID, "derivative_storage_unavailable", mediaErr)
 	}
 	stored, err := s.Store.SaveNormalized(ctx, org, work.VersionID, content.Normalized{Outcome: content.OutcomeNormalized, Manifest: blob, Provenance: inv.provenance, InputBlobID: input.ID, Extensions: response.Extensions, Media: media})
 	if err != nil {
@@ -277,18 +287,32 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 // content-addressed objects of the Organization: plugins.CheckNormalizerOutput
 // has already bounded them and verified their bytes against their declared
 // checksum, media type and dimensions. Only the engine ever writes them.
+// They are written concurrently, each into its own index, so the recorded
+// order is the response's whatever order the writes finish in.
 func (s Service) storeMedia(ctx context.Context, org string, pin *plugins.Pin, r plugins.NormalizerResponse) (*content.NormalizedMedia, error) {
 	media := &content.NormalizedMedia{Parts: r.PartMedia}
 	producer := pin.Manifest.ID + "@" + pin.Manifest.Version
-	for _, d := range r.Derivatives {
-		blob, err := s.Content.Blobs.Put(ctx, org, d.Data)
-		if err != nil {
-			return nil, err
+	if len(r.Derivatives) > 0 {
+		derivatives := make([]content.Derivative, len(r.Derivatives))
+		errs := make([]error, len(r.Derivatives))
+		var wg sync.WaitGroup
+		for i, d := range r.Derivatives {
+			wg.Go(func() {
+				blob, err := s.Content.Blobs.Put(ctx, org, d.Data)
+				if err == nil && (blob.SHA256 != d.SHA256 || blob.Size != int64(len(d.Data))) {
+					err = fmt.Errorf("stored derivative differs from its verified bytes: %w", content.ErrArtifactCorrupt)
+				}
+				errs[i] = err
+				derivatives[i] = content.Derivative{PartKey: d.PartKey, Kind: d.Kind, Variant: d.Variant, MediaType: d.MediaType, Width: d.Width, Height: d.Height, Blob: blob, Producer: producer}
+			})
 		}
-		if blob.SHA256 != d.SHA256 || blob.Size != int64(len(d.Data)) {
-			return nil, fmt.Errorf("stored derivative differs from its verified bytes: %w", content.ErrArtifactCorrupt)
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				return nil, err
+			}
 		}
-		media.Derivatives = append(media.Derivatives, content.Derivative{PartKey: d.PartKey, Kind: d.Kind, Variant: d.Variant, MediaType: d.MediaType, Width: d.Width, Height: d.Height, Blob: blob, Producer: producer})
+		media.Derivatives = derivatives
 	}
 	if media.Empty() {
 		return nil, nil

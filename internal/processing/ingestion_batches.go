@@ -27,7 +27,11 @@ func (s Service) runPrepared(ctx context.Context, org, receiptID string) (bool, 
 	prepare, cancel := context.WithTimeout(ctx, budget)
 	defer cancel()
 	started := time.Now()
-	entry, v, eligible, err := s.Content.PreparePublication(prepare, org, receiptID)
+	// Resolve the routed owner first: a paged or combined owner never takes
+	// the prepared path, and writing its objects here would only make the
+	// ordinary path write (and read back) the same objects again.
+	prepares := func(mediaType string) bool { return s.Plugin.PreparesSegments(prepare, mediaType) }
+	entry, v, eligible, err := s.Content.PreparePublication(prepare, org, receiptID, prepares)
 	if err != nil || !eligible {
 		return false, nil
 	}

@@ -5,7 +5,10 @@ import (
 	"image"
 	"image/color"
 	"image/jpeg"
+	"math"
 	"testing"
+
+	xdraw "golang.org/x/image/draw"
 )
 
 var (
@@ -123,4 +126,122 @@ func TestThumbnailBounds(t *testing.T) {
 	if len(th.data) > 16<<10 || th.width >= 400 || th.width != th.height {
 		t.Fatalf("got %dx%d in %d bytes, want a smaller square within 16 KiB", th.width, th.height, len(th.data))
 	}
+}
+
+// photoLike is a deterministic decoded camera JPEG: 4:2:0 YCbCr with smooth
+// sky and ground gradients, hard-edged objects and fine sensor-like grain.
+func photoLike(w, h int) *image.YCbCr {
+	img := image.NewYCbCr(image.Rect(0, 0, w, h), image.YCbCrSubsampleRatio420)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			fx, fy := float64(x)/float64(w), float64(y)/float64(h)
+			v := 60 + 150*fy
+			if fy > 0.6 {
+				v = 90 - 40*(fy-0.6) + 25*fx
+			}
+			// Objects with hard edges: a sun disc, a building and a mast.
+			if dx, dy := fx-0.75, fy-0.2; dx*dx+dy*dy*2.25 < 0.004 {
+				v = 235
+			}
+			if fx > 0.15 && fx < 0.35 && fy > 0.35 && fy < 0.62 {
+				v = 40 + 30*float64((x/12+y/18)%2)
+			}
+			if fx > 0.55 && fx < 0.555 && fy > 0.1 && fy < 0.62 {
+				v = 20
+			}
+			g := noise(x, y)
+			v += float64(g.R%9) - 4
+			img.Y[img.YOffset(x, y)] = uint8(min(255, max(0, v)))
+		}
+	}
+	for y := 0; y < (h+1)/2; y++ {
+		for x := 0; x < (w+1)/2; x++ {
+			i := y*img.CStride + x
+			img.Cb[i] = uint8(150 - 40*y*2/h)
+			img.Cr[i] = uint8(110 + 30*x*2/w)
+		}
+	}
+	return img
+}
+
+// psnr is the peak signal-to-noise ratio of b against a, over RGB, in dB.
+func psnr(a, b *image.RGBA) float64 {
+	var sum float64
+	for i := 0; i < len(a.Pix); i += 4 {
+		for c := 0; c < 3; c++ {
+			d := float64(a.Pix[i+c]) - float64(b.Pix[i+c])
+			sum += d * d
+		}
+	}
+	mse := sum / float64(len(a.Pix)/4*3)
+	if mse == 0 {
+		return math.Inf(1)
+	}
+	return 10 * math.Log10(255*255/mse)
+}
+
+// The thumbnail cascaded from the preview is visually the one resampled from
+// the full image, and keeps the size fitted from the full image's bounds.
+func TestCascadedThumbnailMatchesDirectDownscale(t *testing.T) {
+	img := photoLike(2000, 1500)
+	b := img.Bounds()
+	tw, th := fit(b.Dx(), b.Dy(), defaultThumbnailMaxEdge)
+	direct := flatten(img, tw, th)
+	pw, ph := fit(b.Dx(), b.Dy(), previewMaxEdge)
+	cascaded := flatten(flatten(img, pw, ph), tw, th)
+	if got := psnr(direct, cascaded); got < 38 {
+		t.Fatalf("cascaded thumbnail PSNR %.1f dB, want at least 38 dB", got)
+	}
+	// 1100x815 fits a 1024x759 preview, whose own fit is 512x380: the
+	// thumbnail follows the full image, 512x379.
+	small := photoLike(1100, 815)
+	cfg, _ := decodeConfig(nil)
+	r, err := renderRenditions(t.Context(), small, 1, cfg)
+	if err != nil || r.thumbnailErr != nil || r.previewErr != nil || !r.hasPreview {
+		t.Fatalf("renditions: %v, %v, %v, preview %t", err, r.thumbnailErr, r.previewErr, r.hasPreview)
+	}
+	if r.thumbnail.width != 512 || r.thumbnail.height != 379 || r.preview.width != 1024 || r.preview.height != 759 {
+		t.Fatalf("thumbnail %dx%d and preview %dx%d, want 512x379 and 1024x759", r.thumbnail.width, r.thumbnail.height, r.preview.width, r.preview.height)
+	}
+	// Opaque images skip the white canvas; compositing over it is the same.
+	over := image.NewRGBA(image.Rect(0, 0, 512, 379))
+	xdraw.Draw(over, over.Bounds(), image.NewUniform(color.White), image.Point{}, xdraw.Src)
+	xdraw.CatmullRom.Scale(over, over.Bounds(), small, small.Bounds(), xdraw.Over, nil)
+	if got := psnr(over, flatten(small, 512, 379)); got < 60 {
+		t.Fatalf("drawing an opaque image directly differs from compositing it: PSNR %.1f dB", got)
+	}
+	// Transparency still flattens onto white in both renditions.
+	r, err = renderRenditions(t.Context(), image.NewNRGBA(image.Rect(0, 0, 1100, 700)), 1, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, th := range []thumbnail{r.thumbnail, r.preview} {
+		if img := decodeThumbnail(t, th); !near(img.At(th.width/2, th.height/2), white) {
+			t.Fatalf("transparent pixel rendered as %v", img.At(th.width/2, th.height/2))
+		}
+	}
+}
+
+// Rendering a 24 MP camera photo's thumbnail and preview: cascaded from the
+// preview, against resampling the full image for each.
+func BenchmarkRenditions(b *testing.B) {
+	img := photoLike(6000, 4000)
+	cfg, _ := decodeConfig(nil)
+	b.Run("cascaded", func(b *testing.B) {
+		for b.Loop() {
+			if _, err := renderRenditions(b.Context(), img, 6, cfg); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("direct", func(b *testing.B) {
+		for b.Loop() {
+			if _, err := renderThumbnail(img, 6, cfg.ThumbnailMaxEdge, cfg.ThumbnailMaxBytes); err != nil {
+				b.Fatal(err)
+			}
+			if _, err := renderThumbnail(img, 6, previewMaxEdge, previewMaxBytes); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }
