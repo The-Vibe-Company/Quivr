@@ -203,6 +203,17 @@ func TestSkippedPhotosGetNeutralScoresWhenBothRerankersFail(t *testing.T) {
 	if !strings.Contains(out[0].Explanation, "fallback=photo_text_error") {
 		t.Fatalf("explanation %q must record the partial fallback", out[0].Explanation)
 	}
+	if !photos[0].RerankNeutral || !photos[1].RerankNeutral || bundles[0].RerankNeutral {
+		t.Fatal("only the unjudged photos are marked neutral")
+	}
+	// Unjudged photos never let the abstention gate or the floor drop them.
+	strict, _ := readConfig(json.RawMessage(`{"abstention_logit_floor":30,"relevance_floor":30,"relevance_cutoff_conf":-30,"relevance_cutoff_min_keep":0}`))
+	if shouldAbstain(out, strict) {
+		t.Fatal("unjudged photos must veto abstention")
+	}
+	if kept := applyRelevanceCutoff(out, strict); len(kept) != 2 || !kept[0].RerankNeutral || !kept[1].RerankNeutral {
+		t.Fatalf("the floor must keep exactly the unjudged photos, got %d", len(kept))
+	}
 
 	// Photo-only: nothing else was scored, so it is a full Stage-1 fallback.
 	tei2 := newTEI(t, func(string, int) float64 { return 0 })
@@ -738,6 +749,26 @@ func TestNearDuplicateFoldingUnderPreserveRank(t *testing.T) {
 	}
 	if tei.count() != 1 || !slices.Equal(tei.ids(0), []string{"T000", "T002", "T003", "T004"}) {
 		t.Fatalf("the text rerank window must hold four distinct stories: %v", tei.requests)
+	}
+}
+
+// A pool no larger than rerank_top_k must not pull folded Records back into
+// the rerank window.
+func TestNearDuplicateFoldingSmallPool(t *testing.T) {
+	tei := newTEI(t, func(string, int) float64 { return 1 })
+	req := poolRequest(tei.srv.URL, `,"near_dup_jaccard":0.9`, strings.Repeat("T", 10), nil, 10)
+	dup := &req.Served[0].Candidates[1]
+	dup.Title, dup.Text = req.Served[0].Candidates[0].Title, req.Served[0].Candidates[0].Text
+	ans, err := retriever{client: newRerankHTTPClient()}.Search(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tei.count() != 1 || len(tei.ids(0)) != 9 {
+		t.Fatalf("the reranker must score the 9 distinct stories only: %v", tei.requests)
+	}
+	got := rankIDs(ans)
+	if i := slices.Index(got, "T001"); i != 9 || !strings.Contains(ans.Ranking[i].Explanation, "near_dup") {
+		t.Fatalf("the folded duplicate must rank last with its tag: rank %d, %q", i, ans.Ranking[max(0, i)].Explanation)
 	}
 }
 

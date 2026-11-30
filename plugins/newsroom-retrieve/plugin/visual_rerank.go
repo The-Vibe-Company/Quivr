@@ -425,7 +425,7 @@ func applyRelevanceCutoff(bundles []*recordBundle, cfg configuration) []*recordB
 	for i, b := range bundles {
 		switch {
 		case i < minKeep:
-		case b.HasRerankScore && b.RerankScore < floor && !b.VisualProtected:
+		case b.HasRerankScore && b.RerankScore < floor && !b.VisualProtected && !b.RerankNeutral:
 			dropped = true
 			continue
 		case !b.HasRerankScore && i > lastScored && dropped:

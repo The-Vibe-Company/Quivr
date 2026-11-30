@@ -1563,6 +1563,10 @@ func (r retriever) applyDeepRerank(
 		horizon = max(horizon, cfg.RerankBandEnd)
 	}
 	bundles = foldNearDuplicates(bundles, topK, horizon, cfg.NearDupJaccard, cfg.LeadChars)
+	// A pool no larger than the window would pull the folded Records back in.
+	for topK > 1 && bundles[topK-1].NearDup {
+		topK--
+	}
 	head := bundles[:topK]
 	tail := bundles[topK:]
 
@@ -1595,6 +1599,7 @@ func (r retriever) applyDeepRerank(
 	// same deadline. It replaces the text scores of its photos, or fills the
 	// slots of photos left out of the text call (see textSkipMask).
 	mmPhotos := multimodalCandidates(req, cfg, bundles[:topK])
+	var neutral []int // indices into all of photos given a neutral score
 	mmCh := r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos)
 	var mmRes *multimodalResult
 	opts := newSurrogateOpts(cfg, req.Query.Text)
@@ -1625,7 +1630,7 @@ func (r retriever) applyDeepRerank(
 		}
 		var fs fixedScores
 		fs, err = r.scoreFixedWindow(callCtx, cfg, req.Query.Text, docs, textSkipMask(cfg, scoredSet, mmPhotos), mmCh)
-		all, mmRes = fs.scores, fs.mm
+		all, mmRes, neutral = fs.scores, fs.mm, fs.neutral
 		meta.DocsSent, meta.Requests, meta.TextSkipped = fs.docsSent, fs.requests, fs.textSkipped
 		if fs.neutralReason != "" {
 			partialReason = fs.neutralReason
@@ -1678,6 +1683,13 @@ func (r retriever) applyDeepRerank(
 	for i := 0; i < bandN && len(head)+i < len(all); i++ {
 		b := tail[tailOffset+i]
 		b.RerankScore, b.HasRerankScore = all[len(head)+i], true
+	}
+	for _, i := range neutral {
+		if i < len(head) {
+			head[i].RerankNeutral = true
+		} else if j := tailOffset + i - len(head); j < len(tail) {
+			tail[j].RerankNeutral = true
+		}
 	}
 
 	switch cfg.RerankRanking {

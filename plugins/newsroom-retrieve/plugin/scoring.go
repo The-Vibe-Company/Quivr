@@ -51,6 +51,10 @@ type recordBundle struct {
 	// MultimodalScored marks photos whose reranker score came from the
 	// multimodal (pixels + caption) reranker.
 	MultimodalScored bool
+	// RerankNeutral marks a photo whose reranker score is a neutral
+	// placeholder because no reranker could score it (see scoreFixedWindow):
+	// the abstention gate and the relevance floor never judge it.
+	RerankNeutral bool
 	// NearDup marks a Record folded as a near-duplicate before reranking.
 	NearDup     bool
 	LegsMatched int

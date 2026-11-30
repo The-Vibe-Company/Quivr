@@ -207,8 +207,8 @@ func shouldAbstain(bundles []*recordBundle, cfg configuration) bool {
 			continue
 		}
 		scored++
-		if b.RerankScore >= floor {
-			return false
+		if b.RerankScore >= floor || b.RerankNeutral {
+			return false // a passing or an unjudged Record keeps the result
 		}
 	}
 	if scored == 0 {

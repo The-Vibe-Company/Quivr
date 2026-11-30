@@ -198,6 +198,7 @@ type fixedScores struct {
 	// fallback for the skipped photos failed: those photos got the mean of
 	// the other documents' scores (neutral reranker evidence).
 	neutralReason string
+	neutral       []int
 }
 
 // scoreFixedWindow scores the fixed-depth window docs with the text reranker,
@@ -266,6 +267,7 @@ func (r retriever) scoreFixedWindow(ctx context.Context, cfg configuration, quer
 	for _, i := range skipIdx {
 		out.scores[i] = mean
 	}
+	out.neutral = skipIdx
 	out.neutralReason = "photo_text_error"
 	if errors.Is(err, errRerankTimeout) {
 		out.neutralReason = "photo_text_timeout"
