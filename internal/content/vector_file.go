@@ -418,7 +418,25 @@ func (s Service) SaveEmbeddingGroup(ctx context.Context, seg Segmentation, space
 	first := data[0].Artifact
 	var ids artifactHasher
 	for attempt := 0; attempt < 8; attempt++ {
-		old, stored, err := repo.EmbeddingGroup(ctx, first.Organization, seg.ID, space.ID)
+		var old EmbeddingFile
+		var stored []Embedding
+		var err error
+		// Only the first attempt may trust the batch prefetch snapshot: a CAS
+		// miss proves it stale, so every retry reads the repository again.
+		prefetched := false
+		if attempt == 0 {
+			if group, found, hit := prefetchedEmbeddingGroup(ctx, first.Organization, seg.ID, space.ID); hit {
+				prefetched = true
+				if found {
+					old, stored = group.File, group.Artifacts
+				} else {
+					err = corpus.ErrNotFound
+				}
+			}
+		}
+		if !prefetched {
+			old, stored, err = repo.EmbeddingGroup(ctx, first.Organization, seg.ID, space.ID)
+		}
 		if err != nil && !errors.Is(err, corpus.ErrNotFound) {
 			return nil, err
 		}
@@ -426,11 +444,17 @@ func (s Service) SaveEmbeddingGroup(ctx context.Context, seg Segmentation, space
 		bySegment := map[string]EmbeddingData{}
 		if err == nil {
 			if old.Producer != first.Producer {
+				if prefetched {
+					continue // confirm against the repository before refusing
+				}
 				return nil, ErrConflict
 			}
 			prior = old.Blob.SHA256
 			loaded, err := s.LoadEmbeddingData(ctx, stored)
 			if err != nil {
+				if prefetched {
+					continue
+				}
 				return nil, err
 			}
 			for _, d := range loaded {
