@@ -13,7 +13,7 @@ Routes (all need `Authorization: Bearer $INFERENCE_API_KEY`, held only by the CP
   POST /v1/embeddings  OpenAI-style, text and images; `encoding_format` "float" (default) or
                        "base64" (little-endian float32); lane by `priority` field or
                        `X-Quivr-Priority` header: "live" (L0), "async" (L1), "bulk" (L2). Without
-                       either, up to 4 inputs are live and larger batches are bulk.
+                       either, a single input is live and any multi-input batch is bulk.
   POST /rerank         TEI-compatible, always lane L0.
   POST /v1/classify    one `article`, 1-64 `alerts`, optional `instruction`, `role_order`
                        ("canonical" | "article_first") and Platt `calibration_a` (> 0) /

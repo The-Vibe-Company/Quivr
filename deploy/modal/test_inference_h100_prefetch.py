@@ -310,7 +310,7 @@ class PrefetchCleanupTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(harness.prefetched, [['n1']])
         self.assertEqual(harness.executed, [(['n0'], None), (['n1'], None)])
 
-    async def test_a_gpu_error_fails_the_slice_and_closes_images_of_cancelled_requests(self):
+    async def test_a_gpu_error_fails_the_slice_and_closes_its_images_once_the_gpu_let_go(self):
         gpu_entered, gpu_release = threading.Event(), threading.Event()
         image = FakeImage('img')
         kept = FakeImage('kept')
@@ -330,8 +330,9 @@ class PrefetchCleanupTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, 'cuda error'):
             await asyncio.wait_for(alive, TIMEOUT_S)
         await harness.stop()
-        self.assertEqual(image.closes, 1)  # abandoned: closed by the scheduler once the GPU let go
-        self.assertEqual(kept.closes, 0)  # a live request closes its own images (the frontend)
+        # The scheduler owns enqueued images: both close once the GPU let go of the failed slice.
+        self.assertEqual(image.closes, 1)
+        self.assertEqual(kept.closes, 1)
 
     async def test_worker_exit_returns_the_held_slice_to_its_queue(self):
         gpu_release, prefetched = threading.Event(), threading.Event()
@@ -415,6 +416,170 @@ class PrefetchCleanupTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([image.closes for image in decoded], [1, 1])
         self.assertEqual(executed, [['bulk-0']])
 
+SLICE_IMAGES = core.SchedulerConfig().bulk_image_max_units  # 16: a 32-image request is two slices
+
+
+class ImageTracker:
+    """Decodes `count` FakeImages and wakes the test once every image of a group is closed."""
+
+    def __init__(self, count):
+        self.images = []
+        self._groups = []
+        self._count = count
+
+    def prepare(self, data, max_edge):
+        # Decodes run concurrently on the default executor: build in item order, hand out by index.
+        return self.images[int(data)]
+
+    def build(self):
+        self.images.extend(FakeImage(f'img-{index}', self._closed) for index in range(self._count))
+
+    def items(self):
+        return [{'type': 'image_base64', 'bytes': str(index).encode(), 'max_edge': 512}
+                for index in range(self._count)]
+
+    def watch(self, images):
+        event = asyncio.Event()
+        self._groups.append((list(images), event))
+        self._closed()
+        return event
+
+    def _closed(self):
+        for images, event in self._groups:
+            if all(image.closed for image in images):
+                event.set()
+
+    def closes(self, images):
+        return [image.closes for image in images]
+
+
+class MultiSliceImageOwnershipTest(unittest.IsolatedAsyncioTestCase):
+    """A 32-image request runs as two 16-image slices; no image closes while either slice reads it.
+
+    The real Modal wiring is used: slice 2 is held inside `Inference._prefetch_slice` on the CPU
+    thread while slice 1 runs on the GPU thread.
+    """
+
+    def make(self, run_slice, preprocess):
+        module, _ = load_entrypoint()
+        inference = module.Inference()
+        inference.embedder = type('Embedder', (), {'preprocess': staticmethod(preprocess)})()
+        inference._init_preprocess_worker()
+        inference.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
+        inference.frontend = None
+        inference._run_slice = run_slice
+        self.addCleanup(inference.gpu_thread.shutdown, wait=True)
+        self.addCleanup(inference.cpu_thread.shutdown, wait=True)
+        tracker = ImageTracker(2 * SLICE_IMAGES)
+        tracker.build()
+        frontend = inference._frontend()
+        frontend._prepare = tracker.prepare
+        self.addCleanup(frontend.close)
+        return frontend, tracker
+
+    async def test_slice_1_gpu_failure_never_closes_images_slice_2_is_prefetching(self):
+        overlap = threading.Barrier(2, timeout=TIMEOUT_S)  # GPU in slice 1 and CPU in slice 2 at once
+        cpu_release = threading.Event()
+        executed, closed_during_prefetch = [], []
+
+        def run_slice(kind, key, payloads, prepared=None):
+            executed.append(names(payloads))
+            overlap.wait()
+            raise RuntimeError('CUDA out of memory')
+
+        def preprocess(payloads):
+            overlap.wait()
+            assert cpu_release.wait(TIMEOUT_S)
+            closed_during_prefetch.append(any(image.closed for image in payloads))
+            return {'pixel_values': len(payloads)}
+
+        frontend, tracker = self.make(run_slice, preprocess)
+        first, second = tracker.images[:SLICE_IMAGES], tracker.images[SLICE_IMAGES:]
+        every_closed = tracker.watch(tracker.images)
+        request = asyncio.get_running_loop().create_task(frontend.embed(tracker.items(), Lane.L2))
+        with self.assertRaisesRegex(RuntimeError, 'CUDA out of memory'):
+            await asyncio.wait_for(request, TIMEOUT_S)
+        # The request failed while slice 2 is still inside `_prefetch_slice` on the CPU thread.
+        self.assertEqual(tracker.closes(first), [1] * SLICE_IMAGES)  # the GPU let go of slice 1
+        self.assertEqual(tracker.closes(second), [0] * SLICE_IMAGES)  # the CPU thread still reads them
+        cpu_release.set()
+        await asyncio.wait_for(every_closed.wait(), TIMEOUT_S)
+        self.assertEqual(closed_during_prefetch, [False])
+        self.assertEqual(tracker.closes(tracker.images), [1] * (2 * SLICE_IMAGES))  # exactly once
+        self.assertEqual(executed, [[image.name for image in first]])  # slice 2 never reached the GPU
+
+    async def test_slice_2_gpu_failure_after_slice_1_succeeded_closes_every_image(self):
+        overlap = threading.Barrier(2, timeout=TIMEOUT_S)
+        executed, closed_during_prefetch = [], []
+
+        def run_slice(kind, key, payloads, prepared=None):
+            executed.append((names(payloads), prepared))
+            if len(executed) == 1:
+                overlap.wait()  # slice 2 is prefetched while slice 1 runs
+                return [b'v'] * len(payloads)
+            raise RuntimeError('CUDA error: an illegal memory access was encountered')
+
+        def preprocess(payloads):
+            overlap.wait()
+            closed_during_prefetch.append(any(image.closed for image in payloads))
+            return {'pixel_values': len(payloads)}
+
+        frontend, tracker = self.make(run_slice, preprocess)
+        with self.assertRaisesRegex(RuntimeError, 'illegal memory access'):
+            await asyncio.wait_for(frontend.embed(tracker.items(), Lane.L2), TIMEOUT_S)
+        self.assertEqual(closed_during_prefetch, [False])
+        self.assertEqual([batch for batch, _ in executed],
+                         [[image.name for image in tracker.images[:SLICE_IMAGES]],
+                          [image.name for image in tracker.images[SLICE_IMAGES:]]])
+        self.assertEqual(executed[1][1], {'pixel_values': SLICE_IMAGES})  # slice 2 used its prefetch
+        # Slice 1's images are closed although that slice succeeded; nothing leaks, nothing twice.
+        self.assertEqual(tracker.closes(tracker.images), [1] * (2 * SLICE_IMAGES))
+
+    async def test_cancellation_while_both_slices_are_in_flight_closes_each_image_after_its_reader(self):
+        overlap = threading.Barrier(3, timeout=TIMEOUT_S)  # GPU thread, CPU thread and the test
+        gpu_release, cpu_release = threading.Event(), threading.Event()
+        closed_while_reading = []
+
+        def run_slice(kind, key, payloads, prepared=None):
+            overlap.wait()
+            assert gpu_release.wait(TIMEOUT_S)
+            closed_while_reading.append(('gpu', any(image.closed for image in payloads)))
+            return [b'v'] * len(payloads)
+
+        def preprocess(payloads):
+            overlap.wait()
+            assert cpu_release.wait(TIMEOUT_S)
+            closed_while_reading.append(('cpu', any(image.closed for image in payloads)))
+            return {'pixel_values': len(payloads)}
+
+        frontend, tracker = self.make(run_slice, preprocess)
+        first, second = tracker.images[:SLICE_IMAGES], tracker.images[SLICE_IMAGES:]
+        first_closed, every_closed = tracker.watch(first), tracker.watch(tracker.images)
+        request = asyncio.get_running_loop().create_task(frontend.embed(tracker.items(), Lane.L2))
+        await asyncio.get_running_loop().run_in_executor(None, overlap.wait)  # both threads are inside
+        request.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await request
+        self.assertEqual(tracker.closes(tracker.images), [0] * (2 * SLICE_IMAGES))
+        gpu_release.set()
+        await asyncio.wait_for(first_closed.wait(), TIMEOUT_S)
+        self.assertEqual(tracker.closes(second), [0] * SLICE_IMAGES)  # still under the CPU thread
+        cpu_release.set()
+        await asyncio.wait_for(every_closed.wait(), TIMEOUT_S)
+        self.assertEqual(sorted(closed_while_reading), [('cpu', False), ('gpu', False)])
+        self.assertEqual(tracker.closes(tracker.images), [1] * (2 * SLICE_IMAGES))
+
+    async def test_a_synchronous_overload_closes_every_image_before_anything_is_queued(self):
+        tracker = ImageTracker(2 * SLICE_IMAGES)
+        tracker.build()
+        frontend = core.InferenceFrontend(None, prepare=tracker.prepare,
+                                          config=core.SchedulerConfig(l2_queue_cap_units=2 * SLICE_IMAGES - 1))
+        self.addCleanup(frontend.close)
+        with self.assertRaises(core.Overloaded):
+            await frontend.embed(tracker.items(), Lane.L2)
+        self.assertEqual(tracker.closes(tracker.images), [1] * (2 * SLICE_IMAGES))
+        self.assertEqual(frontend.scheduler.queue_depth(Lane.L2), 0)
+
 
 class ModalWiringTest(unittest.IsolatedAsyncioTestCase):
     def make(self, embedder):
@@ -463,7 +628,7 @@ class ModalWiringTest(unittest.IsolatedAsyncioTestCase):
         # Joint payloads reach preprocess with `text` strictly before `image`.
         self.assertEqual([list(payload) for payload in cpu_calls[0][2]], [['text', 'image']])
         self.assertEqual([prepared for _, _, prepared in gpu_calls], [None, {'features': 1}])
-        self.assertEqual(image.closes, 1)  # closed by the request once it had its vectors
+        self.assertEqual(image.closes, 1)  # closed by the scheduler once its slice ran
 
     def test_prefetch_miss_and_errors_defer_to_the_inline_path(self):
         class Embedder:

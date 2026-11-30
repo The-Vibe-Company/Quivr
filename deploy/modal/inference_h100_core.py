@@ -252,38 +252,46 @@ def _unit_images(unit):
     return [payload] if callable(getattr(payload, 'close', None)) else []
 
 
-def _close_abandoned(units):
-    """Close the images of units whose request was cancelled.
+def _close_images(units):
+    """Close every image the `units` own; each unit reaches this exactly once.
 
-    A cancelled `InferenceFrontend.embed` drops its image list without closing it because a slice
-    may still be reading the pixels; whoever releases the last such reference closes them here, so
-    abandoned images never wait for the garbage collector. Images of live requests are left alone:
-    their request closes them once it has its result.
+    Once `submit_embed` accepts a request, the scheduler owns its images: a request that fails,
+    is cancelled or completes never closes them itself, because another slice of the same request
+    may still be executing on the GPU thread or preprocessing on the CPU thread. The scheduler
+    closes a unit's images at the single point where the unit leaves it: after its slice executed
+    (and that slice's prefetch, if any, finished), when it is purged from a queue, or when a
+    dropped held slice's CPU prefetch finished.
     """
     for unit in units:
-        if unit.job.future.cancelled():
-            for image in _unit_images(unit):
-                try:
-                    image.close()
-                except Exception:  # noqa: BLE001 - closing is best effort and must never fail a slice
-                    pass
+        for image in _unit_images(unit):
+            try:
+                image.close()
+            except Exception:  # noqa: BLE001 - closing is best effort and must never fail a slice
+                pass
 
 
 def _prefetch_result(future):
-    """The prefetched features, or None (inline preprocessing) when the prefetch failed."""
-    if future.cancelled() or future.exception() is not None:
+    """The prefetched features, or None (inline preprocessing) when the prefetch failed or is unfinished."""
+    if not future.done() or future.cancelled() or future.exception() is not None:
         return None
     return future.result()
 
 
-def _discard_prefetch(future, units):
-    """Release a prefetch whose slice will never use it, closing abandoned images when CPU work ends."""
-    def done(fut):
-        if not fut.cancelled():
-            fut.exception()  # mark retrieved: a failed, unused prefetch is not an error
-        _close_abandoned(units)
+def _close_after(future, units):
+    """Close the units' images once `future` (CPU prefetch of their slice) is done, or now without one.
 
-    future.add_done_callback(done)
+    The CPU thread may still be reading the pixels while the prefetch is pending, so the close
+    waits for it; a failed or unused prefetch result is marked retrieved, as it is not an error.
+    """
+    def done(fut):
+        if fut is not None and not fut.cancelled():
+            fut.exception()  # mark retrieved: a failed, unused prefetch is not an error
+        _close_images(units)
+
+    if future is None or future.done():
+        done(future)
+    else:
+        future.add_done_callback(done)
 
 
 _IMAGE_BUDGET_FLOOR_MAX = 4096
@@ -335,10 +343,14 @@ class PriorityScheduler:
         return Job(lane, size, asyncio.get_running_loop().create_future())
 
     def _purge(self, lane):
+        """Drop queued units whose request already finished (cancelled or failed by a sibling slice).
+
+        No slice holds them, so their images are closed right away.
+        """
         queue = self._queues[lane]
         if any(unit.job.future.done() for unit in queue):
             self._queues[lane] = collections.deque(u for u in queue if not u.job.future.done())
-            _close_abandoned([u for u in queue if u.job.future.done()])
+            _close_images([u for u in queue if u.job.future.done()])
 
     def submit_embed(self, lane, items):
         """Queue `(modality, payload, tokens)` items; the future resolves to vectors in order."""
@@ -565,7 +577,7 @@ class PriorityScheduler:
                 held = self._held
                 if held is not None and all(unit.job.future.done() for unit in held.units):
                     self._held = None  # every request of the held slice is gone: drop it
-                    _discard_prefetch(held.prefetch, held.units)
+                    _close_after(held.prefetch, held.units)
                     continue
                 if held is not None and not held.prefetch.done() and self.held_runs_next(held):
                     # Held slice is next but still preprocessing: wait for that, or for new work.
@@ -611,7 +623,9 @@ class PriorityScheduler:
                 self.fail_slice(piece, error)
             else:
                 self.finish_slice(piece, results, self._clock() - started)
-            _close_abandoned(piece.units)
+            # The GPU let go of these units; a held slice dispatched before its prefetch finished
+            # is still read by the CPU thread, so the close then waits for that prefetch.
+            _close_after(piece.prefetch, piece.units)
         finally:
             if not execution.done():
                 execution.cancel()
@@ -623,7 +637,7 @@ class PriorityScheduler:
             return
         live = sorted((unit for unit in held.units if not unit.job.future.done()), key=lambda unit: unit.enqueued)
         self._queues[held.lane].extendleft(reversed(live))
-        _discard_prefetch(held.prefetch, [unit for unit in held.units if unit.job.future.done()])
+        _close_after(held.prefetch, [unit for unit in held.units if unit.job.future.done()])
 
     def close(self):
         self._closed = True
@@ -931,6 +945,13 @@ class InferenceFrontend:
         return results
 
     async def embed(self, items, lane):
+        """Embed `items`; their decoded images belong to the scheduler once it accepts the request.
+
+        Before that (an invalid item or a synchronous `Overloaded`) the images are closed here.
+        Afterwards they never are: a failure or cancellation of this request can arrive while
+        another slice of it still runs on the GPU thread or preprocesses on the CPU thread, so the
+        scheduler closes each image once no slice references it (see `_close_images`).
+        """
         self._ensure_worker()
         texts = [item['text'] for item in items if 'text' in item]
         counts = iter(self._estimate_tokens(texts)) if texts else iter(())
@@ -949,14 +970,12 @@ class InferenceFrontend:
                                     next(counts) + IMAGE_TOKEN_ESTIMATE))
                 else:
                     entries.append(('image', image, IMAGE_TOKEN_ESTIMATE))
-            return await self._scheduler.submit_embed(lane, entries)
-        except asyncio.CancelledError:
-            # A slice may still be reading them: the scheduler closes them once no slice needs them.
-            images.clear()
-            raise
-        finally:
+            future = self._scheduler.submit_embed(lane, entries)
+        except BaseException:
             for image in images:
                 image.close()
+            raise
+        return await future
 
     async def rerank(self, request):
         self._ensure_worker()
