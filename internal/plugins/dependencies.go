@@ -109,6 +109,13 @@ func (m *Manifest) SupportsMultimodalRetrieval() bool {
 	return m.strictlySpeaks(FeatureMultimodalRetrieval)
 }
 
+// SupportsCandidateThumbnails requires the declared range to exclude older
+// retrieval request schemas that reject a candidate request's thumbnails or a
+// candidate's thumbnail.
+func (m *Manifest) SupportsCandidateThumbnails() bool {
+	return m.strictlySpeaks(FeatureCandidateThumbnails)
+}
+
 // SupportsMultimodalQuery requires the declared range to exclude older
 // embed_query request schemas that reject an image query.
 func (m *Manifest) SupportsMultimodalQuery() bool {

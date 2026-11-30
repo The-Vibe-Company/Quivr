@@ -120,7 +120,7 @@ class OneGpuGuardTest(unittest.TestCase):
         self.assertEqual((cls['gpu'], cls['min_containers'], cls['max_containers']), ('H100', 1, 1))
         self.assertEqual(module.RERANKER_MODEL, RERANKER)
         self.assertEqual(module.RERANKER_QUANT, 'bf16')
-        self.assertEqual(sorted(recorded['method']), ['classify', 'embed', 'metrics', 'rerank'])
+        self.assertEqual(sorted(recorded['method']), ['classify', 'embed', 'metrics', 'rerank', 'rerank_multimodal'])
         (gateway,) = recorded['function']
         self.assertEqual(gateway['secrets'][0][1], {'required_keys': ['INFERENCE_API_KEY']})
         for ceiling in ('2', '4'):

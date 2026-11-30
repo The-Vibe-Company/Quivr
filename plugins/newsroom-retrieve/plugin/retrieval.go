@@ -126,6 +126,14 @@ type configuration struct {
 	RelevanceFloor         *float64 `json:"relevance_floor"`
 	RelevanceCutoffConf    float64  `json:"relevance_cutoff_conf"`
 	RelevanceCutoffMinKeep int      `json:"relevance_cutoff_min_keep"`
+
+	// Multimodal (photo + caption) VLM reranking (opt-in: an empty endpoint
+	// disables it and leaves every request and score unchanged).
+	RerankMultimodalEndpoint    string `json:"rerank_multimodal_endpoint"`
+	RerankMultimodalTopK        int    `json:"rerank_multimodal_top_k"`
+	RerankMultimodalTimeoutMS   int    `json:"rerank_multimodal_timeout_ms"`
+	RerankMultimodalInstruction string `json:"rerank_multimodal_instruction"`
+	RerankMultimodalSendCaption *bool  `json:"rerank_multimodal_send_caption"`
 }
 
 // fusionSpec returns the Stage-1 normalization parameters for a leg whose
@@ -276,6 +284,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
 			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_endpoint must be an absolute HTTP(S) URL without embedded credentials or fragment")
 		}
+	}
+	if err := validateMultimodal(&cfg); err != nil {
+		return cfg, err
 	}
 	if cfg.VisualDenseK < 0 || cfg.VisualDenseK > maxCandidates {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_dense_k must be between 0 and 400")
@@ -621,11 +632,12 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 				specs = append(specs, namedRequest{
 					Name: legVisualDense,
 					Req: quivrplugin.CandidateRequest{
-						Primitive: quivrplugin.PrimitiveNearVector,
-						QueryText: visQuery,
-						Space:     sp.ID,
-						K:         denseK,
-						Filter:    &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+						Primitive:  quivrplugin.PrimitiveNearVector,
+						QueryText:  visQuery,
+						Space:      sp.ID,
+						K:          denseK,
+						Filter:     &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+						Thumbnails: cfg.thumbnailsFor(),
 					},
 				})
 			}
@@ -638,11 +650,12 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			specs = append(specs, namedRequest{
 				Name: legLexical,
 				Req: quivrplugin.CandidateRequest{
-					Primitive: quivrplugin.PrimitiveBM25,
-					QueryText: lexQuery,
-					Field:     quivrplugin.FieldSource,
-					K:         lexK,
-					GroupBy:   "record",
+					Primitive:  quivrplugin.PrimitiveBM25,
+					QueryText:  lexQuery,
+					Field:      quivrplugin.FieldSource,
+					K:          lexK,
+					GroupBy:    "record",
+					Thumbnails: cfg.thumbnailsFor(),
 				},
 			})
 		}
@@ -731,11 +744,12 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			specs = append(specs, namedRequest{
 				Name: legVisualDense,
 				Req: quivrplugin.CandidateRequest{
-					Primitive: quivrplugin.PrimitiveNearVector,
-					QueryText: visQuery,
-					Space:     sp.ID,
-					K:         visK,
-					Filter:    &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+					Primitive:  quivrplugin.PrimitiveNearVector,
+					QueryText:  visQuery,
+					Space:      sp.ID,
+					K:          visK,
+					Filter:     &quivrplugin.CandidateFilter{Modalities: []string{"image"}},
+					Thumbnails: cfg.thumbnailsFor(),
 				},
 			})
 		}
@@ -814,6 +828,9 @@ func fuseAndScoreWithVisual(
 		}
 		if c.TotalPassages > b.TotalPassages {
 			b.TotalPassages = c.TotalPassages
+		}
+		if b.Thumbnail == nil && c.Thumbnail != nil && len(c.Thumbnail.Data) > 0 {
+			b.Thumbnail = c.Thumbnail
 		}
 		if lp := strings.TrimSpace(c.LeadPassage); lp != "" {
 			if b.LeadPassage == "" || (fromDense && !b.LeadPassageFromDense) {
@@ -1379,6 +1396,11 @@ type rerankExecMeta struct {
 	// progressive extension request failed and the probe logits were kept.
 	Requests      int
 	PartialReason string
+	// MultimodalDocs counts photos scored by the multimodal reranker;
+	// MultimodalFallback is set when its call failed and the text margins
+	// were kept.
+	MultimodalDocs     int
+	MultimodalFallback string
 }
 
 func recallBandWindow(tier cascadeTier, cfg configuration, reqLimit, topK, tailLen int) (bandStartIdx, tailOffset, bandN int, gatedByLimit bool) {
@@ -1449,6 +1471,8 @@ func logDeepDecision(
 		"rerank_requests", meta.Requests,
 		"depth_policy", cfg.RerankDepthPolicy,
 		"partial_reason", meta.PartialReason,
+		"multimodal_docs", meta.MultimodalDocs,
+		"multimodal_fallback", meta.MultimodalFallback,
 		"fallback", meta.Fallback,
 		"fallback_reason", meta.FallbackReason,
 		"elapsed_ms", time.Since(started).Milliseconds(),
@@ -1506,6 +1530,10 @@ func (r retriever) applyDeepRerank(
 		preRerank[b] = b.FinalScore
 	}
 
+	// The multimodal call runs concurrently with the text reranker, under the
+	// same deadline; it only ever replaces scores the text call produced.
+	mmCh := r.startMultimodalRerank(callCtx, cfg, req.Query.Text, multimodalCandidates(req, cfg, bundles[:topK]))
+
 	var all []float64
 	var err error
 	partialReason := ""
@@ -1549,6 +1577,25 @@ func (r retriever) applyDeepRerank(
 			return bundles, meta, nil
 		}
 		return nil, meta, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: err.Error(), Retryable: true}
+	}
+	mmTag := ""
+	if mmCh != nil {
+		scored := make([]*recordBundle, 0, len(head)+bandN)
+		scored = append(scored, head...)
+		for i := 0; i < bandN && len(head)+i < len(all); i++ {
+			scored = append(scored, tail[tailOffset+i])
+		}
+		if res := <-mmCh; res.err != nil {
+			meta.MultimodalFallback = "error"
+			if errors.Is(res.err, errMultimodalTimeout) {
+				meta.MultimodalFallback = "timeout"
+			}
+			mmTag = "mm_fallback=" + meta.MultimodalFallback
+		} else if n := applyMultimodalMargins(cfg, scored, all[:len(scored)], res.margins); n > 0 {
+			meta.MultimodalDocs = n
+			meta.Requests++
+			mmTag = "mm"
+		}
 	}
 	scores := all[:len(head)]
 
@@ -1626,6 +1673,11 @@ func (r retriever) applyDeepRerank(
 	if applyBimodalAlign(reranked, scores, cfg.RerankBimodalDivLambda, cfg.RerankBimodalGapLogits, cfg.RerankBimodalFloorLogits) {
 		for _, b := range reranked {
 			b.Explanation = strings.TrimSuffix(b.Explanation, ")") + ",bialign)"
+		}
+	}
+	if mmTag != "" {
+		for _, b := range reranked {
+			b.Explanation = strings.TrimSuffix(b.Explanation, ")") + "," + mmTag + ")"
 		}
 	}
 	sortBundlesDeterministic(reranked)

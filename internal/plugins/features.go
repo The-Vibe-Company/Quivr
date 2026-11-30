@@ -35,6 +35,7 @@ const (
 	FeatureNormalizerDerivatives          Feature = "normalizer_derivatives"
 	FeatureMultimodalQuery                Feature = "multimodal_query"
 	FeatureMultimodalRetrieval            Feature = "multimodal_retrieval"
+	FeatureCandidateThumbnails            Feature = "candidate_thumbnails"
 )
 
 // FeatureDefinition records the public history and manifest admission rules.
@@ -76,6 +77,7 @@ var featureTable = []FeatureDefinition{
 	{FeatureNormalizerDerivatives, "0.22.0", "Normalizer Blob Part image facts and bounded inline derivatives the engine verifies and stores", "", ""},
 	{FeatureMultimodalQuery, "0.23.0", "Image query_modalities and embed_query, Blob Part dimensions, and segment modality and temporal anchors", "", ""},
 	{FeatureMultimodalRetrieval, "0.23.0", "Retrieval query modality and query Blob, modality scope and filters, and candidate modality", "", ""},
+	{FeatureCandidateThumbnails, "0.24.0", "Opt-in bounded thumbnail bytes on the top image candidates of a retrieval request", "", ""},
 }
 
 // FeatureTable returns the introduction history, oldest first.

@@ -1421,6 +1421,13 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 			}
 		}
 	}
+	if sv.s.ThumbnailBytes != nil && sv.s.Ranker.Manifest().SupportsCandidateThumbnails() {
+		for i, st := range states {
+			if st != nil && requests[i].Thumbnails > 0 && len(st.out) > 0 {
+				sv.timing.Hydration += sv.s.attachThumbnails(ctx, st.out, st.hydrated, requests[i].Thumbnails)
+			}
+		}
+	}
 	for i, st := range states {
 		if st != nil {
 			served[i] = st.out

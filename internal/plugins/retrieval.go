@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -174,6 +175,24 @@ type CandidateRequest struct {
 	Filter      *CandidateFilter   `json:"filter,omitempty"`
 	GroupBy     string             `json:"group_by,omitempty"`
 	IncludeLead bool               `json:"include_lead,omitempty"`
+	// Thumbnails asks the core to attach the stored thumbnail bytes of at most
+	// this many image candidates of the request, best first (Plugin API 0.24).
+	// Zero, the default, attaches none.
+	Thumbnails int `json:"thumbnails,omitempty"`
+}
+
+// Candidate thumbnail bounds (Plugin API 0.24): a request attaches at most
+// MaxCandidateThumbnails thumbnails, each at most MaxCandidateThumbnailBytes.
+const (
+	MaxCandidateThumbnails     = 30
+	MaxCandidateThumbnailBytes = 256 << 10
+)
+
+// CandidateThumbnail is the stored thumbnail of an image candidate: an
+// immutable, content-addressed derivative (a JPEG of at most 512 px).
+type CandidateThumbnail struct {
+	MediaType string `json:"media_type"`
+	Data      []byte `json:"data"`
 }
 
 // ProfileCandidates asks the engine to run a declared full profile name.
@@ -243,6 +262,9 @@ type Candidate struct {
 	PassageOrdinal  *int            `json:"passage_ordinal,omitempty"`
 	TotalPassages   int             `json:"total_passages,omitempty"`
 	LeadPassage     string          `json:"lead_passage,omitempty"`
+	// Thumbnail is set only for an image candidate of a request that asked
+	// for thumbnails (Plugin API 0.24).
+	Thumbnail *CandidateThumbnail `json:"thumbnail,omitempty"`
 }
 
 // servedCache memoizes the canonical json.Marshal bytes of an immutable
@@ -294,6 +316,9 @@ func marshalServedRequest(s ServedRequest) ([]byte, error) {
 		est += 224 + len(c.SegmentID) + len(c.RecordID) + len(c.VersionID) + len(c.PartKey) +
 			len(c.Text) + len(c.PassageText) + len(c.Title) + len(c.Explanation) +
 			len(c.CommonMetadata) + len(c.LeadPassage)
+		if c.Thumbnail != nil {
+			est += 64 + len(c.Thumbnail.MediaType) + base64.StdEncoding.EncodedLen(len(c.Thumbnail.Data))
+		}
 	}
 	dst := make([]byte, 0, est)
 	dst = append(dst, `{"round":`...)
@@ -414,6 +439,17 @@ func appendCandidateJSON(dst []byte, c *Candidate, compactBuf, htmlBuf *bytes.Bu
 	if c.LeadPassage != "" {
 		dst = append(dst, `,"lead_passage":`...)
 		dst = appendJSONString(dst, c.LeadPassage)
+	}
+	if c.Thumbnail != nil {
+		dst = append(dst, `,"thumbnail":{"media_type":`...)
+		dst = appendJSONString(dst, c.Thumbnail.MediaType)
+		if c.Thumbnail.Data == nil {
+			dst = append(dst, `,"data":null}`...)
+		} else {
+			dst = append(dst, `,"data":"`...)
+			dst = base64.StdEncoding.AppendEncode(dst, c.Thumbnail.Data)
+			dst = append(dst, `"}`...)
+		}
 	}
 	dst = append(dst, '}')
 	return dst, true
@@ -683,6 +719,16 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 		if c.IncludeLead && !m.SupportsRichRetrievalCandidates() {
 			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/include_lead",
 				Message: fmt.Sprintf("include_lead requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureRichRetrievalCandidates))})
+		}
+		if c.Thumbnails != 0 {
+			switch {
+			case !m.SupportsCandidateThumbnails():
+				issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/thumbnails",
+					Message: fmt.Sprintf("thumbnails requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureCandidateThumbnails))})
+			case c.Thumbnails < 0 || c.Thumbnails > MaxCandidateThumbnails:
+				issues = append(issues, Issue{Code: CodeCandidateLimit, Path: path + "/thumbnails",
+					Message: fmt.Sprintf("thumbnails is %d; a request attaches 0 to %d thumbnails", c.Thumbnails, MaxCandidateThumbnails)})
+			}
 		}
 		if c.Primitive == PrimitiveProfile {
 			r, _ := ParseRange(m.Compatibility.PluginAPI)

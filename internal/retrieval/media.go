@@ -1,9 +1,12 @@
 package retrieval
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -24,6 +27,85 @@ const ThumbnailURLTTL = 2 * time.Minute
 // ThumbnailSigner issues a short-lived signed GET of a stored object.
 type ThumbnailSigner interface {
 	PresignGet(ctx context.Context, objectKey string, ttl time.Duration) (string, time.Time, error)
+}
+
+// ThumbnailReader reads a stored thumbnail derivative by its object key. It
+// returns an error, never truncated bytes, when the object is larger than
+// maxBytes.
+type ThumbnailReader interface {
+	ReadThumbnail(ctx context.Context, objectKey string, maxBytes int64) ([]byte, error)
+}
+
+// thumbnailReadConcurrency bounds the parallel object reads of one request.
+const thumbnailReadConcurrency = 8
+
+// attachThumbnails sets the thumbnail of at most limit image candidates of
+// out, best first, from the thumbnail derivatives their hydration located.
+// Only candidates the core already served (authorized, current) are read.
+// The reads run in parallel under thumbnailReadConcurrency, each bounded to
+// plugins.MaxCandidateThumbnailBytes, and are best effort: a missing,
+// oversized or unreadable thumbnail is skipped, never failing the search.
+// It returns the time spent.
+func (s Service) attachThumbnails(ctx context.Context, out []plugins.Candidate, hydrated []content.Hydrated, limit int) time.Duration {
+	if s.ThumbnailBytes == nil || len(out) != len(hydrated) {
+		return 0
+	}
+	limit = min(limit, plugins.MaxCandidateThumbnails)
+	var at []int
+	for i, h := range hydrated {
+		if len(at) >= limit {
+			break
+		}
+		if h.Media != nil && h.Media.ThumbnailObjectKey != "" && h.Segment.Derivation.InferredModality() == "image" {
+			at = append(at, i)
+		}
+	}
+	if len(at) == 0 {
+		return 0
+	}
+	start := time.Now()
+	thumbs := make([]*plugins.CandidateThumbnail, len(at))
+	sem := make(chan struct{}, thumbnailReadConcurrency)
+	var wg sync.WaitGroup
+	for j, i := range at {
+		wg.Add(1)
+		go func(j int, key string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				return
+			}
+			defer func() { <-sem }()
+			defer func() { _ = recover() }() // a faulty reader must never fail the search
+			data, err := s.ThumbnailBytes.ReadThumbnail(ctx, key, plugins.MaxCandidateThumbnailBytes)
+			if err != nil || len(data) == 0 || len(data) > plugins.MaxCandidateThumbnailBytes {
+				return
+			}
+			if mediaType := thumbnailMediaType(data); mediaType != "" {
+				thumbs[j] = &plugins.CandidateThumbnail{MediaType: mediaType, Data: data}
+			}
+		}(j, hydrated[i].Media.ThumbnailObjectKey)
+	}
+	wg.Wait()
+	for j, i := range at {
+		if thumbs[j] != nil {
+			out[i].Thumbnail = thumbs[j]
+		}
+	}
+	return time.Since(start)
+}
+
+// thumbnailMediaType is the sniffed media type of thumbnail bytes when it is
+// an image type a reranker accepts, else empty.
+func thumbnailMediaType(data []byte) string {
+	switch mediaType := http.DetectContentType(data); {
+	case mediaType == "image/jpeg", mediaType == "image/png", mediaType == "image/webp":
+		return mediaType
+	case bytes.HasPrefix(data, []byte("RIFF")) && len(data) >= 12 && string(data[8:12]) == "WEBP":
+		return "image/webp"
+	}
+	return ""
 }
 
 // ErrUnverifiedQueryBlob reports an image query whose Blob is not a verified
