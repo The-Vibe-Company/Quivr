@@ -6,7 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
+	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -96,5 +101,40 @@ func Run(args []string, runCommand []string) error {
 	if err := p.Ingestion(ingester); err != nil {
 		return err
 	}
-	return p.Serve()
+	return serve(p)
+}
+
+// serve runs p like quivrplugin.Plugin.Serve, with laneHandler in front so
+// the engine's priorityHeader reaches provider calls.
+func serve(p *quivrplugin.Plugin) error {
+	handler, err := p.Handler()
+	if err != nil {
+		return err
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	host, port := os.Getenv(quivrplugin.EnvHost), os.Getenv(quivrplugin.EnvPort)
+	if host == "" {
+		host = "127.0.0.1"
+	}
+	if port == "" {
+		port = "8080"
+	}
+	ln, err := net.Listen("tcp", net.JoinHostPort(host, port))
+	if err != nil {
+		return err
+	}
+	server := &http.Server{Handler: laneHandler(handler), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: quivrplugin.DefaultIdleTimeout}
+	errs := make(chan error, 1)
+	go func() { errs <- server.Serve(ln) }()
+	select {
+	case err := <-errs:
+		return err
+	case <-ctx.Done():
+		shutdown, cancel := context.WithTimeout(context.Background(), quivrplugin.DefaultShutdownTimeout)
+		defer cancel()
+		err := server.Shutdown(shutdown)
+		<-errs
+		return err
+	}
 }

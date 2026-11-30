@@ -630,6 +630,11 @@ func readBoundedBody(r io.Reader, contentLength int64, maxResponseBytes int) ([]
 }
 
 func invoke(ctx context.Context, baseURL, route string, request []byte, maxResponseBytes int, check func(body []byte) []plugins.Issue) (*Result, error) {
+	return invokeWithHeader(ctx, baseURL, route, request, maxResponseBytes, check, nil)
+}
+
+// invokeWithHeader is invoke with extra request headers, set before signing.
+func invokeWithHeader(ctx context.Context, baseURL, route string, request []byte, maxResponseBytes int, check func(body []byte) []plugins.Issue, header http.Header) (*Result, error) {
 	var bodyReader io.Reader = bytes.NewReader(request)
 	var tracked *trackedBytesReader
 	if rr, ok := ctx.Value(requestReleaseKey{}).(*requestRelease); ok && !rr.claimed.Swap(true) {
@@ -649,6 +654,11 @@ func invoke(ctx context.Context, baseURL, route string, request []byte, maxRespo
 		req.ContentLength = int64(len(request))
 		req.GetBody = func() (io.ReadCloser, error) {
 			return tracked.tracker.newReader(), nil
+		}
+	}
+	for name, values := range header {
+		for _, v := range values {
+			req.Header.Add(name, v)
 		}
 	}
 	req.Header.Set("Content-Type", "application/json")

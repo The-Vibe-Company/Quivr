@@ -83,18 +83,25 @@ type configuration struct {
 }
 
 // Image settings. The bounds match the hosted EmbeddingGemma 2 service: at
-// most 8 images and 4 MiB per image in one request, and a resize edge in
-// 64..1024. 512 pixels is the default edge, which the engine-owned thumbnail
+// most 32 images and 4 MiB per image in one request, a 16 MiB request body,
+// and a resize edge in 64..1024. 512 pixels is the default edge, which the engine-owned thumbnail
 // already has.
 const (
 	defaultImageMaxEdge = 512
 	minImageMaxEdge     = 64
 	maxImageMaxEdge     = 1024
 	maxImageBytes       = 4 << 20
-	maxImagesPerRequest = 8
-	// maxImageRequestBytes keeps one image request well inside the service's
-	// 16 MiB multimodal body limit after base64 expansion.
-	maxImageRequestBytes = 8 << 20
+	maxImagesPerRequest = 32
+	// maxImageRequestBytes bounds the raw image bytes of one request so its
+	// body stays inside the service's 16 MiB multimodal limit. Base64 turns
+	// 11 MiB into at most 4*ceil(b/3) per image, under 14.67 MiB plus 86 bytes
+	// over 32 images; each item's JSON keys and its bounded joint text, even
+	// with every rune escaped, add under 15 KiB, so 32 items stay under
+	// 15.2 MiB. 12 MiB would already need 16 MiB for base64 alone.
+	// See TestImageRequestBodyFitsServiceLimit.
+	maxImageRequestBytes = 11 << 20
+	// maxImageRequestBody is the service's multimodal body limit.
+	maxImageRequestBody = 16 << 20
 )
 
 // maxSegments is the declared max_segments: 256 text passages, plus one

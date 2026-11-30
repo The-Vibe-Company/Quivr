@@ -129,13 +129,20 @@ func TestImageBatcherCoalescesAcrossVersions(t *testing.T) {
 		{"single photos share one request", 25, func(t *testing.T, r *imageRig) []*quivrplugin.IngestRequest {
 			return []*quivrplugin.IngestRequest{r.version(t, "org", "a", 1, false), r.version(t, "org", "b", 1, false), r.version(t, "org", "c", 1, false)}
 		}, []int{3}},
-		{"at most eight images per request", 25, func(t *testing.T, r *imageRig) []*quivrplugin.IngestRequest {
+		{"at most 32 images per request", 25, func(t *testing.T, r *imageRig) []*quivrplugin.IngestRequest {
 			var reqs []*quivrplugin.IngestRequest
-			for n := range 5 {
+			for n := range 17 {
 				reqs = append(reqs, r.version(t, "org", fmt.Sprint(n), 2, false))
 			}
 			return reqs
-		}, []int{2, 8}},
+		}, []int{2, 32}},
+		{"32 single photos share one request", 25, func(t *testing.T, r *imageRig) []*quivrplugin.IngestRequest {
+			var reqs []*quivrplugin.IngestRequest
+			for n := range 32 {
+				reqs = append(reqs, r.version(t, "org", fmt.Sprint(n), 1, false))
+			}
+			return reqs
+		}, []int{32}},
 		{"organizations are isolated", 25, func(t *testing.T, r *imageRig) []*quivrplugin.IngestRequest {
 			return []*quivrplugin.IngestRequest{r.version(t, "org", "a", 1, false), r.version(t, "other", "b", 1, false)}
 		}, []int{1, 1}},
@@ -185,4 +192,69 @@ func TestImageBatcherIsolatesARefusedVersion(t *testing.T) {
 			t.Fatalf("image requests %v, want the shared request of 3 first", got)
 		}
 	})
+}
+
+// Protects lane isolation: a live upload's photo is sent on the live lane and
+// never shares a request with bulk photos of the same Organization.
+func TestImageBatcherSeparatesLanes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := newImageRig(t, 25)
+		reqs := []*quivrplugin.IngestRequest{rig.version(t, "org", "live", 1, false), rig.version(t, "org", "bulk-a", 1, false), rig.version(t, "org", "bulk-b", 1, false)}
+		lanes := []string{laneLive, laneBulk, laneBulk}
+		errs := make([]error, len(reqs))
+		var wg sync.WaitGroup
+		for n, req := range reqs {
+			wg.Go(func() { _, errs[n] = rig.ing.SegmentAndEmbed(withLane(context.Background(), lanes[n]), req) })
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		rig.mu.Lock()
+		defer rig.mu.Unlock()
+		got := map[string]int{}
+		for n, p := range rig.priority {
+			got[p] += rig.sizes[n]
+		}
+		if len(rig.sizes) != 2 || got[laneLive] != 1 || got[laneBulk] != 2 {
+			t.Fatalf("requests of %v images on lanes %q, want 1 live and 2 bulk images in separate requests", rig.sizes, rig.priority)
+		}
+	})
+}
+
+// Protects the image request bound: the largest request the batcher can form,
+// 32 joint inputs filling maxImageRequestBytes with the longest joint text,
+// every rune of it escaped, stays inside the service's 16 MiB body limit.
+func TestImageRequestBodyFitsServiceLimit(t *testing.T) {
+	c, err := parseConfiguration([]byte(`{"format":"openai","base_url":"http://embeddings.invalid","auth":"bearer","model":"` + strings.Repeat("m", 256) + `","dimensions":8,"enable_images":true,"emit_joint_image_vector":true,"image_max_edge":1024,"encoding_format":"base64"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	escaped := "<" // json.Marshal writes it as six bytes
+	text := "title: " + strings.Repeat(escaped, maxJointTitleRunes) + " | text: " + strings.Repeat(escaped, maxJointEditorialRunes) + " <|image|>"
+	images := make([]imageInput, maxImagesPerRequest)
+	left := int64(maxImageRequestBytes)
+	for n := range images {
+		// Sizes of 1 mod 3 maximise base64 padding.
+		size := min(left/int64(len(images)-n)/3*3+1, left)
+		left -= size
+		images[n] = imageInput{mediaType: "image/jpeg", data: make([]byte, size), text: text}
+	}
+	if left != 0 {
+		images[0].data = append(images[0].data, make([]byte, left)...)
+	}
+	var total int64
+	for _, in := range images {
+		total += int64(len(in.data))
+	}
+	encoded, err := json.Marshal(imageRequestBody(c, images))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != maxImageRequestBytes || len(encoded) >= maxImageRequestBody {
+		t.Fatalf("%d image bytes make a %d byte body, want %d image bytes under %d", total, len(encoded), maxImageRequestBytes, maxImageRequestBody)
+	}
+	t.Logf("worst-case body %d bytes, %d under the limit", len(encoded), maxImageRequestBody-len(encoded))
 }

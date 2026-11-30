@@ -51,7 +51,11 @@ Local TEI (`examples/tei.json`):
 
 The OpenAI format appends `/embeddings`, sends `model` and `input`, and reads
 `data` by its `index`. It names the scheduling lane in an `X-Quivr-Priority`
-header, never in the body: `live` for queries, `bulk` for documents and images. `dimensions` is required to declare the space. Set
+header, never in the body: `live` for queries; for documents and images, the
+lane the engine names in the same header on `segment_and_embed` (`live` for an
+interactive upload, `bulk` for rebuild, backfill and connector work), or `bulk`
+when it names none. Live and bulk work of one Organization never share a
+request, and a live batch is never held past `batch_wait_ms`. `dimensions` is required to declare the space. Set
 `send_dimensions: false` for servers using their fixed output dimension;
 returned vectors must still match the declared size. Cohere normally receives
 `output_dimension` instead. For an instruction model, use a `query_prefix`
@@ -115,7 +119,8 @@ off and the manifest, schema and space id stay exactly the text-only ones.
 - An embedding call reads each image from its reference: the engine sends the
   thumbnail, or the preview when there is no thumbnail, or else the original. It sends
   `{"type": "image_base64", "media_type", "data", "max_edge"}` inputs, at most
-  8 images and 8 MiB of images per request, to `base_url`. Within
+  32 images and 11 MiB of images per request, to `base_url`; even with the
+  longest joint text, the body stays under the service's 16 MiB limit. Within
   `batch_wait_ms`, requests of concurrent Versions of one Organization are
   combined; image-only and joint image+text inputs never share a request.
 - Image queries go to `base_url` too, never to a local CPU query encoder,

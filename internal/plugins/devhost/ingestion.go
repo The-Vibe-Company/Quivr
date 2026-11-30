@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 // CodeUnexpectedSegments is a segment_and_embed answer whose segments or
@@ -262,11 +264,19 @@ func (r *IngestionRun) QueryRequest(space, text, suffix string) []byte {
 	return body
 }
 
+// PriorityHeader names the work queue class of a segment_and_embed call:
+// workqueue.Live for an interactive upload, workqueue.Bulk for rebuild,
+// backfill and connector batches. A plugin may use it to schedule provider
+// work; the lane travels as a header so request bodies are unchanged.
+const PriorityHeader = "X-Quivr-Priority"
+
 // InvokeSegmentAndEmbed posts a segment_and_embed request and judges the
 // answer like InvokeNormalizerWith; check is normally a closure over
-// plugins.CheckSegmentAndEmbedOutput.
+// plugins.CheckSegmentAndEmbedOutput. The request names workqueue.Class(ctx)
+// in PriorityHeader.
 func InvokeSegmentAndEmbed(ctx context.Context, baseURL string, request []byte, maxResponseBytes int, check func(body []byte) []plugins.Issue) (*Result, error) {
-	return invoke(ctx, baseURL, plugins.SegmentAndEmbedRoute, request, maxResponseBytes, check)
+	header := http.Header{PriorityHeader: {workqueue.Class(ctx)}}
+	return invokeWithHeader(ctx, baseURL, plugins.SegmentAndEmbedRoute, request, maxResponseBytes, check, header)
 }
 
 // InvokeEmbedQuery posts an embed_query request; check is normally a closure

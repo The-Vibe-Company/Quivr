@@ -23,7 +23,15 @@ type documentRequest struct {
 	result     chan documentResult
 }
 
+// documentBatchKey separates Organizations and, within one, the scheduling
+// lane, so a bulk passage never rides a live call or holds one back.
+type documentBatchKey struct {
+	organization string
+	lane         string
+}
+
 type documentBatch struct {
+	key           documentBatchKey
 	organization  string
 	requests      []documentRequest
 	items, tokens int
@@ -78,7 +86,7 @@ type documentBatcher struct {
 	// outstanding before a closed window is held; zero ignores demand.
 	holdDemand int
 	mu         sync.Mutex
-	pending    map[string]*documentBatch
+	pending    map[documentBatchKey]*documentBatch
 	// inflight counts batches committed to a provider call, per Organization.
 	inflight map[string]int
 	// outstanding counts inputs and tokens submitted but not yet answered.
@@ -97,7 +105,7 @@ func newDocumentBatcher(p provider) *documentBatcher {
 		slots:       make(chan struct{}, max(1024, c.MaxConcurrentRequests*c.BatchSize)),
 		holdDepth:   defaultCoalesceDepth,
 		holdDemand:  defaultCoalesceDemand,
-		pending:     map[string]*documentBatch{},
+		pending:     map[documentBatchKey]*documentBatch{},
 		inflight:    map[string]int{},
 		outstanding: map[string]demand{},
 	}
@@ -111,13 +119,14 @@ func (b *documentBatcher) holdCap() time.Duration {
 }
 
 // shouldHoldLocked reports whether a closed window should keep collecting.
-// BatchWaitMS == 0 disables batching entirely and is never held.
-func (b *documentBatcher) shouldHoldLocked(organization string) bool {
+// BatchWaitMS == 0 disables batching entirely and is never held, and neither
+// is a live batch: an interactive upload pays only the window.
+func (b *documentBatcher) shouldHoldLocked(key documentBatchKey) bool {
 	c := b.provider.config
-	if b.holdDepth <= 0 || c.BatchWaitMS <= 0 || b.inflight[organization] < b.holdDepth {
+	if key.lane == laneLive || b.holdDepth <= 0 || c.BatchWaitMS <= 0 || b.inflight[key.organization] < b.holdDepth {
 		return false
 	}
-	d := b.outstanding[organization]
+	d := b.outstanding[key.organization]
 	return d.items > b.holdDemand*c.BatchSize || d.tokens > b.holdDemand*c.BatchTokens
 }
 
@@ -129,7 +138,7 @@ func (b *documentBatcher) windowClosed(batch *documentBatch) {
 		return
 	}
 	extra := b.holdCap() - time.Duration(b.provider.config.BatchWaitMS)*time.Millisecond
-	if extra > 0 && b.shouldHoldLocked(batch.organization) {
+	if extra > 0 && b.shouldHoldLocked(batch.key) {
 		batch.held = true
 		batch.timer = time.AfterFunc(extra, func() {
 			b.mu.Lock()
@@ -162,8 +171,11 @@ func (b *documentBatcher) finish(organization string) {
 	if b.inflight[organization]--; b.inflight[organization] <= 0 {
 		delete(b.inflight, organization)
 	}
-	if batch := b.pending[organization]; batch != nil && batch.held && !b.shouldHoldLocked(organization) {
-		b.dispatchLocked(batch)
+	for _, lane := range []string{laneBulk, laneLive} {
+		key := documentBatchKey{organization: organization, lane: lane}
+		if batch := b.pending[key]; batch != nil && batch.held && !b.shouldHoldLocked(key) {
+			b.dispatchLocked(batch)
+		}
 	}
 }
 
@@ -201,16 +213,17 @@ func (b *documentBatcher) submit(ctx context.Context, organization string, input
 		}
 	}
 	job := documentRequest{ctx: ctx, org: organization, inputs: inputs, tokens: tokens, invocation: invocation, result: make(chan documentResult, 1)}
+	key := documentBatchKey{organization: organization, lane: documentLane(ctx)}
 	b.mu.Lock()
-	batch := b.pending[organization]
+	batch := b.pending[key]
 	if batch != nil && (batch.items+len(inputs) > c.BatchSize || batch.tokens+tokens > c.BatchTokens) {
-		delete(b.pending, organization)
+		delete(b.pending, key)
 		b.dispatchLocked(batch)
 		batch = nil
 	}
 	if batch == nil {
-		batch = &documentBatch{organization: organization, ctx: context.WithoutCancel(ctx)}
-		b.pending[organization] = batch
+		batch = &documentBatch{key: key, organization: organization, ctx: context.WithoutCancel(ctx)}
+		b.pending[key] = batch
 		batch.timer = time.AfterFunc(time.Duration(c.BatchWaitMS)*time.Millisecond, func() { b.windowClosed(batch) })
 	}
 	batch.requests = append(batch.requests, job)
@@ -219,7 +232,7 @@ func (b *documentBatcher) submit(ctx context.Context, organization string, input
 	batch.items += len(inputs)
 	batch.tokens += tokens
 	if batch.items == c.BatchSize || batch.tokens == c.BatchTokens {
-		delete(b.pending, organization)
+		delete(b.pending, key)
 		b.dispatchLocked(batch)
 	}
 	b.mu.Unlock()
@@ -234,8 +247,8 @@ func (b *documentBatcher) flush(batch *documentBatch) {
 	// occupies admission. Sparse traffic waits only the configured window.
 	err := b.provider.gate.acquire(ctx, "document")
 	b.mu.Lock()
-	if b.pending[batch.organization] == batch {
-		delete(b.pending, batch.organization)
+	if b.pending[batch.key] == batch {
+		delete(b.pending, batch.key)
 	}
 	requests := batch.requests
 	b.mu.Unlock()
