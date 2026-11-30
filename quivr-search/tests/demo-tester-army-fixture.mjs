@@ -446,7 +446,7 @@ export function createMixedFakeCore() {
         rank: idx + 1,
         score: Number((0.95 - idx * 0.03).toFixed(2)),
         modality: r.media ? "image" : "text",
-        ...(r.media && body.include_media ? { media: r.media } : {}),
+        ...(r.media ? { media: r.media } : {}),
         excerpt: { text: r.text },
       }));
       return json(res, 200, { items, retrieval_profile: { mode: body.mode || "hybrid" } });

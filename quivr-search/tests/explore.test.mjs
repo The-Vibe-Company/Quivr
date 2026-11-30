@@ -783,7 +783,7 @@ const imageVersion = (id, title, acceptedAt = "2026-10-05T08:00:00Z", { withBlob
     : {},
 });
 
-test("Explorer modality=all search sends include_media:true, preserves hit media/score/modality, and falls back when include_media is rejected", async () => {
+test("Explorer modality=all search omits include_media, preserves hit media/score/modality, and strips signed thumbnail fields", async () => {
   const sent = [];
   const explorer = createExplorer({
     upstream: async (path, _method, body) => {
@@ -806,6 +806,7 @@ test("Explorer modality=all search sends include_media:true, preserves hit media
                   width: 1920,
                   height: 1080,
                   thumbnail_url: "https://signed.example/must-not-leak",
+                  thumbnail_expires_at: "2030-01-02T03:06:05Z",
                 },
               },
               {
@@ -834,7 +835,7 @@ test("Explorer modality=all search sends include_media:true, preserves hit media
 
   const page = await explorer.page(new URLSearchParams({ q: "harbor", modality: "all" }));
   assert.equal(sent.length, 1);
-  assert.equal(sent[0].include_media, true);
+  assert.equal("include_media" in sent[0], false);
   assert.equal(sent[0].filter, undefined);
   assert.equal(page.items.length, 2);
   assert.deepEqual(page.items[0].media, {
@@ -845,33 +846,11 @@ test("Explorer modality=all search sends include_media:true, preserves hit media
     height: 1080,
   });
   assert.equal("thumbnail_url" in page.items[0].media, false);
+  assert.equal("thumbnail_expires_at" in page.items[0].media, false);
   assert.equal(page.items[0].score, 0.93);
   assert.equal(page.items[0].modality, "image");
   assert.equal(page.items[1].modality, "text");
   assert.equal(page.items[1].media, undefined);
-
-  // Pre-0.23 core rejecting include_media retries once without include_media.
-  const legacySent = [];
-  const legacy = createExplorer({
-    upstream: async (path, _method, body) => {
-      if (path === "/v0/search") {
-        legacySent.push(body);
-        if (body.include_media) {
-          return { status: 422, data: { code: "unknown_field", field: "include_media", message: "unknown field include_media" } };
-        }
-        return { status: 200, data: { items: [] } };
-      }
-      return { status: 200, data: { name: "Legacy", effective_retrieval: { fields: [] } } };
-    },
-    picked: async () => ["legacy"],
-    demo: () => "legacy",
-    history: { note() {}, of: () => [] },
-  });
-  const legacyPage = await legacy.page(new URLSearchParams({ q: "harbor" }));
-  assert.equal(legacyPage.items.length, 0);
-  assert.equal(legacySent.length, 2);
-  assert.equal(legacySent[0].include_media, true);
-  assert.equal("include_media" in legacySent[1], false);
 
   // Invalid modality parameter is rejected with 422.
   await assert.rejects(
@@ -924,7 +903,7 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
   const first = await explorer.page(
     new URLSearchParams({ q: "harbor", modality: "image", metadata: JSON.stringify(userFilter) }),
   );
-  assert.equal(calls[0].include_media, true);
+  assert.equal("include_media" in calls[0], false);
   assert.deepEqual(calls[0].filter, { modalities: ["image"], metadata: userFilter });
   assert.equal(first.items.length, 1);
   assert.equal(first.items[0].record_id, "rec_photo");
@@ -961,7 +940,7 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
     [["legacy"], ["photos"]],
     "a stale rejection probes legacy once in the background and searches photos alone",
   );
-  assert.deepEqual(reprobed[0], { query: "harbor", corpus_ids: ["legacy"], limit: 1, include_media: true, filter: { modalities: ["image"] } });
+  assert.deepEqual(reprobed[0], { query: "harbor", corpus_ids: ["legacy"], limit: 1, filter: { modalities: ["image"] } });
   assert.equal(afterExpiry.items.length, 1);
   assert.deepEqual(afterExpiry.excluded_corpora, [
     { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
@@ -1754,4 +1733,119 @@ test("Explorer lookup matches an answer with an invalid index by its position", 
     page.items.map((item) => item.record_id),
     ids,
   );
+});
+
+test("Explorer page runs corpus() concurrently with search() and avoids duplicate hydration passes", async () => {
+  let searchStarted = false;
+  let corpusStartedBeforeSearchResolved = false;
+  let releaseSearch;
+  let releaseCorpus;
+  const searchGate = new Promise((resolve) => {
+    releaseSearch = resolve;
+  });
+  const corpusGate = new Promise((resolve) => {
+    releaseCorpus = resolve;
+  });
+  let lookupCalls = 0;
+  let singleRecordCalls = 0;
+
+  const explorer = createExplorer({
+    upstream: async (path, method, body) => {
+      if (path === "/v0/search" && method === "POST") {
+        searchStarted = true;
+        await searchGate;
+        return {
+          status: 200,
+          data: {
+            items: [
+              { record_id: "rec_1", version_id: "ver_rec_1", rank: 1, score: 0.9 },
+              { record_id: "rec_2", version_id: "ver_rec_2", rank: 2, score: 0.8 },
+            ],
+          },
+        };
+      }
+      if (path === "/v0/corpora/c1") {
+        corpusStartedBeforeSearchResolved = searchStarted;
+        await corpusGate;
+        return {
+          status: 200,
+          data: {
+            name: "Parallel Corpus",
+            effective_retrieval: {
+              fields: [{ name: "desk", type: "string", roles: ["filter"], source_pointer: "/extensions/custom/data/desk" }],
+            },
+          },
+        };
+      }
+      if (path === "/v0/records/lookup" && method === "POST") {
+        lookupCalls++;
+        return {
+          status: 200,
+          data: {
+            items: body.items.map((entry, index) => ({
+              index,
+              record: imageRecord(entry.record_id, "c1"),
+              version: {
+                ...imageVersion(entry.record_id, `Title ${entry.record_id}`),
+                extensions: { custom: { data: { desk: "maritime" } } },
+              },
+            })),
+          },
+        };
+      }
+      if (path.startsWith("/v0/records/")) singleRecordCalls++;
+      return { status: 404, data: {} };
+    },
+    picked: async () => ["c1"],
+    demo: () => "c1",
+    history: createHistory(),
+  });
+
+  const pending = explorer.page(new URLSearchParams({ q: "harbor" }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(searchStarted, true);
+  assert.equal(
+    corpusStartedBeforeSearchResolved,
+    true,
+    "corpus(id) must start concurrently with search() instead of waiting for search() to resolve",
+  );
+  releaseCorpus();
+  releaseSearch();
+  const page = await pending;
+  assert.equal(lookupCalls, 1, "search must hydrate once with a single lookup call");
+  assert.equal(singleRecordCalls, 0, "no duplicate single-record hydration calls may run after lookup");
+  assert.deepEqual(
+    page.items.map((item) => [item.record_id, item.metadata.desk]),
+    [
+      ["rec_1", ["maritime"]],
+      ["rec_2", ["maritime"]],
+    ],
+  );
+
+  // When search() rejects, its error takes precedence and any in-flight cold corpus() read is aborted.
+  let corpusAborted = false;
+  const failingExplorer = createExplorer({
+    upstream: async (path, _method, _body, _timeout, signal) => {
+      if (path === "/v0/search") {
+        return { status: 422, data: { code: "filter_too_broad" } };
+      }
+      if (path === "/v0/corpora/c_slow") {
+        return new Promise((_resolve, reject) => {
+          signal?.addEventListener("abort", () => {
+            corpusAborted = true;
+            reject(signal.reason);
+          });
+        });
+      }
+      return { status: 404, data: {} };
+    },
+    picked: async () => ["c_slow"],
+    demo: () => "c_slow",
+    history: createHistory(),
+  });
+  await assert.rejects(
+    failingExplorer.page(new URLSearchParams({ q: "harbor" })),
+    (err) => err.status === 422 && err.code === "filter_too_broad",
+  );
+  assert.equal(corpusAborted, true, "failing search must abort orphaned in-flight corpus read");
 });

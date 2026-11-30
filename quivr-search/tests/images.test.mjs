@@ -143,7 +143,7 @@ test("POST /demo/images/search validates query vs query_blob_id and corpus fence
   );
 });
 
-test("POST /demo/images/search Text->Image sends modalities+include_media and falls back on modality_filter_unavailable", async () => {
+test("POST /demo/images/search Text->Image sends modalities without include_media and falls back on modality_filter_unavailable", async () => {
   const sent = [];
   const images = createImages({
     readable: async () => ["demo", "wires"],
@@ -189,9 +189,9 @@ test("POST /demo/images/search Text->Image sends modalities+include_media and fa
     query: "harbor boats",
     corpus_ids: ["wires"],
     limit: 12,
-    include_media: true,
     filter: { modalities: ["image"] },
   });
+  assert.equal("include_media" in sent[0], false);
   assert.deepEqual(sent[1], {
     query: "harbor boats",
     corpus_ids: ["wires"],
@@ -209,14 +209,14 @@ test("POST /demo/images/search Text->Image sends modalities+include_media and fa
   assert.equal(serverTiming, "routing;dur=2.1, index;dur=19.4, total;dur=24.0");
 });
 
-test("POST /demo/images/search uses hydrated hit.media without extra version reads", async () => {
+test("POST /demo/images/search uses hydrated hit.media without include_media or extra version reads", async () => {
   let versionCalls = 0;
   const images = createImages({
     readable: async () => ["wires"],
     upstream: async (path, method, body) => {
       if (path === "/v0/search" && method === "POST") {
         assert.equal(body.query_blob_id, "blob_seed");
-        assert.equal(body.include_media, true);
+        assert.equal("include_media" in body, false);
         assert.deepEqual(body.filter, { modalities: ["image"] });
         return {
           status: 200,
@@ -239,6 +239,8 @@ test("POST /demo/images/search uses hydrated hit.media without extra version rea
                   blob_id: "blob_match",
                   width: 1200,
                   height: 800,
+                  thumbnail_url: "https://signed.example/must-not-leak",
+                  thumbnail_expires_at: "2030-01-02T03:06:05Z",
                 },
               },
             ],
@@ -255,6 +257,8 @@ test("POST /demo/images/search uses hydrated hit.media without extra version rea
   assert.equal(data.mode, "image_to_image");
   assert.equal(data.items.length, 1);
   assert.equal(data.items[0].media.blob_id, "blob_match");
+  assert.equal("thumbnail_url" in data.items[0].media, false);
+  assert.equal("thumbnail_expires_at" in data.items[0].media, false);
   assert.equal(data.items[0].score, 0.94);
   assert.equal(data.timing.phases.encode, 35);
 });
@@ -894,4 +898,143 @@ test("GET /demo/images/feed recovers images via bounded page-1 scan when cold im
     transient.feed(new URLSearchParams({ limit: "10" })),
     (err) => err.status === 503,
   );
+});
+
+test("images.mjs batches cold search and feed hydration via POST /v0/records/lookup with clean fallback", async () => {
+  function makeEngine({ lookup = "supported", hidden = new Set(), forbidden = new Set() } = {}) {
+    const calls = [];
+    const lookups = [];
+    const ids = Array.from({ length: 100 }, (_, i) => `rec_${String(i).padStart(2, "0")}`);
+    const recordOf = new Map(ids.map((id) => [id, photoRecord(id, "photos")]));
+    const versionOf = new Map(
+      ids.map((id, i) => [
+        `ver_${id}`,
+        photoVersion(id, {
+          headline: `Photo ${id}`,
+          caption: `Caption ${id}`,
+          capturedAt: `2026-10-${String(1 + (i % 28)).padStart(2, "0")}T08:00:00Z`,
+        }),
+      ]),
+    );
+    const images = createImages({
+      readable: async () => ["photos"],
+      upstream: async (path, method = "GET", body) => {
+        calls.push(`${method} ${path.split("?")[0]}`);
+        if (path === "/v0/search" && method === "POST") {
+          const from = body.query === "second" ? 50 : 0;
+          return {
+            status: 200,
+            data: {
+              items: ids.slice(from, from + 50).map((id, idx) => ({
+                record_id: id,
+                version_id: `ver_${id}`,
+                rank: idx + 1,
+                score: Number((1 - idx / 100).toFixed(2)),
+                modality: "image",
+                ...(forbidden.has(id)
+                  ? {
+                      media: {
+                        part_key: "image",
+                        media_type: "image/jpeg",
+                        blob_id: `blob_${id}`,
+                      },
+                    }
+                  : {}),
+              })),
+            },
+          };
+        }
+        if (path.startsWith("/v0/records?")) {
+          return {
+            status: 200,
+            data: { items: ids.slice(0, 25).map((id) => recordOf.get(id)) },
+          };
+        }
+        if (path === "/v0/records/lookup" && method === "POST") {
+          lookups.push(body);
+          if (lookup === "405") {
+            return {
+              status: 405,
+              data: { code: "method_not_allowed", message: "unsupported", retryable: false },
+            };
+          }
+          if (lookup === "503") {
+            return {
+              status: 503,
+              data: { code: "content_unavailable", message: "busy", retryable: true },
+            };
+          }
+          return {
+            status: 200,
+            data: {
+              items: body.items.map((entry, index) => {
+                if (forbidden.has(entry.record_id)) {
+                  return {
+                    index,
+                    error: { code: "forbidden", message: "forbidden", retryable: false },
+                  };
+                }
+                if (hidden.has(entry.record_id)) {
+                  return {
+                    index,
+                    error: { code: "not_found", message: "not found", retryable: false },
+                  };
+                }
+                return {
+                  index,
+                  record: recordOf.get(entry.record_id),
+                  ...(entry.version_id ? { version: versionOf.get(entry.version_id) } : {}),
+                };
+              }),
+            },
+          };
+        }
+        const [, , , id, , vid] = path.split("/");
+        if (forbidden.has(id)) return { status: 403, data: { code: "forbidden" } };
+        if (hidden.has(id)) return { status: 404, data: { code: "not_found" } };
+        if (vid) return { status: 200, data: versionOf.get(vid) };
+        return { status: 200, data: recordOf.get(id) };
+      },
+    });
+    return { images, calls, lookups };
+  }
+
+  // 1. Cold 50-hit search uses 1 batched lookup instead of 100 individual GETs and matches single-read output.
+  const batched = makeEngine();
+  const { data: batchedSearch } = await batched.images.search({ query: "first", limit: 50 });
+  assert.deepEqual(batched.calls, ["POST /v0/search", "POST /v0/records/lookup"]);
+  assert.equal(batched.lookups[0].items.length, 50);
+  assert.equal(batchedSearch.items.length, 50);
+
+  const single = makeEngine({ lookup: "405" });
+  const { data: singleSearch } = await single.images.search({ query: "first", limit: 50 });
+  assert.equal(single.calls.length, 102, "search + refused lookup + 50 record GETs + 50 version GETs");
+  assert.deepEqual(batchedSearch.items, singleSearch.items);
+
+  // Warm repeat search hits caches with zero lookup or record/version GETs.
+  await batched.images.search({ query: "first", limit: 50 });
+  assert.deepEqual(batched.calls.slice(2), ["POST /v0/search"]);
+
+  // 2. Cold feed batches 25 version reads into 1 POST /v0/records/lookup call.
+  const feedEngine = makeEngine();
+  const feed = await feedEngine.images.feed(new URLSearchParams({ limit: "25" }));
+  assert.deepEqual(feedEngine.calls, ["GET /v0/records", "POST /v0/records/lookup"]);
+  assert.equal(feed.items.length, 25);
+
+  // 3. 405 is remembered (no repeated lookup probe on next search), while 503 is retried.
+  await single.images.search({ query: "second", limit: 50 });
+  assert.equal(single.lookups.length, 1, "405 fallback must suppress lookup for retry window");
+
+  const transient = makeEngine({ lookup: "503" });
+  const { data: transientFirst } = await transient.images.search({ query: "first", limit: 50 });
+  assert.equal(transientFirst.items.length, 50);
+  await transient.images.search({ query: "second", limit: 50 });
+  assert.equal(transient.lookups.length, 2, "transient 503 must retry lookup on next request");
+
+  // 4. not_found and forbidden entries do not trigger individual GETs, and forbidden omits even hit.media.
+  const fenced = makeEngine({ hidden: new Set(["rec_02"]), forbidden: new Set(["rec_05"]) });
+  const { data: fencedSearch } = await fenced.images.search({ query: "first", limit: 50 });
+  assert.deepEqual(fenced.calls, ["POST /v0/search", "POST /v0/records/lookup"]);
+  assert.equal(fencedSearch.items.length, 48);
+  assert.ok(!fencedSearch.items.some((item) => item.record_id === "rec_02" || item.record_id === "rec_05"));
 });
