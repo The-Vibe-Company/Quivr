@@ -16,6 +16,7 @@ import hmac
 import io
 import json
 import math
+import os
 import time
 
 import embedding_api as emb
@@ -192,7 +193,7 @@ class SchedulerConfig:
     bulk_image_budget_min: int = 4096
     l0_wait_target_ms: float = 50.0
     l2_queue_cap_units: int = 8192
-    slice_target_ms: float = 150.0  # bulk micro-batch wall time the budget is trimmed to
+    slice_target_ms: float = 20.0  # bulk micro-batch wall time the budget is trimmed to
     classify_chunk_alerts: int = 16  # canonical pairs are all full length: bound one slice
     l1_starvation_ms: float = 500.0  # an L1 head this old goes ahead of L0 (once)
     l2_starvation_ms: float = 2000.0  # an L2 head this old goes ahead of L0 (once)
@@ -835,12 +836,10 @@ def needs_exif_transpose(image):
     return image.getexif().get(EXIF_ORIENTATION_TAG, 1) in _EXIF_TRANSPOSED_ORIENTATIONS
 
 
-def prepare_image(image_bytes, max_edge=emb.DEFAULT_IMAGE_MAX_EDGE):
-    """GPU-side helper: decode, EXIF-orient, convert to RGB and downscale to <= max_edge."""
+def _open_rgb_image(image_bytes):
+    """Decode an image once with bomb/size guards, conditional EXIF orient and RGB conversion."""
     from PIL import Image, ImageOps
 
-    if type(max_edge) is not int or not emb.MIN_IMAGE_MAX_EDGE <= max_edge <= emb.MAX_IMAGE_MAX_EDGE:
-        raise emb.InvalidRequest('input')
     Image.MAX_IMAGE_PIXELS = MAX_IMAGE_PIXELS
     bomb_error = getattr(Image, 'DecompressionBombError', ValueError)
     try:
@@ -851,24 +850,36 @@ def prepare_image(image_bytes, max_edge=emb.DEFAULT_IMAGE_MAX_EDGE):
             # exif_transpose copies the whole image even when nothing turns; skip it when upright.
             oriented = ImageOps.exif_transpose(opened) if needs_exif_transpose(opened) else opened
             try:
-                rgb = oriented.convert('RGB')
+                return oriented.convert('RGB')
             finally:
                 if oriented is not opened:
                     oriented.close()
-        width, height = rgb.size
-        if max(width, height) > max_edge:
-            if width >= height:
-                new_size = (max_edge, max(1, round(height * max_edge / width)))
-            else:
-                new_size = (max(1, round(width * max_edge / height)), max_edge)
-            resized = rgb.resize(new_size, Image.Resampling.BICUBIC)
-            rgb.close()
-            return resized
-        return rgb
     except emb.InvalidRequest:
         raise
     except (ValueError, OSError, SyntaxError, bomb_error):
         raise emb.InvalidRequest('input') from None
+
+
+def prepare_image(image_bytes, max_edge=emb.DEFAULT_IMAGE_MAX_EDGE):
+    """GPU-side helper: decode, EXIF-orient, convert to RGB and downscale to <= max_edge."""
+    from PIL import Image
+
+    if type(max_edge) is not int or not emb.MIN_IMAGE_MAX_EDGE <= max_edge <= emb.MAX_IMAGE_MAX_EDGE:
+        raise emb.InvalidRequest('input')
+    rgb = _open_rgb_image(image_bytes)
+    width, height = rgb.size
+    if max(width, height) > max_edge:
+        if width >= height:
+            new_size = (max_edge, max(1, round(height * max_edge / width)))
+        else:
+            new_size = (max(1, round(width * max_edge / height)), max_edge)
+        try:
+            return rgb.resize(new_size, Image.Resampling.BICUBIC)
+        except (ValueError, OSError, SyntaxError):
+            raise emb.InvalidRequest('input') from None
+        finally:
+            rgb.close()
+    return rgb
 
 
 # --------------------------------------------------------------------------- multimodal rerank (opt-in)
@@ -905,6 +916,28 @@ _MM_IMAGE_KEYS = frozenset({'data', 'media_type'})
 _IMAGE_MAGIC = ((b'\xff\xd8\xff', 'image/jpeg'), (b'\x89PNG\r\n\x1a\n', 'image/png'))
 
 
+def validate_mm_image_max_edge(value):
+    """Validate the multimodal reranker default/per-request max image edge."""
+    if type(value) is not int or not MM_MIN_IMAGE_EDGE <= value <= MM_MAX_IMAGE_EDGE:
+        raise ValueError(
+            f'MM_IMAGE_MAX_EDGE must be an integer between {MM_MIN_IMAGE_EDGE} and {MM_MAX_IMAGE_EDGE}')
+    return value
+
+
+def mm_image_max_edge_from_env(env=None):
+    """Read and validate `MM_IMAGE_MAX_EDGE` (default `MM_DEFAULT_IMAGE_EDGE` = 512)."""
+    raw = (os.environ if env is None else env).get('MM_IMAGE_MAX_EDGE')
+    if raw is None:
+        return MM_DEFAULT_IMAGE_EDGE
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError('MM_IMAGE_MAX_EDGE must be a non-empty integer')
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        raise ValueError('MM_IMAGE_MAX_EDGE must be an integer') from None
+    return validate_mm_image_max_edge(parsed)
+
+
 @dataclasses.dataclass(frozen=True)
 class MultimodalDocument:
     text: str | None
@@ -926,6 +959,7 @@ class MultimodalScoreRequest:
     query: str
     instruction: str
     documents: tuple  # (text or None, PIL image or None) per document, in request order
+    prepared: object = dataclasses.field(default=None, repr=False, compare=False)
 
 
 def _mm_text(value, limit, param, *, required):
@@ -968,7 +1002,7 @@ def _mm_image(value):
     return data
 
 
-def parse_multimodal_rerank_request(body):
+def parse_multimodal_rerank_request(body, *, default_max_image_edge=None):
     """Validate a /v1/rerank-multimodal body on CPU, before any GPU dispatch."""
     if not isinstance(body, dict) or not set(body) <= _MM_KEYS:
         raise InvalidRequest()
@@ -989,7 +1023,9 @@ def parse_multimodal_rerank_request(body):
         if text is None and image is None:
             raise InvalidRequest('documents')
         parsed.append(MultimodalDocument(text, image))
-    edge = body.get('max_image_edge', MM_DEFAULT_IMAGE_EDGE)
+    fallback_edge = (mm_image_max_edge_from_env() if default_max_image_edge is None
+                     else validate_mm_image_max_edge(default_max_image_edge))
+    edge = body.get('max_image_edge', fallback_edge)
     if type(edge) is not int or not MM_MIN_IMAGE_EDGE <= edge <= MM_MAX_IMAGE_EDGE:
         raise InvalidRequest('max_image_edge')
     raw_score = body.get('raw_score', False)
@@ -1035,21 +1071,89 @@ def visual_tokens(image):
     return (image.height // MM_GRID) * (image.width // MM_GRID)
 
 
-def prepare_mm_image(image_bytes, max_edge=MM_DEFAULT_IMAGE_EDGE):
-    """Decode with `prepare_image`'s guards, then snap to the Qwen grid (<= max_edge^2 pixels).
+def prepare_mm_image(image_bytes, max_edge=None):
+    """Decode once with `prepare_image`'s guards, then single-pass snap to the Qwen grid (<= max_edge^2 pixels).
 
     The processor is then called with do_resize=False, so the visual-token budget is deterministic:
     at most (max_edge / 32)^2 tokens per photo (256 at the default 512).
     """
     from PIL import Image
-    image = prepare_image(image_bytes, max(max_edge, emb.MIN_IMAGE_MAX_EDGE))
-    height, width = smart_resize(image.height, image.width, max_pixels=max_edge * max_edge)
-    if (height, width) == (image.height, image.width):
-        return image
+
+    edge = mm_image_max_edge_from_env() if max_edge is None else max_edge
+    if type(edge) is not int or not MM_MIN_IMAGE_EDGE <= edge <= MM_MAX_IMAGE_EDGE:
+        raise emb.InvalidRequest('input')
+    rgb = _open_rgb_image(image_bytes)
+    height, width = smart_resize(rgb.height, rgb.width, max_pixels=edge * edge)
+    if (height, width) == (rgb.height, rgb.width):
+        return rgb
     try:
-        return image.resize((width, height), Image.Resampling.BICUBIC)
+        return rgb.resize((width, height), Image.Resampling.BICUBIC)
+    except (ValueError, OSError, SyntaxError):
+        raise emb.InvalidRequest('input') from None
     finally:
-        image.close()
+        rgb.close()
+
+
+def mm_shared_text_prefix_len(sequences, stop_token_ids=(), *, min_suffix_len=1, token_type_sequences=None):
+    """Longest shared pure-text token prefix across multimodal sequences.
+
+    Stops strictly before any vision/image/video token id in `stop_token_ids` and before any
+    non-zero entry in `token_type_sequences` (`mm_token_type_ids`), so identical-resolution
+    photos never share image placeholder tokens in the KV prefix cache.
+    """
+    prefix_len = rr.shared_token_prefix_len(sequences, min_suffix_len=min_suffix_len)
+    if prefix_len <= 0:
+        return 0
+    stop = frozenset(token_id for token_id in stop_token_ids if token_id is not None)
+    if stop:
+        first = sequences[0]
+        for index in range(prefix_len):
+            if first[index] in stop:
+                prefix_len = index
+                break
+    if prefix_len > 0 and token_type_sequences is not None:
+        if len(token_type_sequences) != len(sequences):
+            return 0
+        for types in token_type_sequences:
+            if len(types) < prefix_len:
+                return 0
+            for index in range(prefix_len):
+                if types[index] != 0:
+                    prefix_len = index
+                    break
+            if prefix_len <= 0:
+                break
+    return prefix_len
+
+
+def left_padded_suffix_gather_indices(masks, prefix_len):
+    """Column indices that strip `prefix_len` shared prefix tokens per left-padded row, or None.
+
+    Returns `(pad_lengths, gather_indices)` where each row of `gather_indices` has length
+    `seq_len - prefix_len` and preserves leading pad columns on the left. Returns `None` if any
+    row is not strictly left-padded or has fewer than `prefix_len + 1` real tokens.
+    """
+    if prefix_len <= 0 or not masks:
+        return None
+    seq_len = len(masks[0])
+    new_len = seq_len - prefix_len
+    if new_len < 1:
+        return None
+    pad_lengths = []
+    gather = []
+    for mask in masks:
+        if len(mask) != seq_len:
+            return None
+        try:
+            pad_len = mask.index(1)
+        except ValueError:
+            return None
+        real_len = seq_len - pad_len
+        if real_len <= prefix_len or any(m != 0 for m in mask[:pad_len]) or any(m != 1 for m in mask[pad_len:]):
+            return None
+        pad_lengths.append(pad_len)
+        gather.append([c if c < pad_len else c + prefix_len for c in range(new_len)])
+    return pad_lengths, gather
 
 
 def mm_estimate_tokens(text, image):
@@ -1124,6 +1228,7 @@ class ScoreRequest:
     # 'query' or 'document': the pair side that is shortened (on the right, to fit the window) while
     # the instruction and the other side stay whole. None truncates the whole prompt as `direction`.
     elastic: str | None = None
+    prepared: object = dataclasses.field(default=None, repr=False, compare=False)
 
 
 def estimate_tokens_by_bytes(texts):
@@ -1140,10 +1245,13 @@ class InferenceFrontend:
     """
 
     def __init__(self, execute, *, estimate_tokens=estimate_tokens_by_bytes, prepare=prepare_image,
-                 config=None, clock=time.monotonic, prefetch=None, prepare_mm=prepare_mm_image):
+                 config=None, clock=time.monotonic, prefetch=None, prepare_mm=prepare_mm_image,
+                 prepare_score=None, prepare_mm_score=None):
         self._estimate_tokens = estimate_tokens
         self._prepare = prepare
         self._prepare_mm = prepare_mm
+        self._prepare_score = prepare_score
+        self._prepare_mm_score = prepare_mm_score
         self._scheduler = PriorityScheduler(execute, clock=clock, config=config, prefetch=prefetch)
         self._worker = None
 
@@ -1221,6 +1329,10 @@ class InferenceFrontend:
         self._ensure_worker()
         score = ScoreRequest(tuple((request.query, text) for text in request.texts), request.instruction,
                              request.truncate, request.truncation_direction)
+        if self._prepare_score is not None:
+            score = await self._prepare_score(score)
+            if score is None:
+                return None
         return (await self._scheduler.submit_score(Lane.L0, [score]))[0]
 
     async def rerank_multimodal(self, request):
@@ -1255,6 +1367,13 @@ class InferenceFrontend:
                                        tuple((document.text, images.get(index))
                                              for index, document in enumerate(request.documents)))
         tokens = sum(mm_estimate_tokens(text, image) for text, image in score.documents)
+        if self._prepare_mm_score is not None:
+            prep = asyncio.ensure_future(self._prepare_mm_score(score))
+            try:
+                score = await asyncio.shield(prep)
+            except asyncio.CancelledError:
+                prep.add_done_callback(lambda fut: _consume_future_and_close_mm(fut, score))
+                raise
         return (await self._scheduler.submit_score(Lane.L0, [score], tokens))[0]
 
     async def classify(self, request):
@@ -1270,6 +1389,14 @@ class InferenceFrontend:
         elastic = 'query' if article_first else 'document'
         scores = [ScoreRequest(tuple(pairs[i] for i in chunk), request.instruction or CLASSIFY_INSTRUCTION,
                                True, 'right', elastic) for chunk in chunk_alerts(len(pairs), size)]
+        if self._prepare_score is not None:
+            prepared_scores = []
+            for score in scores:
+                prepared = await self._prepare_score(score)
+                if prepared is None:
+                    return None
+                prepared_scores.append(prepared)
+            scores = prepared_scores
         results = await self._scheduler.submit_score(Lane.L1, scores)
         if any(margins is None for margins in results):
             return None
@@ -1288,6 +1415,14 @@ def _close_prepared(future):
     """Done callback: close an image whose request was cancelled while it was decoding."""
     if not future.cancelled() and future.exception() is None:
         future.result().close()
+
+
+def _consume_future_and_close_mm(future, score):
+    """Done callback: mark any prep failure retrieved and close any images not yet closed."""
+    if future.cancelled():
+        close_mm_images(score)
+    elif future.exception() is None:
+        close_mm_images(future.result())
 
 
 async def to_wire(call):
@@ -1333,7 +1468,7 @@ class ModalBackend:
 # --------------------------------------------------------------------------- ASGI boundary
 
 def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision,
-               mm_reranker_model=None, mm_reranker_revision=None):
+               mm_reranker_model=None, mm_reranker_revision=None, mm_image_max_edge=None):
     """Authenticate, validate on CPU, then hand whole requests to `backend` in one call each.
 
     `backend` provides `async embed(items, lane)`, `async rerank(request)`,
@@ -1344,6 +1479,8 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
     """
     if not token or any(not '!' <= c <= '~' for c in token):
         raise ValueError('INFERENCE_API_KEY must be a nonempty printable ASCII bearer token without spaces')
+    if mm_image_max_edge is not None:
+        mm_image_max_edge = validate_mm_image_max_edge(mm_image_max_edge)
     expected = ('Bearer ' + token).encode()
     routes = {'/health': 'GET', '/metrics': 'GET', '/v1/embeddings': 'POST',
               '/rerank': 'POST', '/v1/classify': 'POST', MM_RERANK_ROUTE: 'POST'}
@@ -1432,7 +1569,7 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             elif path == '/rerank':
                 request = rr.parse_request(parsed)
             elif path == MM_RERANK_ROUTE:
-                request = parse_multimodal_rerank_request(parsed)
+                request = parse_multimodal_rerank_request(parsed, default_max_image_edge=mm_image_max_edge)
             else:
                 request = parse_classify_request(parsed)
         except (ValueError, UnicodeError, RecursionError) as exc:
