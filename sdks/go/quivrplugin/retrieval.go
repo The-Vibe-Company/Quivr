@@ -46,6 +46,24 @@ type CandidateRequest struct {
 	Filter      *CandidateFilter   `json:"filter,omitempty"`
 	GroupBy     string             `json:"group_by,omitempty"`
 	IncludeLead bool               `json:"include_lead,omitempty"`
+	// Thumbnails asks the core to attach the stored thumbnail of at most this
+	// many image candidates of the request, best first (Plugin API 0.24, at
+	// most MaxCandidateThumbnails). Zero attaches none.
+	Thumbnails int `json:"thumbnails,omitempty"`
+}
+
+// Candidate thumbnail bounds (Plugin API 0.24).
+const (
+	MaxCandidateThumbnails     = 30
+	MaxCandidateThumbnailBytes = 256 << 10
+)
+
+// CandidateThumbnail is the stored thumbnail of an image candidate (Plugin
+// API 0.24): an immutable JPEG, PNG or WebP of at most 512 px and
+// MaxCandidateThumbnailBytes, base64 on the wire.
+type CandidateThumbnail struct {
+	MediaType string `json:"media_type"`
+	Data      []byte `json:"data"`
 }
 
 // ProfileCandidates asks for a full profile declared in the manifest's requires.
@@ -90,6 +108,9 @@ type Candidate struct {
 	PassageOrdinal  *int            `json:"passage_ordinal,omitempty"`
 	TotalPassages   int             `json:"total_passages,omitempty"`
 	LeadPassage     string          `json:"lead_passage,omitempty"`
+	// Thumbnail is set only on an image candidate of a request that asked
+	// for thumbnails (Plugin API 0.24).
+	Thumbnail *CandidateThumbnail `json:"thumbnail,omitempty"`
 }
 
 // ServedRequest is a request of an earlier round and what the core served.

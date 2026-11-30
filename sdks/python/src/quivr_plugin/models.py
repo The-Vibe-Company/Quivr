@@ -1246,6 +1246,7 @@ class CandidateRequest(Model):
     filter: CandidateRequestFilter | None = None
     group_by: Literal["record"] | None = None
     include_lead: bool | None = None
+    thumbnails: int | None = None
     profile: CandidateRequestProfile | None = None
 
 
@@ -1274,6 +1275,14 @@ class CommonMetadata(Model):
 
 
 @dataclass(kw_only=True)
+class CandidateThumbnail(Model):
+    "Since Plugin API 0.24. The stored thumbnail of an image candidate, populated only when its request asked for thumbnails."
+
+    media_type: Literal["image/jpeg", "image/png", "image/webp"]
+    data: str
+
+
+@dataclass(kw_only=True)
 class Candidate(Model):
     "One served candidate: an authorized, current segment of a Record."
 
@@ -1296,6 +1305,7 @@ class Candidate(Model):
     passage_ordinal: int | None = None
     total_passages: int | None = None
     lead_passage: str | None = None
+    thumbnail: CandidateThumbnail | None = None
 
 
 @dataclass(kw_only=True)
@@ -1423,6 +1433,7 @@ __all__ = [
     "CandidateRequest",
     "CandidateRequestFilter",
     "CandidateRequestProfile",
+    "CandidateThumbnail",
     "CommonMetadata",
     "ConnectorAPI",
     "ConnectorAPIRoute",

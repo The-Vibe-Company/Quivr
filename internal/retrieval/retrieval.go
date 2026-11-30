@@ -270,6 +270,9 @@ type Service struct {
 	// Thumbnails signs the thumbnail URLs a search with IncludeMedia returns;
 	// nil returns none.
 	Thumbnails ThumbnailSigner
+	// ThumbnailBytes reads thumbnail derivatives for a retrieval plugin that
+	// asks for them (Plugin API 0.24 candidate thumbnails); nil attaches none.
+	ThumbnailBytes ThumbnailReader
 }
 
 func (s Service) minRerankBudget() time.Duration {

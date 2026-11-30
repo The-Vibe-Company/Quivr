@@ -7,6 +7,7 @@ contract with Platt calibration, Prometheus exposition and the authenticated ASG
 `inference_h100.py` wires these pieces to the real models. See that file for the operator guide.
 """
 import asyncio
+import base64
 import bisect
 import collections
 import dataclasses
@@ -870,6 +871,244 @@ def prepare_image(image_bytes, max_edge=emb.DEFAULT_IMAGE_MAX_EDGE):
         raise emb.InvalidRequest('input') from None
 
 
+# --------------------------------------------------------------------------- multimodal rerank (opt-in)
+
+# POST /v1/rerank-multimodal scores (query, photo [+ caption]) pairs with Qwen/Qwen3-VL-Reranker-2B,
+# co-located in the same container and CUDA context as the embedder and the text reranker. It is
+# disabled (HTTP 503, nothing loaded) unless MM_RERANKER_MODEL names a pinned model at deploy time.
+MM_RERANK_ROUTE = '/v1/rerank-multimodal'
+MM_MAX_BODY = 10 * 1024 * 1024  # 32 x 256 KiB x 4/3 base64 + text
+MM_MAX_DOCUMENTS = 32
+MM_MAX_QUERY_BYTES = 2048
+MM_MAX_INSTRUCTION_BYTES = 2048
+MM_MAX_TEXT_BYTES = 8 * 1024
+MM_MAX_IMAGE_BYTES = 256 * 1024  # decoded; the engine's thumbnail bound
+MM_DEFAULT_IMAGE_EDGE = 512  # the engine's thumbnail edge
+MM_MIN_IMAGE_EDGE = 256
+MM_MAX_IMAGE_EDGE = 1024
+MM_IMAGE_MEDIA_TYPES = frozenset({'image/jpeg', 'image/png', 'image/webp'})
+MM_GRID = 32  # Qwen3-VL patch (16) x spatial merge (2): one visual token per 32 x 32 pixels
+MM_MAX_BATCH_TOKENS = 12288
+MM_MAX_BATCH_SIZE = 32
+MM_TEXT_TOKEN_ESTIMATE_BASE = 64  # system + instruction + markers, before the query and document text
+# Token ids of "yes" / "no" in the Qwen3-VL tokenizer (1_LogitScore/config.json of the model).
+MM_YES_TOKEN_ID = 9693
+MM_NO_TOKEN_ID = 2152
+# Prompt protocol of the Qwen3-VL-Reranker model card (scripts/qwen3_vl_reranker.py).
+MM_SYSTEM = ('Judge whether the Document meets the requirements based on the Query and the Instruct '
+             'provided. Note that the answer can only be "yes" or "no".')
+MM_INSTRUCTION = ('Given a news photo search query, judge whether the photo (its visual content and, '
+                  'when present, its caption and metadata) directly illustrates the query')
+_MM_KEYS = frozenset({'query', 'instruction', 'documents', 'max_image_edge', 'raw_score'})
+_MM_DOCUMENT_KEYS = frozenset({'text', 'image', 'image_base64'})
+_MM_IMAGE_KEYS = frozenset({'data', 'media_type'})
+_IMAGE_MAGIC = ((b'\xff\xd8\xff', 'image/jpeg'), (b'\x89PNG\r\n\x1a\n', 'image/png'))
+
+
+@dataclasses.dataclass(frozen=True)
+class MultimodalDocument:
+    text: str | None
+    image: bytes | None  # encoded JPEG / PNG / WebP, <= MM_MAX_IMAGE_BYTES
+
+
+@dataclasses.dataclass(frozen=True)
+class MultimodalRerankRequest:
+    query: str
+    instruction: str | None
+    documents: tuple
+    max_image_edge: int = MM_DEFAULT_IMAGE_EDGE
+    raw_score: bool = False
+
+
+@dataclasses.dataclass(frozen=True)
+class MultimodalScoreRequest:
+    """One multimodal scoring slice: decoded, grid-snapped images (or None) per document."""
+    query: str
+    instruction: str
+    documents: tuple  # (text or None, PIL image or None) per document, in request order
+
+
+def _mm_text(value, limit, param, *, required):
+    if value is None and not required:
+        return None
+    try:
+        return rr.checked_text(value, limit, param)
+    except rr.InvalidRequest:
+        raise InvalidRequest(param) from None
+
+
+def sniff_image_type(data):
+    for magic, media_type in _IMAGE_MAGIC:
+        if data.startswith(magic):
+            return media_type
+    if len(data) >= 12 and data[:4] == b'RIFF' and data[8:12] == b'WEBP':
+        return 'image/webp'
+    return None
+
+
+def _mm_image(value):
+    if isinstance(value, dict):
+        if not set(value) <= _MM_IMAGE_KEYS or 'data' not in value:
+            raise InvalidRequest('documents')
+        media_type = value.get('media_type')
+        if media_type is not None and media_type not in MM_IMAGE_MEDIA_TYPES:
+            raise InvalidRequest('documents')
+        value = value['data']
+    else:
+        media_type = None
+    if not isinstance(value, str) or not value or len(value) > 4 * (MM_MAX_IMAGE_BYTES // 3 + 1):
+        raise InvalidRequest('documents')
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        raise InvalidRequest('documents') from None
+    sniffed = sniff_image_type(data)
+    if not data or len(data) > MM_MAX_IMAGE_BYTES or sniffed is None or media_type not in (None, sniffed):
+        raise InvalidRequest('documents')
+    return data
+
+
+def parse_multimodal_rerank_request(body):
+    """Validate a /v1/rerank-multimodal body on CPU, before any GPU dispatch."""
+    if not isinstance(body, dict) or not set(body) <= _MM_KEYS:
+        raise InvalidRequest()
+    query = _mm_text(body.get('query'), MM_MAX_QUERY_BYTES, 'query', required=True)
+    instruction = _mm_text(body.get('instruction'), MM_MAX_INSTRUCTION_BYTES, 'instruction', required=False)
+    documents = body.get('documents')
+    if not isinstance(documents, list) or not 1 <= len(documents) <= MM_MAX_DOCUMENTS:
+        raise InvalidRequest('documents')
+    parsed = []
+    for document in documents:
+        if not isinstance(document, dict) or not set(document) <= _MM_DOCUMENT_KEYS:
+            raise InvalidRequest('documents')
+        if 'image' in document and 'image_base64' in document:
+            raise InvalidRequest('documents')
+        text = _mm_text(document.get('text'), MM_MAX_TEXT_BYTES, 'documents', required=False)
+        raw_image = document.get('image', document.get('image_base64'))
+        image = None if raw_image is None else _mm_image(raw_image)
+        if text is None and image is None:
+            raise InvalidRequest('documents')
+        parsed.append(MultimodalDocument(text, image))
+    edge = body.get('max_image_edge', MM_DEFAULT_IMAGE_EDGE)
+    if type(edge) is not int or not MM_MIN_IMAGE_EDGE <= edge <= MM_MAX_IMAGE_EDGE:
+        raise InvalidRequest('max_image_edge')
+    raw_score = body.get('raw_score', False)
+    if type(raw_score) is not bool:
+        raise InvalidRequest('raw_score')
+    return MultimodalRerankRequest(query, instruction, tuple(parsed), edge, raw_score)
+
+
+def mm_messages(instruction, query, text, has_image):
+    """Chat messages of one (query, document) pair, exactly as the model card's reranker builds them.
+
+    User content: '<Instruct>: ' + instruction, '<Query>:', the query, '\n<Document>:', then the image
+    placeholder (when the document has one) and the document text; 'NULL' for an empty document.
+    """
+    content = [{'type': 'text', 'text': '<Instruct>: ' + (instruction or MM_INSTRUCTION)},
+               {'type': 'text', 'text': '<Query>:'}, {'type': 'text', 'text': query},
+               {'type': 'text', 'text': '\n<Document>:'}]
+    if has_image:
+        content.append({'type': 'image'})
+    if text:
+        content.append({'type': 'text', 'text': text})
+    if not has_image and not text:
+        content.append({'type': 'text', 'text': 'NULL'})
+    return [{'role': 'system', 'content': [{'type': 'text', 'text': MM_SYSTEM}]},
+            {'role': 'user', 'content': content}]
+
+
+def smart_resize(height, width, factor=MM_GRID, min_pixels=4 * MM_GRID * MM_GRID,
+                 max_pixels=MM_DEFAULT_IMAGE_EDGE * MM_DEFAULT_IMAGE_EDGE):
+    """Qwen-VL resize rule: both sides multiples of `factor`, area within [min_pixels, max_pixels]."""
+    hb, wb = max(factor, round(height / factor) * factor), max(factor, round(width / factor) * factor)
+    if hb * wb > max_pixels:
+        beta = math.sqrt(height * width / max_pixels)
+        hb = max(factor, math.floor(height / beta / factor) * factor)
+        wb = max(factor, math.floor(width / beta / factor) * factor)
+    elif hb * wb < min_pixels:
+        beta = math.sqrt(min_pixels / (height * width))
+        hb, wb = math.ceil(height * beta / factor) * factor, math.ceil(width * beta / factor) * factor
+    return hb, wb
+
+
+def visual_tokens(image):
+    return (image.height // MM_GRID) * (image.width // MM_GRID)
+
+
+def prepare_mm_image(image_bytes, max_edge=MM_DEFAULT_IMAGE_EDGE):
+    """Decode with `prepare_image`'s guards, then snap to the Qwen grid (<= max_edge^2 pixels).
+
+    The processor is then called with do_resize=False, so the visual-token budget is deterministic:
+    at most (max_edge / 32)^2 tokens per photo (256 at the default 512).
+    """
+    from PIL import Image
+    image = prepare_image(image_bytes, max(max_edge, emb.MIN_IMAGE_MAX_EDGE))
+    height, width = smart_resize(image.height, image.width, max_pixels=max_edge * max_edge)
+    if (height, width) == (image.height, image.width):
+        return image
+    try:
+        return image.resize((width, height), Image.Resampling.BICUBIC)
+    finally:
+        image.close()
+
+
+def mm_estimate_tokens(text, image):
+    """Upper-bound-ish token estimate of one pair, used only to plan padded batches."""
+    tokens = MM_TEXT_TOKEN_ESTIMATE_BASE + (estimate_tokens_by_bytes([text])[0] if text else 1)
+    return tokens + (visual_tokens(image) if image is not None else 0)
+
+
+def check_mm_label_ids(yes_id, no_id):
+    """The yes/no ids the scorer reads must be the model's; a mismatch would rank silently wrong."""
+    if (yes_id, no_id) != (MM_YES_TOKEN_ID, MM_NO_TOKEN_ID):
+        raise ValueError('multimodal reranker yes/no token ids do not match the pinned model')
+
+
+def check_mm_logit_score_config(config):
+    """Assert 1_LogitScore/config.json scores logit(yes) - logit(no) with the pinned ids, when it names them."""
+    if not isinstance(config, dict):
+        raise ValueError('unexpected 1_LogitScore config')
+    true_id = config.get('true_token_id', MM_YES_TOKEN_ID)
+    false_id = config.get('false_token_id', MM_NO_TOKEN_ID)
+    if (true_id, false_id) != (MM_YES_TOKEN_ID, MM_NO_TOKEN_ID):
+        raise ValueError('multimodal reranker 1_LogitScore ids do not match the pinned model')
+
+
+def mm_margins(rows, count):
+    """`[[no, yes], ...]` last-position logits -> finite yes-minus-no margins, one per pair."""
+    if len(rows) != count:
+        raise RuntimeError('unexpected multimodal logits shape')
+    margins = [rr.logit_margin(row) for row in rows]
+    if any(len(row) != 2 or not math.isfinite(margin) for row, margin in zip(rows, margins)):
+        raise RuntimeError('non-finite multimodal margins')
+    return margins
+
+
+def close_mm_images(request):
+    for _, image in request.documents:
+        if image is not None:
+            try:
+                image.close()
+            except Exception:  # noqa: BLE001 - closing is best effort and must never fail a slice
+                pass
+
+
+def mm_response_ranks(margins, request):
+    """Same shape and ordering as /rerank: sorted by margin in logit space, with each doc's mode."""
+    if len(margins) != len(request.documents) or any(
+            type(margin) not in (int, float) or not math.isfinite(margin) for margin in margins):
+        raise RuntimeError('invalid rerank margins')
+    ranks = []
+    for index in sorted(range(len(margins)), key=margins.__getitem__, reverse=True):
+        margin = margins[index]
+        document = request.documents[index]
+        mode = 'image_text' if document.image is not None and document.text else (
+            'image' if document.image is not None else 'text')
+        ranks.append({'index': index, 'score': margin if request.raw_score else rr.sigmoid(margin),
+                      'raw_score': margin, 'mode': mode})
+    return ranks
+
+
 # --------------------------------------------------------------------------- frontend and wire adapters
 
 IMAGE_TOKEN_ESTIMATE = 256  # soft-token estimate used only to pick a bucket for image items
@@ -901,9 +1140,10 @@ class InferenceFrontend:
     """
 
     def __init__(self, execute, *, estimate_tokens=estimate_tokens_by_bytes, prepare=prepare_image,
-                 config=None, clock=time.monotonic, prefetch=None):
+                 config=None, clock=time.monotonic, prefetch=None, prepare_mm=prepare_mm_image):
         self._estimate_tokens = estimate_tokens
         self._prepare = prepare
+        self._prepare_mm = prepare_mm
         self._scheduler = PriorityScheduler(execute, clock=clock, config=config, prefetch=prefetch)
         self._worker = None
 
@@ -983,6 +1223,40 @@ class InferenceFrontend:
                              request.truncate, request.truncation_direction)
         return (await self._scheduler.submit_score(Lane.L0, [score]))[0]
 
+    async def rerank_multimodal(self, request):
+        """Decode the documents' images concurrently on CPU, then score all pairs as ONE L0 slice.
+
+        The GPU thread runs the pairs in padded-token-bounded batches (at most 32 pairs, ~12 k tokens
+        each) and closes the images once scored; an invalid image closes every decoded sibling.
+        """
+        self._ensure_worker()
+        loop = asyncio.get_running_loop()
+        at = [index for index, document in enumerate(request.documents) if document.image is not None]
+        futures = [loop.run_in_executor(None, self._prepare_mm, request.documents[index].image,
+                                        request.max_image_edge) for index in at]
+        images = {}
+        if futures:
+            try:
+                results = await asyncio.gather(*(asyncio.shield(future) for future in futures),
+                                               return_exceptions=True)
+            except asyncio.CancelledError:
+                for future in futures:
+                    future.add_done_callback(_close_prepared)
+                raise
+            errors = [result for result in results if isinstance(result, BaseException)]
+            if errors:
+                for result in results:
+                    if not isinstance(result, BaseException):
+                        result.close()
+                invalid = [error for error in errors if isinstance(error, (emb.InvalidRequest, InvalidRequest))]
+                raise (invalid or errors)[0]
+            images = dict(zip(at, results))
+        score = MultimodalScoreRequest(request.query, request.instruction or MM_INSTRUCTION,
+                                       tuple((document.text, images.get(index))
+                                             for index, document in enumerate(request.documents)))
+        tokens = sum(mm_estimate_tokens(text, image) for text, image in score.documents)
+        return (await self._scheduler.submit_score(Lane.L0, [score], tokens))[0]
+
     async def classify(self, request):
         self._ensure_worker()
         pairs = classify_pairs(request)
@@ -1049,23 +1323,30 @@ class ModalBackend:
     async def classify(self, request):
         return from_wire(await self._inference.classify.remote.aio(request))
 
+    async def rerank_multimodal(self, request):
+        return from_wire(await self._inference.rerank_multimodal.remote.aio(request))
+
     async def metrics(self):
         return await self._inference.metrics.remote.aio()
 
 
 # --------------------------------------------------------------------------- ASGI boundary
 
-def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision):
+def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision,
+               mm_reranker_model=None, mm_reranker_revision=None):
     """Authenticate, validate on CPU, then hand whole requests to `backend` in one call each.
 
     `backend` provides `async embed(items, lane)`, `async rerank(request)`,
     `async classify(request)` and `async metrics()`; it raises `Overloaded` when bulk is full.
+    With `mm_reranker_model` set it also provides `async rerank_multimodal(request)`; otherwise
+    POST /v1/rerank-multimodal answers 503 `multimodal_reranker_disabled` and every other route
+    behaves exactly as without it.
     """
     if not token or any(not '!' <= c <= '~' for c in token):
         raise ValueError('INFERENCE_API_KEY must be a nonempty printable ASCII bearer token without spaces')
     expected = ('Bearer ' + token).encode()
     routes = {'/health': 'GET', '/metrics': 'GET', '/v1/embeddings': 'POST',
-              '/rerank': 'POST', '/v1/classify': 'POST'}
+              '/rerank': 'POST', '/v1/classify': 'POST', MM_RERANK_ROUTE: 'POST'}
 
     async def app(scope, receive, send):
         if scope['type'] == 'lifespan':
@@ -1105,9 +1386,15 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             await error(405, 'method_not_allowed')
             return
         if path == '/health':
-            await reply(200, {'status': 'ok', 'embedder': {'model': emb.MODEL, 'revision': embedder_revision},
-                              'reranker': {'model': reranker_model, 'revision': reranker_revision},
-                              'modalities': ['text', 'image'], 'lanes': [lane.name for lane in Lane]})
+            health = {'status': 'ok', 'embedder': {'model': emb.MODEL, 'revision': embedder_revision},
+                      'reranker': {'model': reranker_model, 'revision': reranker_revision},
+                      'modalities': ['text', 'image'], 'lanes': [lane.name for lane in Lane]}
+            if mm_reranker_model is not None:
+                health['mm_reranker'] = {'model': mm_reranker_model, 'revision': mm_reranker_revision}
+            await reply(200, health)
+            return
+        if path == MM_RERANK_ROUTE and mm_reranker_model is None:
+            await error(503, 'multimodal_reranker_disabled')
             return
         if path == '/metrics':
             try:
@@ -1119,7 +1406,7 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             return
 
         limit = {'/v1/embeddings': emb.MAX_MULTIMODAL_BODY, '/rerank': rr.MAX_BODY,
-                 '/v1/classify': MAX_CLASSIFY_BODY}[path]
+                 '/v1/classify': MAX_CLASSIFY_BODY, MM_RERANK_ROUTE: MM_MAX_BODY}[path]
         try:
             raw = bytearray()
             while True:
@@ -1144,6 +1431,8 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
                 request = items
             elif path == '/rerank':
                 request = rr.parse_request(parsed)
+            elif path == MM_RERANK_ROUTE:
+                request = parse_multimodal_rerank_request(parsed)
             else:
                 request = parse_classify_request(parsed)
         except (ValueError, UnicodeError, RecursionError) as exc:
@@ -1160,6 +1449,9 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             elif path == '/rerank':
                 margins = await backend.rerank(request)
                 result = rr.response_ranks(margins, request) if margins is not None else None
+            elif path == MM_RERANK_ROUTE:
+                margins = await backend.rerank_multimodal(request)
+                result = mm_response_ranks(margins, request) if margins is not None else None
             else:
                 margins = await backend.classify(request)
                 result = classify_response(margins, request, reranker_model) if margins is not None else None
@@ -1171,11 +1463,11 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             return
         except Exception:
             # Dependency errors may contain inputs; never return or log their payloads.
-            await error(503, {'/v1/embeddings': 'encoding_failed', '/rerank': 'reranking_failed'}
-                        .get(path, 'classification_failed'))
+            await error(503, {'/v1/embeddings': 'encoding_failed', '/rerank': 'reranking_failed',
+                              MM_RERANK_ROUTE: 'reranking_failed'}.get(path, 'classification_failed'))
             return
         if result is None:
-            await error(400, 'input_too_long', 'texts' if path == '/rerank' else 'article')
+            await error(400, 'input_too_long', {'/rerank': 'texts', MM_RERANK_ROUTE: 'documents'}.get(path, 'article'))
             return
         await reply(200, result)
 

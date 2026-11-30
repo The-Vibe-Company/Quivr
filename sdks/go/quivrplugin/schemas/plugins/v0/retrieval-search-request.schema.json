@@ -446,6 +446,13 @@
           "default": false,
           "description": "Since Plugin API 0.21. When true, attach the record's opening lead passage (ordinal 0) to served candidates whose passage_ordinal is greater than 0."
         },
+        "thumbnails": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 30,
+          "default": 0,
+          "description": "Since Plugin API 0.24. Attach the stored thumbnail (at most 256 KiB) of at most this many image candidates of this request, best first. Best effort: a candidate whose thumbnail is missing or unreadable is served without one."
+        },
         "profile": {
           "type": "object",
           "additionalProperties": false,
@@ -799,6 +806,31 @@
           "minLength": 1,
           "maxLength": 16384,
           "description": "Since Plugin API 0.21. Optional opening lead passage text (ordinal 0) of the same segmentation, populated only when include_lead is true and passage_ordinal is greater than 0."
+        },
+        "thumbnail": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "media_type",
+            "data"
+          ],
+          "description": "Since Plugin API 0.24. The stored thumbnail of an image candidate, populated only when its request asked for thumbnails.",
+          "properties": {
+            "media_type": {
+              "enum": [
+                "image/jpeg",
+                "image/png",
+                "image/webp"
+              ]
+            },
+            "data": {
+              "type": "string",
+              "contentEncoding": "base64",
+              "minLength": 4,
+              "maxLength": 349528,
+              "description": "Standard base64 of the thumbnail bytes, at most 262144 bytes decoded."
+            }
+          }
         }
       }
     },

@@ -118,3 +118,32 @@ func (s *Store) PresignGet(ctx context.Context, objectKey string, ttl time.Durat
 	}
 	return request.URL, expires, nil
 }
+
+// ReadThumbnail reads one stored thumbnail derivative by its object key for a
+// retrieval plugin that asked for candidate thumbnails. Thumbnails are
+// content-addressed and immutable; an object larger than maxBytes is refused,
+// never truncated.
+func (s *Store) ReadThumbnail(ctx context.Context, objectKey string, maxBytes int64) ([]byte, error) {
+	if objectKey == "" || maxBytes < 1 {
+		return nil, errors.New("invalid thumbnail read request")
+	}
+	ctx, cancel := context.WithTimeout(ctx, transferTimeout(maxBytes))
+	defer cancel()
+	s.recordCall(telemetry.OpGetObject)
+	object, err := s.blobClient.GetObject(ctx, &awss3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(objectKey)})
+	if err != nil {
+		return nil, errors.New("thumbnail object unavailable")
+	}
+	defer object.Body.Close()
+	if n := aws.ToInt64(object.ContentLength); n > maxBytes {
+		return nil, errors.New("thumbnail object exceeds size limit")
+	}
+	data, err := io.ReadAll(io.LimitReader(object.Body, maxBytes+1))
+	if err != nil {
+		return nil, errors.New("thumbnail read failed")
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errors.New("thumbnail object exceeds size limit")
+	}
+	return data, nil
+}

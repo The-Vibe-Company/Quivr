@@ -15,6 +15,10 @@ Routes (all need `Authorization: Bearer $INFERENCE_API_KEY`, held only by the CP
                        `X-Quivr-Priority` header: "live" (L0), "async" (L1), "bulk" (L2). Without
                        either, a single input is live and any multi-input batch is bulk.
   POST /rerank         TEI-compatible, always lane L0.
+  POST /v1/rerank-multimodal  opt-in (MM_RERANKER_MODEL): {query, instruction?, documents: [{text?,
+                       image_base64? | image: {data, media_type?}}] (1-32), max_image_edge?, raw_score?}
+                       -> the /rerank response shape plus `mode` per document; yes/no logit margins of
+                       Qwen3-VL-Reranker in ONE lane-L0 slice. 503 `multimodal_reranker_disabled` when off.
   POST /v1/classify    one `article`, 1-64 `alerts`, optional `instruction`, `role_order`
                        ("canonical" | "article_first") and Platt `calibration_a` (> 0) /
                        `calibration_b`; returns `score` = sigmoid(a * raw_margin + b) and
@@ -41,7 +45,8 @@ design targets that have NOT been measured on a live H100; confirm them at rollo
 Settings (environment at deploy time): INFERENCE_MIN_CONTAINERS (default 1),
 INFERENCE_MAX_CONTAINERS (default 1, never above 1), RERANKER_MODEL (Qwen3-Reranker-4B or 0.6B),
 RERANKER_QUANT ("bf16" default or "fp8": torchao W8A8, unverified; compare rankings with bf16
-before enabling). Create secret `quivr-inference` with `INFERENCE_API_KEY`, as for the legacy apps.
+before enabling), MM_RERANKER_MODEL ("off" default, or Qwen/Qwen3-VL-Reranker-2B: Apache-2.0, +4.26 GB
+BF16 weights co-located in the same container and CUDA context; ~16-19 GB of 80 GB in total). Create secret `quivr-inference` with `INFERENCE_API_KEY`, as for the legacy apps.
 """
 import os
 import pathlib
@@ -68,6 +73,16 @@ RERANKER_REVISION, RERANKER_LICENSE, RERANKER_MAX_TOKENS = RERANKERS[RERANKER_MO
 RERANKER_QUANT = os.environ.get('RERANKER_QUANT', 'bf16')
 if RERANKER_QUANT not in ('bf16', 'fp8'):
     raise ValueError('RERANKER_QUANT must be bf16 or fp8')
+# Opt-in multimodal (photo + caption) reranker, co-located on the same single H100. "off" loads nothing
+# and keeps every existing route byte-identical; POST /v1/rerank-multimodal then answers 503.
+MM_RERANKERS = {
+    'Qwen/Qwen3-VL-Reranker-2B': ('4bd860ac4f15ad1897a214615cccc700f8f71818', 'apache-2.0'),
+}
+MM_RERANKER_MODEL = os.environ.get('MM_RERANKER_MODEL', 'off')
+if MM_RERANKER_MODEL != 'off' and MM_RERANKER_MODEL not in MM_RERANKERS:
+    raise ValueError('MM_RERANKER_MODEL must be off or Qwen/Qwen3-VL-Reranker-2B')
+MM_RERANKER_ENABLED = MM_RERANKER_MODEL != 'off'
+MM_RERANKER_REVISION, MM_RERANKER_LICENSE = MM_RERANKERS.get(MM_RERANKER_MODEL, (None, None))
 MIN_CONTAINERS, MAX_CONTAINERS = core.validate_container_limits(
     int(os.environ.get('INFERENCE_MIN_CONTAINERS', '1')),
     int(os.environ.get('INFERENCE_MAX_CONTAINERS', '1')))
@@ -105,7 +120,12 @@ gpu_image = (
                                      ['*.bin', '*.h5', '*.msgpack', '*.ot', 'onnx/*']))
     .run_function(cache_model, args=(RERANKER_MODEL, RERANKER_REVISION, RERANKER_LICENSE, '/models/reranker',
                                      None, ['README.md', '*.json', '*.txt', '*.model', '*.safetensors']))
-    .env({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'TOKENIZERS_PARALLELISM': 'true'}))
+    )
+if MM_RERANKER_ENABLED:
+    gpu_image = gpu_image.run_function(
+        cache_model, args=(MM_RERANKER_MODEL, MM_RERANKER_REVISION, MM_RERANKER_LICENSE, '/models/mm_reranker',
+                           None, ['README.md', '*.json', '*.txt', '*.jinja', '*.safetensors', '1_LogitScore/*']))
+gpu_image = gpu_image.env({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'TOKENIZERS_PARALLELISM': 'true'})
 
 
 def _cache_seq_length(cache):
@@ -190,10 +210,34 @@ class Inference:
             from torchao.quantization import Float8DynamicActivationFloat8WeightConfig, PerRow, quantize_
             quantize_(self.reranker, Float8DynamicActivationFloat8WeightConfig(granularity=PerRow()),
                       filter_fn=lambda module, name: isinstance(module, torch.nn.Linear) and 'lm_head' not in name)
+        self.mm_reranker = self.mm_processor = None
+        if MM_RERANKER_ENABLED:
+            self._load_mm_reranker()
         self.embed_tokenizer = getattr(self.embedder, 'tokenizer', None)
         self.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
         self._init_preprocess_worker()
         self.frontend = None
+
+    def _load_mm_reranker(self):
+        """Load the opt-in VL reranker next to the embedder and text reranker (same CUDA context)."""
+        import json
+
+        import torch
+        from huggingface_hub import ModelCard
+        from transformers import AutoModelForImageTextToText, AutoProcessor
+        directory = '/models/mm_reranker'
+        if ModelCard.load(f'{directory}/README.md').data.license != MM_RERANKER_LICENSE:
+            raise ValueError('baked model card licence does not match the expected licence')
+        self.mm_processor = AutoProcessor.from_pretrained(directory, local_files_only=True)
+        self.mm_processor.tokenizer.padding_side = 'left'
+        vocab = self.mm_processor.tokenizer.get_vocab()
+        core.check_mm_label_ids(vocab.get('yes'), vocab.get('no'))
+        score_config = pathlib.Path(directory, '1_LogitScore', 'config.json')
+        if score_config.exists():
+            core.check_mm_logit_score_config(json.loads(score_config.read_text()))
+        self.mm_reranker = AutoModelForImageTextToText.from_pretrained(
+            directory, local_files_only=True, use_safetensors=True, dtype=torch.bfloat16,
+            attn_implementation='sdpa').to('cuda').eval()
 
     def _init_preprocess_worker(self):
         """One CPU thread that tokenizes / patch-preprocesses slice N+1 while the GPU runs slice N."""
@@ -289,7 +333,41 @@ class Inference:
         with torch.inference_mode():
             if kind == 'embed':
                 return self._embed_slice(key[0], payloads, prepared)
-            return [self._score(request) for request in payloads]
+            return [self._mm_score(request) if isinstance(request, core.MultimodalScoreRequest)
+                    else self._score(request) for request in payloads]
+
+    def _mm_score(self, request):
+        """Yes-minus-no margins of Qwen3-VL-Reranker, one forward per padded-token-bounded batch.
+
+        `use_cache=False` and `logits_to_keep=1` keep only the last position's logits (no KV cache, no
+        full-vocabulary tensor per token). Images are already grid-snapped, so do_resize=False. The
+        decoded images are closed here once scored.
+        """
+        try:
+            if self.mm_reranker is None:
+                raise RuntimeError('multimodal reranker is not loaded')
+            prompts = [self.mm_processor.apply_chat_template(
+                core.mm_messages(request.instruction, request.query, text, image is not None),
+                tokenize=False, add_generation_prompt=True) for text, image in request.documents]
+            items = list(range(len(request.documents)))
+            estimates = [core.mm_estimate_tokens(text, image) for text, image in request.documents]
+
+            def score_batch(indices):
+                images = [request.documents[i][1] for i in indices if request.documents[i][1] is not None]
+                kwargs = {'text': [prompts[i] for i in indices], 'padding': True, 'return_tensors': 'pt'}
+                if images:
+                    kwargs.update(images=images, do_resize=False)
+                features = _to_cuda_bf16(dict(self.mm_processor(**kwargs)))
+                logits = self.mm_reranker(**features, use_cache=False, logits_to_keep=1).logits[:, -1, :]
+                return core.mm_margins(logits[:, [core.MM_NO_TOKEN_ID, core.MM_YES_TOKEN_ID]].float().tolist(),
+                                       len(indices))
+
+            from reranker_api import score_dynamic_batches
+            return score_dynamic_batches(items, score_batch, max_batch_tokens=core.MM_MAX_BATCH_TOKENS,
+                                         max_batch_size=core.MM_MAX_BATCH_SIZE,
+                                         length_fn=estimates.__getitem__)
+        finally:
+            core.close_mm_images(request)
 
     def _embed_slice(self, modality, payloads, prepared=None):
         import numpy as np
@@ -437,6 +515,10 @@ class Inference:
         return await core.to_wire(self._frontend().rerank(request))
 
     @modal.method()
+    async def rerank_multimodal(self, request):
+        return await core.to_wire(self._frontend().rerank_multimodal(request))
+
+    @modal.method()
     async def classify(self, request):
         return await core.to_wire(self._frontend().classify(request))
 
@@ -457,4 +539,6 @@ web_image = _local_files(modal.Image.debian_slim(python_version='3.12'))
 def web():
     return core.create_app(os.environ['INFERENCE_API_KEY'], core.ModalBackend(Inference()),
                            embedder_revision=EMBEDDER[1], reranker_model=RERANKER_MODEL,
-                           reranker_revision=RERANKER_REVISION)
+                           reranker_revision=RERANKER_REVISION,
+                           mm_reranker_model=MM_RERANKER_MODEL if MM_RERANKER_ENABLED else None,
+                           mm_reranker_revision=MM_RERANKER_REVISION)

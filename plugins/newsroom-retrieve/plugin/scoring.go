@@ -50,6 +50,9 @@ type recordBundle struct {
 	VisualProtected bool
 	LegsMatched     int
 	Explanation     string
+	// Thumbnail is the photo's stored thumbnail when a photo leg asked the
+	// core for it (multimodal reranking only).
+	Thumbnail *quivrplugin.CandidateThumbnail
 }
 
 type modDenseHit struct {

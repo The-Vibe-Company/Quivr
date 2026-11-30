@@ -938,7 +938,7 @@ func Run(command string, args ...string) error {
 	metadataProjection := retrieval.MetadataProjection{Projection: projection, Metadata: records}
 	// Thumbnail URLs of a search that asks for them are signed by the same
 	// storage, after the hits' final recheck.
-	search := retrieval.Service{Embedder: embedding, Routing: baseline, Registry: spaceSnapshots, Projection: metadataProjection, Content: contents, Thumbnails: blobs}
+	search := retrieval.Service{Embedder: embedding, Routing: baseline, Registry: spaceSnapshots, Projection: metadataProjection, Content: contents, Thumbnails: blobs, ThumbnailBytes: blobs}
 	if command == "api" {
 		search.QueryVectors = retrieval.NewQueryVectorCache()
 		search.Coverage = &retrieval.CoverageCache{TTL: coverageCacheTTL(coverageRefresh)}
