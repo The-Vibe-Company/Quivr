@@ -618,3 +618,143 @@ func TestItemProjectedFetchUsesBoundedHeadroomInsteadOfTripleOverfetch(t *testin
 		t.Fatalf("legacy K(100) = %d, want 300", got)
 	}
 }
+
+// embeddingAwareBaseline is fakeBaseline honouring
+// Candidate.SkipEmbeddingCheck, as PostgreSQL does: a skipping candidate
+// resolves no embedding. It records each lookup's candidates; its recheck
+// keeps every candidate and is not recorded.
+type embeddingAwareBaseline struct {
+	fakeBaseline
+	lookups [][]content.Candidate
+}
+
+func (b *embeddingAwareBaseline) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+	b.lookups = append(b.lookups, slices.Clone(cs))
+	out, err := b.fakeBaseline.Hydrate(ctx, scope, cs)
+	for i, l := range out {
+		if cs[i].SkipEmbeddingCheck {
+			l.EmbeddingID, l.SpaceID = "", ""
+			out[i] = l
+		}
+	}
+	return out, err
+}
+
+func (b *embeddingAwareBaseline) RecheckHydration(_ context.Context, _ corpus.Scope, cs []content.Candidate) (map[int]bool, error) {
+	out := map[int]bool{}
+	for i := range cs {
+		out[i] = true
+	}
+	return out, nil
+}
+
+// skipped maps each candidate of lookup n to whether it skipped its
+// embedding check.
+func (b *embeddingAwareBaseline) skipped(n int) map[string]bool {
+	out := map[string]bool{}
+	for _, c := range b.lookups[n] {
+		out[c.SegmentID] = c.SkipEmbeddingCheck
+	}
+	return out
+}
+
+// A wave's candidate skips its embedding check only when no vector leg asks
+// for it, so keyword-only candidates read no embedding coverage while vector
+// candidates, shared with a keyword leg or not, still count only with theirs.
+// A segment hydrated without its coverage is hydrated again for a later
+// vector request; one hydrated with it is reused by a later keyword request.
+func TestOnlyVectorCandidatesCheckEmbeddings(t *testing.T) {
+	proj := &spaceProjection{bySpace: map[string][]content.Candidate{
+		"":      {{SegmentID: "b", GenerationID: "gen", Score: 2}, {SegmentID: "vec-a", GenerationID: "gen", Score: 1}},
+		"space": {{SegmentID: "vec-a", GenerationID: "gen", Score: 2}, {SegmentID: "vec-c", GenerationID: "gen", Score: 1}, {SegmentID: "uncovered", GenerationID: "gen"}},
+	}}
+	ids := func(s plugins.ServedRequest) (out []string) {
+		for _, c := range s.Candidates {
+			out = append(out, c.SegmentID)
+		}
+		return out
+	}
+	search := func(t *testing.T, answer func(context.Context, plugins.SearchRequest) ([]byte, error)) (*embeddingAwareBaseline, *scriptedRanker, *retrieval.Result) {
+		t.Helper()
+		base := &embeddingAwareBaseline{}
+		r := &scriptedRanker{answer: answer}
+		s := rankedService(&fakeProjection{}, r)
+		s.Projection = proj
+		s.Content.Baseline = base
+		result, err := s.Search(context.Background(), searchScope, retrieval.Request{Query: "lanterne", CorpusIDs: []string{"corpus"}, Profile: "default"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return base, r, &result
+	}
+	bm25 := map[string]any{"primitive": "bm25", "query_text": "lanterne", "k": 3}
+	vector := map[string]any{"primitive": "near_vector", "space": "space", "query_text": "lanterne", "k": 3}
+	rank := func(q plugins.SearchRequest) ([]byte, error) {
+		hits := []any{}
+		seen := map[string]bool{}
+		for _, s := range q.Served {
+			for _, c := range s.Candidates {
+				if !seen[c.SegmentID] {
+					seen[c.SegmentID] = true
+					hits = append(hits, map[string]any{"segment_id": c.SegmentID, "score": c.Score})
+				}
+			}
+		}
+		return answer(map[string]any{"ranking": map[string]any{"hits": hits}})
+	}
+
+	t.Run("one wave", func(t *testing.T) {
+		base, r, result := search(t, func(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
+			if q.Round == 1 {
+				return answer(map[string]any{"requests": []any{bm25, vector}})
+			}
+			return rank(q)
+		})
+		if len(base.lookups) != 1 || fmt.Sprint(base.skipped(0)) != "map[b:true uncovered:false vec-a:false vec-c:false]" {
+			t.Fatalf("lookups %+v; want one, only the keyword-only candidate skipping its check", base.lookups)
+		}
+		served := r.sent[1].Served
+		if fmt.Sprint(ids(served[0])) != "[b vec-a]" || fmt.Sprint(ids(served[1])) != "[vec-a vec-c]" {
+			t.Fatalf("served %v and %v; want keywords [b vec-a] and covered vectors [vec-a vec-c]", ids(served[0]), ids(served[1]))
+		}
+		for _, h := range result.Hits {
+			if want := map[string]string{"vec-a": "embedding-vec-a", "vec-c": "embedding-vec-c"}[h.Segment.ID]; h.EmbeddingID != want {
+				t.Fatalf("hit %s embedding %q, want %q", h.Segment.ID, h.EmbeddingID, want)
+			}
+		}
+	})
+
+	for _, order := range []struct {
+		name       string
+		first      map[string]any
+		second     map[string]any
+		lookups    int
+		rehydrated string
+	}{
+		{name: "keywords then vectors", first: bm25, second: vector, lookups: 2, rehydrated: "map[uncovered:false vec-a:false vec-c:false]"},
+		{name: "vectors then keywords", first: vector, second: bm25, lookups: 2, rehydrated: "map[b:true]"},
+	} {
+		t.Run(order.name, func(t *testing.T) {
+			base, r, _ := search(t, func(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
+				switch q.Round {
+				case 1:
+					return answer(map[string]any{"requests": []any{order.first}})
+				case 2:
+					return answer(map[string]any{"requests": []any{order.second}})
+				}
+				return rank(q)
+			})
+			if len(base.lookups) != order.lookups || fmt.Sprint(base.skipped(1)) != order.rehydrated {
+				t.Fatalf("lookups %+v; want the second round to hydrate %s", base.lookups, order.rehydrated)
+			}
+			served := r.sent[2].Served
+			vectors := served[0]
+			if order.first["primitive"] != "near_vector" {
+				vectors = served[1]
+			}
+			if fmt.Sprint(ids(vectors)) != "[vec-a vec-c]" {
+				t.Fatalf("vectors served %v; want [vec-a vec-c], vec-a with the coverage a keyword round did not resolve", ids(vectors))
+			}
+		})
+	}
+}

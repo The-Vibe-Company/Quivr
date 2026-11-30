@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
@@ -681,7 +682,8 @@ func TestHydrateCoalescesLegacyMultiPartManifestAndCancelsOnContext(t *testing.T
 	}
 
 	t.Run("canceled context stops launching reads", func(t *testing.T) {
-		const totalBlobs = 70
+		// One more wave than blobReadParallelism (128) slots.
+		const totalBlobs, parallelism = 130, 128
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -689,7 +691,7 @@ func TestHydrateCoalescesLegacyMultiPartManifestAndCancelsOnContext(t *testing.T
 		allSlotsFilled := make(chan struct{})
 		blockingBlobs := blockingBlobReader{
 			read: func(rctx context.Context, _ content.Blob) ([]byte, error) {
-				if started.Add(1) == 64 {
+				if started.Add(1) == parallelism {
 					close(allSlotsFilled)
 				}
 				<-rctx.Done()
@@ -725,8 +727,8 @@ func TestHydrateCoalescesLegacyMultiPartManifestAndCancelsOnContext(t *testing.T
 		if _, err := cancelSvc.Hydrate(ctx, scope, candidates); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled hydrate err = %v; want context.Canceled", err)
 		}
-		if got := started.Load(); got != 64 {
-			t.Fatalf("canceled hydrate launched %d/%d blob reads, want 64 (queued reads stopped)", got, totalBlobs)
+		if got := started.Load(); got != parallelism {
+			t.Fatalf("canceled hydrate launched %d/%d blob reads, want %d (queued reads stopped)", got, totalBlobs, parallelism)
 		}
 	})
 }
@@ -1117,4 +1119,239 @@ func (b withdrawOnArticleRead) Read(ctx context.Context, blob content.Blob) ([]b
 		b.repo.mu.Unlock()
 	}
 	return b.fixtureBlobStore.Read(ctx, blob)
+}
+
+// shardedLookup is a content.StreamingHydrator whose lookup completes in
+// parts: part k holds the candidates at indexes k, k+parts, … and is reported
+// once proceed(k) returns; the lookup returns once proceed(parts) does. Every candidate is located in its own blob,
+// "blob-<segment>", holding the text "text".
+type shardedLookup struct {
+	content.BaselineRepository
+	parts   int
+	proceed func(ctx context.Context, part int) error
+	// checks counts post-read rechecks.
+	checks atomic.Int64
+}
+
+func (l *shardedLookup) located(cs []content.Candidate, part int) map[int]content.Located {
+	out := map[int]content.Located{}
+	for i := part; i < len(cs); i += l.parts {
+		text := "text"
+		out[i] = content.Located{
+			Hydrated: content.Hydrated{RecordID: "rec-" + cs[i].SegmentID, TextSHA256: content.Hash([]byte(text)), Segment: content.Segment{ID: cs[i].SegmentID, PartKey: "body", End: len(text)}},
+			Blob:     content.Blob{Key: "blob-" + cs[i].SegmentID, SHA256: content.Hash([]byte(text)), Size: int64(len(text))},
+		}
+	}
+	return out
+}
+
+func (l *shardedLookup) HydrateStreaming(ctx context.Context, _ corpus.Scope, cs []content.Candidate, ready func(map[int]content.Located)) (map[int]content.Located, error) {
+	out := map[int]content.Located{}
+	for part := range l.parts {
+		if err := l.proceed(ctx, part); err != nil {
+			return nil, err
+		}
+		located := l.located(cs, part)
+		if ready != nil {
+			ready(located)
+		}
+		maps.Copy(out, located)
+	}
+	if err := l.proceed(ctx, l.parts); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (l *shardedLookup) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+	return l.HydrateStreaming(ctx, scope, cs, nil)
+}
+
+func (l *shardedLookup) HydrateIsAtomic(context.Context, int) bool { return true }
+
+func (l *shardedLookup) RecheckHydration(_ context.Context, _ corpus.Scope, cs []content.Candidate) (map[int]bool, error) {
+	l.checks.Add(1)
+	out := map[int]bool{}
+	for i := range cs {
+		out[i] = true
+	}
+	return out, nil
+}
+
+// lookupOnly is a shardedLookup that is no StreamingHydrator, so its blobs
+// are read after its lookup.
+type lookupOnly struct {
+	content.BaselineRepository
+	l *shardedLookup
+}
+
+func (o lookupOnly) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+	return o.l.Hydrate(ctx, scope, cs)
+}
+
+func (o lookupOnly) HydrateIsAtomic(ctx context.Context, n int) bool {
+	return o.l.HydrateIsAtomic(ctx, n)
+}
+
+func (o lookupOnly) RecheckHydration(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]bool, error) {
+	return o.l.RecheckHydration(ctx, scope, cs)
+}
+
+type streamedBlobs struct {
+	content.Blobs
+	read func(ctx context.Context, b content.Blob) ([]byte, error)
+}
+
+func (b streamedBlobs) Read(ctx context.Context, blob content.Blob) ([]byte, error) {
+	return b.read(ctx, blob)
+}
+
+// A StreamingHydrator's completed part has its blobs read while the lookup's
+// later parts are still running. Reads prefetched into BlobCache still count
+// as canonical reads, so the batch is rechecked; a warm batch is not.
+func TestHydrationReadsBlobsOfCompletedPartsDuringTheLookup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		scope := corpus.Scope{Organization: "org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
+		cs := []content.Candidate{{SegmentID: "a"}, {SegmentID: "b"}, {SegmentID: "c"}, {SegmentID: "d"}}
+		var reads atomic.Int64
+		read := make(chan string, len(cs))
+		lookup := &shardedLookup{parts: 2}
+		// On the cold run, the second part completes only once the first
+		// part's blobs are read, so they must be read during the lookup, and
+		// the lookup returns only once every prefetched blob is in BlobCache,
+		// so the excerpt pass itself misses none.
+		var warmed atomic.Bool
+		lookup.proceed = func(ctx context.Context, part int) error {
+			switch {
+			case part == 0 || warmed.Load():
+			case part == lookup.parts:
+				synctest.Wait()
+			default:
+				for range 2 {
+					select {
+					case key := <-read:
+						if key != "blob-a" && key != "blob-c" {
+							return fmt.Errorf("read %s of a part still looked up", key)
+						}
+					case <-ctx.Done():
+						return ctx.Err()
+					}
+				}
+			}
+			return nil
+		}
+		cache := content.NewHydrationBlobCache(1 << 20)
+		svc := content.Service{Baseline: lookup, BlobCache: cache, Blobs: streamedBlobs{read: func(_ context.Context, b content.Blob) ([]byte, error) {
+			reads.Add(1)
+			read <- b.Key
+			return []byte("text"), nil
+		}}}
+		got, err := svc.Hydrate(context.Background(), scope, cs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, c := range cs {
+			if got[i].Segment.ID != c.SegmentID || got[i].Segment.Text != "text" {
+				t.Fatalf("candidate %d = %+v", i, got[i])
+			}
+		}
+		if reads.Load() != 4 || cache.Stats().Entries != 4 || lookup.checks.Load() != 1 {
+			t.Fatalf("cold: %d reads, %d cached, %d rechecks; want every blob read and cached once, and one recheck after the prefetched reads", reads.Load(), cache.Stats().Entries, lookup.checks.Load())
+		}
+		warmed.Store(true)
+		warm, err := svc.Hydrate(context.Background(), scope, cs)
+		if err != nil || len(warm) != len(cs) || reads.Load() != 4 || lookup.checks.Load() != 1 {
+			t.Fatalf("warm: %d hits, %d reads, %d rechecks, %v; want every hit from BlobCache and no recheck", len(warm), reads.Load(), lookup.checks.Load(), err)
+		}
+	})
+}
+
+// A prefetched read that fails cancels the lookup still running and fails
+// the hydration with its own error; a lookup that fails after reads started
+// fails it with the lookup's error. Either way every read and the lookup have
+// returned when Hydrate does.
+func TestHydrationFailsWithTheFirstPrefetchOrLookupError(t *testing.T) {
+	scope := corpus.Scope{Organization: "org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
+	cs := []content.Candidate{{SegmentID: "a"}, {SegmentID: "b"}, {SegmentID: "c"}}
+	errBlob, errLookup := errors.New("blob unavailable"), errors.New("lookup failed")
+	for _, tc := range []struct {
+		name string
+		want error
+		// lookupFails fails the lookup's second part once a read started;
+		// otherwise it waits for cancellation.
+		lookupFails bool
+	}{{name: "prefetch fails", want: errBlob}, {name: "lookup fails", want: errLookup, lookupFails: true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				started := make(chan struct{})
+				var once sync.Once
+				var cancelled atomic.Bool
+				lookup := &shardedLookup{parts: 3, proceed: func(ctx context.Context, part int) error {
+					if part == 0 {
+						return nil
+					}
+					<-started
+					if tc.lookupFails {
+						return errLookup
+					}
+					<-ctx.Done()
+					cancelled.Store(true)
+					return ctx.Err()
+				}}
+				svc := content.Service{Baseline: lookup, Blobs: streamedBlobs{read: func(ctx context.Context, b content.Blob) ([]byte, error) {
+					once.Do(func() { close(started) })
+					if tc.lookupFails {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					return nil, errBlob
+				}}}
+				if _, err := svc.Hydrate(context.Background(), scope, cs); !errors.Is(err, tc.want) {
+					t.Fatalf("err = %v, want %v", err, tc.want)
+				}
+				if !tc.lookupFails && !cancelled.Load() {
+					t.Fatal("the failed read did not cancel the lookup")
+				}
+				if lookup.checks.Load() != 0 {
+					t.Fatal("a failed hydration was rechecked")
+				}
+			})
+		})
+	}
+}
+
+// BenchmarkColdHydrationOverlap measures a cold search page whose lookup
+// completes in twelve parts a millisecond apart, reading 24 blobs per part
+// with 3ms of storage latency each: streaming starts each part's reads as it
+// completes; after_lookup reads all 288 blobs in waves after the last part.
+func BenchmarkColdHydrationOverlap(b *testing.B) {
+	scope := corpus.Scope{Organization: "org", Actions: []string{"content:read", "search:query"}, Corpora: []string{"*"}}
+	const parts, perPart = 12, 24
+	cs := make([]content.Candidate, parts*perPart)
+	for i := range cs {
+		cs[i] = content.Candidate{SegmentID: strconv.Itoa(i)}
+	}
+	lookup := &shardedLookup{parts: parts, proceed: func(_ context.Context, part int) error {
+		if part < parts {
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	}}
+	blobs := streamedBlobs{read: func(context.Context, content.Blob) ([]byte, error) {
+		time.Sleep(3 * time.Millisecond)
+		return []byte("text"), nil
+	}}
+	for _, mode := range []struct {
+		name     string
+		baseline content.BaselineRepository
+	}{{"streaming", lookup}, {"after_lookup", lookupOnly{l: lookup}}} {
+		b.Run(mode.name, func(b *testing.B) {
+			svc := content.Service{Baseline: mode.baseline, Blobs: blobs}
+			for b.Loop() {
+				if got, err := svc.Hydrate(context.Background(), scope, cs); err != nil || len(got) != len(cs) {
+					b.Fatalf("hydrated %d of %d: %v", len(got), len(cs), err)
+				}
+			}
+		})
+	}
 }

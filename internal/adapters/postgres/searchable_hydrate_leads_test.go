@@ -17,6 +17,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -575,5 +576,221 @@ func BenchmarkHydrateWarmLeads(b *testing.B) {
 			b.StopTimer()
 			b.ReportMetric(float64(statements.n.Load())/float64(b.N), "statements/op")
 		})
+	}
+}
+
+// embeddingCoverageRelations are the relations hydration reads only to
+// resolve a hit's embedding coverage.
+var embeddingCoverageRelations = []string{"storage_segments", "compact_embeddings", "compact_embedding_coverage"}
+
+// relationPages sums, over a JSON auto_explain plan, the buffer pages each
+// relation's plan nodes touched, and counts the nodes that ran.
+func relationPages(node map[string]any, pages, runs map[string]int) {
+	if relation, _ := node["Relation Name"].(string); relation != "" {
+		for _, key := range []string{"Shared Hit Blocks", "Shared Read Blocks", "Local Hit Blocks", "Local Read Blocks"} {
+			n, _ := node[key].(float64)
+			pages[relation] += int(n)
+		}
+		if loops, _ := node["Actual Loops"].(float64); loops > 0 {
+			runs[relation]++
+		}
+	}
+	children, _ := node["Plans"].([]any)
+	for _, child := range children {
+		if c, ok := child.(map[string]any); ok {
+			relationPages(c, pages, runs)
+		}
+	}
+}
+
+// TestHydrationSkipsEmbeddingSeeksOnlyWhereAsked owns
+// Candidate.SkipEmbeddingCheck against PostgreSQL: a skipping candidate
+// hydrates exactly as without it but for its embedding identity, a candidate
+// that does not skip in the same batch keeps its coverage, and a batch where
+// every candidate skips never runs a storage_segments, compact_embeddings or
+// compact_embedding_coverage seek.
+func TestHydrationSkipsEmbeddingSeeksOnlyWhereAsked(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	org := "adapter-hydration-skip-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read"}, Corpora: []string{"*"}}
+	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "skip", Name: "Skip"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stores := contentStores(pool)
+	service := content.Service{Submissions: stores, Materialization: stores, Versions: stores, RecordStore: stores, Receipts: stores, Baseline: stores, Embeddings: stores, Blobs: stores.objects}
+	cmd := content.Command{Key: "skip", Source: content.Source{CorpusID: c.ID, Namespace: "example", RecordKey: "skip"}, Content: content.Text{Kind: "text", Text: "First second"}}
+	receipt, err := service.Accept(ctx, scope, cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = service.Materialize(ctx, org, receipt.ID); err != nil {
+		t.Fatal(err)
+	}
+	v, err := service.ProcessingVersion(ctx, org, receipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seg, err := content.PluginSegmentation(org, v, "plugin:core.ingest@1.0.0", json.RawMessage(`{"producer":"example"}`), []content.SegmentInput{{PartKey: "body", Start: 0, End: 5}, {PartKey: "body", Start: 6, End: 12}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = service.SaveSegmentation(ctx, org, v, seg); err != nil {
+		t.Fatal(err)
+	}
+	g, err := stores.Generation(ctx, org, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := content.VectorSpace{ID: g.SpaceID, Dimensions: 2}
+	if err = pool.QueryRow(ctx, `SELECT manifest FROM vector_spaces WHERE id=$1`, space.ID).Scan(&space.Manifest); err != nil {
+		t.Fatal(err)
+	}
+	var data []content.EmbeddingData
+	for i, p := range seg.Segments {
+		data = append(data, content.EmbeddingData{Artifact: content.EmbeddingInput(org, c.ID, v, seg, p, space, "plugin:core.ingest@1.0.0"), Vector: []float32{float32(1 + 2*i), float32(2 + 2*i)}})
+	}
+	packed, err := service.SaveEmbeddingGroup(ctx, seg, space, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = service.Promote(ctx, org, seg, g); err != nil {
+		t.Fatal(err)
+	}
+	if err = service.CommitEnrichment(ctx, org, seg, g, packed); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := pool.Config().Copy()
+	cfg.MaxConns = 1
+	var plans []string
+	cfg.ConnConfig.OnNotice = func(_ *pgconn.PgConn, n *pgconn.Notice) { plans = append(plans, n.Message) }
+	cfg.AfterConnect = func(ctx context.Context, conn *pgx.Conn) error {
+		_, err := conn.Exec(ctx, `LOAD 'auto_explain'; SET auto_explain.log_min_duration=0; SET auto_explain.log_analyze=on; SET auto_explain.log_buffers=on; SET auto_explain.log_format=json; SET auto_explain.log_level=notice`)
+		return err
+	}
+	explained, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer explained.Close()
+	store := postgres.ProjectionStore{Pool: explained}
+	hydrate := func(cs []content.Candidate) (map[int]content.Located, map[string]int, map[string]int) {
+		t.Helper()
+		plans = nil
+		found, err := store.Hydrate(ctx, scope, cs)
+		if err != nil || len(found) != len(cs) {
+			t.Fatalf("hydrated %d of %d: %v", len(found), len(cs), err)
+		}
+		if len(plans) != 1 {
+			t.Fatalf("%d statements, want one lookup", len(plans))
+		}
+		var plan struct{ Plan map[string]any }
+		if err = json.Unmarshal([]byte(plans[0][strings.Index(plans[0], "{"):]), &plan); err != nil {
+			t.Fatal(err)
+		}
+		pages, runs := map[string]int{}, map[string]int{}
+		relationPages(plan.Plan, pages, runs)
+		return found, pages, runs
+	}
+	first, second := seg.Segments[0].ID, seg.Segments[1].ID
+	full, pages, runs := hydrate([]content.Candidate{{SegmentID: first, GenerationID: g.ID}, {SegmentID: second, GenerationID: g.ID}})
+	for i, want := range packed {
+		if full[i].EmbeddingID != want.Artifact.ID || full[i].SpaceID != g.SpaceID {
+			t.Fatalf("candidate %d embedding %q in %q, want %q in %q", i, full[i].EmbeddingID, full[i].SpaceID, want.Artifact.ID, g.SpaceID)
+		}
+	}
+	for _, relation := range embeddingCoverageRelations {
+		if runs[relation] == 0 {
+			t.Fatalf("a batch that skips no check ran no %s seek (pages %v)", relation, pages)
+		}
+	}
+
+	skipped, pages, runs := hydrate([]content.Candidate{{SegmentID: first, GenerationID: g.ID, SkipEmbeddingCheck: true}, {SegmentID: second, GenerationID: g.ID, SkipEmbeddingCheck: true}})
+	for _, relation := range embeddingCoverageRelations {
+		if runs[relation] != 0 || pages[relation] != 0 {
+			t.Fatalf("a batch that skips every check ran %d %s nodes over %d pages", runs[relation], relation, pages[relation])
+		}
+	}
+	// The batch's organization and space keys resolve no key: at most the
+	// one page of an empty probe per batch, never one per candidate.
+	for _, relation := range []string{"storage_organizations", "storage_spaces"} {
+		if pages[relation] > 1 {
+			t.Fatalf("a batch that skips every check read %d %s pages", pages[relation], relation)
+		}
+	}
+	for i := range full {
+		want := full[i]
+		want.EmbeddingID, want.SpaceID = "", ""
+		if !reflect.DeepEqual(skipped[i], want) {
+			t.Fatalf("candidate %d skipping its check hydrated\n%+v\nwant\n%+v", i, skipped[i], want)
+		}
+	}
+
+	mixed, _, _ := hydrate([]content.Candidate{{SegmentID: first, GenerationID: g.ID, SkipEmbeddingCheck: true}, {SegmentID: second, GenerationID: g.ID}, {SegmentID: first, GenerationID: g.ID}})
+	if mixed[0].EmbeddingID != "" || mixed[1].EmbeddingID != packed[1].Artifact.ID || mixed[2].EmbeddingID != packed[0].Artifact.ID || mixed[2].SpaceID != g.SpaceID {
+		t.Fatalf("mixed batch embeddings %q %q %q; want only the skipping candidate without", mixed[0].EmbeddingID, mixed[1].EmbeddingID, mixed[2].EmbeddingID)
+	}
+}
+
+// TestHydrationStreamsShardsAsTheyComplete owns HydrateStreaming: a search
+// page on a pool of 64 shards twelve ways, each shard reports its hits at
+// their batch indexes exactly as the result holds them, and Service.Hydrate
+// still rechecks after cold prefetched reads but not when every blob is warm.
+func TestHydrationStreamsShardsAsTheyComplete(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	f := newLeadFixture(t, ctx, pool, 61)
+	counted, statements := leadCountedPool(t, ctx, pool)
+	cfg := counted.Config().Copy()
+	cfg.MaxConns = 64
+	wide, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wide.Close()
+	store := postgres.ProjectionStore{Pool: wide}
+	batch := f.candidates(true)
+	var mu sync.Mutex
+	streamed := map[int]content.Located{}
+	parts := 0
+	statements.reset()
+	found, err := store.HydrateStreaming(ctx, f.scope, batch, func(part map[int]content.Located) {
+		mu.Lock()
+		defer mu.Unlock()
+		parts++
+		for i, l := range part {
+			if _, dup := streamed[i]; dup {
+				t.Errorf("candidate %d streamed twice", i)
+			}
+			streamed[i] = l
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l := statements.lookups.Load(); l != 12 || parts != 12 {
+		t.Fatalf("%d lookups streamed in %d parts, want twelve shards", l, parts)
+	}
+	if len(found) != len(batch) || !reflect.DeepEqual(streamed, found) {
+		t.Fatalf("streamed %d candidates, hydrated %d of %d; want every candidate streamed as hydrated", len(streamed), len(found), len(batch))
+	}
+
+	reader := content.Service{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
+	for _, run := range []struct {
+		name     string
+		rechecks int64
+	}{{"cold", 1}, {"warm", 0}} {
+		statements.reset()
+		hits, err := reader.Hydrate(ctx, f.scope, batch)
+		if err != nil || len(hits) != len(batch) {
+			t.Fatalf("%s: hydrated %d of %d: %v", run.name, len(hits), len(batch), err)
+		}
+		if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 12 || r != run.rechecks {
+			t.Fatalf("%s hydration sent %d lookups and %d rechecks, want twelve shards and %d", run.name, l, r, run.rechecks)
+		}
 	}
 }

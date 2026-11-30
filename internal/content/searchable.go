@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -349,6 +350,11 @@ type Candidate struct {
 	// IncludeLead asks a LeadHydrator to resolve, in the same lookup, the
 	// opening text segment of the candidate's segmentation (Hydrated.Lead).
 	IncludeLead bool
+	// SkipEmbeddingCheck lets the repository skip resolving the candidate's
+	// embedding coverage: its Hydrated.EmbeddingID and SpaceID stay empty.
+	// Only a caller that never reads them, as for a purely lexical candidate,
+	// sets it; every other fence and field resolves as without it.
+	SkipEmbeddingCheck bool
 }
 type Hydrated struct {
 	RecordID, VersionID, SegmentationID string
@@ -397,6 +403,17 @@ type LeadSegmentLocator interface {
 // *Located.
 type LeadHydrator interface {
 	HydratesLeads() bool
+}
+
+// StreamingHydrator is a BaselineRepository that looks a batch up in parts
+// and reports each part as soon as it completes, so Service.Hydrate starts
+// reading the part's uncached blobs while the other parts are still looked
+// up. ready receives located candidates at their index in cs, with the values
+// the returned map holds; it may be called concurrently and must not retain
+// or modify the map. The returned map alone is the result: a candidate absent
+// from it is not hydrated, whatever ready received.
+type StreamingHydrator interface {
+	HydrateStreaming(ctx context.Context, scope corpus.Scope, cs []Candidate, ready func(map[int]Located)) (map[int]Located, error)
 }
 
 // Quarantine stages: the step a quarantined Version failed at, which a
@@ -1004,9 +1021,10 @@ func (x *textIndex) cut(b0, b1, start, end int) (string, bool) {
 func runeBoundary(s string, i int) bool { return i == len(s) || utf8.RuneStart(s[i]) }
 
 // blobReadParallelism bounds the concurrent canonical blob reads of one
-// hydration batch, staying within the S3 transport's idle connection pool
-// while letting a 50-hit page complete in a single round-trip wave.
-const blobReadParallelism = 64
+// hydration batch, its prefetched reads included, matching the S3
+// transport's idle connection pool so a search page's cold blobs, leads
+// included, complete in a single round-trip wave.
+const blobReadParallelism = 128
 
 // HydrationAtomicityChecker reports whether Baseline.Hydrate executes under a
 // single consistent visibility fence for a batch of n candidates. Backends that
@@ -1019,7 +1037,8 @@ type HydrationAtomicityChecker interface {
 
 // Hydrate rechecks candidates and reads their excerpts from canonical storage
 // as one batch: one lookup, one read per distinct uncached blob, then one recheck
-// when any uncached blob was read from canonical storage or the initial lookup
+// when any uncached blob was read from canonical storage, while the lookup ran
+// (StreamingHydrator) or after it, or the initial lookup
 // spanned multiple independent shards, since access and currentness may change
 // while bytes are fetched or between shards. When every blob is served
 // synchronously from BlobCache under a single atomic lookup, the initial
@@ -1035,8 +1054,18 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 	if len(cs) == 0 {
 		return map[int]Hydrated{}, nil
 	}
-	located, err := s.Baseline.Hydrate(ctx, scope, cs)
-	if err != nil {
+	// A StreamingHydrator's completed parts start their blob reads while
+	// its other parts are still looked up.
+	var located map[int]Located
+	var pre *blobPrefetch
+	var err error
+	if streaming, ok := s.Baseline.(StreamingHydrator); ok {
+		pre = s.newBlobPrefetch(ctx, scope.Organization)
+		defer pre.stop()
+		if located, err = streaming.HydrateStreaming(pre.ctx, scope, cs, pre.start); err != nil {
+			return nil, pre.failure(err)
+		}
+	} else if located, err = s.Baseline.Hydrate(ctx, scope, cs); err != nil {
 		return nil, err
 	}
 	inlineLeads := s.HydratesLeads()
@@ -1059,10 +1088,13 @@ func (s Service) Hydrate(ctx context.Context, scope corpus.Scope, cs []Candidate
 			located[at] = *lead
 		}
 	}
-	excerpts, readBlobs, err := s.excerpts(ctx, scope.Organization, located)
+	excerpts, readBlobs, err := s.excerpts(ctx, scope.Organization, located, pre)
 	if err != nil {
 		return nil, err
 	}
+	// A prefetched read may have admitted its blob to BlobCache before the
+	// excerpt pass looked it up: it was still read from canonical storage.
+	readBlobs = readBlobs || pre.readAny()
 	out := make(map[int]Hydrated, len(located))
 	found := make([]int, 0, len(located))
 	for i := range cs {
@@ -1155,7 +1187,8 @@ func (s Service) LeadSegments(ctx context.Context, scope corpus.Scope, refs []Le
 // Concurrent batches missing the same cacheable blob share one read. The first
 // failed read fails the batch at once and cancels its other reads. It also
 // reports whether any uncached blob had to be read from canonical storage.
-func (s Service) excerpts(ctx context.Context, org string, located map[int]Located) (map[int]string, bool, error) {
+// A blob pre started reading during the lookup is taken from pre.
+func (s Service) excerpts(ctx context.Context, org string, located map[int]Located, pre *blobPrefetch) (map[int]string, bool, error) {
 	// A request cuts one source excerpt of a candidate from its blob, into
 	// pieces[at], or, with ranges, all of a candidate's excerpts from its
 	// legacy Manifest blob, into pieces[at:at+len(ranges)].
@@ -1351,11 +1384,19 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 			cancel()
 		}
 		var wg sync.WaitGroup
-		slots := make(chan struct{}, min(blobReadParallelism, len(misses)))
+		// Reads share pre's slots, so prefetched and late reads together stay
+		// within blobReadParallelism; waiting on a prefetched read takes none.
+		slots := pre.readSlots()
+		if slots == nil {
+			slots = make(chan struct{}, min(blobReadParallelism, len(misses)))
+		}
 		for _, g := range misses {
-			select {
-			case slots <- struct{}{}:
-			case <-batch.Done():
+			prefetched := pre.flight(groups[g].key)
+			if prefetched == nil {
+				select {
+				case slots <- struct{}{}:
+				case <-batch.Done():
+				}
 			}
 			if batch.Err() != nil {
 				fail(ctx.Err())
@@ -1364,14 +1405,22 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 			wg.Add(1)
 			go func(g blobGroup) {
 				defer wg.Done()
-				defer func() { <-slots }()
+				if prefetched == nil {
+					defer func() { <-slots }()
+				}
 				defer func() {
 					if r := recover(); r != nil {
 						fail(recoveredBlobPanic(r))
 					}
 				}()
 				// Verify the whole shared object once through Read before slicing Parts.
-				e, err := s.readBlob(batch, g.key)
+				var e *blobCacheEntry
+				var err error
+				if prefetched != nil {
+					e, err = prefetched.wait(batch)
+				} else {
+					e, err = s.readBlob(batch, g.key)
+				}
 				if err == nil {
 					err = cutBlob(e, g)
 				}
@@ -1446,6 +1495,151 @@ func (s Service) readBlob(ctx context.Context, key blobCacheKey) (*blobCacheEntr
 		return read(ctx)
 	}
 	return s.BlobCache.flights.do(ctx, key, read)
+}
+
+// blobPrefetch reads the uncached blobs of a StreamingHydrator's completed
+// lookup parts while its other parts are still looked up. Its reads share one
+// set of blobReadParallelism slots with the excerpt pass. The first failed
+// read cancels ctx, the lookup's context, with its error as cause. A nil
+// *blobPrefetch prefetches nothing.
+type blobPrefetch struct {
+	s   Service
+	org string
+	// ctx scopes the lookup and every prefetched read; cancel ends both.
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	slots  chan struct{}
+	wg     sync.WaitGroup
+	mu     sync.Mutex
+	reads  map[blobCacheKey]*prefetchedBlob
+}
+
+// prefetchedBlob is one prefetched read; done closes once entry or err is set.
+type prefetchedBlob struct {
+	done  chan struct{}
+	entry *blobCacheEntry
+	err   error
+}
+
+func (s Service) newBlobPrefetch(ctx context.Context, org string) *blobPrefetch {
+	p := &blobPrefetch{s: s, org: org, slots: make(chan struct{}, blobReadParallelism), reads: map[blobCacheKey]*prefetchedBlob{}}
+	p.ctx, p.cancel = context.WithCancelCause(ctx)
+	return p
+}
+
+// start begins reading the blobs of located that are neither resident in
+// BlobCache nor already being read. It is the ready callback of
+// StreamingHydrator.HydrateStreaming and returns without waiting for reads.
+func (p *blobPrefetch) start(located map[int]Located) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, l := range located {
+		p.startBlobs(l)
+		if l.Lead != nil {
+			p.startBlobs(*l.Lead)
+		}
+	}
+}
+
+// startBlobs starts the reads of the blobs the excerpt pass cuts l from.
+// The caller holds p.mu.
+func (p *blobPrefetch) startBlobs(l Located) {
+	switch {
+	case len(l.Sources) == 0 && l.ManifestBlob.Key != "" && len(l.Segment.Derivation.SourceRanges) > 0:
+		p.startRead(l.ManifestBlob)
+	case len(l.Sources) > 0:
+		for _, source := range l.Sources {
+			p.startRead(source.Blob)
+		}
+	default:
+		p.startRead(l.Blob)
+	}
+}
+
+// startRead starts reading blob unless it has no key, is resident in
+// BlobCache or is already being read. The caller holds p.mu.
+func (p *blobPrefetch) startRead(blob Blob) {
+	key := blobCacheKey{organization: p.org, key: blob.Key, sha256: blob.SHA256, size: blob.Size}
+	if key.key == "" || p.ctx.Err() != nil || p.reads[key] != nil || p.s.BlobCache.resident(key) != nil {
+		return
+	}
+	f := &prefetchedBlob{done: make(chan struct{})}
+	p.reads[key] = f
+	p.wg.Go(func() {
+		defer close(f.done)
+		defer func() {
+			if r := recover(); r != nil {
+				f.entry, f.err = nil, recoveredBlobPanic(r)
+			}
+			if f.err != nil {
+				p.cancel(f.err)
+			}
+		}()
+		select {
+		case p.slots <- struct{}{}:
+		case <-p.ctx.Done():
+			f.err = context.Cause(p.ctx)
+			return
+		}
+		defer func() { <-p.slots }()
+		if f.entry, f.err = p.s.readBlob(p.ctx, key); f.err != nil && p.ctx.Err() != nil {
+			// Cancelled by a sibling's failure: report that failure.
+			f.err = context.Cause(p.ctx)
+		}
+	})
+}
+
+// flight returns the prefetched read of key, or nil when none was started.
+func (p *blobPrefetch) flight(key blobCacheKey) *prefetchedBlob {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reads[key]
+}
+
+// readSlots returns the read slots shared with the excerpt pass, or nil.
+func (p *blobPrefetch) readSlots() chan struct{} {
+	if p == nil {
+		return nil
+	}
+	return p.slots
+}
+
+// readAny reports whether any blob read from canonical storage was started.
+func (p *blobPrefetch) readAny() bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.reads) > 0
+}
+
+// failure returns the error a failed lookup reports: the first failed
+// prefetched read's when it cancelled the lookup, else the lookup's own.
+func (p *blobPrefetch) failure(err error) error {
+	if cause := context.Cause(p.ctx); cause != nil && !errors.Is(cause, context.Canceled) && !errors.Is(cause, context.DeadlineExceeded) {
+		return cause
+	}
+	return err
+}
+
+// stop cancels the reads still in flight and waits for every one to return.
+func (p *blobPrefetch) stop() {
+	p.cancel(context.Canceled)
+	p.wg.Wait()
+}
+
+// wait returns the prefetched read's result, or ctx's error once ctx ends.
+func (f *prefetchedBlob) wait(ctx context.Context) (*blobCacheEntry, error) {
+	select {
+	case <-f.done:
+		return f.entry, f.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // hashMatches reports whether Hash([]byte(s)) == want without copying s or

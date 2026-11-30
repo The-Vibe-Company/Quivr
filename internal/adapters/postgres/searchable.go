@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -718,13 +719,33 @@ func hydrateSQL(acl string) string { return hydrateHeadSQL + acl + hydrateTailSQ
 var hydrateHeadSQL = hydrationLookupsSQL(true) + `, hits AS MATERIALIZED (
  SELECT c.*,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
-var hydrateTailSQL = `
+// hydrateTailSQL is the rest of hydrateSQL after the access predicate.
+var hydrateTailSQL = hydrateTail("")
+
+// hydrateSkippingTailSQL returns hydrateTailSQL for a batch whose
+// per-candidate Candidate.SkipEmbeddingCheck mask is bound as parameter
+// param, after the access predicate's. A masked hit resolves no embedding
+// space: it adds no storage_organizations or storage_spaces key, and its
+// storage_segments, compact_embeddings and compact_embedding_coverage seeks
+// never run.
+func hydrateSkippingTailSQL(param int) string { return hydrateTail("$" + strconv.Itoa(param)) }
+
+// hydrateTail returns the tail of hydrateSQL, masking the embedding coverage
+// of the hits that mask (a boolean[] parameter by ordinal) sets; "" masks none.
+func hydrateTail(mask string) string {
+	needs := func(n string) string {
+		if mask == "" {
+			return ""
+		}
+		return " AND NOT coalesce((" + mask + "::boolean[])[" + n + "::integer],false)"
+	}
+	return `
 ), storage_orgs AS MATERIALIZED (
  SELECT o.organization,o.id FROM storage_organizations o
- WHERE o.organization IN (SELECT DISTINCT organization FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>'')
+ WHERE o.organization IN (SELECT DISTINCT organization FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>''` + needs("n") + `)
 ), storage_space_ids AS MATERIALIZED (
  SELECT sp.space_id,sp.id FROM storage_spaces sp
- WHERE sp.space_id IN (SELECT DISTINCT embedding_space FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>'')
+ WHERE sp.space_id IN (SELECT DISTINCT embedding_space FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>''` + needs("n") + `)
 ), leads AS MATERIALIZED (
  SELECT h.n,lead.id AS segment_id,lead.part_key,lead.start_offset,lead.end_offset,lead.text_sha256,lead.derivation,` + prefixed("h.", hydrateRowFieldsSQL) + `
  FROM (SELECT DISTINCT ON (h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin) h.n,` + prefixed("h.", hydrateRowFieldsSQL) + `
@@ -745,7 +766,7 @@ SELECT c.n,c.lead,c.record_id,c.version_id,c.corpus_id,c.segmentation_id,c.segme
  coalesce(bp.part_key,''),coalesce(bp.media_type,''),coalesce(bp.blob_id,''),coalesce(bp.width,0),coalesce(bp.height,0),coalesce(td.object_key,'')
 FROM rows c
 LEFT JOIN storage_orgs so ON NOT c.lead AND so.organization=c.organization
-LEFT JOIN storage_space_ids sp ON NOT c.lead AND sp.space_id=c.embedding_space
+LEFT JOIN storage_space_ids sp ON NOT c.lead AND sp.space_id=c.embedding_space` + needs("c.n") + `
 LEFT JOIN LATERAL (SELECT s.organization,s.id,s.segment_count FROM segmentations s
  WHERE NOT c.lead AND (s.organization,s.id)>=(c.organization,c.segmentation_id)
  ORDER BY s.organization,s.id LIMIT 1) s ON (s.organization,s.id)=(c.organization,c.segmentation_id)
@@ -777,6 +798,7 @@ LEFT JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.heigh
 LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
  WHERE bp.part_key IS NOT NULL AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
  ORDER BY td.organization,td.version_id,td.part_key,td.kind,td.variant LIMIT 1) td ON (td.organization,td.version_id,td.part_key,td.kind,td.variant)=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')`
+}
 
 // prefixed qualifies each column of a comma-separated list with prefix.
 func prefixed(prefix, columns string) string {
@@ -794,6 +816,21 @@ func hydrationArgs(scope corpus.Scope, cs []content.Candidate) []any {
 		corpora = []string{}
 	}
 	return []any{orgs, segments, generations, evaluations, spaces, allCorpora, corpora}
+}
+
+// hydrationSkipMask returns each candidate's Candidate.SkipEmbeddingCheck,
+// or nil when none skips its embedding check.
+func hydrationSkipMask(cs []content.Candidate) []bool {
+	var mask []bool
+	for i, c := range cs {
+		if c.SkipEmbeddingCheck {
+			if mask == nil {
+				mask = make([]bool, len(cs))
+			}
+			mask[i] = true
+		}
+	}
+	return mask
 }
 
 type hydratedSourceRow struct {
@@ -863,16 +900,17 @@ func (s ProjectionStore) RecheckHydration(ctx context.Context, scope corpus.Scop
 
 // hydrateShardMin is the fewest candidates one hydration shard looks up.
 // Smaller batches stay one statement on one connection: their few cold seeks
-// do not repay a shared snapshot's extra round-trips. A newsroom search page
-// (about 200 candidates plus their leads) shards four ways, so its cold
-// random page reads run on four backends instead of serially on one.
-const hydrateShardMin = 32
+// do not repay a shared snapshot's extra round-trips. Each backend runs a
+// shard's index seeks one synchronous page read at a time, so a search page
+// (about 200 candidates plus their leads) shards twelve ways to keep twelve
+// cold random page reads in flight instead of one.
+const hydrateShardMin = 16
 
 // hydrateMaxShards caps per-search connection fan-out; pool sizing further
 // bounds it to at most a quarter of MaxConns so concurrent searches do not
 // starve the pool. Shards overlap cold random page reads across storage I/O
 // queues.
-const hydrateMaxShards = 4
+const hydrateMaxShards = 12
 
 func hydrateShards(candidates int, maxConns int32) int {
 	return max(1, min(hydrateMaxShards, int(maxConns/4), candidates/hydrateShardMin))
@@ -896,13 +934,22 @@ var _ content.LeadHydrator = ProjectionStore{}
 // execute concurrently and the result is the one a single statement reads. A
 // candidate outside the caller's Corpora is absent, as if it did not exist.
 func (s ProjectionStore) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+	return s.HydrateStreaming(ctx, scope, cs, nil)
+}
+
+var _ content.StreamingHydrator = ProjectionStore{}
+
+// HydrateStreaming is Hydrate reporting each shard's lookup to ready, when
+// set, as soon as the shard completes, while slower shards still run. A batch
+// looked up in one statement is reported only by the result.
+func (s ProjectionStore) HydrateStreaming(ctx context.Context, scope corpus.Scope, cs []content.Candidate, ready func(map[int]content.Located)) (map[int]content.Located, error) {
 	if len(cs) == 0 {
 		return map[int]content.Located{}, nil
 	}
 	db := database(ctx, s.Pool)
 	if s.Pool != nil && db == s.Pool {
 		if shards := hydrateShards(len(cs), s.Pool.Config().MaxConns); shards > 1 {
-			return s.hydrateSnapshotShards(ctx, scope, cs, shards)
+			return s.hydrateSnapshotShards(ctx, scope, cs, shards, ready)
 		}
 	}
 	return s.hydrateBatch(ctx, db, scope, cs)
@@ -924,8 +971,10 @@ var snapshotID = regexp.MustCompile(`^[0-9A-Fa-f]+(-[0-9A-Fa-f]+)+$`)
 // never waits on a connection while holding one. A follower that cannot join
 // (no connection before the queue is drained, or the leader already
 // finished) takes no chunk. When the snapshot cannot be exported, as behind a
-// pooler or server that refuses it, the batch is one statement.
-func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus.Scope, cs []content.Candidate, shards int) (map[int]content.Located, error) {
+// pooler or server that refuses it, the batch is one statement. ready, when
+// set, receives each chunk's lookup, at its candidates' indexes in cs, as
+// soon as the chunk completes.
+func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus.Scope, cs []content.Candidate, shards int, ready func(map[int]content.Located)) (map[int]content.Located, error) {
 	leader, err := s.Pool.Acquire(ctx)
 	if err != nil {
 		return nil, err
@@ -962,6 +1011,13 @@ func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus
 			rows, err := s.hydrateBatch(ctx, db, scope, chunks[i])
 			if err != nil {
 				return err
+			}
+			if ready != nil && len(rows) > 0 {
+				shifted := make(map[int]content.Located, len(rows))
+				for k, v := range rows {
+					shifted[offsets[i]+k] = v
+				}
+				ready(shifted)
 			}
 			results[i] = rows
 		}
@@ -1079,7 +1135,14 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 		return out, nil
 	}
 	acl, args := hydrationVisibility(ctx, scope, cs, true)
-	rows, err := db.Query(ctx, hydrateSQL(acl), args...)
+	query := hydrateSQL(acl)
+	// Only a batch that skips an embedding check binds the mask, after the
+	// access predicate's parameters; any other batch is the plain statement.
+	if skip := hydrationSkipMask(cs); skip != nil {
+		args = append(args, skip)
+		query = hydrateHeadSQL + acl + hydrateSkippingTailSQL(len(args))
+	}
+	rows, err := db.Query(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

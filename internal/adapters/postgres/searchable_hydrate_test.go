@@ -117,8 +117,8 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 	}
 
 	// Shard sizing keeps small batches and tiny pools single-statement, gives
-	// each shard at least hydrateShardMin candidates, and caps fan-out at 4
-	// shards and a quarter of MaxConns.
+	// each shard at least hydrateShardMin (16) candidates, and caps fan-out at
+	// hydrateMaxShards (12) shards and a quarter of MaxConns.
 	for _, tc := range []struct {
 		candidates int
 		maxConns   int32
@@ -126,19 +126,68 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 	}{
 		{candidates: 1, maxConns: 16, want: 1},
 		{candidates: 12, maxConns: 16, want: 1},
-		{candidates: 50, maxConns: 16, want: 1},
-		{candidates: 63, maxConns: 16, want: 1},
-		{candidates: 64, maxConns: 16, want: 2},
-		{candidates: 96, maxConns: 16, want: 3},
-		{candidates: 200, maxConns: 100, want: 4},
+		{candidates: 31, maxConns: 100, want: 1},
+		{candidates: 32, maxConns: 100, want: 2},
+		{candidates: 50, maxConns: 16, want: 3},
+		{candidates: 63, maxConns: 16, want: 3},
+		{candidates: 64, maxConns: 16, want: 4},
+		{candidates: 96, maxConns: 16, want: 4},
+		{candidates: 200, maxConns: 16, want: 4},
+		{candidates: 200, maxConns: 100, want: 12},
 		{candidates: 200, maxConns: 1, want: 1},
 		{candidates: 200, maxConns: 7, want: 1},
 		{candidates: 200, maxConns: 8, want: 2},
 		{candidates: 200, maxConns: 12, want: 3},
-		{candidates: 1000, maxConns: 100, want: 4},
+		{candidates: 200, maxConns: 47, want: 11},
+		{candidates: 200, maxConns: 48, want: 12},
+		{candidates: 1000, maxConns: 100, want: 12},
 	} {
 		if got := hydrateShards(tc.candidates, tc.maxConns); got != tc.want {
 			t.Fatalf("hydrateShards(%d, %d) = %d, want %d", tc.candidates, tc.maxConns, got, tc.want)
 		}
+	}
+	// Whatever the batch and pool, a search holds at most a quarter of the
+	// pool (one connection on a pool under four), at most hydrateMaxShards,
+	// and never a shard under hydrateShardMin candidates.
+	for candidates := 1; candidates <= 400; candidates++ {
+		for maxConns := int32(1); maxConns <= 64; maxConns++ {
+			got := hydrateShards(candidates, maxConns)
+			if got < 1 || got > hydrateMaxShards || got > max(1, int(maxConns/4)) || got > 1 && candidates/got < hydrateShardMin {
+				t.Fatalf("hydrateShards(%d, %d) = %d breaks the pool or shard-size bound", candidates, maxConns, got)
+			}
+		}
+	}
+}
+
+// Owns the SQL shape of Candidate.SkipEmbeddingCheck: a batch that skips no
+// embedding check is the plain statement with no extra parameter, and a
+// masked batch binds its mask after the access predicate and gates every
+// embedding-coverage relation on it.
+func TestHydrateSQLMasksEmbeddingCoverage(t *testing.T) {
+	if hydrationSkipMask([]content.Candidate{{SegmentID: "s1"}, {SegmentID: "s2", IncludeLead: true}}) != nil {
+		t.Fatal("a batch that skips no embedding check must bind no mask")
+	}
+	if got := hydrationSkipMask([]content.Candidate{{SegmentID: "s1"}, {SegmentID: "s2", SkipEmbeddingCheck: true}}); len(got) != 2 || got[0] || !got[1] {
+		t.Fatalf("mask = %v; want [false true]", got)
+	}
+	if hydrateTailSQL != hydrateTail("") || strings.Contains(hydrateTailSQL, "::boolean[])[") {
+		t.Fatal("the unmasked tail must be the plain statement")
+	}
+	acl, args := hydrationVisibility(visibility.WithPrincipals(context.Background(), []string{"reader"}), corpus.Scope{Organization: "org"}, []content.Candidate{{SegmentID: "s1", GenerationID: "g1", SkipEmbeddingCheck: true}}, true)
+	masked := hydrateHeadSQL + acl + hydrateSkippingTailSQL(len(args)+1)
+	if !strings.Contains(acl, "$9::text[]") || strings.Contains(hydrateHeadSQL+acl, "$10") {
+		t.Fatal("the mask must bind after the access predicate's parameters")
+	}
+	for fragment, want := range map[string]int{
+		"embedding_space<>'' AND NOT coalesce(($10::boolean[])[n::integer],false))":                                 2, // storage_orgs, storage_space_ids
+		"sp.space_id=c.embedding_space AND NOT coalesce(($10::boolean[])[c.n::integer],false)":                      1,
+		"WHERE NOT c.lead AND so.id IS NOT NULL AND sp.id IS NOT NULL AND (k.organization_id,k.segment_id)>=(so.id": 1,
+	} {
+		if got := strings.Count(masked, fragment); got != want {
+			t.Fatalf("masked hydrateSQL has %d of %q, want %d", got, fragment, want)
+		}
+	}
+	if strings.Replace(strings.ReplaceAll(masked, " AND NOT coalesce(($10::boolean[])[n::integer],false)", ""), " AND NOT coalesce(($10::boolean[])[c.n::integer],false)", "", 1) != hydrateSQL(acl) {
+		t.Fatal("the mask must change nothing but the embedding-coverage gates")
 	}
 }
