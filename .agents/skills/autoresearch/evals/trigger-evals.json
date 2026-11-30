@@ -1,0 +1,18 @@
+{
+  "skill_name": "autoresearch",
+  "description": "12 trigger-routing evals (6 should-trigger EN/FR for Karpathy autoresearch + 6 should-not-trigger near-misses for deep-dive, captain, tdd, grilling).",
+  "queries": [
+    {"id": 1, "should_trigger": true, "query": "Lance un autoresearch toute la nuit pour améliorer la vitesse et la précision de la recherche."},
+    {"id": 2, "should_trigger": true, "query": "Run a Karpathy-style autoresearch loop on our retrieval pipeline with competing Armada arms and a keep/discard leaderboard."},
+    {"id": 3, "should_trigger": true, "query": "Fais une campagne d'expériences itératives sur plusieurs datasets avec Linkup pour trouver la meilleure méthode de reranking."},
+    {"id": 4, "should_trigger": true, "query": "Optimize our ingestion throughput iteratively: set up a baseline, test 5 rival hypotheses in parallel, discard losers, and promote only the Pareto winner."},
+    {"id": 5, "should_trigger": true, "query": "On veut améliorer notre score nDCG@10 sous 400ms p95 — fais un plan d'expériences et itère automatiquement."},
+    {"id": 6, "should_trigger": true, "query": "Resume our autoresearch experiment in .captain/experiments/search-v3/ and plan wave 3 without repeating discarded ideas."},
+    {"id": 7, "should_trigger": false, "expected_owner": "deep-dive", "query": "Creuse comment migrer notre auth vers OAuth2/PKCE avec 4 sous-agents read-only et donne-moi ton avis avant de décider."},
+    {"id": 8, "should_trigger": false, "expected_owner": "captain", "query": "Onboard this monorepo for OpenBoard + Armada and ship these 12 feature tickets in parallel."},
+    {"id": 9, "should_trigger": false, "expected_owner": "grilling", "query": "Grill me relentlessly on our pricing page positioning before I meet investors."},
+    {"id": 10, "should_trigger": false, "expected_owner": "ship-pr-dev", "query": "Review my current branch, fix CI, and open a clean PR."},
+    {"id": 11, "should_trigger": false, "expected_owner": "tdd", "query": "Fix this 4-line null check bug in src/parser.ts with a unit test."},
+    {"id": 12, "should_trigger": false, "expected_owner": "openboard", "query": "List all open tasks in OpenBoard channel api and add a webhook."}
+  ]
+}

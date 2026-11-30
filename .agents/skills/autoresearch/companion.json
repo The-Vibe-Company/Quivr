@@ -1,0 +1,42 @@
+{
+  "$schema": "https://skillpack.app/schemas/companion-manifest.v2.schema.json",
+  "name": "autoresearch",
+  "version": "0.1.1",
+  "icon": "activity",
+  "title": "Autoresearch",
+  "description": "Karpathy-style iterative optimization loop with upfront contract, Linkup SOTA feeder scout, immutable baseline & held-out evaluator, parallel Armada competing arms, keep/discard ledger, and cold live verification.",
+  "notes": "## Autoresearch\n\nStandalone, zero-Python Karpathy iterative exploration skill extracted from Captain so LLMs trigger it directly without competing-skill collisions or hidden reference files.\n\n- **Stage 1 (Upfront Contract):** 1 mandatory `ask_question` round covering objective/guardrails/invariants, iterations/budget/stop rule, deliverable (`report-only` / `winning-pr` / `incremental-prs`), and exploration style (`competing-arms` / `disjoint-dag` / `hybrid`) + datasets.\n- **Stage 2 (Stage-0 Parity & Baseline):** locks immutable evaluator + held-out split (zero silent drops), checks env parity, captures cold+warm pre-regression `baseline.json`, and seeds `.captain/experiments/<slug>/{program.md,results.tsv,leaderboard.md}`.\n- **Stage 3 (Creative Discovery + Linkup SOTA Feeder):** profiles real failure buckets + dispatches a continuous Linkup/SOTA scout feeding ranked hypotheses into OpenBoard.\n- **Stage 4 (Armada-First Waves & Ratchet):** runs parallel competing arms or disjoint DAGs via Captain/Armada (inlining contract/baseline/rules into remote prompts), logs every winner/loser in `results.tsv`, enforces anti-tunnel-vision pivots and wave macro combo gates.\n- **Stage 5 (Challenger & Cold Live Gate):** audits eval integrity & prod cleanliness, then verifies real cold live performance before declaring victory.",
+  "metadata": {
+    "companionSkillId": "831cea54-1043-46e1-952e-bbd6707008a8",
+    "usage": {
+      "schemaVersion": 1,
+      "skillId": "831cea54-1043-46e1-952e-bbd6707008a8",
+      "version": "0.1.1",
+      "origin": "https://skillpack.app"
+    },
+    "changelog": [
+      {
+        "version": "0.1.1",
+        "date": "2026-11-30",
+        "changes": [
+          "Publish version 0.1.1."
+        ]
+      },
+      {
+        "version": "0.1.0",
+        "date": "2026-11-30",
+        "changes": [
+          "Initial standalone release extracted from Captain for direct triggering, zero skipped reference files, built-in Linkup SOTA feeder scout, mandatory upfront contract, pre-regression cold baseline, held-out integrity, and post-deploy live verification."
+        ]
+      }
+    ]
+  },
+  "environment": {
+    "env": {},
+    "secrets": {}
+  },
+  "dependencies": {
+    "deep-dive": "e6db922c-8652-4742-9bca-97514d52d9c0"
+  },
+  "commands": []
+}
