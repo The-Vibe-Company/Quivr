@@ -326,6 +326,39 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         scheduler.finish_slice(piece, [None], 0.100)
         self.assertEqual(scheduler.bulk_budget(), 8192)
 
+    async def test_bulk_budget_defaults_to_text_and_keeps_the_text_floor(self):
+        scheduler = core.PriorityScheduler(clock=FakeClock())
+        self.assertEqual(scheduler.bulk_budget(), scheduler.bulk_budget('text'))
+        self.assertGreaterEqual(scheduler.bulk_budget(), scheduler.config.bulk_token_budget_min)
+
+    async def test_default_bulk_image_and_joint_slices_hold_at_most_16_items(self):
+        scheduler = core.PriorityScheduler(clock=FakeClock())
+        for modality in ('image', 'joint'):
+            scheduler.submit_embed(Lane.L2, [(modality, index, 256) for index in range(64)])
+            sizes = []
+            while (piece := scheduler.next_slice()) is not None:
+                self.assertEqual(piece.key[0], modality)
+                sizes.append(len(piece.units))
+                scheduler.finish_slice(piece, [None] * len(piece.units), 0.01)
+            self.assertEqual(sizes, [16, 16, 16, 16])
+        scheduler.submit_embed(Lane.L2, embed_entries(64, 200))  # text is not item-capped
+        self.assertEqual(len(scheduler.next_slice().units), 64)
+
+    async def test_image_throughput_never_resizes_text_slices_and_image_floor_is_4096(self):
+        scheduler = self.make(bulk_token_budget_initial=65536, bulk_token_budget_min=16384,
+                              bulk_token_budget_cap=65536, slice_target_ms=150.0)
+        scheduler.submit_embed(Lane.L2, [('image', index, 256) for index in range(16)])
+        piece = scheduler.next_slice()
+        scheduler.finish_slice(piece, [None] * 16, 4.0)  # a very slow image slice: ~1 token per ms
+        self.assertEqual(scheduler.bulk_budget('image'), 4096)
+        self.assertEqual(scheduler.bulk_budget('joint'), 4096)
+        self.assertEqual(scheduler.bulk_budget(), 65536)  # text keeps its own (unmeasured) estimate
+        scheduler.submit_embed(Lane.L2, embed_entries(64, 600))  # 40,960 padded tokens
+        piece = scheduler.next_slice()
+        scheduler.finish_slice(piece, [None] * 64, 1.0)  # 40.96 text tokens per ms
+        self.assertEqual(scheduler.bulk_budget('text'), 16384)  # trimmed, then held at the text floor
+        self.assertEqual(scheduler.bulk_budget('image'), 4096)
+
     async def test_run_loop_serves_l0_before_queued_bulk_and_returns_results(self):
         calls = []
 
@@ -566,10 +599,24 @@ class EmbeddingsRouteTest(AppTestCase):
         for index, row in enumerate(vectors):
             self.assertEqual(as_float['data'][index]['embedding'], row)
             self.assertEqual(emb.unpack_float32_base64(as_base64['data'][index]['embedding']), row)
-        bad = [struct.pack('<768f', float('nan'), *([0.0] * 767)), packed[1]]
-        status, body, _, _ = await self.json_call('/v1/embeddings', {**self.body, 'encoding_format': 'base64'},
-                                                  backend=FakeBackend(vectors=bad))
-        self.assertEqual((status, body['error']['code']), (503, 'encoding_failed'))
+        for poison in (float('nan'), float('inf'), float('-inf')):
+            for encoding_format in ('base64', 'float'):
+                bad = [packed[0], struct.pack('<768f', *([0.0] * 767), poison)]
+                status, body, _, _ = await self.json_call(
+                    '/v1/embeddings', {**self.body, 'encoding_format': encoding_format},
+                    backend=FakeBackend(vectors=bad))
+                self.assertEqual((status, body['error']['code']), (503, 'encoding_failed'))
+        largest = struct.pack('<768f', *([3.4e38] * 768))  # finite float32 extremes still pass
+        self.assertEqual(len(emb.response_vectors([largest], 1, 'base64')['data']), 1)
+
+    def test_up_to_32_images_are_accepted_and_33_are_refused(self):
+        image = {'type': 'image_base64', 'media_type': 'image/png',
+                 'data': base64.b64encode(b'\x89PNG\r\n\x1a\n' + b'\x00' * 8).decode('ascii')}
+        self.assertEqual(emb.MAX_IMAGE_ITEMS, 32)
+        body = {'model': emb.MODEL, 'input': ['caption'] * 32 + [image] * 32}
+        self.assertEqual(len(emb.request_inputs(body)), 64)
+        with self.assertRaises(emb.InvalidRequest):
+            emb.request_inputs({**body, 'input': [image] * 33})
 
     async def test_unknown_encoding_format_is_rejected(self):
         for value in ('int8', 'binary', 1, None, ['float']):
@@ -1007,6 +1054,121 @@ class GatewayTest(AppTestCase):
         joint = [payloads for modality, payloads in batches if modality == 'joint'][0][0]
         self.assertEqual(list(joint), ['text', 'image'])  # text first, as the legacy contract requires
         self.assertTrue(all(image.closed for image in images))
+
+
+class ImagePreparationTest(unittest.IsolatedAsyncioTestCase):
+    class Image:
+        def __init__(self, data):
+            self.data = data
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    def frontend(self, prepare, batches):
+        async def execute(piece):
+            batches.append(piece)
+            return [unit.payload for unit in piece.units]
+
+        def estimate(texts):
+            return [10 * (index + 1) for index in range(len(texts))]
+
+        return core.InferenceFrontend(execute, prepare=prepare, estimate_tokens=estimate)
+
+    async def test_images_decode_concurrently_and_keep_item_order_and_token_counts(self):
+        import threading
+        barrier = threading.Barrier(3, timeout=30)  # only passes if all three decodes overlap
+        prepared = []
+
+        def prepare(data, max_edge):
+            barrier.wait()
+            prepared.append(self.Image(data))
+            return prepared[-1]
+
+        batches = []
+        frontend = self.frontend(prepare, batches)
+        items = [{'type': 'image_base64', 'bytes': b'a', 'max_edge': 512, 'text': 'first'},
+                 {'type': 'text', 'text': 'plain'},
+                 {'type': 'image_base64', 'bytes': b'b', 'max_edge': 512},
+                 {'type': 'image_base64', 'bytes': b'c', 'max_edge': 512, 'text': 'third'}]
+        vectors = await frontend.embed(items, Lane.L2)
+        frontend.close()
+        self.assertEqual(vectors[1], 'plain')
+        self.assertEqual(vectors[2].data, b'b')
+        self.assertEqual([(v['text'], v['image'].data) for v in (vectors[0], vectors[3])],
+                         [('first', b'a'), ('third', b'c')])
+        self.assertTrue(all(list(v) == ['text', 'image'] for v in (vectors[0], vectors[3])))
+        tokens = {unit.index: unit.tokens for piece in batches for unit in piece.units}
+        self.assertEqual(tokens, {0: 10 + core.IMAGE_TOKEN_ESTIMATE, 1: 20, 2: core.IMAGE_TOKEN_ESTIMATE,
+                                  3: 30 + core.IMAGE_TOKEN_ESTIMATE})
+        self.assertTrue(all(image.closed for image in prepared))
+
+    async def test_an_invalid_sibling_closes_every_opened_image_and_dispatches_nothing(self):
+        prepared = []
+
+        def prepare(data, max_edge):
+            if data == b'bad':
+                raise emb.InvalidRequest('input')
+            prepared.append(self.Image(data))
+            return prepared[-1]
+
+        batches = []
+        frontend = self.frontend(prepare, batches)
+        items = [{'type': 'image_base64', 'bytes': b'a', 'max_edge': 512},
+                 {'type': 'image_base64', 'bytes': b'bad', 'max_edge': 512, 'text': 'caption'},
+                 {'type': 'image_base64', 'bytes': b'c', 'max_edge': 512}]
+        with self.assertRaises(emb.InvalidRequest) as raised:
+            await frontend.embed(items, Lane.L2)
+        frontend.close()
+        self.assertEqual(raised.exception.param, 'input')
+        self.assertEqual(sorted(image.data for image in prepared), [b'a', b'c'])
+        self.assertTrue(all(image.closed for image in prepared))
+        self.assertEqual(batches, [])
+        self.assertEqual(frontend.scheduler.queue_depth(Lane.L2), 0)
+
+    def test_exif_transpose_runs_only_for_a_real_orientation(self):
+        class Opened:
+            def __init__(self, exif):
+                self.exif = exif
+
+            def getexif(self):
+                return self.exif
+
+        self.assertFalse(core.needs_exif_transpose(Opened({})))
+        self.assertFalse(core.needs_exif_transpose(Opened({274: 1})))
+        self.assertFalse(core.needs_exif_transpose(Opened({274: 0, 271: 'camera'})))
+        for orientation in range(2, 9):
+            self.assertTrue(core.needs_exif_transpose(Opened({274: orientation})))
+
+
+class CudaTransferTest(unittest.TestCase):
+    def test_nested_tensors_move_to_cuda_and_only_floating_ones_become_bfloat16(self):
+        class Tensor:
+            def __init__(self, floating):
+                self.floating = floating
+                self.moved = None
+
+            def is_floating_point(self):
+                return self.floating
+
+            def to(self, device, dtype=None, non_blocking=False):
+                self.moved = (device, dtype, non_blocking)
+                return self
+
+        fake_torch = types.ModuleType('torch')
+        fake_torch.Tensor = Tensor
+        fake_torch.bfloat16 = 'bfloat16'
+        module, _ = load_entrypoint()
+        ids, pixels, grid = Tensor(False), Tensor(True), Tensor(False)
+        with patch.dict(sys.modules, {'torch': fake_torch}):
+            moved = module._to_cuda_bf16({'input_ids': ids, 'vision': {'pixel_values': [pixels], 'grid': (grid,)},
+                                          'note': 'kept'})
+        self.assertEqual(moved['note'], 'kept')
+        self.assertIs(moved['vision']['pixel_values'][0], pixels)
+        self.assertIsInstance(moved['vision']['grid'], tuple)
+        self.assertEqual(ids.moved, ('cuda', None, True))
+        self.assertEqual(grid.moved, ('cuda', None, True))
+        self.assertEqual(pixels.moved, ('cuda', 'bfloat16', True))
 
 
 if __name__ == '__main__':

@@ -184,6 +184,11 @@ class SchedulerConfig:
     bulk_token_budget_initial: int = 32768
     bulk_token_budget_min: int = 16384  # keep >=32-64 passages per H100 slice so eager overhead never traps L2
     bulk_token_budget_cap: int = 65536
+    # Image and joint items cost far more GPU time and activation memory per padded token than
+    # text, so their bulk slices get their own lower floor and a hard item cap: the text floor of
+    # 16,384 tokens would otherwise force 64-image slices next to the resident reranker.
+    bulk_image_max_units: int = 16
+    bulk_image_budget_min: int = 4096
     l0_wait_target_ms: float = 50.0
     l2_queue_cap_units: int = 8192
     slice_target_ms: float = 150.0  # bulk micro-batch wall time the budget is trimmed to
@@ -233,6 +238,14 @@ class Slice:
         return [unit.payload for unit in self.units]
 
 
+_IMAGE_BUDGET_FLOOR_MAX = 4096
+
+
+def _cost_class(modality):
+    """'text' for text embeds; 'image' for image and joint text+image embeds."""
+    return 'text' if modality == 'text' else 'image'
+
+
 class PriorityScheduler:
     """Strict L0 > L1 > L2 dispatch over bounded slices; the GPU runs one slice at a time.
 
@@ -252,7 +265,7 @@ class PriorityScheduler:
         self._waits = {lane: collections.deque(maxlen=cfg.metrics_window) for lane in Lane}
         self._busy = collections.deque()
         self._started = clock()
-        self._tokens_per_ms = None
+        self._tokens_per_ms = {'text': None, 'image': None}  # measured bulk throughput per cost class
         self._just_promoted = False
         self._last_slice_lane = None
         self._slice_s = 0.02
@@ -298,19 +311,34 @@ class PriorityScheduler:
 
     # -- dispatch -----------------------------------------------------------------------------
 
-    def bulk_budget(self):
-        """AIMD budget, trimmed so one bulk micro-batch should take about `slice_target_ms`."""
-        budget = self.aimd.budget
-        if self._tokens_per_ms:
-            budget = min(budget, int(self._tokens_per_ms * self.config.slice_target_ms))
-        return max(self.config.bulk_token_budget_min, budget)
+    def bulk_budget(self, modality='text'):
+        """AIMD budget, trimmed so one bulk micro-batch of `modality` takes about `slice_target_ms`.
 
-    def _budget(self, lane):
+        Text and image work (images and joint text+image items) keep separate throughput
+        estimates, so a fast text stream never sizes an image slice and vice versa. Image slices
+        use a floor of at most 4,096 tokens instead of the text floor.
+        """
+        cfg = self.config
+        cost = _cost_class(modality)
+        budget = self.aimd.budget
+        tokens_per_ms = self._tokens_per_ms[cost]
+        if tokens_per_ms:
+            budget = min(budget, int(tokens_per_ms * cfg.slice_target_ms))
+        if cost == 'text':
+            return max(cfg.bulk_token_budget_min, budget)
+        floor = min(cfg.bulk_token_budget_min, cfg.bulk_image_budget_min, _IMAGE_BUDGET_FLOOR_MAX)
+        return max(1, floor, budget)
+
+    def _budget(self, lane, modality='text'):
         if lane is Lane.L0:
             return self.config.l0_token_budget
         if lane is Lane.L1:
             return self.config.l1_token_budget
-        return self.bulk_budget()
+        return self.bulk_budget(modality)
+
+    def _max_units(self, modality):
+        """Hard per-slice item cap: images and joint items never exceed `bulk_image_max_units`."""
+        return None if _cost_class(modality) == 'text' else max(1, self.config.bulk_image_max_units)
 
     def _aged_lane(self):
         """The lane whose head has waited past its starvation bound, L1 before L2; else None."""
@@ -343,14 +371,16 @@ class PriorityScheduler:
                 chosen, budget = [queue.popleft()], 0
                 padded = head.tokens
             else:
-                budget = self._budget(lane)
                 modality, bucket = head.key
+                budget = self._budget(lane, modality)
+                max_units = self._max_units(modality)
                 chosen = []
                 max_bucket = bucket
                 for unit in queue:
                     if unit.key != head.key:
                         continue
-                    if chosen and (len(chosen) + 1) * max_bucket > budget:
+                    if chosen and ((len(chosen) + 1) * max_bucket > budget
+                                   or (max_units is not None and len(chosen) >= max_units)):
                         break
                     chosen.append(unit)
                 if lane is Lane.L2:
@@ -361,6 +391,8 @@ class PriorityScheduler:
                     nearby = [u for u in queue if id(u) not in taken and u.key is not None and u.key[0] == modality]
                     nearby.sort(key=lambda u: abs(u.key[1] - bucket))
                     for unit in nearby:
+                        if max_units is not None and len(chosen) >= max_units:
+                            break
                         next_bucket = max(max_bucket, unit.key[1])
                         if len(chosen) >= 16 and next_bucket > 2 * bucket:
                             continue
@@ -389,9 +421,11 @@ class PriorityScheduler:
         self._busy.append((now, piece.lane, duration_s))
         self._slice_s = 0.8 * self._slice_s + 0.2 * duration_s
         if (piece.kind == 'embed' and piece.lane is not Lane.L0 and duration_s > 0
-                and len(piece.units) >= 4 and piece.padded_tokens >= 0.5 * piece.budget):
+                and len(piece.units) >= 4 and self._full_slice(piece)):
             sample = piece.padded_tokens / (duration_s * 1000.0)
-            self._tokens_per_ms = sample if self._tokens_per_ms is None else 0.8 * self._tokens_per_ms + 0.2 * sample
+            cost = _cost_class(piece.key[0])
+            previous = self._tokens_per_ms[cost]
+            self._tokens_per_ms[cost] = sample if previous is None else 0.8 * previous + 0.2 * sample
         for unit, result in zip(piece.units, results):
             job = unit.job
             if job.future.done():
@@ -400,6 +434,12 @@ class PriorityScheduler:
             job.remaining -= 1
             if job.remaining == 0:
                 job.future.set_result(job.results)
+
+    def _full_slice(self, piece):
+        """A slice that filled half its token budget, or its item cap, measures real throughput."""
+        max_units = self._max_units(piece.key[0])
+        return (piece.padded_tokens >= 0.5 * piece.budget
+                or (max_units is not None and len(piece.units) >= max_units))
 
     def fail_slice(self, piece, error):
         for unit in piece.units:
@@ -609,6 +649,13 @@ def classify_response(margins, request, model):
 # --------------------------------------------------------------------------- image preparation
 
 MAX_IMAGE_PIXELS = 40_000_000
+EXIF_ORIENTATION_TAG = 274
+_EXIF_TRANSPOSED_ORIENTATIONS = frozenset(range(2, 9))  # 1 (or no tag) is already upright
+
+
+def needs_exif_transpose(image):
+    """True only when the EXIF orientation tag asks for a flip or rotation."""
+    return image.getexif().get(EXIF_ORIENTATION_TAG, 1) in _EXIF_TRANSPOSED_ORIENTATIONS
 
 
 def prepare_image(image_bytes, max_edge=emb.DEFAULT_IMAGE_MAX_EDGE):
@@ -624,7 +671,8 @@ def prepare_image(image_bytes, max_edge=emb.DEFAULT_IMAGE_MAX_EDGE):
             width, height = opened.size
             if width < 1 or height < 1 or width * height > MAX_IMAGE_PIXELS:
                 raise emb.InvalidRequest('input')
-            oriented = ImageOps.exif_transpose(opened)
+            # exif_transpose copies the whole image even when nothing turns; skip it when upright.
+            oriented = ImageOps.exif_transpose(opened) if needs_exif_transpose(opened) else opened
             try:
                 rgb = oriented.convert('RGB')
             finally:
@@ -691,20 +739,48 @@ class InferenceFrontend:
         if self._worker is None or self._worker.done():
             self._worker = asyncio.get_running_loop().create_task(self._scheduler.run())
 
+    async def _prepare_images(self, items):
+        """Decode every image item concurrently; return the images in item order.
+
+        If any image fails, every image that did open is closed before the first failure (in item
+        order) is raised, so a bad sibling never leaks decoded pixels.
+        """
+        loop = asyncio.get_running_loop()
+        futures = [loop.run_in_executor(None, self._prepare, item['bytes'],
+                                        item.get('max_edge', emb.DEFAULT_IMAGE_MAX_EDGE))
+                   for item in items if item['type'] != 'text']
+        if not futures:
+            return []
+        try:
+            # shield: on cancellation the decodes keep running and close their own results.
+            results = await asyncio.gather(*(asyncio.shield(future) for future in futures),
+                                           return_exceptions=True)
+        except asyncio.CancelledError:
+            for future in futures:
+                future.add_done_callback(_close_prepared)
+            raise
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            for result in results:
+                if not isinstance(result, BaseException):
+                    result.close()
+            invalid = [error for error in errors if isinstance(error, (emb.InvalidRequest, InvalidRequest))]
+            raise (invalid or errors)[0]
+        return results
+
     async def embed(self, items, lane):
         self._ensure_worker()
-        loop = asyncio.get_running_loop()
         texts = [item['text'] for item in items if 'text' in item]
         counts = iter(self._estimate_tokens(texts)) if texts else iter(())
         entries, images = [], []
         try:
+            images = await self._prepare_images(items)
+            prepared = iter(images)
             for item in items:
                 if item['type'] == 'text':
                     entries.append(('text', item['text'], next(counts)))
                     continue
-                image = await loop.run_in_executor(
-                    None, self._prepare, item['bytes'], item.get('max_edge', emb.DEFAULT_IMAGE_MAX_EDGE))
-                images.append(image)
+                image = next(prepared)
                 if 'text' in item:
                     # `text` first keeps the prompt tokens right after <bos> (the legacy contract).
                     entries.append(('joint', {'text': item['text'], 'image': image},
@@ -750,6 +826,12 @@ class InferenceFrontend:
         self._scheduler.close()
         if self._worker is not None:
             self._worker.cancel()
+
+
+def _close_prepared(future):
+    """Done callback: close an image whose request was cancelled while it was decoding."""
+    if not future.cancelled() and future.exception() is None:
+        future.result().close()
 
 
 async def to_wire(call):

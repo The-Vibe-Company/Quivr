@@ -15,7 +15,7 @@ MAX_MULTIMODAL_BODY = 16 * 1024 * 1024
 # model's own 2,048-token window and text.embed's token budget bound the input.
 MAX_TEXT_BYTES = 32 * 1024
 MAX_TEXT_ITEMS = 64
-MAX_IMAGE_ITEMS = 8
+MAX_IMAGE_ITEMS = 32  # still bounded by MAX_MULTIMODAL_BODY (16 MiB of JSON)
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 DEFAULT_IMAGE_MAX_EDGE = 512
 MIN_IMAGE_MAX_EDGE = 64
@@ -186,6 +186,15 @@ _PACKED_ROW_BYTES = 4 * DIMENSIONS
 _FLOAT32_ROW_STRUCT = struct.Struct(f'<{DIMENSIONS}f')
 
 
+def _all_finite_float32(values):
+    """True when every unpacked float32 is finite, in one C-level pass.
+
+    A float32 is at most about 3.4e38, so the double sum of 768 finite values cannot overflow,
+    while any NaN or infinity makes the sum NaN or infinite.
+    """
+    return math.isfinite(sum(values))
+
+
 def response_vectors(vectors, count, encoding_format='float'):
     if len(vectors) != count:
         raise RuntimeError('invalid embeddings')
@@ -196,7 +205,7 @@ def response_vectors(vectors, count, encoding_format='float'):
             if len(raw) != _PACKED_ROW_BYTES:
                 raise RuntimeError('invalid embeddings')
             unpacked = _FLOAT32_ROW_STRUCT.unpack(raw)
-            if any(not math.isfinite(value) for value in unpacked):
+            if not _all_finite_float32(unpacked):
                 raise RuntimeError('invalid embeddings')
             encoded.append(base64.b64encode(raw).decode('ascii') if encoding_format == 'base64' else list(unpacked))
         else:
