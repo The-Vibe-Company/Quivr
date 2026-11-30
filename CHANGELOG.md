@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.3](https://github.com/The-Vibe-Company/quivr/compare/v2.10.2...v2.10.3) (2026-11-30)
+
+
+### Performance Improvements
+
+* **explorer:** read search and browse rows with one record lookup ([#4178](https://github.com/The-Vibe-Company/quivr/issues/4178)) ([19168b2](https://github.com/The-Vibe-Company/quivr/commit/19168b211e9ce236662c7828d29ff9316c181c00))
+
 ## [2.10.2](https://github.com/The-Vibe-Company/quivr/compare/v2.10.1...v2.10.2) (2026-11-30)
 
 
