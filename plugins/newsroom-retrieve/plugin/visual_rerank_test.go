@@ -234,7 +234,7 @@ func TestRelevanceCutoff(t *testing.T) {
 func TestVisualRerankConfigValidation(t *testing.T) {
 	for _, raw := range []string{
 		`{"rerank_photo_weight":1.5}`, `{"rerank_photo_rich_runes":-1}`, `{"rerank_visual_protect":2}`,
-		`{"rerank_visual_protect_tau":-1}`, `{"entity_gate_strength":9}`, `{"relevance_floor":99}`, `{"relevance_cutoff_min_keep":0}`,
+		`{"rerank_visual_protect_tau":-1}`, `{"entity_gate_strength":9}`, `{"relevance_floor":99}`, `{"relevance_cutoff_min_keep":-1}`, `{"relevance_cutoff_min_keep":401}`,
 	} {
 		if _, err := readConfig(json.RawMessage(raw)); err == nil {
 			t.Fatalf("expected invalid_configuration for %s", raw)

@@ -176,6 +176,105 @@ func (r retriever) callRerankerSharded(ctx context.Context, cfg configuration, q
 	return out, nil
 }
 
+// shardedRequests is the number of HTTP requests callRerankerSharded issues
+// for n documents.
+func shardedRequests(cfg configuration, n int) int {
+	if n == 0 {
+		return 0
+	}
+	if p := cfg.RerankParallelRequests; p > 1 && n >= 2*p {
+		return p
+	}
+	return 1
+}
+
+// fixedScores is the outcome of scoreFixedWindow.
+type fixedScores struct {
+	scores                          []float64
+	docsSent, requests, textSkipped int
+	// mm is the multimodal result when scoreFixedWindow had to wait for it.
+	mm *multimodalResult
+}
+
+// scoreFixedWindow scores the fixed-depth window docs with the text reranker,
+// except the documents skip marks: VLM photos whose multimodal scores will
+// replace the text ones (see textSkipMask). Their slots are left for
+// applyMultimodalMargins; when the multimodal call fails they are text-scored
+// after all, so the outcome matches scoring every document with the text
+// reranker up front.
+func (r retriever) scoreFixedWindow(ctx context.Context, cfg configuration, query string, docs []string, skip []bool, mmCh <-chan multimodalResult) (fixedScores, error) {
+	out := fixedScores{scores: make([]float64, len(docs))}
+	var textIdx, skipIdx []int
+	for i := range docs {
+		if i < len(skip) && skip[i] {
+			skipIdx = append(skipIdx, i)
+		} else {
+			textIdx = append(textIdx, i)
+		}
+	}
+	score := func(idx []int) error {
+		if len(idx) == 0 {
+			return nil
+		}
+		part := make([]string, len(idx))
+		for j, i := range idx {
+			part[j] = docs[i]
+		}
+		rs, err := r.callRerankerSharded(ctx, cfg, query, part, cfg.RerankParallelRequests)
+		out.docsSent += len(part)
+		out.requests += shardedRequests(cfg, len(part))
+		if err != nil {
+			return err
+		}
+		for j, v := range cfg.scoresOf(rs) {
+			out.scores[idx[j]] = v
+		}
+		return nil
+	}
+	if err := score(textIdx); err != nil {
+		return out, err
+	}
+	if len(skipIdx) == 0 || mmCh == nil {
+		return out, nil
+	}
+	res := <-mmCh
+	out.mm = &res
+	if res.err != nil {
+		return out, score(skipIdx)
+	}
+	out.textSkipped = len(skipIdx)
+	return out, nil
+}
+
+// textSkipMask marks the documents of scored (the fixed window: head then
+// band) that are VLM photos whose text-reranker pass is redundant because a
+// successful multimodal call fully replaces their scores. It returns nil when
+// nothing can be skipped.
+func textSkipMask(cfg configuration, scored, vlmPhotos []*recordBundle) []bool {
+	if len(vlmPhotos) == 0 || len(scored) == 0 {
+		return nil
+	}
+	inVLM := make(map[*recordBundle]bool, len(vlmPhotos))
+	for _, b := range vlmPhotos {
+		inVLM[b] = true
+	}
+	all := true
+	for _, b := range scored {
+		if !inVLM[b] {
+			all = false
+			break
+		}
+	}
+	if !cfg.multimodalReplacesText(all) {
+		return nil
+	}
+	mask := make([]bool, len(scored))
+	for i, b := range scored {
+		mask[i] = inVLM[b]
+	}
+	return mask
+}
+
 func (r retriever) callRerankerScores(ctx context.Context, cfg configuration, query string, docs []string) (rerankScores, error) {
 	var payload any
 	switch cfg.RerankProtocol {
@@ -438,8 +537,10 @@ func (c configuration) stage1PoolSignals(bundles []*recordBundle) (stage1Peaks, 
 	null := c.stage1CARZ(bundles)
 	var p stage1Peaks
 	for mod, cz := range null {
-		if mod == "image" {
-			p.Image, p.HasImage = cz.Peak, true
+		if baseModality(mod) == "image" {
+			if !p.HasImage || cz.Peak > p.Image {
+				p.Image, p.HasImage = cz.Peak, true
+			}
 		} else if !p.HasText || cz.Peak > p.Text {
 			p.Text, p.HasText = cz.Peak, true
 		}
@@ -565,6 +666,7 @@ func (r retriever) scoreProgressive(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
 	cfg configuration,
+	opts surrogateOpts,
 	window, bundles []*recordBundle,
 	maxDocChars int,
 	tier cascadeTier,
@@ -598,7 +700,7 @@ func (r retriever) scoreProgressive(
 	docsOf := func(idx []int) []string {
 		docs := make([]string, len(idx))
 		for i, w := range idx {
-			docs[i] = buildRerankDoc(window[w], maxDocChars, cfg.RerankPhotoMaxChars, false)
+			docs[i] = opts.rerankDoc(window[w], maxDocChars, cfg.RerankPhotoMaxChars, false)
 		}
 		return docs
 	}
@@ -663,7 +765,7 @@ func (r retriever) scoreProgressive(
 
 	extDocs := docsOf(extra)
 	for i := 0; i < res.bandN; i++ {
-		extDocs = append(extDocs, buildRerankDoc(tail[res.tailOffset+i], cfg.RerankBandMaxChars, cfg.RerankPhotoMaxChars, true))
+		extDocs = append(extDocs, opts.rerankDoc(tail[res.tailOffset+i], cfg.RerankBandMaxChars, cfg.RerankPhotoMaxChars, true))
 	}
 	var extScores []float64
 	if len(extDocs) > 0 {

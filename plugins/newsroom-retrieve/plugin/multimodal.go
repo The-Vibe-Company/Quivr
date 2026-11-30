@@ -269,11 +269,16 @@ func (c configuration) applyMOORGapGates(buckets map[string]modalityBucket) {
 		peaks[mod] = mb.cz.Peak
 	}
 	for mod, mb := range buckets {
+		// A split image_joint bucket is the same modality as image, so it never
+		// gates (or is gated by) its own sibling bucket.
 		zOther := math.Inf(-1)
 		for other, p := range peaks {
-			if other != mod && p > zOther {
+			if baseModality(other) != baseModality(mod) && p > zOther {
 				zOther = p
 			}
+		}
+		if math.IsInf(zOther, -1) {
+			continue
 		}
 		mb.cz.Gate = moorGapGate(mb.cz.Peak, zOther, c.MOORPeaknessTau, c.MOORPeaknessGamma, c.MOORGateFloor, c.MOORDeltaGap)
 		buckets[mod] = mb
@@ -321,9 +326,13 @@ func (z carzBucket) transfer(score float64) float64 {
 	return z.Gate / (1 + math.Exp(-(z.z(score)-carzTransferCenter)/carzTransferScale))
 }
 
-// carzPrior returns the static null prior for a modality; modalities other than
-// image use the text prior.
+// carzPrior returns the static null prior for a calibration bucket: image_joint
+// uses the joint prior, image the image prior and every other modality the
+// text prior.
 func (c configuration) carzPrior(mod string) (mu, sigma float64) {
+	if mod == bucketImageJoint {
+		return c.CARZJointMu, c.CARZJointSigma
+	}
 	if mod == "image" {
 		return c.CARZImageMu, c.CARZImageSigma
 	}
@@ -402,7 +411,7 @@ func (c configuration) calibrateModalityHit(mod string, score float64, rank int,
 	if !forQPP {
 		switch c.Fusion {
 		case fusionRRF, fusionZScore, fusionAsinhRRF:
-			return normalizeLegScore(score, rank, mb.st, c.fusionSpec(mod))
+			return normalizeLegScore(score, rank, mb.st, c.fusionSpec(baseModality(mod)))
 		}
 	}
 	return calibrateMinMax(score, mb.st)

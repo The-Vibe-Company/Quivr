@@ -104,15 +104,16 @@ func TestMultimodalConfigDefaultsAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.multimodalEnabled() || cfg.thumbnailsFor() != 0 || cfg.RerankMultimodalTopK != 20 ||
+	deep := &quivrplugin.SearchRequest{Profile: "deep"}
+	if cfg.multimodalEnabled() || cfg.thumbnailsFor(deep) != 0 || cfg.RerankMultimodalTopK != 20 ||
 		cfg.RerankMultimodalTimeoutMS != 500 || !cfg.multimodalSendCaption() {
 		t.Fatalf("unexpected multimodal defaults: %+v", cfg)
 	}
-	on, err := readConfig(json.RawMessage(`{"rerank_multimodal_endpoint":"https://gpu.example.invalid/v1/rerank-multimodal","rerank_multimodal_top_k":30,"rerank_multimodal_timeout_ms":800,"rerank_multimodal_send_caption":false}`))
+	on, err := readConfig(json.RawMessage(`{"rerank_endpoint":"https://gpu.example.invalid/rerank","rerank_multimodal_endpoint":"https://gpu.example.invalid/v1/rerank-multimodal","rerank_multimodal_top_k":30,"rerank_multimodal_timeout_ms":800,"rerank_multimodal_send_caption":false}`))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !on.multimodalEnabled() || on.thumbnailsFor() != 30 || on.RerankMultimodalTimeoutMS != 800 || on.multimodalSendCaption() {
+	if !on.multimodalEnabled() || on.thumbnailsFor(deep) != 30 || on.RerankMultimodalTimeoutMS != 800 || on.multimodalSendCaption() {
 		t.Fatalf("multimodal overrides not honored: %+v", on)
 	}
 	for name, raw := range map[string]string{
@@ -130,19 +131,19 @@ func TestMultimodalConfigDefaultsAndBounds(t *testing.T) {
 }
 
 // Disabled (the default), round-1 requests are byte-identical to before: no
-// thumbnails field. Enabled, only the photo legs ask for thumbnails, and
-// Image-to-Image (Path A) never does.
+// thumbnails field. Enabled on the deep profile, only the photo legs ask for
+// thumbnails, and Image-to-Image (Path A) never does.
 func TestRound1ThumbnailsOnlyOnPhotoLegsWhenEnabled(t *testing.T) {
 	spaces := []quivrplugin.SearchSpace{{ID: "text-space", Role: "served", QueryModalities: []string{"text"}, Indexes: []string{"text"}},
 		{ID: "image-space", QueryModalities: []string{"text", "image"}, Indexes: []string{"image"}}}
 	newReq := func(scope []string) *quivrplugin.SearchRequest {
-		req := &quivrplugin.SearchRequest{Round: 1, Limit: 10, Spaces: spaces}
+		req := &quivrplugin.SearchRequest{Round: 1, Limit: 10, Spaces: spaces, Profile: "deep"}
 		req.Query.Text, req.Query.Mode = "harbour storm", "hybrid"
 		req.Scope.Modalities = scope
 		return req
 	}
 	off, _ := readConfig(json.RawMessage(`{}`))
-	on, _ := readConfig(json.RawMessage(`{"rerank_multimodal_endpoint":"https://gpu.example.invalid/v1/rerank-multimodal","rerank_multimodal_top_k":12}`))
+	on, _ := readConfig(json.RawMessage(`{"rerank_endpoint":"https://gpu.example.invalid/rerank","rerank_multimodal_endpoint":"https://gpu.example.invalid/v1/rerank-multimodal","rerank_multimodal_top_k":12}`))
 	for _, scope := range [][]string{nil, {"image"}, {"text"}} {
 		reqs, err := buildRound1Requests(newReq(scope), off)
 		if err != nil {
