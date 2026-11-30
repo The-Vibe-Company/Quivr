@@ -20,18 +20,32 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// leadStatementCounter counts the statements a pool sends, one per round-trip.
-type leadStatementCounter struct{ n atomic.Int64 }
+// leadStatementCounter counts the statements a pool sends, one per round-trip,
+// and among them the hydration lookups and post-read rechecks.
+type leadStatementCounter struct{ n, lookups, rechecks atomic.Int64 }
 
-func (c *leadStatementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+func (c *leadStatementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	c.n.Add(1)
+	switch {
+	case strings.Contains(data.SQL, "hits AS MATERIALIZED"):
+		c.lookups.Add(1)
+	case strings.Contains(data.SQL, "SELECT c.n,r.corpus_id"):
+		c.rechecks.Add(1)
+	}
 	return ctx
 }
 
 func (c *leadStatementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+// reset zeroes every count.
+func (c *leadStatementCounter) reset() {
+	c.n.Store(0)
+	c.lookups.Store(0)
+	c.rechecks.Store(0)
+}
+
 // leadCountedPool is a pool on the adapter database whose statements are counted.
-// Sixteen connections are enough for the former hydration to shard a search page.
+// Sixteen connections let a search page's hydration shard four ways.
 func leadCountedPool(tb testing.TB, ctx context.Context, pool *pgxpool.Pool) (*pgxpool.Pool, *leadStatementCounter) {
 	tb.Helper()
 	cfg := pool.Config().Copy()
@@ -201,22 +215,23 @@ func legacyLeads(ctx context.Context, reader content.Service, scope corpus.Scope
 	return out, nil
 }
 
-// TestWarmLeadHydrationIsOneAtomicStatement owns warm lead hydration: a search
-// page of 200 IncludeLead candidates, every blob cached, is one statement (it
-// was a sharded lookup, a recheck, a lead lookup, a sharded lead hydration and
-// a second recheck). Inline leads are exactly the legacy path's leads, cut
-// from the same cached blobs, and the one statement still enforces every
-// withdrawal, Tombstone, Record ACL and Corpus fence on hits and leads alike.
-// A cold read keeps its post-read recheck.
-func TestWarmLeadHydrationIsOneAtomicStatement(t *testing.T) {
+// TestWarmLeadHydrationIsOneAtomicSnapshot owns warm lead hydration: a search
+// page of 200 IncludeLead candidates, every blob cached, is one lookup under
+// one snapshot, sharded four ways, with no recheck (it was a sharded lookup, a
+// recheck, a lead lookup, a sharded lead hydration and a second recheck).
+// Inline leads are exactly the legacy path's leads, cut from the same cached
+// blobs, and the lookup still enforces every withdrawal, Tombstone, Record ACL
+// and Corpus fence on hits and leads alike. A cold read keeps its post-read
+// recheck.
+func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	pool := adapterPool(t, ctx)
 	f := newLeadFixture(t, ctx, pool, 61)
 	counted, statements := leadCountedPool(t, ctx, pool)
 	store := postgres.ProjectionStore{Pool: counted}
-	if !store.HydrateIsAtomic(ctx, 256) || store.HydrateIsAtomic(ctx, 257) {
-		t.Fatal("search pages up to 256 candidates must hydrate atomically, larger batches shard")
+	if !store.HydrateIsAtomic(ctx, 200) || !store.HydrateIsAtomic(ctx, 1000) {
+		t.Fatal("sharded hydration must read one snapshot")
 	}
 	reader := content.Service{Baseline: store, Blobs: f.objects, BlobCache: content.NewHydrationBlobCache(16 << 20)}
 	batch := f.candidates(true)
@@ -260,22 +275,22 @@ func TestWarmLeadHydrationIsOneAtomicStatement(t *testing.T) {
 		}
 	}
 
-	statements.n.Store(0)
+	statements.reset()
 	cold, err := reader.Hydrate(ctx, f.scope, batch)
 	if err != nil {
 		t.Fatal(err)
 	}
 	check("cold", cold, batch, nil)
-	if n := statements.n.Load(); n != 2 {
-		t.Fatalf("cold hydration sent %d statements, want one lookup and one post-read recheck", n)
+	if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 4 || r != 1 {
+		t.Fatalf("cold hydration sent %d lookups and %d rechecks, want four shards and one post-read recheck", l, r)
 	}
-	statements.n.Store(0)
+	statements.reset()
 	warm, err := reader.Hydrate(ctx, f.scope, batch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := statements.n.Load(); n != 1 {
-		t.Fatalf("warm IncludeLead hydration sent %d statements, want 1", n)
+	if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 4 || r != 0 {
+		t.Fatalf("warm IncludeLead hydration sent %d lookups and %d rechecks, want four shards and none", l, r)
 	}
 	if !reflect.DeepEqual(warm, cold) {
 		t.Fatal("warm hydration differs from cold hydration")
@@ -315,7 +330,7 @@ func TestWarmLeadHydrationIsOneAtomicStatement(t *testing.T) {
 		{SegmentID: plainRecord.segments[2].ID, GenerationID: f.generation, IncludeLead: true},
 		{SegmentID: plainRecord.segments[0].ID, GenerationID: f.generation, IncludeLead: true},
 	}
-	statements.n.Store(0)
+	statements.reset()
 	again, err := reader.Hydrate(ctx, f.scope, repeated)
 	if err != nil {
 		t.Fatal(err)
@@ -344,7 +359,7 @@ func TestWarmLeadHydrationIsOneAtomicStatement(t *testing.T) {
 		}
 	}
 
-	// Warm fences: no blob read, so no recheck; the one statement fences.
+	// Warm fences: no blob read, so no recheck; the shared snapshot fences.
 	withdrawn, tombstoned, hidden := f.records[1], f.records[2], f.records[3]
 	if _, err = pool.Exec(ctx, `UPDATE records SET withdrawn=true WHERE organization=$1 AND id=$2`, f.org, withdrawn.id); err != nil {
 		t.Fatal(err)
@@ -361,13 +376,13 @@ func TestWarmLeadHydrationIsOneAtomicStatement(t *testing.T) {
 			absent[s.ID] = true
 		}
 	}
-	statements.n.Store(0)
+	statements.reset()
 	fenced, err := reader.Hydrate(visibility.WithPrincipals(ctx, []string{"reader"}), f.scope, batch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := statements.n.Load(); n != 1 {
-		t.Fatalf("warm fenced hydration sent %d statements, want 1", n)
+	if r := statements.rechecks.Load(); r != 0 {
+		t.Fatalf("warm fenced hydration sent %d rechecks, want none", r)
 	}
 	check("warm fenced", fenced, batch, absent)
 	if denied, err := reader.Hydrate(visibility.WithPrincipals(ctx, []string{"nobody"}), f.scope, batch); err != nil || len(denied) != 0 {
@@ -396,15 +411,112 @@ func TestWarmLeadHydrationIsOneAtomicStatement(t *testing.T) {
 			}
 		})
 	}}
-	statements.n.Store(0)
+	statements.reset()
 	rechecked, err := coldReader.Hydrate(visibility.WithPrincipals(ctx, []string{"reader"}), f.scope, batch)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := statements.n.Load(); n != 2 {
-		t.Fatalf("cold fenced hydration sent %d statements, want one lookup and one post-read recheck", n)
+	if r := statements.rechecks.Load(); r != 1 {
+		t.Fatalf("cold fenced hydration sent %d rechecks, want one post-read recheck", r)
 	}
 	check("cold rechecked", rechecked, batch, absent)
+}
+
+// snapshotProbe holds the first hydration lookup until every shard's lookup
+// has started, withdrawing a Record meanwhile, and records each lookup's
+// backend.
+type snapshotProbe struct {
+	shards   int
+	withdraw func()
+	mu       sync.Mutex
+	started  int
+	backends map[uint32]bool
+	all      chan struct{}
+}
+
+func (p *snapshotProbe) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if !strings.Contains(data.SQL, "hits AS MATERIALIZED") {
+		return ctx
+	}
+	p.mu.Lock()
+	p.started++
+	first := p.started == 1
+	p.backends[conn.PgConn().PID()] = true
+	if p.started == p.shards {
+		close(p.all)
+	}
+	p.mu.Unlock()
+	if first {
+		p.withdraw()
+		select {
+		case <-p.all:
+		case <-ctx.Done():
+		}
+	}
+	return ctx
+}
+
+func (*snapshotProbe) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// TestHydrationShardsShareOneSnapshot owns sharded hydration's consistency and
+// fan-out: a search page's shards run concurrently on distinct backends, and
+// a Record withdrawn after the first shard started is still read by every
+// shard, as a single statement would read it, since the shards share the
+// leader's exported snapshot. Hydration that starts after the withdrawal
+// fences it.
+func TestHydrationShardsShareOneSnapshot(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	f := newLeadFixture(t, ctx, pool, 61)
+	batch := f.candidates(true)
+	// The next-to-last Record's candidates fall in the last shard.
+	late := f.records[len(f.records)-2]
+	probe := &snapshotProbe{shards: 4, backends: map[uint32]bool{}, all: make(chan struct{}), withdraw: func() {
+		if _, err := pool.Exec(ctx, `UPDATE records SET withdrawn=true WHERE organization=$1 AND id=$2`, f.org, late.id); err != nil {
+			t.Error(err)
+		}
+	}}
+	cfg := pool.Config().Copy()
+	cfg.MaxConns = 16
+	cfg.ConnConfig.Tracer = probe
+	probed, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probed.Close()
+	store := postgres.ProjectionStore{Pool: probed}
+	found, err := store.Hydrate(ctx, f.scope, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if probe.started != probe.shards || len(probe.backends) < 2 {
+		t.Fatalf("%d lookups on %d backends, want %d shards on concurrent backends", probe.started, len(probe.backends), probe.shards)
+	}
+	lateSegments := map[string]bool{}
+	for _, s := range late.segments {
+		lateSegments[s.ID] = true
+	}
+	lateHits := 0
+	for i, c := range batch {
+		l, ok := found[i]
+		if !ok || l.Segment.ID != c.SegmentID {
+			t.Fatalf("candidate %d (%s) missing from the shared snapshot", i, c.SegmentID)
+		}
+		if lateSegments[c.SegmentID] {
+			lateHits++
+		}
+	}
+	if lateHits == 0 || len(found) != len(batch) {
+		t.Fatalf("hydrated %d of %d, %d of the withdrawn Record; want all", len(found), len(batch), lateHits)
+	}
+	after, err := postgres.ProjectionStore{Pool: pool}.Hydrate(ctx, f.scope, batch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after) != len(batch)-lateHits {
+		t.Fatalf("after the withdrawal hydrated %d of %d, want %d", len(after), len(batch), len(batch)-lateHits)
+	}
 }
 
 func countAbsent(cs []content.Candidate, leadOf map[string]content.Segment, absent map[string]bool) int {

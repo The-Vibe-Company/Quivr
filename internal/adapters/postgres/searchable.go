@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -859,32 +861,28 @@ func (s ProjectionStore) RecheckHydration(ctx context.Context, scope corpus.Scop
 	return out, rows.Err()
 }
 
-// hydrateAtomicMax is the largest batch looked up by one statement, under
-// one snapshot. Search pages (tens to a couple of hundred unique candidates)
-// stay atomic, so a warm search whose blobs are all cached needs no recheck.
-const hydrateAtomicMax = 256
+// hydrateShardMin is the fewest candidates one hydration shard looks up.
+// Smaller batches stay one statement on one connection: their few cold seeks
+// do not repay a shared snapshot's extra round-trips. A newsroom search page
+// (about 200 candidates plus their leads) shards four ways, so its cold
+// random page reads run on four backends instead of serially on one.
+const hydrateShardMin = 32
 
-// hydrateMaxShards caps per-search connection fan-out for larger batches;
-// pool sizing further bounds it to at most a quarter of MaxConns so
-// concurrent searches do not starve the pool. Shards overlap cold random page
-// reads across storage I/O queues.
+// hydrateMaxShards caps per-search connection fan-out; pool sizing further
+// bounds it to at most a quarter of MaxConns so concurrent searches do not
+// starve the pool. Shards overlap cold random page reads across storage I/O
+// queues.
 const hydrateMaxShards = 4
 
 func hydrateShards(candidates int, maxConns int32) int {
-	if candidates <= hydrateAtomicMax || maxConns < 4 {
-		return 1
-	}
-	return max(1, min(hydrateMaxShards, int(maxConns/4)))
+	return max(1, min(hydrateMaxShards, int(maxConns/4), candidates/hydrateShardMin))
 }
 
-// HydrateIsAtomic reports whether Hydrate for candidates executes under a
-// single snapshot/connection rather than fanning out across independent shards.
-func (s ProjectionStore) HydrateIsAtomic(ctx context.Context, candidates int) bool {
-	if s.Pool == nil || database(ctx, s.Pool) != s.Pool {
-		return true
-	}
-	return hydrateShards(candidates, s.Pool.Config().MaxConns) == 1
-}
+// HydrateIsAtomic reports that Hydrate reads every batch under one snapshot:
+// a single statement, or shards that share the snapshot of the first one
+// (hydrateSnapshotShards). A warm search whose blobs are all cached therefore
+// needs no recheck, whatever its size.
+func (ProjectionStore) HydrateIsAtomic(context.Context, int) bool { return true }
 
 // HydratesLeads reports that Hydrate resolves Candidate.IncludeLead inline.
 func (ProjectionStore) HydratesLeads() bool { return true }
@@ -892,22 +890,57 @@ func (ProjectionStore) HydratesLeads() bool { return true }
 var _ content.LeadHydrator = ProjectionStore{}
 
 // Hydrate looks a batch of candidates up with response and packed-source
-// fields, and the leads candidates ask for, in one statement. Batches over
-// hydrateAtomicMax outside a transaction fan out across a bounded slice of
-// pool connections so cold random seeks execute concurrently. A candidate
-// outside the caller's Corpora is absent, as if it did not exist.
+// fields, and the leads candidates ask for. Batches of at least
+// 2*hydrateShardMin candidates outside a transaction fan out across a bounded
+// slice of pool connections that share one snapshot, so cold random seeks
+// execute concurrently and the result is the one a single statement reads. A
+// candidate outside the caller's Corpora is absent, as if it did not exist.
 func (s ProjectionStore) Hydrate(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
 	if len(cs) == 0 {
 		return map[int]content.Located{}, nil
 	}
-	shards := 1
-	if s.Pool != nil && database(ctx, s.Pool) == s.Pool {
-		shards = hydrateShards(len(cs), s.Pool.Config().MaxConns)
+	db := database(ctx, s.Pool)
+	if s.Pool != nil && db == s.Pool {
+		if shards := hydrateShards(len(cs), s.Pool.Config().MaxConns); shards > 1 {
+			return s.hydrateSnapshotShards(ctx, scope, cs, shards)
+		}
 	}
-	if shards == 1 {
-		return s.hydrateBatch(ctx, scope, cs)
+	return s.hydrateBatch(ctx, db, scope, cs)
+}
+
+// hydrateSnapshotBeginSQL opens a shard's transaction: REPEATABLE READ reads
+// one snapshot for the whole transaction, READ ONLY takes no lock or XID.
+const hydrateSnapshotBeginSQL = `BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY`
+
+// snapshotID matches the identifiers pg_export_snapshot returns, the only text
+// SET TRANSACTION SNAPSHOT (which takes no parameter) receives.
+var snapshotID = regexp.MustCompile(`^[0-9A-Fa-f]+(-[0-9A-Fa-f]+)+$`)
+
+// hydrateSnapshotShards hydrates cs in shards contiguous chunks under one
+// snapshot. The leader opens a read-only transaction and exports its snapshot;
+// each follower that obtains a pool connection imports it and pulls chunks
+// from the same queue as the leader. The leader alone can drain the queue, so
+// a busy pool degrades to the single connection a statement would use and
+// never waits on a connection while holding one. A follower that cannot join
+// (no connection before the queue is drained, or the leader already
+// finished) takes no chunk. When the snapshot cannot be exported, as behind a
+// pooler or server that refuses it, the batch is one statement.
+func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus.Scope, cs []content.Candidate, shards int) (map[int]content.Located, error) {
+	leader, err := s.Pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
 	}
-	subs, offsets := make([][]content.Candidate, shards), make([]int, shards)
+	snapshot, err := exportSnapshot(ctx, leader)
+	if err != nil {
+		leader.Release()
+		if ctx.Err() != nil {
+			return nil, err
+		}
+		return s.hydrateBatch(ctx, s.Pool, scope, cs)
+	}
+	defer endSnapshot(ctx, leader)
+
+	chunks, offsets := make([][]content.Candidate, shards), make([]int, shards)
 	base, rem := len(cs)/shards, len(cs)%shards
 	offset := 0
 	for i := range shards {
@@ -915,14 +948,49 @@ func (s ProjectionStore) Hydrate(ctx context.Context, scope corpus.Scope, cs []c
 		if i < rem {
 			size++
 		}
-		subs[i], offsets[i] = cs[offset:offset+size], offset
+		chunks[i], offsets[i] = cs[offset:offset+size], offset
 		offset += size
 	}
 	results := make([]map[int]content.Located, shards)
-	if err := runShards(ctx, shards, func(ctx context.Context, i int) error {
-		rows, err := s.hydrateBatch(ctx, scope, subs[i])
-		results[i] = rows
-		return err
+	var next atomic.Int64
+	work := func(ctx context.Context, db querier) error {
+		for {
+			i := int(next.Add(1)) - 1
+			if i >= shards {
+				return nil
+			}
+			rows, err := s.hydrateBatch(ctx, db, scope, chunks[i])
+			if err != nil {
+				return err
+			}
+			results[i] = rows
+		}
+	}
+	// drained stops followers still waiting for a connection once the leader
+	// has found the queue empty.
+	drained, drain := context.WithCancel(context.Background())
+	defer drain()
+	if err = runShards(ctx, shards, func(ctx context.Context, i int) error {
+		if i == 0 {
+			defer drain()
+			return work(ctx, leader)
+		}
+		waiting, stop := context.WithCancel(ctx)
+		defer stop()
+		defer context.AfterFunc(drained, stop)()
+		conn, err := s.Pool.Acquire(waiting)
+		if err != nil {
+			return nil
+		}
+		if next.Load() >= int64(shards) {
+			conn.Release()
+			return nil
+		}
+		defer endSnapshot(ctx, conn)
+		if _, err = conn.Exec(ctx, hydrateSnapshotBeginSQL+"; SET TRANSACTION SNAPSHOT '"+snapshot+"'"); err != nil {
+			return nil
+		}
+		return work(ctx, conn)
 	}); err != nil {
 		return nil, err
 	}
@@ -933,6 +1001,30 @@ func (s ProjectionStore) Hydrate(ctx context.Context, scope corpus.Scope, cs []c
 		}
 	}
 	return out, nil
+}
+
+// exportSnapshot opens the leader's read-only transaction on conn and returns
+// its exported snapshot. On failure conn's transaction is rolled back.
+func exportSnapshot(ctx context.Context, conn *pgxpool.Conn) (string, error) {
+	var snapshot string
+	_, err := conn.Exec(ctx, hydrateSnapshotBeginSQL)
+	if err == nil {
+		err = conn.QueryRow(ctx, `SELECT pg_export_snapshot()`).Scan(&snapshot)
+	}
+	if err == nil && !snapshotID.MatchString(snapshot) {
+		err = fmt.Errorf("postgres: unexpected snapshot identifier %q", snapshot)
+	}
+	if err != nil {
+		_, _ = conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+	}
+	return snapshot, err
+}
+
+// endSnapshot ends a shard's read-only transaction and releases its
+// connection; the pool closes a connection left inside a transaction.
+func endSnapshot(ctx context.Context, conn *pgxpool.Conn) {
+	_, _ = conn.Exec(context.WithoutCancel(ctx), "ROLLBACK")
+	conn.Release()
 }
 
 // errShardPanicked reports a shard that panicked; the panic is logged.
@@ -981,13 +1073,13 @@ func runShards(ctx context.Context, n int, run func(context.Context, int) error)
 	return firstErr
 }
 
-func (s ProjectionStore) hydrateBatch(ctx context.Context, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
+func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
 	out := map[int]content.Located{}
 	if len(cs) == 0 {
 		return out, nil
 	}
 	acl, args := hydrationVisibility(ctx, scope, cs, true)
-	rows, err := database(ctx, s.Pool).Query(ctx, hydrateSQL(acl), args...)
+	rows, err := db.Query(ctx, hydrateSQL(acl), args...)
 	if err != nil {
 		return nil, err
 	}
