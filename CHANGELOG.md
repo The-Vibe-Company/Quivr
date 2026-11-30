@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.10.2](https://github.com/The-Vibe-Company/quivr/compare/v2.10.1...v2.10.2) (2026-11-30)
+
+
+### Performance Improvements
+
+* **facets:** count snapshot fields in one filter-values pass ([#4176](https://github.com/The-Vibe-Company/quivr/issues/4176)) ([e249504](https://github.com/The-Vibe-Company/quivr/commit/e249504dba31c37d6fe1ae9838d6fc6e71ef2744))
+* **modal:** overlap embed CPU preprocessing with the GPU forward (1-deep prefetch) ([#4171](https://github.com/The-Vibe-Company/quivr/issues/4171)) ([976f392](https://github.com/The-Vibe-Company/quivr/commit/976f392f55eb0b6f8bb32fc43c32cb3ebdb8cbf1))
+* **search:** shard cold hydration under one shared snapshot ([#4177](https://github.com/The-Vibe-Company/quivr/issues/4177)) ([951ceec](https://github.com/The-Vibe-Company/quivr/commit/951ceec8108fad1332caf085ae2dfbb76e06e401))
+* **text-embed:** send 32-image requests and route live uploads on the live lane ([#4170](https://github.com/The-Vibe-Company/quivr/issues/4170)) ([7570882](https://github.com/The-Vibe-Company/quivr/commit/757088205072634468f1a9af7e80051961a515b5))
+* **weaviate:** coalesce concurrent bulk Publish calls into one batch ([#4172](https://github.com/The-Vibe-Company/quivr/issues/4172)) ([64449e8](https://github.com/The-Vibe-Company/quivr/commit/64449e8ae7a55c5cba06fc62c461cebce50b497f))
+* **weaviate:** coalesce concurrent bulk PublishEmbeddings calls into one batch ([#4175](https://github.com/The-Vibe-Company/quivr/issues/4175)) ([3266f52](https://github.com/The-Vibe-Company/quivr/commit/3266f520bcec8d70ffe33e8d1f5b3a40d8612347))
+
 ## [2.10.1](https://github.com/The-Vibe-Company/quivr/compare/v2.10.0...v2.10.1) (2026-11-30)
 
 
