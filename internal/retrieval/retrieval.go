@@ -388,23 +388,33 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		return out, err
 	}
 	started := time.Now()
-	if err := s.Routing.Authorize(ctx, scope, q.CorpusIDs); err != nil {
-		elapsed := time.Since(started)
-		out.Usage = &Usage{Elapsed: elapsed, Phases: Phases{Routing: elapsed}}
-		return out, err
-	}
-	if q.QueryBlobID != "" {
-		if err := s.verifyQueryBlob(ctx, scope.Organization, q.QueryBlobID); err != nil {
-			return out, err
-		}
-	}
-	// Each Corpus's routing is read independently; the routes are then judged
+	// Authorization and each Corpus's routing are independent reads of the
+	// caller's Organization, so they share one round trip. No route is judged
+	// or used unless authorization, then the query Blob, passed: a refusal
+	// cancels the routing reads and decides the error. The routes are judged
 	// in request order, so the lowest failing Corpus decides the error.
+	authorized := false
 	generations := make([]content.Generation, len(q.CorpusIDs))
-	errs := readEach(ctx, len(q.CorpusIDs), "routing.generation", func(ctx context.Context, i int) (err error) {
+	errs, leadErr := readEachBeside(ctx, "routing.authorize", func(ctx context.Context) error {
+		if err := s.Routing.Authorize(ctx, scope, q.CorpusIDs); err != nil {
+			return err
+		}
+		authorized = true
+		if q.QueryBlobID == "" {
+			return nil
+		}
+		return s.verifyQueryBlob(ctx, scope.Organization, q.QueryBlobID)
+	}, len(q.CorpusIDs), "routing.generation", func(ctx context.Context, i int) (err error) {
 		generations[i], err = s.Routing.Generation(ctx, scope.Organization, q.CorpusIDs[i])
 		return err
 	})
+	if leadErr != nil {
+		if !authorized {
+			elapsed := time.Since(started)
+			out.Usage = &Usage{Elapsed: elapsed, Phases: Phases{Routing: elapsed}}
+		}
+		return out, leadErr
+	}
 	routes := make([]Route, 0, len(q.CorpusIDs))
 	served := ""
 	for i, id := range q.CorpusIDs {
