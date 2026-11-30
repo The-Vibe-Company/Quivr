@@ -58,9 +58,10 @@ class Lane(enum.IntEnum):
 LANE_NAMES = {Lane.L0: 'live-interactive', Lane.L1: 'live-async', Lane.L2: 'bulk'}
 PRIORITY_LANES = {'live': Lane.L0, 'async': Lane.L1, 'bulk': Lane.L2}
 PRIORITY_HEADER = b'x-quivr-priority'
-# A request with no explicit priority is live when it is a single or small batch (a search query),
-# and bulk otherwise (a 32-text ingest or rebuild batch).
-SMALL_LIVE_BATCH = 4
+# A request with no explicit priority is live only for single-item calls (a search query),
+# and bulk for multi-item document batches so small document tails pool in L2 instead of
+# preempting L0 with tiny GPU slices.
+SMALL_LIVE_BATCH = 1
 
 
 class InvalidRequest(ValueError):
@@ -180,12 +181,12 @@ class AimdThrottle:
 class SchedulerConfig:
     l0_token_budget: int = 4096
     l1_token_budget: int = 8192
-    bulk_token_budget_initial: int = 16384
-    bulk_token_budget_min: int = 8192  # keep >=12-16 passages per H100 slice so eager overhead never traps L2 at batch=1
-    bulk_token_budget_cap: int = 32768
+    bulk_token_budget_initial: int = 32768
+    bulk_token_budget_min: int = 16384  # keep >=32-64 passages per H100 slice so eager overhead never traps L2
+    bulk_token_budget_cap: int = 65536
     l0_wait_target_ms: float = 50.0
-    l2_queue_cap_units: int = 4096
-    slice_target_ms: float = 120.0  # bulk micro-batch wall time the budget is trimmed to
+    l2_queue_cap_units: int = 8192
+    slice_target_ms: float = 150.0  # bulk micro-batch wall time the budget is trimmed to
     classify_chunk_alerts: int = 16  # canonical pairs are all full length: bound one slice
     l1_starvation_ms: float = 500.0  # an L1 head this old goes ahead of L0 (once)
     l2_starvation_ms: float = 2000.0  # an L2 head this old goes ahead of L0 (once)
@@ -355,11 +356,14 @@ class PriorityScheduler:
                 if lane is Lane.L2:
                     taken = {id(unit) for unit in chosen}
                     # Top up sparse L2 slices with nearby same-modality buckets within budget so
-                    # mixed-length requests never shatter into many tiny GPU calls.
+                    # mixed-length requests never shatter into tiny GPU calls, while capping
+                    # bucket widening once a slice already has >= 16 items to avoid padding waste.
                     nearby = [u for u in queue if id(u) not in taken and u.key is not None and u.key[0] == modality]
                     nearby.sort(key=lambda u: abs(u.key[1] - bucket))
                     for unit in nearby:
                         next_bucket = max(max_bucket, unit.key[1])
+                        if len(chosen) >= 16 and next_bucket > 2 * bucket:
+                            continue
                         if (len(chosen) + 1) * next_bucket > budget:
                             continue
                         chosen.append(unit)
@@ -660,8 +664,8 @@ class ScoreRequest:
 
 
 def estimate_tokens_by_bytes(texts):
-    """Fallback length estimate (about three UTF-8 bytes per token) when no tokenizer is available."""
-    return [max(1, -(-len(text.encode('utf-8')) // 3)) for text in texts]
+    """Fallback length estimate (about four UTF-8 bytes per token) when no tokenizer is available."""
+    return [max(1, -(-len(text.encode('utf-8')) // 4)) for text in texts]
 
 
 class InferenceFrontend:

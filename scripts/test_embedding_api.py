@@ -159,7 +159,7 @@ class EmbeddingAPITest(unittest.IsolatedAsyncioTestCase):
         for patch_body, param in [({'model': 'other'}, 'model'), ({'dimensions': True}, 'dimensions'),
                                   ({'dimensions': 256}, 'dimensions'), ({'input': []}, 'input'),
                                   ({'input': [1]}, 'input'), ({'input': ['']}, 'input'),
-                                  ({'input': ['x'] * 33}, 'input'),
+                                  ({'input': ['x'] * 65}, 'input'),
                                   ({'input': ['é' * (16 * 1024 + 1)]}, 'input'),
                                   ({'input': ['\x00']}, 'input'), ({'input': ['\ud800']}, 'input'),
                                   ({'input': [{'type': 'text', 'text': 'dict'}]}, 'input'),
@@ -172,7 +172,7 @@ class EmbeddingAPITest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body['error']['param'], param)
                 inference.assert_not_called()
         for raw in (b'[]', b'null', b'{', b'{"model":"other","model":"google/embeddinggemma-2","input":"a"}',
-                    b'x' * (8 * 1024 * 1024 + 1), b'[' * 10000 + b'0' + b']' * 10000):
+                    b'x' * (16 * 1024 * 1024 + 1), b'[' * 10000 + b'0' + b']' * 10000):
             status, _, inference, _ = await self.request(raw=raw)
             self.assertEqual(status, 400)
             inference.assert_not_called()
@@ -324,8 +324,8 @@ class EmbeddingAPITest(unittest.IsolatedAsyncioTestCase):
             ('decoded_over_4mib', [_image_item('image/jpeg', oversized_img)]),
             ('nine_images', [_image_item()] * 9),
             ('mixed_nine_images', ['ok'] + [_image_item()] * 9),
-            ('total_over_32', ['t'] * 25 + [_image_item()] * 8),
-            ('text_over_32', [{'type': 'text', 'text': 'x'}] * 33),
+            ('total_over_64', ['t'] * 57 + [_image_item()] * 8),
+            ('text_over_64', [{'type': 'text', 'text': 'x'}] * 65),
             ('unknown_text_key', [{'type': 'text', 'text': 'ok', 'extra': 1}]),
             ('missing_text_key', [{'type': 'text'}]),
             ('unknown_image_key', [_image_item(extra='nope')]),

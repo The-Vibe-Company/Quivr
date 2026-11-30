@@ -101,7 +101,7 @@ gpu_image = (
                                      ['*.bin', '*.h5', '*.msgpack', '*.ot', 'onnx/*']))
     .run_function(cache_model, args=(RERANKER_MODEL, RERANKER_REVISION, RERANKER_LICENSE, '/models/reranker',
                                      None, ['README.md', '*.json', '*.txt', '*.model', '*.safetensors']))
-    .env({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1'}))
+    .env({'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'TOKENIZERS_PARALLELISM': 'true'}))
 
 
 def _cache_seq_length(cache):
@@ -192,14 +192,30 @@ class Inference:
 
     def _embed_slice(self, modality, payloads):
         import numpy as np
-        vectors = self.embedder.encode(payloads, prompt='', batch_size=len(payloads), show_progress_bar=False,
-                                       convert_to_numpy=True, normalize_embeddings=True)
-        if vectors.shape != (len(payloads), core.emb.DIMENSIONS):
-            raise RuntimeError('unexpected embedding shape')
-        # float32 and row-wise L2 re-normalization remove bfloat16 norm jitter.
-        vectors = vectors.astype(np.float32)
-        vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
-        return vectors.tolist()
+        import torch
+        if modality == 'text':
+            preprocess = getattr(self.embedder, 'preprocess', self.embedder.tokenize)
+            features = preprocess(payloads)
+            features = {
+                key: value.to('cuda', non_blocking=True) if isinstance(value, torch.Tensor) else value
+                for key, value in features.items()
+            }
+            embeddings = self.embedder(features)['sentence_embedding']
+            if embeddings.shape != (len(payloads), core.emb.DIMENSIONS):
+                raise RuntimeError('unexpected embedding shape')
+            embeddings = torch.nn.functional.normalize(embeddings.float(), p=2, dim=1, eps=1e-12)
+            vectors = np.ascontiguousarray(embeddings.cpu().numpy(), dtype='<f4')
+        else:
+            vectors = self.embedder.encode(payloads, prompt='', batch_size=len(payloads), show_progress_bar=False,
+                                           convert_to_numpy=True, normalize_embeddings=True)
+            if vectors.shape != (len(payloads), core.emb.DIMENSIONS):
+                raise RuntimeError('unexpected embedding shape')
+            # float32 and row-wise L2 re-normalization remove bfloat16 norm jitter.
+            vectors = np.ascontiguousarray(vectors, dtype='<f4')
+            vectors /= np.maximum(np.linalg.norm(vectors, axis=1, keepdims=True), 1e-12)
+        if not np.isfinite(vectors).all():
+            raise RuntimeError('non-finite embeddings')
+        return [row.tobytes() for row in vectors]
 
     def _prepare(self, request):
         """Token ids per pair, or None when even the instruction and an alert overflow the window."""
