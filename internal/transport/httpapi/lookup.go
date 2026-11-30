@@ -1,0 +1,102 @@
+package httpapi
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"sync"
+
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/publicerr"
+	transport "github.com/The-Vibe-Company/quivr/internal/transport/generated"
+)
+
+// lookupConcurrency bounds the entries of one lookup read at the same time,
+// so a full request costs about as much as a few single reads in parallel.
+const lookupConcurrency = 8
+
+// handleLookupRecords answers POST /v0/records/lookup: each entry runs the
+// getRecord read and, when it names a Version, the getVersion read, with the
+// caller's scope and principals, so an entry is answered exactly as those
+// reads would answer it.
+func (a *API) handleLookupRecords(w http.ResponseWriter, r *http.Request, scope corpus.Scope) {
+	raw, ok := decodeRequest(w, r, a.schemas["RecordLookupRequest"])
+	if !ok {
+		return
+	}
+	var request transport.RecordLookupRequest
+	b, err := json.Marshal(raw)
+	if err == nil {
+		err = json.Unmarshal(b, &request)
+	}
+	if err != nil {
+		writeError(w, publicerr.InvalidSchema, nil)
+		return
+	}
+	// A key that may not read Records or Versions is refused whole, as each
+	// single read would refuse it, before any entry is attempted.
+	if err := scope.Require(corpus.ActionContentRecord); err != nil {
+		writeError(w, err, publicerr.ContentUnavailable)
+		return
+	}
+	for _, entry := range request.Items {
+		if entry.VersionId != nil {
+			if err := scope.Require(corpus.ActionContentVersion); err != nil {
+				writeError(w, err, publicerr.ContentUnavailable)
+				return
+			}
+			break
+		}
+	}
+	ctx := r.Context()
+	items := make([]transport.RecordLookupItem, len(request.Items))
+	next := make(chan int)
+	var wg sync.WaitGroup
+	for range min(lookupConcurrency, len(request.Items)) {
+		wg.Go(func() {
+			for i := range next {
+				items[i] = a.lookupEntry(ctx, scope, i, request.Items[i])
+			}
+		})
+	}
+	for i := range request.Items {
+		next <- i
+	}
+	close(next)
+	wg.Wait()
+	send(w, 200, transport.RecordLookupResult{Items: items})
+}
+
+// lookupEntry reads one entry; its refusal is audited like the single read's.
+func (a *API) lookupEntry(ctx context.Context, scope corpus.Scope, index int, entry transport.RecordLookupEntry) transport.RecordLookupItem {
+	fail := func(err error) transport.RecordLookupItem {
+		status, e := errorResponse(err, publicerr.ContentUnavailable)
+		if auditErr := a.auditEmbeddedRefusal(ctx, status, e.Code); auditErr != nil {
+			_, e = errorResponse(publicerr.StorageUnavailable, nil)
+		}
+		correlateError(ctx, &e)
+		return transport.RecordLookupItem{Index: index, Error: &e}
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	record, err := a.Content.Record(ctx, scope, entry.RecordId)
+	if err != nil {
+		return fail(err)
+	}
+	wire := recordToTransport(record)
+	item := transport.RecordLookupItem{Index: index, Record: &wire}
+	if entry.VersionId == nil {
+		return item
+	}
+	version, err := a.Content.Version(ctx, scope, entry.RecordId, *entry.VersionId)
+	if err != nil {
+		return fail(err)
+	}
+	v, err := versionToTransport(version)
+	if err != nil {
+		return fail(err)
+	}
+	item.Version = &v
+	return item
+}

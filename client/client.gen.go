@@ -3153,6 +3153,34 @@ type RecordCount struct {
 	ObservedAt  *time.Time `json:"observed_at,omitempty"`
 }
 
+// RecordLookupEntry defines model for RecordLookupEntry.
+type RecordLookupEntry struct {
+	RecordId string `json:"record_id"`
+
+	// VersionId A Version of this Record to read as well, such as a search hit's version_id.
+	VersionId *string `json:"version_id,omitempty"`
+}
+
+// RecordLookupItem defines model for RecordLookupItem.
+type RecordLookupItem struct {
+	Error *Error `json:"error,omitempty"`
+
+	// Index Position of the entry in the request.
+	Index   int      `json:"index"`
+	Record  *Record  `json:"record,omitempty"`
+	Version *Version `json:"version,omitempty"`
+}
+
+// RecordLookupRequest defines model for RecordLookupRequest.
+type RecordLookupRequest struct {
+	Items []RecordLookupEntry `json:"items"`
+}
+
+// RecordLookupResult defines model for RecordLookupResult.
+type RecordLookupResult struct {
+	Items []RecordLookupItem `json:"items"`
+}
+
 // RecordPage defines model for RecordPage.
 type RecordPage struct {
 	ExcludedCorpora *[]CorpusExclusion `json:"excluded_corpora,omitempty"`
@@ -4367,6 +4395,9 @@ type IngestRecordJSONRequestBody = IngestCommand
 // IngestBatchJSONRequestBody defines body for IngestBatch for application/json ContentType.
 type IngestBatchJSONRequestBody = BatchRequest
 
+// LookupRecordsJSONRequestBody defines body for LookupRecords for application/json ContentType.
+type LookupRecordsJSONRequestBody = RecordLookupRequest
+
 // WithdrawRecordJSONRequestBody defines body for WithdrawRecord for application/json ContentType.
 type WithdrawRecordJSONRequestBody = WithdrawalCommand
 
@@ -5461,6 +5492,18 @@ type ClientInterface interface {
 	//
 	// Count of one Corpus's authorized Records. Time-bounded counts are exact within a two-second query budget; larger windows return non-retryable 422 record_count_too_broad and require narrower bounds. Unbounded counts probe at most 10001 identities: up to 10000 are exact, larger Corpora return stored catalog totals with approximate=true. complete=false means initialization has not finished; incomplete zeros must not be presented as empty. observed_at names the independent read snapshot. Includes withdrawn Records, as the listing does. Records without a current Version are counted only when neither bound is supplied. Uses content:read and the same Corpus scope as listRecords. This is an independent read, not a snapshot shared with listing pages. Equal bounds count zero; reversed bounds, malformed dates, duplicate or unknown parameters return 422 invalid_query.
 	CountRecords(ctx context.Context, params *CountRecordsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// LookupRecordsWithBody performs a POST /v0/records/lookup (the `LookupRecords` operationId) request,
+	// with any type of body and a specified content type.
+	//
+	// Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would. HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version does not reports that Version's Error and no Record. Repeated entries are answered independently. Clients that meet 404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.
+	LookupRecordsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// LookupRecords performs a POST /v0/records/lookup (the `LookupRecords` operationId) request.
+	// Takes a body of the `application/json` content type.
+	//
+	// Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would. HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version does not reports that Version's Error and no Record. Repeated entries are answered independently. Clients that meet 404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.
+	LookupRecords(ctx context.Context, body LookupRecordsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// WithdrawRecordWithBody performs a POST /v0/records/withdrawals (the `WithdrawRecord` operationId) request,
 	// with any type of body and a specified content type.
@@ -7347,6 +7390,38 @@ func (c *Client) IngestBatch(ctx context.Context, body IngestBatchJSONRequestBod
 // Count of one Corpus's authorized Records. Time-bounded counts are exact within a two-second query budget; larger windows return non-retryable 422 record_count_too_broad and require narrower bounds. Unbounded counts probe at most 10001 identities: up to 10000 are exact, larger Corpora return stored catalog totals with approximate=true. complete=false means initialization has not finished; incomplete zeros must not be presented as empty. observed_at names the independent read snapshot. Includes withdrawn Records, as the listing does. Records without a current Version are counted only when neither bound is supplied. Uses content:read and the same Corpus scope as listRecords. This is an independent read, not a snapshot shared with listing pages. Equal bounds count zero; reversed bounds, malformed dates, duplicate or unknown parameters return 422 invalid_query.
 func (c *Client) CountRecords(ctx context.Context, params *CountRecordsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewCountRecordsRequest(c.Server, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// LookupRecordsWithBody performs a POST /v0/records/lookup (the `LookupRecords` operationId) request,
+// with any type of body and a specified content type.
+//
+// Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would. HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version does not reports that Version's Error and no Record. Repeated entries are answered independently. Clients that meet 404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.
+func (c *Client) LookupRecordsWithBody(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewLookupRecordsRequestWithBody(c.Server, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// LookupRecords performs a POST /v0/records/lookup (the `LookupRecords` operationId) request.
+// Takes a body of the `application/json` content type.
+//
+// Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would. HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version does not reports that Version's Error and no Record. Repeated entries are answered independently. Clients that meet 404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.
+func (c *Client) LookupRecords(ctx context.Context, body LookupRecordsJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewLookupRecordsRequest(c.Server, body)
 	if err != nil {
 		return nil, err
 	}
@@ -12146,6 +12221,46 @@ func NewCountRecordsRequest(server string, params *CountRecordsParams) (*http.Re
 	return req, nil
 }
 
+// NewLookupRecordsRequest calls the generic LookupRecords builder with application/json body
+func NewLookupRecordsRequest(server string, body LookupRecordsJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewLookupRecordsRequestWithBody(server, "application/json", bodyReader)
+}
+
+// NewLookupRecordsRequestWithBody constructs an http.Request for the LookupRecords method, with any body, and a specified content type
+func NewLookupRecordsRequestWithBody(server string, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := fmt.Sprintf("/v0/records/lookup")
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
 // NewWithdrawRecordRequest calls the generic WithdrawRecord builder with application/json body
 func NewWithdrawRecordRequest(server string, body WithdrawRecordJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -14074,6 +14189,20 @@ type ClientWithResponsesInterface interface {
 	//
 	// Returns a wrapper object for the known response body format(s).
 	CountRecordsWithResponse(ctx context.Context, params *CountRecordsParams, reqEditors ...RequestEditorFn) (*CountRecordsResponse, error)
+
+	// LookupRecordsWithBodyWithResponse performs a POST /v0/records/lookup (the `LookupRecords` operationId) request,
+	// with any type of body and a specified content type.
+	//
+	// Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would. HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version does not reports that Version's Error and no Record. Repeated entries are answered independently. Clients that meet 404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	LookupRecordsWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*LookupRecordsResponse, error)
+
+	// LookupRecordsWithResponse performs a POST /v0/records/lookup (the `LookupRecords` operationId) request.
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would. HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version does not reports that Version's Error and no Record. Repeated entries are answered independently. Clients that meet 404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.
+	LookupRecordsWithResponse(ctx context.Context, body LookupRecordsJSONRequestBody, reqEditors ...RequestEditorFn) (*LookupRecordsResponse, error)
 
 	// WithdrawRecordWithBodyWithResponse performs a POST /v0/records/withdrawals (the `WithdrawRecord` operationId) request,
 	// with any type of body and a specified content type.
@@ -18172,6 +18301,54 @@ func (r CountRecordsResponse) ContentType() string {
 	return ""
 }
 
+type LookupRecordsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *RecordLookupResult
+	// JSONDefault the response for an HTTP default `application/json` response
+	JSONDefault *Error
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r LookupRecordsResponse) GetJSON200() *RecordLookupResult {
+	return r.JSON200
+}
+
+// GetJSONDefault returns the response for an HTTP default `application/json` response
+func (r LookupRecordsResponse) GetJSONDefault() *Error {
+	return r.JSONDefault
+}
+
+// GetBody returns the raw response body bytes
+func (r LookupRecordsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r LookupRecordsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r LookupRecordsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r LookupRecordsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type WithdrawRecordResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -20840,6 +21017,32 @@ func (c *ClientWithResponses) CountRecordsWithResponse(ctx context.Context, para
 		return nil, err
 	}
 	return ParseCountRecordsResponse(rsp)
+}
+
+// LookupRecordsWithBodyWithResponse performs a POST /v0/records/lookup (the `LookupRecords` operationId) request,
+// with any type of body and a specified content type.
+//
+// Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would. HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version does not reports that Version's Error and no Record. Repeated entries are answered independently. Clients that meet 404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.
+//
+// Returns a wrapper object for the known response body format(s).
+func (c *ClientWithResponses) LookupRecordsWithBodyWithResponse(ctx context.Context, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*LookupRecordsResponse, error) {
+	rsp, err := c.LookupRecordsWithBody(ctx, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseLookupRecordsResponse(rsp)
+}
+
+// LookupRecordsWithResponse performs a POST /v0/records/lookup (the `LookupRecords` operationId) request.
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would. HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version does not reports that Version's Error and no Record. Repeated entries are answered independently. Clients that meet 404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.
+func (c *ClientWithResponses) LookupRecordsWithResponse(ctx context.Context, body LookupRecordsJSONRequestBody, reqEditors ...RequestEditorFn) (*LookupRecordsResponse, error) {
+	rsp, err := c.LookupRecords(ctx, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseLookupRecordsResponse(rsp)
 }
 
 // WithdrawRecordWithBodyWithResponse performs a POST /v0/records/withdrawals (the `WithdrawRecord` operationId) request,
@@ -24078,6 +24281,39 @@ func ParseCountRecordsResponse(rsp *http.Response) (*CountRecordsResponse, error
 	switch {
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
 		var dest RecordCount
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && true:
+		var dest Error
+		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSONDefault = &dest
+
+	}
+
+	return response, nil
+}
+
+// ParseLookupRecordsResponse parses an HTTP response from a LookupRecordsWithResponse call
+func ParseLookupRecordsResponse(rsp *http.Response) (*LookupRecordsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &LookupRecordsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest RecordLookupResult
 		if err := json.Unmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

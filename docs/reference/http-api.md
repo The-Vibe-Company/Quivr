@@ -26,6 +26,7 @@ Every endpoint requires `ApiKey` unless it says otherwise.
 | [`GET /v0/records`](#get-v0records) | `listRecords` | `content:read` |
 | [`GET /v0/records/count`](#get-v0recordscount) | `countRecords` | `content:read` |
 | [`POST /v0/records/batch`](#post-v0recordsbatch) | `ingestBatch` | `content:write` |
+| [`POST /v0/records/lookup`](#post-v0recordslookup) | `lookupRecords` | `content:read` |
 | [`POST /v0/records/withdrawals`](#post-v0recordswithdrawals) | `withdrawRecord` | `content:write` |
 | [`GET /v0/records/{record_id}`](#get-v0recordsrecord_id) | `getRecord` | `content:read` |
 | [`GET /v0/records/{record_id}/versions/{version_id}`](#get-v0recordsrecord_idversionsversion_id) | `getVersion` | `content:read` |
@@ -220,6 +221,21 @@ Initial bound: 100 entries (413 batch_too_large), envelope 10 MiB (413 request_t
 | Status | Body | Description |
 | --- | --- | --- |
 | `200` | `application/json` [`BatchResult`](#batchresult) | Successful response |
+| `default` | `application/json` [`Error`](#error) | Structured error. 400 malformed; 401 unauthenticated; 403 forbidden action; 404 absent or inaccessible; 409 conflict; 413 oversized; 422 invalid input; 429 throttled; 503 temporary failure. |
+
+#### `POST /v0/records/lookup`
+
+Operation `lookupRecords`. Requires `content:read`.
+
+Read up to 100 Records, and optionally one Version of each, in one request. Each entry runs the same authorized reads as getRecord and, when version_id is given, getVersion: the same Organization, Corpus, Record ACL, archive and withdrawal rules apply, and an entry that is absent or inaccessible answers not_found exactly as the single read would. HTTP 200 carries one result per requested entry, in request order, with either the Record (and the Version when one was asked for) or the Error the single reads would have returned. A Record that resolves but whose requested Version does not reports that Version's Error and no Record. Repeated entries are answered independently. Clients that meet 404 or 405 on this route, such as during a rolling upgrade, can fall back to getRecord and getVersion.
+
+**Request body** (required): `application/json` [`RecordLookupRequest`](#recordlookuprequest)
+
+**Responses**
+
+| Status | Body | Description |
+| --- | --- | --- |
+| `200` | `application/json` [`RecordLookupResult`](#recordlookupresult) | Successful response |
 | `default` | `application/json` [`Error`](#error) | Structured error. 400 malformed; 401 unauthenticated; 403 forbidden action; 404 absent or inaccessible; 409 conflict; 413 oversized; 422 invalid input; 429 throttled; 503 temporary failure. |
 
 #### `POST /v0/records/withdrawals`
@@ -3707,6 +3723,129 @@ properties:
     type: array
     items:
       $ref: '#/components/schemas/BatchItem'
+    maxItems: 100
+required:
+  - items
+```
+
+</details>
+
+### `RecordLookupRequest`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `items` | array of [`RecordLookupEntry`](#recordlookupentry) | yes | At least `1` items. At most `100` items. |
+
+<details>
+<summary>Full schema</summary>
+
+```yaml
+type: object
+additionalProperties: false
+properties:
+  items:
+    type: array
+    items:
+      $ref: '#/components/schemas/RecordLookupEntry'
+    minItems: 1
+    maxItems: 100
+required:
+  - items
+```
+
+</details>
+
+### `RecordLookupEntry`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `record_id` | string | yes | Minimum length `1`. |
+| `version_id` | string |  | A Version of this Record to read as well, such as a search hit's version_id. Minimum length `1`. |
+
+<details>
+<summary>Full schema</summary>
+
+```yaml
+type: object
+additionalProperties: false
+properties:
+  record_id:
+    type: string
+    minLength: 1
+  version_id:
+    type: string
+    minLength: 1
+    description: A Version of this Record to read as well, such as a search hit's version_id.
+required:
+  - record_id
+```
+
+</details>
+
+### `RecordLookupItem`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `index` | integer | yes | Position of the entry in the request. Minimum `0`. |
+| `record` | [`Record`](#record) |  |  |
+| `version` | [`Version`](#version) |  |  |
+| `error` | [`Error`](#error) |  |  |
+
+Further rules (conditional requirements or combinations) are in the full schema below.
+
+<details>
+<summary>Full schema</summary>
+
+```yaml
+type: object
+additionalProperties: false
+properties:
+  index:
+    type: integer
+    minimum: 0
+    description: Position of the entry in the request.
+  record:
+    $ref: '#/components/schemas/Record'
+  version:
+    $ref: '#/components/schemas/Version'
+  error:
+    $ref: '#/components/schemas/Error'
+required:
+  - index
+if:
+  required:
+    - record
+then:
+  not:
+    required:
+      - error
+else:
+  required:
+    - error
+  not:
+    required:
+      - version
+```
+
+</details>
+
+### `RecordLookupResult`
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `items` | array of [`RecordLookupItem`](#recordlookupitem) | yes | At most `100` items. |
+
+<details>
+<summary>Full schema</summary>
+
+```yaml
+type: object
+additionalProperties: false
+properties:
+  items:
+    type: array
+    items:
+      $ref: '#/components/schemas/RecordLookupItem'
     maxItems: 100
 required:
   - items

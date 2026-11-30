@@ -111,7 +111,8 @@ func (a *API) accessAuditAction(r *http.Request, status int, code string) string
 		return ""
 	}
 	switch {
-	case r.Method == http.MethodGet && !isWebhookRoute(r.URL.Path) && !isConnectorAPIPath(r.URL.Path):
+	case r.Method == http.MethodGet && !isWebhookRoute(r.URL.Path) && !isConnectorAPIPath(r.URL.Path),
+		r.Method == http.MethodPost && r.Pattern == "/v0/records/lookup":
 		return "http.read"
 	case r.Method == http.MethodPost && (r.Pattern == "/v0/search" || r.Pattern == "/v0/facets" || r.Pattern == "/v0/subscription-previews"):
 		return "http.search"

@@ -89,6 +89,13 @@ invalid = [
     ("SubscriptionCreate", {**examples["owned_subscription_create"], "owner": "u" * 129}),
     ("Match", {k: v for k, v in examples["positive_match"].items() if k != "evidence"}),
     ("Delivery", {**examples["delivery"], "state": "failed"}),
+    # A lookup entry carries the Record (and Version) it read, or one Error.
+    ("RecordLookupRequest", {"items": []}),
+    ("RecordLookupRequest", {"items": [{"record_id": "r"}] * 101}),
+    ("RecordLookupEntry", {"record_id": "r", "corpus_id": "c"}),
+    ("RecordLookupItem", {"index": 0}),
+    ("RecordLookupItem", {"index": 0, "error": examples["metadata_filter_too_broad"],
+                          "version": examples["version_relations"]}),
 ]
 search = examples["text_search"]
 hit = examples["canonical_search_results"]["items"][0]
@@ -110,6 +117,7 @@ for schema, value in invalid:
 # A malformed command is permitted through the envelope, then rejected per entry.
 check("BatchRequest", {"items": [examples["structured_inline"], 42]})
 check("IngestCommand", 42, False)
+check("RecordLookupItem", {"index": 1, "error": examples["metadata_filter_too_broad"]})
 boundaries = len(invalid) + 2
 assert boundaries >= ORIGINAL_BOUNDARIES, f"{boundaries} boundary checks, fewer than the original {ORIGINAL_BOUNDARIES}"
 print(f"OpenAPI valid; {len(cases)} examples and {len(invalid) + 2} boundary checks passed")

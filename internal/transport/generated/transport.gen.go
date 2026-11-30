@@ -3153,6 +3153,34 @@ type RecordCount struct {
 	ObservedAt  *time.Time `json:"observed_at,omitempty"`
 }
 
+// RecordLookupEntry defines model for RecordLookupEntry.
+type RecordLookupEntry struct {
+	RecordId string `json:"record_id"`
+
+	// VersionId A Version of this Record to read as well, such as a search hit's version_id.
+	VersionId *string `json:"version_id,omitempty"`
+}
+
+// RecordLookupItem defines model for RecordLookupItem.
+type RecordLookupItem struct {
+	Error *Error `json:"error,omitempty"`
+
+	// Index Position of the entry in the request.
+	Index   int      `json:"index"`
+	Record  *Record  `json:"record,omitempty"`
+	Version *Version `json:"version,omitempty"`
+}
+
+// RecordLookupRequest defines model for RecordLookupRequest.
+type RecordLookupRequest struct {
+	Items []RecordLookupEntry `json:"items"`
+}
+
+// RecordLookupResult defines model for RecordLookupResult.
+type RecordLookupResult struct {
+	Items []RecordLookupItem `json:"items"`
+}
+
 // RecordPage defines model for RecordPage.
 type RecordPage struct {
 	ExcludedCorpora *[]CorpusExclusion `json:"excluded_corpora,omitempty"`
@@ -4367,6 +4395,9 @@ type IngestRecordJSONRequestBody = IngestCommand
 // IngestBatchJSONRequestBody defines body for IngestBatch for application/json ContentType.
 type IngestBatchJSONRequestBody = BatchRequest
 
+// LookupRecordsJSONRequestBody defines body for LookupRecords for application/json ContentType.
+type LookupRecordsJSONRequestBody = RecordLookupRequest
+
 // WithdrawRecordJSONRequestBody defines body for WithdrawRecord for application/json ContentType.
 type WithdrawRecordJSONRequestBody = WithdrawalCommand
 
@@ -5020,6 +5051,9 @@ type ServerInterface interface {
 
 	// (GET /v0/records/count)
 	CountRecords(w http.ResponseWriter, r *http.Request, params CountRecordsParams)
+
+	// (POST /v0/records/lookup)
+	LookupRecords(w http.ResponseWriter, r *http.Request)
 
 	// (POST /v0/records/withdrawals)
 	WithdrawRecord(w http.ResponseWriter, r *http.Request)
@@ -6013,6 +6047,17 @@ func (siw *ServerInterfaceWrapper) CountRecords(w http.ResponseWriter, r *http.R
 	handler.ServeHTTP(w, r)
 }
 
+func (siw *ServerInterfaceWrapper) LookupRecords(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.LookupRecords(w, r)
+	}))
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+	handler.ServeHTTP(w, r)
+}
+
 func (siw *ServerInterfaceWrapper) WithdrawRecord(w http.ResponseWriter, r *http.Request) {
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -6379,6 +6424,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v0/corpora/{corpus_id}/stats", wrapper.GetCorpusStats)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v0/records/count", wrapper.CountRecords)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v0/records/batch", wrapper.IngestBatch)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v0/records/lookup", wrapper.LookupRecords)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v0/records/withdrawals", wrapper.WithdrawRecord)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v0/records/{record_id}", wrapper.GetRecord)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v0/records/{record_id}/versions/{version_id}", wrapper.GetVersion)
@@ -10554,6 +10600,55 @@ func (response CountRecordsdefaultJSONResponse) VisitCountRecordsResponse(w http
 	return err
 }
 
+type LookupRecordsRequestObject struct {
+	// HTTPRequest retains bounded, deferred input parsing after service authorization.
+	HTTPRequest *http.Request
+	Body        *LookupRecordsJSONRequestBody
+}
+
+type LookupRecordsResponseObject interface {
+	VisitLookupRecordsResponse(w http.ResponseWriter) error
+}
+
+// LookupRecordsResponseFunc writes a deferred response, including streams and plugin answers.
+type LookupRecordsResponseFunc func(http.ResponseWriter)
+
+func (response LookupRecordsResponseFunc) VisitLookupRecordsResponse(w http.ResponseWriter) error {
+	response(w)
+	return nil
+}
+
+type LookupRecords200JSONResponse RecordLookupResult
+
+func (response LookupRecords200JSONResponse) VisitLookupRecordsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(200)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
+type LookupRecordsdefaultJSONResponse struct {
+	Body       Error
+	StatusCode int
+}
+
+func (response LookupRecordsdefaultJSONResponse) VisitLookupRecordsResponse(w http.ResponseWriter) error {
+
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(response.Body); err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(response.StatusCode)
+	_, err := buf.WriteTo(w)
+	return err
+}
+
 type WithdrawRecordRequestObject struct {
 	// HTTPRequest retains bounded, deferred input parsing after service authorization.
 	HTTPRequest *http.Request
@@ -12162,6 +12257,9 @@ type StrictServerInterface interface {
 
 	// (GET /v0/records/count)
 	CountRecords(ctx context.Context, request CountRecordsRequestObject) (CountRecordsResponseObject, error)
+
+	// (POST /v0/records/lookup)
+	LookupRecords(ctx context.Context, request LookupRecordsRequestObject) (LookupRecordsResponseObject, error)
 
 	// (POST /v0/records/withdrawals)
 	WithdrawRecord(ctx context.Context, request WithdrawRecordRequestObject) (WithdrawRecordResponseObject, error)
@@ -14454,6 +14552,33 @@ func (sh *strictHandler) CountRecords(w http.ResponseWriter, r *http.Request, pa
 		sh.options.ResponseErrorHandlerFunc(w, r, err)
 	} else if validResponse, ok := response.(CountRecordsResponseObject); ok {
 		if err := validResponse.VisitCountRecordsResponse(w); err != nil {
+			sh.options.ResponseErrorHandlerFunc(w, r, err)
+		}
+	} else if response != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, fmt.Errorf("unexpected response type: %T", response))
+	}
+}
+
+// LookupRecords operation middleware
+func (sh *strictHandler) LookupRecords(w http.ResponseWriter, r *http.Request) {
+	var request LookupRecordsRequestObject
+
+	// Input validation stays inside the service's authorized preparation callback.
+	request.HTTPRequest = r
+
+	handler := func(ctx context.Context, w http.ResponseWriter, r *http.Request, request interface{}) (interface{}, error) {
+		return sh.ssi.LookupRecords(ctx, request.(LookupRecordsRequestObject))
+	}
+	for _, middleware := range sh.middlewares {
+		handler = middleware(handler, "LookupRecords")
+	}
+
+	response, err := handler(r.Context(), w, r, request)
+
+	if err != nil {
+		sh.options.ResponseErrorHandlerFunc(w, r, err)
+	} else if validResponse, ok := response.(LookupRecordsResponseObject); ok {
+		if err := validResponse.VisitLookupRecordsResponse(w); err != nil {
 			sh.options.ResponseErrorHandlerFunc(w, r, err)
 		}
 	} else if response != nil {

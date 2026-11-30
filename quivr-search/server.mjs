@@ -302,9 +302,13 @@ async function upstreamCall(path, method, body, timeout, signal) {
   });
   const chunks = [];
   let size = 0;
+  // One lookup answers up to 100 Records and Versions, each read alone
+  // within the 2 MiB bound; a larger answer is dropped and the Explorer
+  // reads them one by one instead.
+  const limit = path === "/v0/records/lookup" ? 32 << 20 : 2 << 20;
   for await (const chunk of response.body) {
     size += chunk.length;
-    if (size > 2 << 20)
+    if (size > limit)
       throw Object.assign(fail(502, "Réponse du moteur invalide."), {
         oversized: true,
       });

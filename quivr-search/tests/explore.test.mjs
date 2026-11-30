@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createExplorer, READ_TIMEOUT_MS, SEARCH_TIMEOUT_MS } from "../explore.mjs";
+import { createExplorer, createHistory, READ_TIMEOUT_MS, SEARCH_TIMEOUT_MS } from "../explore.mjs";
 
 // How the Explorer counts a date (THE-1184): the step of its histogram and
 // the filters each count keeps, against a fake engine that answers each
@@ -1521,4 +1521,116 @@ test("Explorer coalesced reads isolate caller aborts and avoid retrying failed o
   const emptyPage = await missingSourceExplorer.page(new URLSearchParams({ q: "gone" }));
   assert.deepEqual(emptyPage.items, []);
   assert.equal(orphanedVersionAborted, true, "missing source must abort orphaned version prefetch instead of waiting");
+});
+
+// A fake engine of 100 Records in one corpus. Search "a" hits the first 50,
+// "b" the next 50. `lookup` says how POST /v0/records/lookup answers:
+// "supported", "405" (an engine before it) or "503" (a passing failure).
+// Records in `hidden` are absent or inaccessible to the key, as the engine
+// answers an ACL-restricted Record.
+function lookupEngine({ lookup = "supported", hidden = new Set() } = {}) {
+  const calls = [];
+  const lookups = [];
+  const ids = Array.from({ length: 100 }, (_, i) => `rec_${String(i).padStart(2, "0")}`);
+  const record = (id) => imageRecord(id, "c1");
+  const version = (id, i) =>
+    imageVersion(id, `Title ${id}`, `2026-10-${String(1 + (i % 28)).padStart(2, "0")}T08:00:00Z`, { withBlob: i % 2 === 0 });
+  const versionOf = new Map(ids.map((id, i) => [`ver_${id}`, version(id, i)]));
+  const notFound = { status: 404, data: { code: "not_found", message: "not found", retryable: false } };
+  const upstream = async (path, method = "GET", body) => {
+    calls.push(`${method} ${path.split("?")[0]}`);
+    if (path === "/v0/corpora/c1") return { status: 200, data: { name: "Corpus", effective_retrieval: { fields: [] } } };
+    if (path === "/v0/search") {
+      const from = body.query === "b" ? 50 : 0;
+      return {
+        status: 200,
+        data: { items: ids.slice(from, from + 50).map((id, i) => ({ record_id: id, version_id: `ver_${id}`, rank: i + 1, score: 1 - i / 100 })) },
+      };
+    }
+    if (path.startsWith("/v0/records?")) return { status: 200, data: { items: ids.slice(0, 25).map(record) } };
+    if (path === "/v0/records/lookup") {
+      lookups.push(body);
+      if (lookup === "405") return { status: 405, data: { code: "method_not_allowed", message: "method not allowed", retryable: false } };
+      if (lookup === "503") return { status: 503, data: { code: "content_unavailable", message: "content unavailable", retryable: true } };
+      return {
+        status: 200,
+        data: {
+          items: body.items.map((entry, index) =>
+            hidden.has(entry.record_id)
+              ? { index, error: notFound.data }
+              : { index, record: record(entry.record_id), ...(entry.version_id ? { version: versionOf.get(entry.version_id) } : {}) },
+          ),
+        },
+      };
+    }
+    const [, , , id, , vid] = path.split("/");
+    if (hidden.has(id)) return notFound;
+    if (vid) return { status: 200, data: versionOf.get(vid) };
+    return { status: 200, data: record(id) };
+  };
+  const explorer = createExplorer({ upstream, picked: async () => ["c1"], demo: () => "c1", history: createHistory() });
+  // Calls a search or a page made to read its documents, the corpus description aside.
+  const reads = () => calls.filter((c) => !c.includes("/v0/corpora/"));
+  return { explorer, calls, reads, lookups };
+}
+
+// A cold 50-hit search reads its rows with one lookup: two calls instead of
+// 101, rendering exactly the rows the single reads render.
+test("Explorer cold search reads its 50 rows with one lookup and renders the rows the single reads render", async () => {
+  const batched = lookupEngine();
+  const page = await batched.explorer.page(new URLSearchParams({ q: "a" }));
+  assert.deepEqual(batched.reads(), ["POST /v0/search", "POST /v0/records/lookup"]);
+  assert.equal(batched.calls.length, 3, "the search, the lookup and the corpus description");
+  assert.equal(batched.lookups[0].items.length, 50);
+  assert.deepEqual(batched.lookups[0].items[0], { record_id: "rec_00", version_id: "ver_rec_00" });
+  assert.equal(page.items.length, 50);
+
+  const single = lookupEngine({ lookup: "405" });
+  const before = await single.explorer.page(new URLSearchParams({ q: "a" }));
+  assert.equal(single.reads().length, 102, "the search, the refused lookup, then 50 Record and 50 Version reads");
+  assert.deepEqual(page, before);
+
+  // Warm, nothing is read again.
+  await batched.explorer.page(new URLSearchParams({ q: "a" }));
+  assert.deepEqual(batched.reads().slice(2), ["POST /v0/search"]);
+});
+
+// An entry the key may not read is left out as its single reads leave it out,
+// without reading it again one by one.
+test("Explorer lookup leaves out the Records the key may not read, as the single reads do", async () => {
+  const hidden = new Set(["rec_03", "rec_07"]);
+  const batched = lookupEngine({ hidden });
+  const page = await batched.explorer.page(new URLSearchParams({ q: "a" }));
+  assert.deepEqual(batched.reads(), ["POST /v0/search", "POST /v0/records/lookup"]);
+  assert.equal(page.items.length, 48);
+  assert.ok(!page.items.some((item) => hidden.has(item.record_id)));
+  const single = lookupEngine({ hidden, lookup: "405" });
+  assert.deepEqual(page, await single.explorer.page(new URLSearchParams({ q: "a" })));
+});
+
+// An engine without the lookup read (rolling upgrade) is read one by one and
+// not asked again for a while; a passing failure is retried on the next page.
+test("Explorer falls back to single reads when the engine has no lookup or fails it", async () => {
+  const old = lookupEngine({ lookup: "405" });
+  await old.explorer.page(new URLSearchParams({ q: "a" }));
+  const second = await old.explorer.page(new URLSearchParams({ q: "b" }));
+  assert.equal(second.items.length, 50);
+  assert.equal(old.lookups.length, 1, "a 405 is remembered");
+  assert.equal(old.reads().filter((c) => c.startsWith("GET /v0/records/")).length, 200);
+
+  const failing = lookupEngine({ lookup: "503" });
+  const page = await failing.explorer.page(new URLSearchParams({ q: "a" }));
+  assert.equal(page.items.length, 50);
+  await failing.explorer.page(new URLSearchParams({ q: "b" }));
+  assert.equal(failing.lookups.length, 2, "a 503 is not remembered");
+});
+
+// Browsing reads a page's 25 Versions with one lookup too.
+test("Explorer browse reads a page's Versions with one lookup", async () => {
+  const batched = lookupEngine();
+  const page = await batched.explorer.page(new URLSearchParams());
+  assert.deepEqual(batched.reads(), ["GET /v0/records", "POST /v0/records/lookup"]);
+  assert.equal(page.items.length, 25);
+  const single = lookupEngine({ lookup: "405" });
+  assert.deepEqual(page, await single.explorer.page(new URLSearchParams()));
 });

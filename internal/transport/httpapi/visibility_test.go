@@ -25,7 +25,7 @@ func TestVisibilityRefusalOnReadRoutes(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, route := range []struct{ method, path string }{
-		{"POST", "/v0/search"}, {"POST", "/v0/facets"},
+		{"POST", "/v0/search"}, {"POST", "/v0/facets"}, {"POST", "/v0/records/lookup"},
 		{"GET", "/v0/records"}, {"GET", "/v0/records/count"},
 		{"GET", "/v0/records/record"}, {"GET", "/v0/records/record/versions/version"},
 		{"GET", "/v0/ingestion-receipts/receipt"}, {"GET", "/v0/corpora/corpus/stats"},
