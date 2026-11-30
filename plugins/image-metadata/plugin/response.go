@@ -1,8 +1,6 @@
 package plugin
 
 import (
-	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
@@ -16,8 +14,6 @@ const (
 	captionPartKey  = "caption"
 	metadataPartKey = "metadata"
 )
-
-var formatNames = map[string]string{"jpeg": "JPEG", "png": "PNG", "webp": "WebP"}
 
 func buildResponse(req *quivrplugin.NormalizerRequest, m imageMeta) *quivrplugin.NormalizerResponse {
 	parts := []quivrplugin.NormalizedPart{{
@@ -49,9 +45,15 @@ func buildResponse(req *quivrplugin.NormalizerRequest, m imageMeta) *quivrplugin
 	}
 }
 
-// metadataText renders every known fact on its own labelled line, so the
-// image is lexically and semantically searchable before any visual model
-// runs. It always carries at least the dimensions and format.
+// metadataText renders the editorial facts the title and caption Parts do not
+// already carry, one labelled line each, so the image is lexically and
+// semantically searchable before any visual model runs: who and what it
+// shows, where and when, then its attribution. The title only appears when
+// a distinct headline took the title Part. Technical facts (camera, lens,
+// exposure, format and size) describe the file, not the picture: they stay
+// structured in the image-metadata.image extension, so a photo without
+// editorial metadata has no metadata Part and pairs no camera noise with its
+// pixels in a joint vector.
 func metadataText(m imageMeta) string {
 	var lines []string
 	line := func(label, value string) {
@@ -59,42 +61,18 @@ func metadataText(m imageMeta) string {
 			lines = append(lines, label+": "+value)
 		}
 	}
-	line("Title", m.title)
-	line("Headline", m.headline)
-	line("Caption", m.caption)
+	if m.headline != "" && !strings.EqualFold(m.title, m.headline) {
+		line("Title", m.title)
+	}
+	line("Persons", strings.Join(m.persons, ", "))
 	line("Keywords", strings.Join(m.keywords, ", "))
+	line("Location", joinNonEmpty(", ", m.sublocation, m.city, m.state, m.country))
+	line("Captured", m.capturedAt)
 	line("Creator", strings.Join(m.creators, ", "))
 	line("Credit", m.credit)
 	line("Source", m.source)
 	line("Copyright", m.copyright)
-	line("Location", joinNonEmpty(", ", m.sublocation, m.city, m.state, m.country))
-	line("Captured", m.capturedAt)
-	line("Camera", camera(m.cameraMake, m.cameraModel))
-	line("Lens", m.lens)
-	var exposure []string
-	if m.fNumber > 0 {
-		exposure = append(exposure, "f/"+strconv.FormatFloat(m.fNumber, 'f', -1, 64))
-	}
-	if m.exposureText != "" {
-		exposure = append(exposure, m.exposureText)
-	}
-	if m.iso > 0 {
-		exposure = append(exposure, "ISO "+strconv.Itoa(m.iso))
-	}
-	if m.focalLength > 0 {
-		exposure = append(exposure, strconv.FormatFloat(m.focalLength, 'f', -1, 64)+" mm")
-	}
-	line("Exposure", strings.Join(exposure, ", "))
-	line("Image", fmt.Sprintf("%s, %d x %d pixels", formatNames[m.format], m.width, m.height))
 	return strings.Join(lines, "\n")
-}
-
-// camera avoids repeating the make when the model already starts with it.
-func camera(maker, model string) string {
-	if maker != "" && strings.HasPrefix(strings.ToLower(model), strings.ToLower(maker)) {
-		return model
-	}
-	return joinNonEmpty(" ", maker, model)
 }
 
 func joinNonEmpty(sep string, values ...string) string {
@@ -108,8 +86,9 @@ func joinNonEmpty(sep string, values ...string) string {
 }
 
 // commonMetadata maps the image onto the reserved quivr.metadata namespace.
-// A capture date becomes published_at only when it is an instant with a
-// zone; the submitted source_type, when any, is kept.
+// A capture date with a time of day becomes published_at, read as UTC when
+// it records no zone, and a capture day its midnight UTC; the submitted
+// source_type, when any, is kept.
 func commonMetadata(req *quivrplugin.NormalizerRequest, m imageMeta) quivrplugin.Extension {
 	c := quivrplugin.CommonMetadata{
 		SourceType: "image",
@@ -121,9 +100,7 @@ func commonMetadata(req *quivrplugin.NormalizerRequest, m imageMeta) quivrplugin
 	if m.country != "" {
 		c.Country = []string{m.country}
 	}
-	if hasZone(m.capturedAt) {
-		c.PublishedAt = m.capturedAt
-	}
+	c.PublishedAt = publishedAt(m.capturedAt)
 	if submitted, ok := req.Extensions[quivrplugin.CommonMetadataNamespace]; ok {
 		if v, ok := submitted.Data["source_type"].(string); ok && strings.TrimSpace(v) != "" {
 			c.SourceType = v
@@ -180,6 +157,9 @@ func imageExtension(m imageMeta) map[string]any {
 	put(d, "title", m.title)
 	put(d, "headline", m.headline)
 	put(d, "caption", m.caption)
+	if len(m.persons) > 0 {
+		d["persons_shown"] = m.persons
+	}
 	put(d, "credit", m.credit)
 	put(d, "source", m.source)
 	put(d, "copyright", m.copyright)

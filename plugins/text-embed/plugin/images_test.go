@@ -676,7 +676,8 @@ func TestImageCropModeQuads70EmitsCornerCropsWithDistinctKeysAndWebPFallback(t *
 	}
 	h := imageHandler(t, c, nil)
 	pngBytes := makeSyntheticPNG(t, 200, 100)
-	// Minimal WebP header (unsupported by stdlib image.Decode) exercises graceful fallback.
+	// A truncated WebP the decoder refuses exercises the graceful fallback;
+	// decodable WebP crops are covered by TestImageCropsDecodeWebPAndHonourExifOrientation.
 	webpBytes := []byte("RIFF\x18\x00\x00\x00WEBPVP8L\x0c\x00\x00\x00\x2f\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
 
 	req := ingestRequest(c, "", false)

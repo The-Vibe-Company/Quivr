@@ -86,7 +86,12 @@ extensions:
             focal_length_mm: {type: number, exclusiveMinimum: 0}
         title: {type: string, minLength: 1, maxLength: 200}
         headline: {type: string, minLength: 1, maxLength: 200}
-        caption: {type: string, minLength: 1, maxLength: 2000}
+        caption: {type: string, minLength: 1, maxLength: 2000, description: Caption or description; the language alternatives of a multilingual XMP caption are joined with " / ", x-default first.}
+        persons_shown:
+          type: array
+          maxItems: 32
+          description: Names of the people shown, from the IPTC Extension XMP property Iptc4xmpExt:PersonInImage.
+          items: {type: string, minLength: 1, maxLength: 200}
         keywords:
           type: array
           maxItems: 32

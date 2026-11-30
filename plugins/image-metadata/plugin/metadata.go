@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"fmt"
 	"math"
 	"regexp"
 	"strconv"
@@ -21,6 +20,7 @@ const (
 	maxKeywords     = 32
 	maxKeywordRunes = 64
 	maxCreators     = 10
+	maxPersons      = 32
 )
 
 // imageMeta is the merged, sanitized view of one image.
@@ -30,6 +30,7 @@ type imageMeta struct {
 	orientation     int
 	title, headline string
 	caption         string
+	persons         []string // IPTC Extension PersonInImage
 	keywords        []string
 	creators        []string
 	credit, source  string
@@ -43,7 +44,6 @@ type imageMeta struct {
 	lens            string
 	fNumber         float64
 	exposureSeconds float64
-	exposureText    string
 	focalLength     float64
 	iso             int
 }
@@ -65,7 +65,8 @@ func extractMetadata(data []byte, h imageHeader) imageMeta {
 	field := func(values ...string) string { return firstClean(maxFieldRunes, values...) }
 	m.title = field(xm.first(nsDC, "title"), ip.objectName, png["Title"])
 	m.headline = field(xm.first(nsPhotoshop, "Headline"), ip.headline)
-	m.caption = firstClean(maxCaptionRunes, xm.first(nsDC, "description"), ip.caption, png["Description"], ex.description)
+	m.caption = firstClean(maxCaptionRunes, joinAlternatives(xm.all(nsDC, "description")), ip.caption, png["Description"], ex.description)
+	m.persons = cleanList(maxPersons, maxFieldRunes, xm.all(nsIPTCExt, "PersonInImage"))
 	m.keywords = cleanList(maxKeywords, maxKeywordRunes, xm.all(nsDC, "subject"), ip.keywords)
 	m.creators = cleanList(maxCreators, maxFieldRunes, xm.all(nsDC, "creator"))
 	if len(m.creators) == 0 {
@@ -102,7 +103,6 @@ func extractMetadata(data []byte, h imageHeader) imageMeta {
 	}
 	if v, ok := positive(ex.exposureTime.value()); ok {
 		m.exposureSeconds = round(v, 6)
-		m.exposureText = exposureText(ex.exposureTime, v)
 	}
 	m.iso = ex.iso
 	return m
@@ -182,6 +182,18 @@ func cleanList(limit, runes int, lists ...[]string) []string {
 		}
 	}
 	return out
+}
+
+// joinAlternatives joins the language alternatives of a multilingual XMP
+// text (x-default first) so every language stays searchable.
+func joinAlternatives(values []string) string {
+	var kept []string
+	for _, v := range values {
+		if v = clean(v, maxCaptionRunes); v != "" {
+			kept = append(kept, v)
+		}
+	}
+	return strings.Join(kept, " / ")
 }
 
 func firstDate(values ...string) string {
@@ -301,15 +313,20 @@ func hasZone(date string) bool {
 	return len(date) > 19 && (strings.HasSuffix(date, "Z") || strings.ContainsAny(date[19:], "+-"))
 }
 
-func exposureText(r rational, seconds float64) string {
-	if seconds >= 1 {
-		return strconv.FormatFloat(round(seconds, 1), 'f', -1, 64) + " s"
+// publishedAt turns a normalized capture date into an RFC 3339 instant. EXIF
+// and IPTC often record a local time with no zone ("2013-11-18T05:39"); it
+// is read as UTC rather than dropped, and a calendar day as its midnight UTC.
+// A year or a month alone is too coarse to be an instant.
+func publishedAt(date string) string {
+	switch {
+	case hasZone(date):
+		return date
+	case len(date) >= 19:
+		return date + "Z"
+	case len(date) == 10:
+		return date + "T00:00:00Z"
 	}
-	// Only a unit numerator is a true 1/n shutter speed; 9/10 reads 0.9 s.
-	if r.num == 1 {
-		return fmt.Sprintf("1/%d s", r.den)
-	}
-	return strconv.FormatFloat(round(seconds, 4), 'f', -1, 64) + " s"
+	return ""
 }
 
 func round(v float64, places int) float64 {

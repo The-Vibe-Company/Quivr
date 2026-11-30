@@ -10,18 +10,18 @@ For one input image, the plugin returns:
   - `image` (role `image`) is a Blob Part that references the verified input Blob. The bytes are never copied.
   - `title` comes from the headline or title.
   - `caption` comes from the caption or description.
-  - `metadata` holds one labelled line per known fact: keywords, creator, credit, source, copyright, location, capture date, camera, lens, exposure and dimensions. It always contains at least the format and dimensions.
+  - `metadata` holds one labelled line per editorial fact the `title` and `caption` Parts do not already carry: persons shown, keywords, location and capture date, then creator, credit, source and copyright (and the title, when a distinct headline took the `title` Part). Camera, lens, exposure and dimensions describe the file rather than the picture, so they stay in the `image-metadata.image` extension: a photo without editorial metadata has no `metadata` Part and a visual model pairs no camera noise with its pixels.
   - The three text Parts use `parent_key: image`, and each is omitted when it would be empty.
 - **Extensions.**
-  - `quivr.metadata` carries the common metadata: `author`, `tags`, `source`, `place`, `country`, `source_type: image`, and `published_at` when the capture date has a time zone.
-  - `image-metadata.image` v1 carries structured facts: `width`, `height`, `format`, `exif_orientation`, `camera`, `captured_at`, `exposure`, `title`, `headline`, `caption`, `keywords`, `creator`, `credit`, `source`, `copyright` and `location`. Its schema is in `quivr-plugin.yaml`.
+  - `quivr.metadata` carries the common metadata: `author`, `tags`, `source`, `place`, `country`, `source_type: image`, and `published_at` from the capture date: a date-time without a time zone is read as UTC, and a calendar day as its midnight UTC.
+  - `image-metadata.image` v1 carries structured facts: `width`, `height`, `format`, `exif_orientation`, `camera`, `captured_at`, `exposure`, `title`, `headline`, `caption`, `persons_shown` (from the IPTC Extension XMP property `Iptc4xmpExt:PersonInImage`), `keywords`, `creator`, `credit`, `source`, `copyright` and `location`. Its schema is in `quivr-plugin.yaml`.
 - **`part_media`.** The intrinsic size and EXIF orientation of the `image` Part.
 - **`derivatives`.** Up to two `image_rendition` JPEGs of the `image` Part:
   - `thumbnail`, always: long edge at most `thumbnail_max_edge` (512 by default), at most `thumbnail_max_bytes`.
   - `preview`, only when the image's long edge exceeds `thumbnail_max_edge`: long edge at most 1024 pixels, at most 1 MiB. A smaller image is fully shown by its thumbnail, so it gets no preview, and neither does any image when `thumbnail_max_edge` is 1024.
   - Both are auto-oriented from EXIF (all eight orientations) and resampled with Catmull-Rom. They are never upscaled. Transparency is flattened onto white.
   - JPEG quality, then the long edge, is lowered until each rendition fits its byte cap.
-  - The plugin never writes storage. The engine re-verifies each rendition and serves it at `GET /v0/records/{record_id}/versions/{version_id}/parts/image/content?variant=thumbnail` (or `variant=preview`), under the Record's access checks. Multimodal ingestion (Plugin API 0.23) sends a visual model one rendition of the image: its thumbnail, or its preview when it has no thumbnail, or else the original.
+  - The plugin never writes storage. The engine re-verifies each rendition and serves it at `GET /v0/records/{record_id}/versions/{version_id}/parts/image/content?variant=thumbnail` (or `variant=preview`), under the Record's access checks. Multimodal ingestion (Plugin API 0.23) sends a visual model one rendition of the image: its 1024px preview, or its thumbnail when it has no preview, or else the original.
 
 Metadata sources:
 
@@ -30,7 +30,7 @@ Metadata sources:
 - XMP, from JPEG APP1 or the PNG `iTXt XML:com.adobe.xmp` chunk.
 - PNG `tEXt` and `iTXt` text.
 
-When a field appears in several sources, XMP wins over IPTC, IPTC over PNG text, and PNG text over EXIF. Keywords are the union of XMP and IPTC, with case-insensitive duplicates removed. Every value is cleaned to valid single-line UTF-8 and kept within a length limit. Malformed metadata is skipped and never fails the image.
+When a field appears in several sources, XMP wins over IPTC, IPTC over PNG text, and PNG text over EXIF. Keywords are the union of XMP and IPTC, with case-insensitive duplicates removed. A multilingual XMP text (`rdf:Alt`) keeps every language alternative once, `x-default` first: the title reads the `x-default`, and the caption joins the alternatives with ` / `. Every value is cleaned to valid single-line UTF-8 and kept within a length limit. Malformed metadata is skipped and never fails the image.
 
 ## Safety
 

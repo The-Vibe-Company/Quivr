@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,6 +19,9 @@ import (
 	"unicode/utf8"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
+	// Registers the WebP decoder with image.Decode, so WebP crops are cut
+	// from real pixels instead of repeating the full frame.
+	_ "golang.org/x/image/webp"
 )
 
 // Text roles a multimodal configuration indexes beside title and body: the
@@ -29,6 +33,9 @@ const (
 	maxJointEditorialWords = 120
 	maxJointTitleRunes     = 300
 	maxJointEditorialRunes = 2048
+	maxJointFactWords      = 60
+	maxJointPersons        = 8
+	maxJointKeywords       = 12
 )
 
 // reLeadingWireTag matches generic leading ALL-CAPS wire/slug prefixes such as
@@ -194,26 +201,86 @@ func truncateJointWords(s string, maxWords, maxRunes int) string {
 	return strings.TrimSpace(string(runes[:maxRunes]))
 }
 
+// Labelled lines of a metadata Part. Facts describe what the image shows and
+// join the caption in the joint text, in this order; fallbacks stand in for a
+// missing title or caption Part; every other known label (attribution and
+// camera/exposure facts) never reaches a joint vector. Unlabelled lines are
+// free editorial text.
+var (
+	jointFactLabels = []struct{ label, out string }{
+		{"Persons", "Persons"}, {"Keywords", "Keywords"}, {"Location", "Location"}, {"Captured", "Date"},
+	}
+	jointIgnoredLabels    = map[string]bool{"Creator": true, "Credit": true, "Source": true, "Copyright": true, "Camera": true, "Lens": true, "Exposure": true, "Image": true}
+	jointListLimits       = map[string]int{"Persons": maxJointPersons, "Keywords": maxJointKeywords}
+	reJointDatePrefix     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}`)
+	reJointMetadataLabel  = regexp.MustCompile(`^([A-Z][a-z]+): (.+)$`)
+	jointKnownFactByLabel = func() map[string]bool {
+		m := map[string]bool{}
+		for _, f := range jointFactLabels {
+			m[f.label] = true
+		}
+		return m
+	}()
+)
+
 // buildJointImageText builds the paired text payload for a joint image+text
-// EmbeddingGemma 2 vector from title, caption, and metadata Parts. Returns ""
-// when the Record carries no editorial text.
+// EmbeddingGemma 2 vector: the title, then the caption followed by the
+// compact facts of the metadata Part (persons shown, keywords, location and
+// capture date). The facts are budgeted first, so a long caption is cut
+// before them and never pushes them out. Returns "" when the Record carries
+// no editorial text, so a photo with only camera facts gets no joint vector.
 func buildJointImageText(parts []quivrplugin.IngestPart) string {
-	var titleParts, editorialParts []string
+	var titles, captions, freeText, captionFallbacks []string
+	titleFallbacks := map[string]string{}
+	facts := map[string][]string{}
 	for _, part := range parts {
 		switch part.Role {
 		case "title":
-			if cleaned := stripLeadingWireTags(part.Text); cleaned != "" {
-				titleParts = append(titleParts, cleaned)
-			}
-		case "caption", "metadata":
-			if cleaned := stripLeadingWireTags(part.Text); cleaned != "" {
-				editorialParts = append(editorialParts, cleaned)
+			titles = appendUniqueText(titles, stripLeadingWireTags(part.Text))
+		case "caption":
+			captions = appendUniqueText(captions, stripLeadingWireTags(part.Text))
+		case "metadata":
+			for _, line := range strings.Split(part.Text, "\n") {
+				line = strings.TrimSpace(line)
+				m := reJointMetadataLabel.FindStringSubmatch(line)
+				switch {
+				case line == "":
+				case m == nil:
+					freeText = appendUniqueText(freeText, stripLeadingWireTags(line))
+				case jointKnownFactByLabel[m[1]]:
+					facts[m[1]] = append(facts[m[1]], strings.TrimSpace(m[2]))
+				case m[1] == "Headline" || m[1] == "Title":
+					if _, seen := titleFallbacks[m[1]]; !seen {
+						titleFallbacks[m[1]] = stripLeadingWireTags(m[2])
+					}
+				case m[1] == "Caption":
+					captionFallbacks = appendUniqueText(captionFallbacks, stripLeadingWireTags(m[2]))
+				case jointIgnoredLabels[m[1]]:
+				default:
+					freeText = appendUniqueText(freeText, stripLeadingWireTags(line))
+				}
 			}
 		}
 	}
-	title := strings.TrimSpace(strings.Join(titleParts, " "))
-	editorial := strings.TrimSpace(strings.Join(editorialParts, " "))
-	if title == "" && editorial == "" {
+	if len(titles) == 0 {
+		// The headline, else the title, as the normalizer's title Part.
+		titles = appendUniqueText(nil, cmp.Or(titleFallbacks["Headline"], titleFallbacks["Title"]))
+	}
+	if len(captions) == 0 {
+		captions = captionFallbacks
+	}
+	title := strings.TrimSpace(strings.Join(titles, " "))
+	// A caption or free text that only repeats the title or a caption adds
+	// nothing.
+	var body []string
+	for _, v := range append(captions, freeText...) {
+		if !strings.EqualFold(v, title) {
+			body = appendUniqueText(body, v)
+		}
+	}
+	caption := strings.TrimSpace(strings.Join(body, " "))
+	tail := jointFacts(facts)
+	if title == "" && caption == "" && tail == "" {
 		return ""
 	}
 	if title == "" {
@@ -221,11 +288,76 @@ func buildJointImageText(parts []quivrplugin.IngestPart) string {
 	} else if utf8.RuneCountInString(title) > maxJointTitleRunes {
 		title = strings.TrimSpace(string([]rune(title)[:maxJointTitleRunes]))
 	}
-	editorial = truncateJointWords(editorial, maxJointEditorialWords, maxJointEditorialRunes)
+	tail = truncateJointWords(tail, maxJointFactWords, maxJointEditorialRunes/2)
+	tailWords, tailRunes := len(strings.Fields(tail)), utf8.RuneCountInString(tail)
+	caption = truncateJointWords(caption, max(0, maxJointEditorialWords-tailWords), max(0, maxJointEditorialRunes-tailRunes-2))
+	editorial := tail
+	if caption != "" && tail != "" {
+		editorial = strings.TrimRight(caption, ". ") + ". " + tail
+	} else if caption != "" {
+		editorial = caption
+	}
 	if editorial == "" {
 		return "title: " + title + " | text: <|image|>"
 	}
 	return "title: " + title + " | text: " + editorial + " <|image|>"
+}
+
+// jointFacts renders the image facts compactly: "Persons: A, B. Keywords: x,
+// y. Location: L. Date: YYYY-MM-DD", deduplicated case-insensitively, with a
+// keyword that names a person shown kept once.
+func jointFacts(facts map[string][]string) string {
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range jointFactLabels {
+		var values []string
+		for _, line := range facts[f.label] {
+			items := []string{line}
+			if jointListLimits[f.label] > 0 {
+				items = strings.Split(line, ",")
+			}
+			for _, v := range items {
+				v = strings.Join(strings.Fields(v), " ")
+				if f.label == "Captured" {
+					if d := reJointDatePrefix.FindString(v); d != "" {
+						v = d
+					}
+				}
+				key := strings.ToLower(v)
+				if v == "" || seen[key] {
+					continue
+				}
+				if limit := jointListLimits[f.label]; limit > 0 && len(values) == limit {
+					break
+				}
+				if jointListLimits[f.label] > 0 {
+					seen[key] = true
+				}
+				values = append(values, v)
+			}
+			if jointListLimits[f.label] == 0 && len(values) > 0 {
+				break // one location, one date
+			}
+		}
+		if len(values) > 0 {
+			out = append(out, f.out+": "+strings.Join(values, ", "))
+		}
+	}
+	return strings.Join(out, ". ")
+}
+
+// appendUniqueText appends a non-empty value not already present
+// (case-insensitively).
+func appendUniqueText(list []string, v string) []string {
+	if v = strings.TrimSpace(v); v == "" {
+		return list
+	}
+	for _, have := range list {
+		if strings.EqualFold(have, v) {
+			return list
+		}
+	}
+	return append(list, v)
 }
 
 // imageKey caches an image vector by organization, media type, resize edge,
@@ -244,7 +376,7 @@ func (i *ingester) imageKey(org string, spec imageSegmentSpec) [32]byte {
 		textSHA = hex.EncodeToString(sum[:])
 	}
 	return sha256.Sum256([]byte(
-		org + "\x00image:v2\x00" +
+		org + "\x00image:v3\x00" +
 			spec.bp.MediaType + "\x00" +
 			strconv.Itoa(i.config.ImageMaxEdge) + "\x00" +
 			spec.bp.SHA256 + "\x00" +
@@ -258,9 +390,10 @@ type subImager interface {
 	SubImage(r image.Rectangle) image.Image
 }
 
-// cropImageBytes extracts a normalized sub-region from a decoded JPEG/PNG image
-// and re-encodes it. If decoding failed (e.g. WebP or unsupported bytes) or the
-// crop cannot be encoded within maxImageBytes, it falls back to raw bytes.
+// cropImageBytes extracts a normalized sub-region from a decoded, upright
+// JPEG/PNG/WebP image and re-encodes it (PNG stays PNG, anything else becomes
+// JPEG). If decoding failed (corrupt bytes) or the crop cannot be encoded
+// within maxImageBytes, it falls back to raw bytes.
 func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType string, crop imageCropSpec) ([]byte, string) {
 	if decoded == nil {
 		return raw, mediaType
@@ -352,7 +485,12 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 			if !ok {
 				img, format, decErr := image.Decode(bytes.NewReader(raw))
 				if decErr == nil {
-					dec = decodedImage{img: img, format: format}
+					// Crops are regions of the upright frame: an original
+					// with an EXIF rotation is turned before it is cut.
+					dec = decodedImage{img: orientImage(img, exifOrientation(raw)), format: format}
+				} else if i.provider.log != nil {
+					i.provider.log.Warn("image crop fell back to the full frame: the image could not be decoded",
+						"part_key", spec.bp.Key, "media_type", spec.bp.MediaType, "error", decErr)
 				}
 				decodedBlobs[spec.bp.Key] = dec
 			}

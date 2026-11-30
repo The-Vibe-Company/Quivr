@@ -20,6 +20,7 @@ const (
 	nsPhotoshop = "http://ns.adobe.com/photoshop/1.0/"
 	nsXMP       = "http://ns.adobe.com/xap/1.0/"
 	nsIPTCCore  = "http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"
+	nsIPTCExt   = "http://iptc.org/std/Iptc4xmpExt/2008-02-29/"
 )
 
 // xmpProperties are the XMP properties this plugin reads, by expanded name.
@@ -38,11 +39,13 @@ var xmpProperties = map[xml.Name]bool{
 	{Space: nsPhotoshop, Local: "Country"}:     true,
 	{Space: nsXMP, Local: "CreateDate"}:        true,
 	{Space: nsIPTCCore, Local: "Location"}:     true,
+	{Space: nsIPTCExt, Local: "PersonInImage"}: true,
 }
 
 // xmpData maps each property read to its values: every item of an rdf:Bag
-// or rdf:Seq, the x-default (else first) item of an rdf:Alt, or the simple
-// value of an element or of an rdf:Description attribute.
+// or rdf:Seq, every language alternative of an rdf:Alt (x-default, else the
+// first, leading; repeated texts kept once), or the simple value of an
+// element or of an rdf:Description attribute.
 type xmpData map[xml.Name][]string
 
 func (x xmpData) first(space, local string) string {
@@ -160,18 +163,33 @@ func (p *property) values() []string {
 		return nil
 	}
 	if p.container == "Alt" {
-		for _, it := range p.items {
+		lead := 0
+		for n, it := range p.items {
 			if strings.EqualFold(it.lang, "x-default") {
-				return []string{it.text}
+				lead = n
+				break
 			}
 		}
-		return []string{p.items[0].text}
+		// x-default usually repeats one of the languages: keep each text once.
+		out := []string{p.items[lead].text}
+		seen := map[string]bool{altKey(p.items[lead].text): true}
+		for n, it := range p.items {
+			if key := altKey(it.text); n != lead && key != "" && !seen[key] {
+				seen[key] = true
+				out = append(out, it.text)
+			}
+		}
+		return out
 	}
 	out := make([]string, 0, len(p.items))
 	for _, it := range p.items {
 		out = append(out, it.text)
 	}
 	return out
+}
+
+func altKey(text string) string {
+	return strings.ToLower(strings.Join(strings.Fields(text), " "))
 }
 
 func appendBounded(b *strings.Builder, data []byte) {

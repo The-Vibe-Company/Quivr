@@ -100,7 +100,9 @@ func (s VersionStore) PartObject(ctx context.Context, org, recordID, versionID, 
 }
 
 // ingestionMediaSQL reads each Blob Part of a Version with its preferred
-// image rendition: the thumbnail, or else the preview. One primary-key range
+// image rendition: the 1024px preview, or else the 512px thumbnail. A visual
+// embedder upscales its input to its own working resolution, so the larger
+// upright rendition keeps the detail a thumbnail would starve it of. One primary-key range
 // scan of each table; no Record fence, since only ingestion of the Version
 // itself reads it.
 const ingestionMediaSQL = `SELECT bp.part_key,coalesce(bp.width,0),coalesce(bp.height,0),
@@ -110,7 +112,7 @@ LEFT JOIN LATERAL (
  SELECT variant,object_key,media_type,byte_length,sha256,width,height,producer FROM version_derivatives
  WHERE organization=bp.organization AND version_id=bp.version_id AND part_key=bp.part_key
   AND kind='` + content.DerivativeImageRendition + `' AND variant IN ('` + content.VariantThumbnail + `','` + content.VariantPreview + `')
- ORDER BY variant='` + content.VariantThumbnail + `' DESC LIMIT 1
+ ORDER BY variant='` + content.VariantPreview + `' DESC LIMIT 1
 ) d ON true
 WHERE bp.organization=$1 AND bp.version_id=$2`
 
