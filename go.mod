@@ -13,7 +13,7 @@ require (
 	github.com/oapi-codegen/runtime v1.8.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.3
 	github.com/stretchr/testify v1.12.1
-	github.com/weaviate/weaviate-go-client/v6 v6.0.2-0.20261119151155-2a56f0427d9e
+	github.com/weaviate/weaviate-go-client/v6 v6.0.2-0.20261130203559-7b32494e0eb1
 	github.com/weaviate/weaviate/grpc/generated/protocol v0.0.0-20260910114322-ea6fe86ddafd
 	go.opentelemetry.io/otel v1.47.0
 	go.opentelemetry.io/otel/exporters/otlp/otlpmetric/otlpmetricgrpc v1.47.0

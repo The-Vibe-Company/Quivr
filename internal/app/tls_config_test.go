@@ -47,12 +47,11 @@ func TestPluginTLSSwitchAppliesToNewEndpoints(t *testing.T) {
 	}
 }
 
-// The index client library takes no trust settings of its own, so valid ones
-// refuse startup rather than being silently ignored.
-func TestWeaviateTrustSettingsRefuseStartup(t *testing.T) {
+// The index takes the same trust settings as the other dependencies.
+func TestWeaviateTrustSettingsAreAccepted(t *testing.T) {
 	cfg := Config{WeaviateURL: "https://index.example", TLS: TLSConfig{Weaviate: outbound.TLS{ServerName: "index.internal"}}}
-	if _, err := cfg.validateTLS(); err == nil || !strings.Contains(err.Error(), "weaviate TLS") || !strings.Contains(err.Error(), "not supported") {
-		t.Fatalf("error=%v, want a weaviate TLS refusal", err)
+	if _, err := cfg.validateTLS(); err != nil {
+		t.Fatalf("server name refused: %v", err)
 	}
 	cfg.TLS.Weaviate = outbound.TLS{}
 	if _, err := cfg.validateTLS(); err != nil {

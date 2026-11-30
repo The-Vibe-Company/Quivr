@@ -66,9 +66,8 @@ func TestConfigRefusesWhatTheClientCannotHonour(t *testing.T) {
 		"not a URL":          {URL: "index.example:8080"},
 		"path prefix":        {URL: "https://index.example/weaviate"},
 		"credentials in URL": {URL: "https://user:pass@index.example"},
-		"custom CA":          {URL: "https://index.example", TLS: outbound.TLS{CAFile: "/etc/ca.pem"}},
-		"client certificate": {URL: "https://index.example", TLS: outbound.TLS{CertFile: "/etc/c.pem", KeyFile: "/etc/k.pem"}},
-		"server name":        {URL: "https://index.example", TLS: outbound.TLS{ServerName: "index.internal"}},
+		"unreadable CA":      {URL: "https://index.example", TLS: outbound.TLS{CAFile: "/nonexistent/ca.pem"}},
+		"TLS on plain URL":   {URL: "http://index.example", TLS: outbound.TLS{ServerName: "index.internal"}},
 		"gRPC without port":  {URL: "https://index.example", GRPCAddress: "index.example"},
 	} {
 		_, err := weaviate.New(cfg)
@@ -83,6 +82,7 @@ func TestConfigRefusesWhatTheClientCannotHonour(t *testing.T) {
 	for name, cfg := range map[string]weaviate.Config{
 		"plain":          {URL: "http://index.example:8080"},
 		"system trust":   {URL: "https://index.example"},
+		"server name":    {URL: "https://index.example", TLS: outbound.TLS{ServerName: "index.internal"}},
 		"separate gRPC":  {URL: "https://index.example", GRPCAddress: "grpc.index.example:443"},
 		"IPv6 literal":   {URL: "http://[::1]:8080", GRPCAddress: "[::1]:50051"},
 		"trailing slash": {URL: "http://index.example:8080/"},

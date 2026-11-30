@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +29,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/The-Vibe-Company/quivr/internal/adapters/weaviate"
+	"github.com/The-Vibe-Company/quivr/internal/outbound"
 )
 
 // index locates the index a test talks to: the real one from the local
@@ -35,6 +38,8 @@ type index struct {
 	URL    string `json:"weaviate_url"`
 	GRPC   string `json:"weaviate_grpc_address"`
 	APIKey string `json:"weaviate_api_key"`
+	// TLS is what the adapter trusts; the stack's index needs none.
+	TLS outbound.TLS `json:"-"`
 }
 
 // realIndex reads the stack's configuration, skipping outside `make verify`.
@@ -66,7 +71,7 @@ func realIndex(t *testing.T) index {
 // open builds the adapter for an index and closes it with the test.
 func (i index) open(t *testing.T) *weaviate.Store {
 	t.Helper()
-	store, err := weaviate.New(weaviate.Config{URL: i.URL, GRPCAddress: i.GRPC, APIKey: i.APIKey})
+	store, err := weaviate.New(weaviate.Config{URL: i.URL, GRPCAddress: i.GRPC, APIKey: i.APIKey, TLS: i.TLS})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,8 +153,10 @@ type wireRequest struct {
 // records every request it receives.
 type wire struct {
 	index
-	mu   sync.Mutex
-	seen []wireRequest
+	// CAFile is the PEM CA a TLS wire's certificate chains to.
+	CAFile string
+	mu     sync.Mutex
+	seen   []wireRequest
 }
 
 // Requests returns what was received so far.
@@ -184,19 +191,44 @@ var _ encoding.Codec = rawCodec{}
 // with the protocol package and proto.Marshal). Both stop with the test.
 func serve(t *testing.T, rest func(http.ResponseWriter, *http.Request, wireRequest), call func(ctx context.Context, request wireRequest, in []byte) ([]byte, error)) *wire {
 	t.Helper()
+	return serveWire(t, false, rest, call)
+}
+
+// serveTLS is serve over TLS on both transports, with a certificate from a
+// private CA valid for 127.0.0.1 and example.com. The returned wire's
+// CAFile is that CA as a PEM file.
+func serveTLS(t *testing.T, rest func(http.ResponseWriter, *http.Request, wireRequest), call func(ctx context.Context, request wireRequest, in []byte) ([]byte, error)) *wire {
+	t.Helper()
+	return serveWire(t, true, rest, call)
+}
+
+func serveWire(t *testing.T, secure bool, rest func(http.ResponseWriter, *http.Request, wireRequest), call func(ctx context.Context, request wireRequest, in []byte) ([]byte, error)) *wire {
+	t.Helper()
 	w := &wire{}
-	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		request := wireRequest{Transport: "rest", Name: r.Method + " " + r.URL.Path, Header: r.Header.Clone()}
 		w.record(request)
 		rest(rw, r, request)
 	}))
+	serverOptions := []grpc.ServerOption{grpc.ForceServerCodec(rawCodec{}), grpc.MaxRecvMsgSize(256 << 20)}
+	if secure {
+		server.StartTLS()
+		serverOptions = append(serverOptions, grpc.Creds(credentials.NewServerTLSFromCert(&server.TLS.Certificates[0])))
+		w.CAFile = filepath.Join(t.TempDir(), "ca.pem")
+		ca := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw})
+		if err := os.WriteFile(w.CAFile, ca, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		server.Start()
+	}
 	t.Cleanup(server.Close)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
 	// Every call the adapter makes is unary: one message each way.
-	grpcServer := grpc.NewServer(grpc.ForceServerCodec(rawCodec{}), grpc.MaxRecvMsgSize(256<<20), grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
+	grpcServer := grpc.NewServer(append(serverOptions, grpc.UnknownServiceHandler(func(_ any, stream grpc.ServerStream) error {
 		method, _ := grpc.MethodFromServerStream(stream)
 		incoming, _ := metadata.FromIncomingContext(stream.Context())
 		header := http.Header{}
@@ -216,7 +248,7 @@ func serve(t *testing.T, rest func(http.ResponseWriter, *http.Request, wireReque
 			return err
 		}
 		return stream.SendMsg(&rawFrame{payload: out})
-	}))
+	}))...)
 	go func() { _ = grpcServer.Serve(listener) }()
 	t.Cleanup(grpcServer.Stop)
 	w.index = index{URL: server.URL, GRPC: listener.Addr().String()}

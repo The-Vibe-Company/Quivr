@@ -2,6 +2,7 @@ package weaviate
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -12,7 +13,9 @@ import (
 	"time"
 
 	wv "github.com/weaviate/weaviate-go-client/v6"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 
 	"github.com/The-Vibe-Company/quivr/internal/buildinfo"
@@ -54,12 +57,9 @@ func New(cfg Config) (*Store, error) {
 	if strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
 		return nil, errors.New("weaviate: endpoint must be a scheme, host and port only")
 	}
-	if _, err = cfg.TLS.ForURL(cfg.URL); err != nil {
+	tlsConfig, err := cfg.TLS.ForURL(cfg.URL)
+	if err != nil {
 		return nil, fmt.Errorf("weaviate TLS: %w", err)
-	}
-	if cfg.TLS.HasSettings() {
-		// The client library builds its own HTTP client and gRPC channel.
-		return nil, errors.New("weaviate TLS: a custom CA, client certificate or server name is not supported; use a certificate the system trusts")
 	}
 	httpPort := u.Port()
 	if httpPort == "" {
@@ -85,7 +85,26 @@ func New(cfg Config) (*Store, error) {
 	if cfg.APIKey != "" {
 		options = append(options, wv.WithAPIKey(cfg.APIKey))
 	}
+	options = append(options, transportOptions(tlsConfig)...)
 	return &Store{apiKey: cfg.APIKey, options: options, vectors: &sync.Map{}}, nil
+}
+
+// transportOptions give the client library the same transports as the other
+// dependencies: the configured trust store, client certificate and server
+// name on REST and gRPC alike, redirects kept on the index's origin so the
+// API key goes nowhere else, and a client span per REST request. A nil config
+// selects plaintext, which the client library already uses for http URLs.
+func transportOptions(config *tls.Config) []wv.Option {
+	options := []wv.Option{wv.WithHTTPClientFunc(func(c *http.Client) {
+		c.Transport = telemetry.Transport(outbound.Transport(config), "weaviate.http")
+		c.CheckRedirect = outbound.CheckRedirect
+	})}
+	if config != nil {
+		options = append(options, wv.WithGRPCDialOptions([]grpc.DialOption{
+			grpc.WithTransportCredentials(credentials.NewTLS(config)),
+		}))
+	}
+	return options
 }
 
 // clientHost brackets an IPv6 literal: the client library joins host and port.

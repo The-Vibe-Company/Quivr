@@ -16,15 +16,15 @@ Every request carries `X-Weaviate-Client-Integration: quivr/<version>` so the in
 - Weaviate 1.38.8 or newer, the client's minimum.
 - A `weaviate_url` without a path: the client builds request paths from scheme, host and port.
 
-## What is given up until the client allows it
+## Transports
 
-The client builds its own HTTP client and gRPC channel. Until it accepts a custom HTTP client and gRPC dial options ([weaviate-go-client#532](https://github.com/weaviate/weaviate-go-client/pull/532)):
+The client accepts a custom HTTP client and gRPC dial options ([weaviate-go-client#545](https://github.com/weaviate/weaviate-go-client/pull/545)). The adapter gives it the same transports as the other dependencies:
 
-- `tls.weaviate` accepts only `enabled`. A private CA, a client certificate or a server name refuses startup, in configuration validation, instead of connecting with weaker trust than asked for.
-- Index requests follow redirects without the same-origin check the other dependencies keep, and forward the API key on them.
-- The `weaviate.request` trace span is opened by the adapter around each client call. It covers the whole request and no longer records an HTTP method or status.
+- `tls.weaviate` takes a private CA, a client certificate and a server name, applied to REST and gRPC alike.
+- REST redirects stay on the index's origin, so the API key is not forwarded elsewhere.
+- Each REST request records a `weaviate.http` client span with its method and status, under the adapter's `weaviate.request` span. gRPC calls are covered by `weaviate.request` only.
 
-When the client release with those options is adopted, restore the three and supersede this section.
+The first draft of this decision gave the three up while the client built its own connections.
 
 ## Consequences in the adapter
 

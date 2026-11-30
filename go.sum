@@ -173,6 +173,8 @@ github.com/vmware-labs/yaml-jsonpath v0.3.2 h1:/5QKeCBGdsInyDCyVNLbXyilb61MXGi9N
 github.com/vmware-labs/yaml-jsonpath v0.3.2/go.mod h1:U6whw1z03QyqgWdgXxvVnQ90zN1BWz5V+51Ewf8k+rQ=
 github.com/weaviate/weaviate-go-client/v6 v6.0.2-0.20261119151155-2a56f0427d9e h1:7icglFLkF6/XR3akGZTNvMRNKwwmse8VOASXgQBhXZ8=
 github.com/weaviate/weaviate-go-client/v6 v6.0.2-0.20261119151155-2a56f0427d9e/go.mod h1:aPQ+gEPihqsXIXye3sDAd53ACpFHV8Ex3zZXfHkqMVw=
+github.com/weaviate/weaviate-go-client/v6 v6.0.2-0.20261130203559-7b32494e0eb1 h1:7vqhXvRlLpAArJmuOwvYHlypYGOnLMphxCd7Dz5ZvUA=
+github.com/weaviate/weaviate-go-client/v6 v6.0.2-0.20261130203559-7b32494e0eb1/go.mod h1:aPQ+gEPihqsXIXye3sDAd53ACpFHV8Ex3zZXfHkqMVw=
 github.com/weaviate/weaviate/grpc/generated/protocol v0.0.0-20260910114322-ea6fe86ddafd h1:6BOI4wjaYZC9OqZgrBbEi7Q6AX/LysFT+fztruyKLPg=
 github.com/weaviate/weaviate/grpc/generated/protocol v0.0.0-20260910114322-ea6fe86ddafd/go.mod h1:1RncLOcarCYyc3fUu12nFuvVvcm+87Mf9g6gXgvfEA4=
 github.com/yosida95/uritemplate/v3 v3.0.2 h1:Ed3Oyj9yrmi9087+NczuL5BwkIc4wvTb5zIM+UJPGz4=
