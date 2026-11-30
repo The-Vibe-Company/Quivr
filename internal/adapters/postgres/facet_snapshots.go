@@ -411,14 +411,34 @@ func (s RecordStore) snapshotFacets(ctx context.Context, org string, q content.F
 // the most frequent first, ties by JSON text in byte order, and date periods
 // then in time order.
 func mergeSnapshots(snapshots []facetSnapshot, f content.FacetField, days dayRange) ([]rawBucket, bool) {
-	counts := map[string]int64{}
+	// Days summed into periods or kept by a window are exact only when every
+	// day was kept. An incomplete snapshot kept its most frequent values in
+	// the order below, so its first f.Limit are the field's top values alone,
+	// and still across Corpora when no other snapshot holds any value of the
+	// field and it kept at least f.Limit: merging then adds nothing. Values
+	// of two snapshots merge exactly only when both kept every value.
+	incomplete, valued := false, 0
 	for _, snap := range snapshots {
 		field, ok := snap.Fields[f.Field]
-		// Merged values, and days summed into periods or kept by a window,
-		// are exact only when every value was kept.
-		if !ok || field.Type != f.Type || (!field.Complete && (len(snapshots) > 1 || f.Type == "datetime")) {
+		if !ok || field.Type != f.Type {
 			return nil, false
 		}
+		if !field.Complete {
+			if f.Type == "datetime" || len(snapshots) > 1 && len(field.Buckets) < f.Limit {
+				return nil, false
+			}
+			incomplete = true
+		}
+		if len(field.Buckets) > 0 {
+			valued++
+		}
+	}
+	if incomplete && valued > 1 {
+		return nil, false
+	}
+	counts := map[string]int64{}
+	for _, snap := range snapshots {
+		field := snap.Fields[f.Field]
 		for _, b := range field.Buckets {
 			key := string(b.Value)
 			if f.Type == "datetime" {
