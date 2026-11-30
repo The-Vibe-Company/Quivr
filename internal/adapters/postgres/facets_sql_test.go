@@ -102,7 +102,7 @@ func TestFacetSQLPlaceholderBindings(t *testing.T) {
 						sql, args := facetRowsSQL(c.ctx, "org_a", q, below)
 						assertAllPlaceholdersBound(t, label, sql, args)
 
-						if f.Type == "string" || f.Type == "string_array" {
+						if f.Type == "string" || f.Type == "string_array" || f.Type == "datetime" {
 							for _, filters := range [][]corpus.TypedFilter{nil, anyOfFilters} {
 								fvq := makeQuery([]content.FacetField{f}, multiCorpus, filters, withExtras)
 								if !canUseFilterValuesFacets(fvq) {
@@ -212,40 +212,49 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 	seedDoc("ca", "record_10", "pub", "v1", "2026-10-01T00:00:00Z", nil, false, true, false, false, map[string]any{
 		"metadata.language": "en",
 		"metadata.subjects": []string{"sea", "sea", "wind", "alpha"},
+		// Milliseconds and the last instant of a UTC day.
+		"metadata.published_at": "2026-10-01T23:59:59.999Z",
 	})
 	seedDoc("ca", "record_20", "priv", "v2", "2026-10-02T00:00:00Z", nil, false, true, false, false, map[string]any{
 		"metadata.language": "fr",
 		"metadata.subjects": []string{"wind", "beta"},
+		// An offset that lands on the previous UTC day.
+		"metadata.published_at": "2026-10-02T01:30:00.000+02:00",
 	})
 	seedDoc("cb", "record_30", "pub", "v3", "2026-10-03T00:00:00Z", nil, false, true, false, false, map[string]any{
-		"metadata.language": "en",
-		"metadata.subjects": []string{"sea", "beta"},
+		"metadata.language":     "en",
+		"metadata.subjects":     []string{"sea", "beta"},
+		"metadata.published_at": "2026-10-01T00:00:00.000Z",
 	})
 	// Record-level ACL override granting alice access on bob's restricted source.
 	seedDoc("cb", "record_90", "priv", "v4", "2026-10-04T00:00:00Z", []string{"user:alice"}, false, true, false, false, map[string]any{
 		"metadata.language": "fr",
 		"metadata.subjects": []string{"alpha", "zeta"},
+		// A year and a month boundary.
+		"metadata.published_at": "2027-01-01T00:00:00.000Z",
 	})
 	// Empty array and null/missing values must not produce buckets.
 	seedDoc("ca", "record_a0", "pub", "v5", "2026-10-05T00:00:00Z", nil, false, true, false, false, map[string]any{
-		"metadata.language": nil,
-		"metadata.subjects": []string{},
+		"metadata.language":     nil,
+		"metadata.subjects":     []string{},
+		"metadata.published_at": nil,
 	})
 	seedDoc("cb", "record_b0", "pub", "v6", "2026-10-06T00:00:00Z", nil, false, true, false, false, map[string]any{})
 	// Archived corpus must be excluded.
 	seedDoc("cc", "record_40", "pub", "v7", "2026-10-01T00:00:00Z", nil, false, true, false, false, map[string]any{
-		"metadata.language": "archived",
-		"metadata.subjects": []string{"archived"},
+		"metadata.language":     "archived",
+		"metadata.subjects":     []string{"archived"},
+		"metadata.published_at": "2031-01-01T00:00:00.000Z",
 	})
 	// Ineligible documents: withdrawn, quarantined, unready, tombstoned.
-	seedDoc("ca", "record_50", "pub", "v8", "2026-10-01T00:00:00Z", nil, true, true, false, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}})
-	seedDoc("ca", "record_60", "pub", "v9", "2026-10-01T00:00:00Z", nil, false, true, true, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}})
-	seedDoc("cb", "record_70", "pub", "v10", "2026-10-01T00:00:00Z", nil, false, false, false, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}})
-	seedDoc("cb", "record_80", "pub", "v11", "2026-10-01T00:00:00Z", nil, false, true, false, true, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}})
+	seedDoc("ca", "record_50", "pub", "v8", "2026-10-01T00:00:00Z", nil, true, true, false, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}, "metadata.published_at": "2020-01-01T00:00:00.000Z"})
+	seedDoc("ca", "record_60", "pub", "v9", "2026-10-01T00:00:00Z", nil, false, true, true, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}, "metadata.published_at": "2020-01-01T00:00:00.000Z"})
+	seedDoc("cb", "record_70", "pub", "v10", "2026-10-01T00:00:00Z", nil, false, false, false, false, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}, "metadata.published_at": "2020-01-01T00:00:00.000Z"})
+	seedDoc("cb", "record_80", "pub", "v11", "2026-10-01T00:00:00Z", nil, false, true, false, true, map[string]any{"metadata.language": "hidden", "metadata.subjects": []string{"hidden"}, "metadata.published_at": "2020-01-01T00:00:00.000Z"})
 	// Superseded non-current version must not be counted.
 	exec(`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready,quarantined)
 		VALUES($1,'v1_old','record_10','old','v1_old',0,'','{}'::jsonb,'b1','b1',true,false)`, org)
-	exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES($1,'v1_old',$2,'{"metadata.language":"stale","metadata.subjects":["stale"]}'::jsonb)`, org, gen)
+	exec(`INSERT INTO projection_metadata(organization,version_id,generation_id,data) VALUES($1,'v1_old',$2,'{"metadata.language":"stale","metadata.subjects":["stale"],"metadata.published_at":"1999-01-01T00:00:00.000Z"}'::jsonb)`, org, gen)
 
 	tracer := &facetSQLTracer{}
 	cfg := pool.Config().Copy()
@@ -329,6 +338,31 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: filteredRoutes, AcceptedAfter: &after, AcceptedBefore: &before}, SourceNamespaces: []string{"priv"}, Fields: []content.FacetField{{Field: "metadata.language", Type: "string", Limit: 10}}},
 		},
 		{
+			name: "datetime_day",
+			ctx:  ctx,
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}, Fields: []content.FacetField{{Field: "metadata.published_at", Type: "datetime", Interval: "day", Limit: 10}}},
+		},
+		{
+			name: "datetime_month",
+			ctx:  ctx,
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb", "cc"}, FilterRoutes: routes}, Fields: []content.FacetField{{Field: "metadata.published_at", Type: "datetime", Interval: "month", Limit: 10}}},
+		},
+		{
+			name: "datetime_year_acl_alice",
+			ctx:  visibility.WithPrincipals(ctx, []string{"user:alice"}),
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: []content.FacetField{{Field: "metadata.published_at", Type: "datetime", Interval: "year", Limit: 10}}},
+		},
+		{
+			name: "datetime_day_limit_keeps_chronological_order",
+			ctx:  ctx,
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: []content.FacetField{{Field: "metadata.published_at", Type: "datetime", Interval: "day", Limit: 2}}},
+		},
+		{
+			name: "datetime_anyof_and_namespace",
+			ctx:  ctx,
+			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: filteredRoutes}, SourceNamespaces: []string{"priv"}, Fields: []content.FacetField{{Field: "metadata.published_at", Type: "datetime", Interval: "month", Limit: 10}}},
+		},
+		{
 			name:  "string_array_sampled_below",
 			ctx:   ctx,
 			q:     content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: []content.FacetField{{Field: "metadata.subjects", Type: "string_array", Limit: 10}}},
@@ -343,16 +377,45 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !tracer.saw("FROM projection_metadata_filter_values fv") {
-				t.Fatalf("expected index-only projection_metadata_filter_values query")
-			}
-			if tracer.saw("JOIN projection_metadata pm") {
-				t.Fatalf("unexpected join on projection_metadata when filter_indexed=true")
+			if tc.below == "" {
+				if !tracer.saw("FROM projection_metadata_filter_values fv") {
+					t.Fatalf("expected index-only projection_metadata_filter_values query")
+				}
+				if tracer.saw("JOIN projection_metadata pm") {
+					t.Fatalf("unexpected join on projection_metadata when filter_indexed=true")
+				}
+			} else if tracer.saw("FROM projection_metadata_filter_values fv") || !tracer.saw("JOIN projection_metadata pm") {
+				// A sample reads its few thousand Records' metadata rows; finding
+				// them in the filter values costs an index probe per field each.
+				t.Fatalf("expected a sample to read projection_metadata")
 			}
 			pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, tc.below)
 			want := runSQL(tc.ctx, pmSQL, pmArgs)
+			if strings.HasPrefix(tc.name, "datetime") && len(want[0]) < 2 {
+				t.Fatalf("pm buckets = %#v; a date case needs several buckets to compare", want)
+			}
 			if !reflect.DeepEqual(got, want) {
-				t.Fatalf("fv buckets = %#v, want exact pm parity %#v", got, want)
+				t.Fatalf("buckets = %#v, want exact pm parity %#v", got, want)
+			}
+			if tc.below != "" {
+				return
+			}
+			// The public count reaches the same buckets, with hash joins only
+			// for the transaction that reads the index.
+			tracer.reset()
+			facets, err := RecordStore{Pool: tracedPool}.CountFacets(tc.ctx, org, tc.q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantFacets, err := decodeFacets(tc.q.Fields, want)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(facets, wantFacets) {
+				t.Fatalf("CountFacets = %#v, want %#v", facets, wantFacets)
+			}
+			if !tracer.saw("set_config('enable_nestloop','off',true)") {
+				t.Fatalf("the filter-values count did not plan with hash joins only")
 			}
 		})
 	}
@@ -376,5 +439,12 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 	want := runSQL(tc.ctx, pmSQL, pmArgs)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("fallback buckets = %#v, want %#v", got, want)
+	}
+	tracer.reset()
+	if _, err = (RecordStore{Pool: tracedPool}).CountFacets(tc.ctx, org, tc.q); err != nil {
+		t.Fatal(err)
+	}
+	if tracer.saw("enable_nestloop") {
+		t.Fatalf("a count that reads projection_metadata must keep the planner's join choice")
 	}
 }
