@@ -109,6 +109,11 @@ type configuration struct {
 	MOORPeaknessTau       float64 `json:"moor_peakness_tau"`
 	MOORPeaknessGamma     float64 `json:"moor_peakness_gamma"`
 	MOORGateFloor         float64 `json:"moor_gate_floor"`
+	MOORDeltaGap          float64 `json:"moor_delta_gap"`
+
+	RerankBimodalDivLambda   float64 `json:"rerank_bimodal_div_lambda"`
+	RerankBimodalGapLogits   float64 `json:"rerank_bimodal_gap_logits"`
+	RerankBimodalFloorLogits float64 `json:"rerank_bimodal_floor_logits"`
 }
 
 // fusionSpec returns the Stage-1 normalization parameters for a leg whose
@@ -242,6 +247,10 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		MOORPeaknessTau:               4.2,
 		MOORPeaknessGamma:             0.7,
 		MOORGateFloor:                 0.70,
+		MOORDeltaGap:                  1.5,
+		RerankBimodalDivLambda:        0,
+		RerankBimodalGapLogits:        6.5,
+		RerankBimodalFloorLogits:      -5.5,
 	}
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
@@ -264,9 +273,17 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		cfg.ModalityCalibration = calibrationMinMax
 	}
 	switch cfg.ModalityCalibration {
-	case calibrationNone, calibrationMinMax, calibrationCARZStatic, calibrationCARZMOOR:
+	case calibrationNone, calibrationMinMax, calibrationCARZStatic, calibrationCARZMOOR, calibrationCARZMOORGap:
 	default:
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "modality_calibration must be \"none\", \"minmax\", \"carz_static\", or \"carz_moor\"")
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "modality_calibration must be \"none\", \"minmax\", \"carz_static\", \"carz_moor\", or \"carz_moor_gap\"")
+	}
+	if !(cfg.MOORDeltaGap >= 0 && cfg.MOORDeltaGap <= 20) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "moor_delta_gap must be between 0 and 20")
+	}
+	if !(cfg.RerankBimodalDivLambda >= 0 && cfg.RerankBimodalDivLambda <= 5) ||
+		!(cfg.RerankBimodalGapLogits >= 0 && cfg.RerankBimodalGapLogits <= 30) ||
+		!(cfg.RerankBimodalFloorLogits >= -30 && cfg.RerankBimodalFloorLogits <= 20) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_bimodal_div_lambda must be between 0 and 5, rerank_bimodal_gap_logits between 0 and 30, and rerank_bimodal_floor_logits between -30 and 20")
 	}
 	if !(cfg.AsinhScale > 0) || !(cfg.PhotoRRFK >= 1) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "asinh_scale must be positive and photo_rrf_k at least 1")
@@ -289,8 +306,10 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if cfg.RerankDepthPolicy == "" {
 		cfg.RerankDepthPolicy = depthPolicyFixed
 	}
-	if _, ok := depthBudgetFor(cfg.RerankDepthPolicy); !ok && cfg.RerankDepthPolicy != depthPolicyFixed {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_depth_policy must be \"fixed\", \"map_safe\", or \"map_fast\"")
+	switch cfg.RerankDepthPolicy {
+	case depthPolicyFixed, depthPolicyMapSafe, depthPolicyMapFast, depthPolicyJoint1520, depthPolicyProbeCV:
+	default:
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_depth_policy must be \"fixed\", \"map_safe\", \"map_fast\", \"joint_15_20\", or \"probe_cv\"")
 	}
 	return cfg, nil
 }
@@ -941,6 +960,7 @@ func fuseAndScoreWithVisual(
 			}
 			modStats[mod] = cfg.newModalityBucket(mod, modCands)
 		}
+		cfg.applyMOORGapGates(modStats)
 	}
 
 	// bestModalityHit picks the record's best calibrated modality hit. forQPP
@@ -1072,6 +1092,7 @@ func fuseAndScoreWithVisual(
 						extraModHits[li][rk][mod] = legHit{Score: c.Score, Rank: idx + 1}
 					}
 				}
+				cfg.applyMOORGapGates(extraModStats[li])
 			}
 		}
 	}
@@ -1542,6 +1563,11 @@ func (r retriever) applyDeepRerank(
 		for i, b := range reranked {
 			b.FinalScore = scores[i]
 			b.Explanation = exp
+		}
+	}
+	if applyBimodalAlign(reranked, scores, cfg.RerankBimodalDivLambda, cfg.RerankBimodalGapLogits, cfg.RerankBimodalFloorLogits) {
+		for _, b := range reranked {
+			b.Explanation = strings.TrimSuffix(b.Explanation, ")") + ",bialign)"
 		}
 	}
 	sortBundlesDeterministic(reranked)

@@ -228,9 +228,9 @@ configuration:
         description: Upper end of the confidence gate. The best raw logit maps linearly from [lo, hi] onto [0, 1] and scales rerank_weight; at or above it the full weight applies. A value not above rerank_confidence_gate_lo disables the gate.
       rerank_depth_policy:
         type: string
-        enum: [fixed, map_safe, map_fast]
+        enum: [fixed, map_safe, map_fast, joint_15_20, probe_cv]
         default: fixed
-        description: Reranking depth. "fixed" scores the top rerank_top_k candidates in one request. "map_safe" and "map_fast" are modality-adaptive progressive policies (full tier only) that use a probe request (10 candidates, or 5 text + 5 photos on mixed scopes), read the intent from the probe, then score only the extra candidates that intent warrants in at most one more request, ranking the scored set above the Stage-1 tail. "map_safe" keeps ranking quality at about 43% fewer reranker tokens, "map_fast" about 53% fewer.
+        description: Reranking depth. "fixed" scores the top rerank_top_k candidates in one request. "map_safe" and "map_fast" are modality-adaptive progressive policies (full tier only) that use a probe request (10 candidates, or 5 text + 5 photos on mixed scopes), read the intent from the probe, then score only the extra candidates that intent warrants in at most one more request, ranking the scored set above the Stage-1 tail. "map_safe" keeps ranking quality at about 43% fewer reranker tokens, "map_fast" about 53% fewer. "joint_15_20" (full tier only) scores the Stage-1 top 15 in one request, except on a mixed pool whose Stage-1 CARZ text and image peaks lie within 2.5 z of each other, where a 5 text + 5 photo probe extends to 10 text + 10 photos when its best text and photo scores are bimodal (rerank_bimodal_gap_logits, rerank_bimodal_floor_logits) and to the Stage-1 top 15 otherwise. "probe_cv" (full tier only) scores a 10-document probe (5 text + 5 photos on mixed pools), then picks the depth (10, 15, 20, 30, 45 or 50, capped by rerank_top_k) with cross-validated ordinal logistic heads over the probe scores and Stage-1 CARZ signals, scoring the rest in at most one more request.
       rerank_timeout_ms:
         type: integer
         minimum: 100
@@ -330,9 +330,9 @@ configuration:
         description: Optional prefix prepended to query_text only on visual near_vector legs (e.g. "photo of "); skipped when the query already starts with it (case-insensitive).
       modality_calibration:
         type: string
-        enum: [none, minmax, carz_static, carz_moor]
+        enum: [none, minmax, carz_static, carz_moor, carz_moor_gap]
         default: minmax
-        description: Per-modality dense score calibration when candidates span multiple modalities (text and image). "minmax" normalizes each modality bucket independently to [0, 1] before fusion. "carz_static" standardizes each modality against a null prior (carz_*_mu / carz_*_sigma, replaced by the median and IQR of the candidate tail when enough candidates exist) and maps it through a strictly increasing transfer, so a modality with no real peak is not stretched to the top. "carz_moor" also scales each modality by a peakness gate (moor_*). In mixed pools, passage aboutness bonuses go to text Records only and are zero-centered over the text pool. CARZ needs no stored data and leaves single-modality ranking unchanged.
+        description: Per-modality dense score calibration when candidates span multiple modalities (text and image). "minmax" normalizes each modality bucket independently to [0, 1] before fusion. "carz_static" standardizes each modality against a null prior (carz_*_mu / carz_*_sigma, replaced by the median and IQR of the candidate tail when enough candidates exist) and maps it through a strictly increasing transfer, so a modality with no real peak is not stretched to the top. "carz_moor" also scales each modality by a peakness gate (moor_*). "carz_moor_gap" lowers a modality toward moor_gate_floor only when it shows no peak of its own and another modality peaks more than moor_delta_gap z higher, so a query with peaks in both modalities keeps both at full weight. In mixed pools, passage aboutness bonuses go to text Records only and are zero-centered over the text pool. CARZ needs no stored data and leaves single-modality ranking unchanged.
       carz_text_mu:
         type: number
         minimum: -1
@@ -374,7 +374,31 @@ configuration:
         minimum: 0
         maximum: 1
         default: 0.70
-        description: Lowest weight carz_moor gives a modality whose best hit shows no peak.
+        description: Lowest weight carz_moor and carz_moor_gap give a modality whose best hit shows no peak.
+      moor_delta_gap:
+        type: number
+        minimum: 0
+        maximum: 20
+        default: 1.5
+        description: carz_moor_gap margin in null z-score units by which another modality's peak must exceed this modality's peak before the gate lowers it.
+      rerank_bimodal_div_lambda:
+        type: number
+        minimum: 0
+        maximum: 5
+        default: 0.0
+        description: Opt-in bimodal interleaving of the reranked head. When above 0 and the head holds text and photo Records, both modality peaks are aligned and each later Record of a modality is lowered by lambda * log1p(rank within its modality), both scaled by the probability that the query is bimodal (rerank_bimodal_gap_logits, rerank_bimodal_floor_logits). 0 keeps the ranking unchanged.
+      rerank_bimodal_gap_logits:
+        type: number
+        minimum: 0
+        maximum: 30
+        default: 6.5
+        description: Largest gap between the best text and best photo reranker scores (logits by default) at which a query reads as bimodal, for joint_15_20 and rerank_bimodal_div_lambda.
+      rerank_bimodal_floor_logits:
+        type: number
+        minimum: -30
+        maximum: 20
+        default: -5.5
+        description: Lowest score the weaker modality's best reranker score may have for a query to read as bimodal, for joint_15_20 and rerank_bimodal_div_lambda.
       rerank_visual_mode:
         type: string
         enum: [preserve_rank, rerank_all, skip_rerank]
