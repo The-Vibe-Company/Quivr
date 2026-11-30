@@ -196,6 +196,9 @@ class HTTPClassifier:
         self._instruction = instruction
         self._a = calibration_a
         self._b = calibration_b
+        # Public for the standalone title NLI logit, ``sigmoid(cal_a * raw_margin + nli_term + cal_b)``.
+        self.cal_a = float(calibration_a)
+        self.cal_b = float(calibration_b)
         self._timeout = timeout
         self.article_polarity_probes = article_polarity_probes
         self._probe_instruction = article_probe_instruction
