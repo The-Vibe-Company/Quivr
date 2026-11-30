@@ -399,6 +399,11 @@ configuration:
         maximum: 20
         default: -5.5
         description: Lowest score the weaker modality's best reranker score may have for a query to read as bimodal, for joint_15_20 and rerank_bimodal_div_lambda.
+      relevance_floor_logit:
+        type: number
+        minimum: -30
+        maximum: 30
+        description: Optional. On the deep profile, when the reranker answers in logit space, returns only text Records whose reranker logit reaches this value (image Records are kept, since the text reranker only reads their caption), so a query with few or no relevant Records returns fewer than limit results (possibly none) instead of filling the limit. Unset keeps every result.
       rerank_visual_mode:
         type: string
         enum: [preserve_rank, rerank_all, skip_rerank]

@@ -114,6 +114,12 @@ type configuration struct {
 	RerankBimodalDivLambda   float64 `json:"rerank_bimodal_div_lambda"`
 	RerankBimodalGapLogits   float64 `json:"rerank_bimodal_gap_logits"`
 	RerankBimodalFloorLogits float64 `json:"rerank_bimodal_floor_logits"`
+
+	// RelevanceFloorLogit, when set, keeps only Records whose deep reranker
+	// logit reaches it, so a query with few or no relevant Records returns
+	// fewer than limit results instead of padding with noise. It applies
+	// only when the reranker ran in logit space without falling back.
+	RelevanceFloorLogit *float64 `json:"relevance_floor_logit"`
 }
 
 // fusionSpec returns the Stage-1 normalization parameters for a leg whose
@@ -303,6 +309,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if cfg.RerankPhotoMaxChars < 200 || cfg.RerankPhotoMaxChars > 4000 {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_photo_max_chars must be between 200 and 4000")
 	}
+	if f := cfg.RelevanceFloorLogit; f != nil && !(*f >= -30 && *f <= 30) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "relevance_floor_logit must be between -30 and 30")
+	}
 	if cfg.RerankDepthPolicy == "" {
 		cfg.RerankDepthPolicy = depthPolicyFixed
 	}
@@ -479,11 +488,32 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 			}
 			bundles = reranked
 			meta = rmeta
+			if decision.Tier == cascadeTierFull && !meta.Fallback {
+				bundles = cfg.applyRelevanceFloor(bundles)
+			}
 		}
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
 	return rankTopBundles(bundles, req.Limit), nil
+}
+
+// applyRelevanceFloor keeps, in order, the text Records whose reranker score
+// reaches relevance_floor_logit. Text Records the reranker did not score are
+// dropped too: once a floor is set only verified text is returned. Image
+// Records are kept, because the text reranker only reads their caption.
+func (c configuration) applyRelevanceFloor(bundles []*recordBundle) []*recordBundle {
+	if c.RelevanceFloorLogit == nil || c.RerankScoreSpace != "logit" {
+		return bundles
+	}
+	floor := *c.RelevanceFloorLogit
+	kept := bundles[:0:0]
+	for _, b := range bundles {
+		if b.effectiveModality() != "text" || (b.HasRerankScore && b.RerankScore >= floor) {
+			kept = append(kept, b)
+		}
+	}
+	return kept
 }
 
 func rankTopBundles(bundles []*recordBundle, reqLimit int) *quivrplugin.SearchAnswer {
@@ -1510,6 +1540,13 @@ func (r retriever) applyDeepRerank(
 		return nil, meta, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: err.Error(), Retryable: true}
 	}
 	scores := all[:len(head)]
+	for i, b := range head {
+		b.RerankScore, b.HasRerankScore = all[i], true
+	}
+	for i := 0; i < bandN; i++ {
+		b := tail[tailOffset+i]
+		b.RerankScore, b.HasRerankScore = all[len(head)+i], true
+	}
 
 	reranked := make([]*recordBundle, len(head))
 	copy(reranked, head)

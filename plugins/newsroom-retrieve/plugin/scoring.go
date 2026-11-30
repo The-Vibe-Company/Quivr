@@ -42,6 +42,8 @@ type recordBundle struct {
 	DenseByModality      map[string]modDenseHit
 	Stage1Score          float64
 	FinalScore           float64
+	RerankScore          float64
+	HasRerankScore       bool
 	LegsMatched          int
 	Explanation          string
 }
