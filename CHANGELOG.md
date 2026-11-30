@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.10.0](https://github.com/The-Vibe-Company/quivr/compare/v2.9.0...v2.10.0) (2026-11-30)
+
+
+### Features
+
+* **alerts:** apply opt-in FP32 title-NLI to standalone described alerts ([#4158](https://github.com/The-Vibe-Company/quivr/issues/4158)) ([967071c](https://github.com/The-Vibe-Company/quivr/commit/967071cedcfb267e8ee6ac2d2d7356c5b0ad5a37))
+
 ## [2.9.0](https://github.com/The-Vibe-Company/quivr/compare/v2.8.0...v2.9.0) (2026-11-30)
 
 
