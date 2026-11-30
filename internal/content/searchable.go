@@ -617,6 +617,9 @@ type blobCacheEntry struct {
 	index      atomic.Pointer[textIndex]
 	bytes      int64
 	prev, next *blobCacheEntry
+	// dprev and dnext link a derivative entry into the cache's derivative
+	// LRU list as well.
+	dprev, dnext *blobCacheEntry
 }
 
 func newBlobEntry(key blobCacheKey, text string) *blobCacheEntry {
@@ -646,8 +649,10 @@ type HydrationBlobCache struct {
 	usedBytes int64
 
 	// derivativeBytes is the share of usedBytes derivative entries hold,
-	// bounded by maxBytes/derivativeShare.
+	// bounded by maxBytes/derivativeShare; dhead and dtail order the
+	// derivative entries alone, most recently used first.
 	derivativeBytes int64
+	dhead, dtail    *blobCacheEntry
 
 	lookups   *telemetry.Counter
 	evictions *telemetry.Counter
@@ -838,7 +843,8 @@ func derivativeDigest(objectKey string) (string, bool) {
 
 // derivativeShare is the inverse of the largest share of the cache's byte
 // budget derivative objects may hold together, so image searches never
-// flush more than that share of the canonical text hydration reads.
+// flush more than that share of the canonical text hydration reads. A
+// derivative admitted over the share evicts the least recently used ones.
 const derivativeShare = 8
 
 // ReadDerivative returns the bytes of the immutable derivative object
@@ -897,11 +903,15 @@ func (c *HydrationBlobCache) put(e *blobCacheEntry) *blobCacheEntry {
 		c.mu.Unlock()
 		return existing
 	}
-	if e.key.derivative && c.derivativeBytes+e.bytes > c.maxBytes/derivativeShare {
-		c.mu.Unlock()
-		return e
+	evicted := 0
+	if e.key.derivative {
+		if e.bytes > c.maxBytes/derivativeShare {
+			c.mu.Unlock()
+			return e
+		}
+		evicted = c.evictDerivativesLocked(e.bytes)
 	}
-	evicted := c.evictLocked(e.bytes)
+	evicted += c.evictLocked(e.bytes)
 	c.entries[e.key] = e
 	c.pushFront(e)
 	c.usedBytes += e.bytes
@@ -937,6 +947,9 @@ func (c *HydrationBlobCache) runeIndex(e *blobCacheEntry) textIndex {
 	if c.entries[e.key] == e {
 		cost := blobEntryCost(e.key, e.text, ix)
 		c.usedBytes += cost - e.bytes
+		if e.key.derivative {
+			c.derivativeBytes += cost - e.bytes
+		}
 		e.bytes = cost
 		evicted = c.evictLocked(0)
 	}
@@ -952,16 +965,32 @@ func (c *HydrationBlobCache) runeIndex(e *blobCacheEntry) textIndex {
 func (c *HydrationBlobCache) evictLocked(incoming int64) int {
 	evicted := 0
 	for c.usedBytes+incoming > c.maxBytes && c.tail != nil {
-		victim := c.tail
-		c.unlink(victim)
-		delete(c.entries, victim.key)
-		c.usedBytes -= victim.bytes
-		if victim.key.derivative {
-			c.derivativeBytes -= victim.bytes
-		}
+		c.removeLocked(c.tail)
 		evicted++
 	}
 	return evicted
+}
+
+// evictDerivativesLocked evicts least recently used derivative entries until
+// incoming more derivative bytes fit their share, and returns how many it
+// evicted.
+func (c *HydrationBlobCache) evictDerivativesLocked(incoming int64) int {
+	evicted := 0
+	for c.derivativeBytes+incoming > c.maxBytes/derivativeShare && c.dtail != nil {
+		c.removeLocked(c.dtail)
+		evicted++
+	}
+	return evicted
+}
+
+// removeLocked drops a resident entry and releases its bytes.
+func (c *HydrationBlobCache) removeLocked(victim *blobCacheEntry) {
+	c.unlink(victim)
+	delete(c.entries, victim.key)
+	c.usedBytes -= victim.bytes
+	if victim.key.derivative {
+		c.derivativeBytes -= victim.bytes
+	}
 }
 
 func (c *HydrationBlobCache) moveToFront(e *blobCacheEntry) {
@@ -981,6 +1010,16 @@ func (c *HydrationBlobCache) pushFront(e *blobCacheEntry) {
 		c.tail = e
 	}
 	c.head = e
+	if e.key.derivative {
+		e.dprev = nil
+		e.dnext = c.dhead
+		if c.dhead != nil {
+			c.dhead.dprev = e
+		} else {
+			c.dtail = e
+		}
+		c.dhead = e
+	}
 }
 
 func (c *HydrationBlobCache) unlink(e *blobCacheEntry) {
@@ -996,6 +1035,20 @@ func (c *HydrationBlobCache) unlink(e *blobCacheEntry) {
 	}
 	e.prev = nil
 	e.next = nil
+	if e.key.derivative {
+		if e.dprev != nil {
+			e.dprev.dnext = e.dnext
+		} else {
+			c.dhead = e.dnext
+		}
+		if e.dnext != nil {
+			e.dnext.dprev = e.dprev
+		} else {
+			c.dtail = e.dprev
+		}
+		e.dprev = nil
+		e.dnext = nil
+	}
 }
 
 // runeIndexStride is the code point spacing of a textIndex's byte offset

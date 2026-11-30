@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -69,14 +70,15 @@ func putRelatedVersion(t testing.TB, blobs Blobs, id string) StoredVersion {
 }
 
 // A lookup reads Version Blobs widely in parallel but resolves Relations,
-// which query the database, at most lookupRelationConcurrency at a time.
+// which query the database, at most lookupRelationConcurrency at a time, and
+// Versions waiting to resolve never hold back other Versions' Blob reads.
 func TestLookupBoundsRelationResolution(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		blobs := &countingBlobs{}
 		versions := &storedVersions{byID: map[string]StoredVersion{}}
 		records := storedRecords{}
 		var entries []LookupEntry
-		for i := range 3 * lookupRelationConcurrency {
+		for i := range 100 {
 			id := "v" + strconv.Itoa(i)
 			v := putRelatedVersion(t, blobs, id)
 			versions.byID[id] = v
@@ -90,6 +92,12 @@ func TestLookupBoundsRelationResolution(t *testing.T) {
 		synctest.Wait()
 		if n := relations.inFlight.Load(); n != lookupRelationConcurrency {
 			t.Fatalf("%d Relation resolutions in flight, want %d", n, lookupRelationConcurrency)
+		}
+		blobs.mu.Lock()
+		reads := blobs.reads
+		blobs.mu.Unlock()
+		if reads != 2*len(entries) {
+			t.Fatalf("%d Blob reads done while Relations wait, want all %d", reads, 2*len(entries))
 		}
 		close(relations.release)
 		for i, r := range <-done {
@@ -125,4 +133,47 @@ func TestVersionLargeBlobsBypassBlobCache(t *testing.T) {
 	if blobs.readsOf(small.ManifestBlob) != 1 || blobs.readsOf(small.TextBlob) != 1 {
 		t.Fatalf("small Version Blobs read %d and %d times, want once each", blobs.readsOf(small.ManifestBlob), blobs.readsOf(small.TextBlob))
 	}
+}
+
+// A large Version Blob hydration already cached is served from memory, and
+// concurrent cold reads of one share a single uncached read.
+func TestVersionLargeBlobsShareResidentAndInFlightReads(t *testing.T) {
+	ctx := context.Background()
+	store := &keyedBlobs{fail: map[string]error{}}
+	cache := NewHydrationBlobCache(16 << 10)
+	stored := putVersion(t, store, "corpus", "large", strings.Repeat("large text ", 200))
+	svc := Service{Versions: &storedVersions{byID: map[string]StoredVersion{"large": stored}}, Blobs: store, BlobCache: cache}
+	textKey := blobCacheKey{organization: "org", key: stored.TextBlob.Key, sha256: stored.TextBlob.SHA256, size: stored.TextBlob.Size}
+	if _, err := svc.readBlob(ctx, textKey); err != nil { // hydration admits it
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, err := svc.Version(ctx, versionReadScope("org"), stored.RecordID, "large"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := store.readsOf(stored.TextBlob); n != 1 {
+		t.Fatalf("resident large text read %d times, want only hydration's read", n)
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		store := &keyedBlobs{fail: map[string]error{}}
+		stored := putVersion(t, store, "corpus", "large", strings.Repeat("large text ", 200))
+		gated := &gatedBlobs{Blobs: store, release: make(chan struct{})}
+		svc := Service{Versions: &storedVersions{byID: map[string]StoredVersion{"large": stored}}, Blobs: gated, BlobCache: NewHydrationBlobCache(16 << 10)}
+		var wg sync.WaitGroup
+		for range 4 {
+			wg.Go(func() {
+				if _, err := svc.Version(t.Context(), versionReadScope("org"), stored.RecordID, "large"); err != nil {
+					t.Error(err)
+				}
+			})
+		}
+		synctest.Wait()
+		if n := gated.inFlight.Load(); n != 2 {
+			t.Fatalf("%d Blob reads in flight for 4 concurrent Version reads, want 2 shared ones", n)
+		}
+		close(gated.release)
+		wg.Wait()
+	})
 }

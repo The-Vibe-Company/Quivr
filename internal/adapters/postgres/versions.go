@@ -145,10 +145,14 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 	foundIDs := make([]string, 0, len(found))
 	unique := found[:0]
 	for _, f := range found {
-		if byID[f.ref.ID] == nil {
-			byID[f.ref.ID] = f
+		if byID[f.ref.ID] != nil {
+			continue
+		}
+		byID[f.ref.ID] = f
+		unique = append(unique, f)
+		// An undecodable Version fails alone: its diagnostics are not read.
+		if f.err == nil {
 			foundIDs = append(foundIDs, f.ref.ID)
-			unique = append(unique, f)
 		}
 	}
 	found = unique
@@ -180,8 +184,10 @@ func (s VersionStore) VersionsByID(ctx context.Context, org string, refs []conte
 		}
 		return rows.Err()
 	})
-	if err = s.Pool.SendBatch(ctx, batch).Close(); err != nil {
-		return nil, err
+	if len(foundIDs) > 0 {
+		if err = s.Pool.SendBatch(ctx, batch).Close(); err != nil {
+			return nil, err
+		}
 	}
 	for _, f := range found {
 		if f.err != nil {

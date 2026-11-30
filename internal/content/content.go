@@ -907,13 +907,37 @@ func (s Service) Lookup(ctx context.Context, scope corpus.Scope, entries []Looku
 			pending = append(pending, ref)
 		}
 	}
+	// A Version with Relations resolves them off its Blob reader, so waiting
+	// for a relation slot never holds back other Versions' Blob reads.
 	relationSlots := make(chan struct{}, lookupRelationConcurrency)
+	var resolving sync.WaitGroup
 	forEachBounded(len(pending), func(i int) {
 		ref := pending[i]
 		read := versions[ref]
 		defer recoverLookupRead(ctx, "version", &read.err)
-		read.value, read.err = s.readVersion(ctx, scope, ref.RecordID, ref.ID, stored[ref].value, relationSlots)
+		v := stored[ref].value
+		manifest, err := s.versionManifest(ctx, org, v)
+		if err != nil {
+			read.err = err
+			return
+		}
+		if len(manifest.Relations) == 0 {
+			read.value, read.err = s.finishVersion(ctx, scope, ref.RecordID, ref.ID, v, manifest)
+			return
+		}
+		resolving.Go(func() {
+			defer recoverLookupRead(ctx, "relations", &read.err)
+			select {
+			case relationSlots <- struct{}{}:
+				defer func() { <-relationSlots }()
+			case <-ctx.Done():
+				read.err = ctx.Err()
+				return
+			}
+			read.value, read.err = s.finishVersion(ctx, scope, ref.RecordID, ref.ID, v, manifest)
+		})
 	})
+	resolving.Wait()
 
 	for i, e := range entries {
 		if err := recordErr(e.RecordID); err != nil {
@@ -1114,44 +1138,62 @@ func scopedVersion(scope corpus.Scope, stored StoredVersion, err error) (StoredV
 	return stored, nil
 }
 func (s Service) versionFromStored(ctx context.Context, scope corpus.Scope, recordID, id string, stored StoredVersion) (Version, error) {
-	return s.readVersion(ctx, scope, recordID, id, stored, nil)
+	manifest, err := s.versionManifest(ctx, scope.Organization, stored)
+	if err != nil {
+		return Version{}, err
+	}
+	return s.finishVersion(ctx, scope, recordID, id, stored, manifest)
 }
 
 // versionBlobShare is the inverse of the largest share of BlobCache one Version
-// Blob may take: a larger Manifest or text is read, uncached, every time, so
-// a few large Versions never flush the blobs hydration reads.
+// Blob may be admitted at: a larger Manifest or text that is not already
+// resident is read, single-flighted but uncached, so a few large Versions
+// never flush the blobs hydration reads.
 const versionBlobShare = 16
 
-// versionBlob reads one Blob of a Version through BlobCache when it may be
-// cached, and straight from Blobs otherwise.
+// versionBlob reads one Blob of a Version through BlobCache. Its text is all a
+// Version read uses: only entries a flight may share with hydration are built
+// with their text facts.
 func (s Service) versionBlob(ctx context.Context, key blobCacheKey) (*blobCacheEntry, error) {
-	if c := s.BlobCache; c != nil && key.cacheable() && key.size <= c.maxBytes/versionBlobShare {
-		if e := c.get(key); e != nil {
-			return e, nil
+	c := s.BlobCache
+	if c == nil || !key.cacheable() {
+		data, err := s.Blobs.Read(ctx, Blob{Key: key.key, SHA256: key.sha256, Size: key.size})
+		if err != nil {
+			return nil, err
 		}
+		return &blobCacheEntry{key: key, text: string(data)}, nil
+	}
+	if e := c.get(key); e != nil {
+		return e, nil
+	}
+	if key.size <= c.maxBytes/versionBlobShare {
 		return s.readBlob(ctx, key)
 	}
-	data, err := s.Blobs.Read(ctx, Blob{Key: key.key, SHA256: key.sha256, Size: key.size})
-	if err != nil {
-		return nil, err
-	}
-	return &blobCacheEntry{key: key, text: string(data)}, nil
+	return c.flights.do(ctx, key, func(ctx context.Context) (*blobCacheEntry, error) {
+		if e := c.resident(key); e != nil {
+			return e, nil
+		}
+		data, err := s.Blobs.Read(ctx, Blob{Key: key.key, SHA256: key.sha256, Size: key.size})
+		if err != nil {
+			return nil, err
+		}
+		return newBlobEntry(key, string(data)), nil
+	})
 }
 
-// readVersion is versionFromStored resolving Relations under relationSlots,
-// when set, so a lookup bounds the resolutions it runs at once.
-func (s Service) readVersion(ctx context.Context, scope corpus.Scope, recordID, id string, stored StoredVersion, relationSlots chan struct{}) (Version, error) {
+// versionManifest reads a Version's Manifest and normalized text Blobs and
+// returns the Manifest once the text matches it.
+func (s Service) versionManifest(ctx context.Context, org string, stored StoredVersion) (Manifest, error) {
 	// Both Blobs are immutable and content addressed, so they are read through
 	// BlobCache like hydration's: a repeated Version read costs no Blob round
 	// trip, and concurrent cold reads of one Blob share a single one. Only
 	// bytes matching the recorded size and SHA-256 are admitted.
-	org := scope.Organization
 	manifestKey := blobCacheKey{organization: org, key: stored.ManifestBlob.Key, sha256: stored.ManifestBlob.SHA256, size: stored.ManifestBlob.Size}
 	textKey := blobCacheKey{organization: org, key: stored.TextBlob.Key, sha256: stored.TextBlob.SHA256, size: stored.TextBlob.Size}
-	// The Manifest and text Blobs are independent reads: a missed text one
-	// runs beside the Manifest one, so a cold Version costs one Blob round
-	// trip instead of two. Errors keep their order: a failed Manifest read
-	// wins and stops the text read.
+	// The Manifest and text Blobs are independent reads: the text one runs
+	// beside the Manifest one, so a cold Version costs one Blob round trip
+	// instead of two. Errors keep their order: a failed Manifest read wins and
+	// stops the text read.
 	textCtx, cancelText := context.WithCancel(ctx)
 	defer cancelText()
 	type blobRead struct {
@@ -1171,27 +1213,24 @@ func (s Service) readVersion(ctx context.Context, scope corpus.Scope, recordID, 
 	}()
 	manifestEntry, err := s.versionBlob(ctx, manifestKey)
 	if err != nil {
-		return Version{}, err
+		return Manifest{}, err
 	}
 	var manifest Manifest
 	if err = json.Unmarshal([]byte(manifestEntry.text), &manifest); err != nil {
-		return Version{}, err
+		return Manifest{}, err
 	}
 	read := <-textRead
 	if read.err != nil {
-		return Version{}, read.err
+		return Manifest{}, read.err
 	}
 	if NormalizedText(manifest) != read.entry.text {
-		return Version{}, errors.New("canonical artifact mismatch")
+		return Manifest{}, errors.New("canonical artifact mismatch")
 	}
-	if relationSlots != nil && len(manifest.Relations) > 0 {
-		select {
-		case relationSlots <- struct{}{}:
-			defer func() { <-relationSlots }()
-		case <-ctx.Done():
-			return Version{}, ctx.Err()
-		}
-	}
+	return manifest, nil
+}
+
+// finishVersion resolves a verified Manifest's Relations and maps the Version.
+func (s Service) finishVersion(ctx context.Context, scope corpus.Scope, recordID, id string, stored StoredVersion, manifest Manifest) (Version, error) {
 	relations, err := s.resolveRelations(ctx, scope, manifest.Relations)
 	if err != nil {
 		return Version{}, err
