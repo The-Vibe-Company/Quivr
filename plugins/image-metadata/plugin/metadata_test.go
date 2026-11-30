@@ -63,7 +63,8 @@ const sampleXMPElements = `<rdf:Description rdf:about=""
  xmlns:dc="http://purl.org/dc/elements/1.1/"
  xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/"
  xmlns:xmp="http://ns.adobe.com/xap/1.0/"
- xmlns:Iptc4xmpCore="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/">
+ xmlns:Iptc4xmpCore="http://iptc.org/std/Iptc4xmpCore/1.0/xmlns/"
+ xmlns:Iptc4xmpExt="http://iptc.org/std/Iptc4xmpExt/2008-02-29/">
  <dc:title><rdf:Alt><rdf:li xml:lang="fr">Port au crepuscule</rdf:li><rdf:li xml:lang="x-default">Harbour at dusk</rdf:li></rdf:Alt></dc:title>
  <dc:description><rdf:Alt><rdf:li xml:lang="x-default">Fishing boats moored along the old harbour wall.</rdf:li></rdf:Alt></dc:description>
  <dc:subject><rdf:Bag><rdf:li>Harbour</rdf:li><rdf:li>dusk</rdf:li></rdf:Bag></dc:subject>
@@ -77,6 +78,7 @@ const sampleXMPElements = `<rdf:Description rdf:about=""
  <photoshop:State>Example Region</photoshop:State>
  <photoshop:Country>Example Country</photoshop:Country>
  <Iptc4xmpCore:Location>Old Town</Iptc4xmpCore:Location>
+ <Iptc4xmpExt:PersonInImage><rdf:Bag><rdf:li>Jane Example</rdf:li><rdf:li> </rdf:li><rdf:li>jane example</rdf:li><rdf:li>John Sample</rdf:li></rdf:Bag></Iptc4xmpExt:PersonInImage>
 </rdf:Description>`
 
 const sampleXMPAttributes = `<rdf:Description rdf:about=""
@@ -144,7 +146,7 @@ func TestMetadataSourcesAndPrecedence(t *testing.T) {
 		{"XMP elements with rdf:Alt, Bag and Seq", "jpeg", makeJPEG(t, img, xmpSegment(xmpPacket(sampleXMPElements))), `{
 			"width":8,"height":6,"format":"jpeg","exif_orientation":1,
 			"title":"Harbour at dusk","headline":"Harbour at dusk",
-			"caption":"Fishing boats moored along the old harbour wall.",
+			"caption":"Fishing boats moored along the old harbour wall.","persons_shown":["Jane Example","John Sample"],
 			"keywords":["Harbour","dusk"],"creator":["Example Photographer"],
 			"credit":"Example Studio","source":"Example Archive","copyright":"(c) 2024 Example Photographer",
 			"location":{"sublocation":"Old Town","city":"Example City","state":"Example Region","country":"Example Country"},
@@ -159,7 +161,7 @@ func TestMetadataSourcesAndPrecedence(t *testing.T) {
 			"camera":{"make":"ExampleCam","model":"ExampleCam Model 7","lens":"Example 35mm f/1.4"},
 			"exposure":{"f_number":2.8,"exposure_time_s":0.004,"iso":200,"focal_length_mm":35},
 			"title":"Harbour at dusk","headline":"Harbour at dusk",
-			"caption":"Fishing boats moored along the old harbour wall.",
+			"caption":"Fishing boats moored along the old harbour wall.","persons_shown":["Jane Example","John Sample"],
 			"keywords":["Harbour","dusk","Boats"],"creator":["Example Photographer"],
 			"credit":"Example Studio","source":"Example Archive","copyright":"(c) 2024 Example Photographer",
 			"location":{"sublocation":"Old Town","city":"Example City","state":"Example Region","country":"Example Country"},
@@ -369,16 +371,6 @@ func TestFirstRealValueWins(t *testing.T) {
 	}
 	if got := normalizeDate(exifDate("2026:05:04 18:30:00", "+02:00")); got != "2026-05-04T18:30:00+02:00" {
 		t.Fatalf("date with offset %q", got)
-	}
-	// Only unit numerators read as 1/n shutter speeds.
-	for _, tc := range []struct {
-		r    rational
-		want string
-	}{{rational{1, 250}, "1/250 s"}, {rational{9, 10}, "0.9 s"}, {rational{3, 5}, "0.6 s"}, {rational{5, 2}, "2.5 s"}} {
-		seconds, _ := tc.r.value()
-		if got := exposureText(tc.r, seconds); got != tc.want {
-			t.Fatalf("exposure %d/%d = %q, want %q", tc.r.num, tc.r.den, got, tc.want)
-		}
 	}
 	// Format characters such as a bidi override never reach published text.
 	if got := clean("Harbour\u202eat\u200b dusk\ufeff", maxFieldRunes); got != "Harbour at dusk" {

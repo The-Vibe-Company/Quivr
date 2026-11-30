@@ -117,7 +117,7 @@ off and the manifest, schema and space id stay exactly the text-only ones.
   segment per Blob Part (at most 256). A Version past that limit is refused
   with `segmentation_limit` in both calls.
 - An embedding call reads each image from its reference: the engine sends the
-  thumbnail, or the preview when there is no thumbnail, or else the original. It sends
+  1024px preview, or the thumbnail when there is no preview, or else the original. It sends
   `{"type": "image_base64", "media_type", "data", "max_edge"}` inputs, at most
   32 images and 11 MiB of images per request, to `base_url`; even with the
   longest joint text, the body stays under the service's 16 MiB limit. Within

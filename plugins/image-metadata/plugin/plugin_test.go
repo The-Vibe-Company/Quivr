@@ -176,11 +176,11 @@ func TestNormalizeOverHTTP(t *testing.T) {
 			if r.Manifest.Parts[1].Content.Text != "Harbour at dusk" || r.Manifest.Parts[2].Content.Text != "Fishing boats moored along the old harbour wall." {
 				t.Fatalf("title/caption %+v", r.Manifest.Parts[1:3])
 			}
-			wantText := "Title: Harbour at dusk\nHeadline: Harbour at dusk\nCaption: Fishing boats moored along the old harbour wall.\n" +
-				"Keywords: Harbour, dusk, Boats\nCreator: Example Photographer\nCredit: Example Studio\nSource: Example Archive\n" +
-				"Copyright: (c) 2024 Example Photographer\nLocation: Old Town, Example City, Example Region, Example Country\n" +
-				"Captured: 2024-05-01T18:30:00+02:00\nCamera: ExampleCam Model 7\nLens: Example 35mm f/1.4\n" +
-				"Exposure: f/2.8, 1/250 s, ISO 200, 35 mm\nImage: JPEG, 96 x 64 pixels"
+			// Editorial facts only: the title and caption are their own Parts
+			// and camera facts stay in the image-metadata.image extension.
+			wantText := "Persons: Jane Example, John Sample\nKeywords: Harbour, dusk, Boats\nLocation: Old Town, Example City, Example Region, Example Country\n" +
+				"Captured: 2024-05-01T18:30:00+02:00\nCreator: Example Photographer\nCredit: Example Studio\nSource: Example Archive\n" +
+				"Copyright: (c) 2024 Example Photographer"
 			if got := r.Manifest.Parts[3].Content.Text; got != wantText {
 				t.Fatalf("metadata text\n%s\nwant\n%s", got, wantText)
 			}
@@ -194,7 +194,8 @@ func TestNormalizeOverHTTP(t *testing.T) {
 			}
 		}},
 		{name: "image without metadata", mediaType: "image/png", configuration: `{}`, data: plain, status: 200, check: func(t *testing.T, r quivrplugin.NormalizerResponse) {
-			if len(r.Manifest.Parts) != 2 || r.Manifest.Parts[1].Key != "metadata" || r.Manifest.Parts[1].Content.Text != "Image: PNG, 40 x 20 pixels" {
+			// No editorial fact: the image Part alone, so no joint text.
+			if len(r.Manifest.Parts) != 1 || r.Manifest.Parts[0].Key != "image" {
 				t.Fatalf("parts %+v", r.Manifest.Parts)
 			}
 			if b, _ := json.Marshal(r.Extensions[quivrplugin.CommonMetadataNamespace].Data); string(b) != `{"source_type":"image"}` {

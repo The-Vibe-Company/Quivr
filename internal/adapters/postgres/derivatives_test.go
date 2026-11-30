@@ -166,7 +166,7 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 	}
 
 	// Multimodal ingestion reads each Blob Part's intrinsic size and its
-	// thumbnail, else its preview, else nothing (the original).
+	// preview, else its thumbnail, else nothing (the original).
 	versions := postgres.VersionStore{Pool: pool}
 	media, err := versions.IngestionMedia(ctx, org, versionID)
 	if d := media["image"].Rendition; err != nil || len(media) != 1 || media["image"].Width != 64 || media["image"].Height != 48 || d == nil ||
@@ -177,14 +177,16 @@ func TestImageNormalizationPublishesMediaAndFencesContent(t *testing.T) {
 		org, versionID, content.Hash([]byte("preview"))); err != nil {
 		t.Fatal(err)
 	}
-	if media, err = versions.IngestionMedia(ctx, org, versionID); err != nil || media["image"].Rendition == nil || media["image"].Rendition.Variant != "thumbnail" {
-		t.Fatalf("thumbnail beside a preview: %+v %v", media, err)
+	media, err = versions.IngestionMedia(ctx, org, versionID)
+	if d := media["image"].Rendition; err != nil || d == nil ||
+		d.Variant != "preview" || d.Blob.Key != "preview-object" || d.Width != 32 || d.Height != 24 || d.MediaType != "image/jpeg" {
+		t.Fatalf("preview beside a thumbnail must win: %+v %v", media, err)
 	}
-	if _, err := pool.Exec(ctx, `DELETE FROM version_derivatives WHERE organization=$1 AND version_id=$2 AND variant='thumbnail'`, org, versionID); err != nil {
+	if _, err := pool.Exec(ctx, `DELETE FROM version_derivatives WHERE organization=$1 AND version_id=$2 AND variant='preview'`, org, versionID); err != nil {
 		t.Fatal(err)
 	}
-	if media, err = versions.IngestionMedia(ctx, org, versionID); err != nil || media["image"].Rendition == nil || media["image"].Rendition.Variant != "preview" || media["image"].Rendition.Blob.Key != "preview-object" {
-		t.Fatalf("preview only: %+v %v", media, err)
+	if media, err = versions.IngestionMedia(ctx, org, versionID); err != nil || media["image"].Rendition == nil || media["image"].Rendition.Variant != "thumbnail" || media["image"].Rendition.Blob.Key != objectKey {
+		t.Fatalf("thumbnail fallback: %+v %v", media, err)
 	}
 	if _, err := pool.Exec(ctx, `DELETE FROM version_derivatives WHERE organization=$1 AND version_id=$2`, org, versionID); err != nil {
 		t.Fatal(err)

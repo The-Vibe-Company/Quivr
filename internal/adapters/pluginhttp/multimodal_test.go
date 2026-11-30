@@ -200,7 +200,7 @@ func (s *stubMedia) IngestionMedia(context.Context, string, string) (map[string]
 }
 
 // A Plugin API 0.23 plugin reads each image Blob Part through its rendition
-// when the Version has one (a thumbnail, else a preview, chosen by the
+// when the Version has one (a preview, else a thumbnail, chosen by the
 // store) and receives the Part's intrinsic size; a Part without a rendition
 // is read from its original. A 0.20 plugin keeps reading originals with no
 // size, even when renditions exist.

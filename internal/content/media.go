@@ -194,7 +194,7 @@ type PartContentReader interface {
 // visual model reads instead of the original, when one exists.
 type IngestionMedia struct {
 	Width, Height int
-	// Rendition is the Part's thumbnail, or else its preview; nil reads the
+	// Rendition is the Part's preview, or else its thumbnail; nil reads the
 	// original.
 	Rendition *Derivative
 }

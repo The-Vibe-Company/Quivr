@@ -166,7 +166,7 @@ func (i Ingestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v c
 	parts := []plugins.IngestionPart{}
 	var blobParts []plugins.IngestionBlobPart
 	multimodal := i.Pin.Speaks(plugins.FeatureMultimodalIngestion) && i.indexesImage()
-	// A 0.23 plugin reads the upright thumbnail (or preview) when the
+	// A 0.23 plugin reads the upright preview (or thumbnail) when the
 	// Version has one, and learns each Part's intrinsic size.
 	renditions := multimodal && i.Media != nil && i.Pin.Speaks(plugins.FeatureMultimodalQuery)
 	var media map[string]content.IngestionMedia
