@@ -326,7 +326,9 @@ func multimodalAspects(query string, photos []*recordBundle) []multimodalAspect 
 		for i, w := range words {
 			name[i] = w.content() && w.capital
 		}
-		joinsNext := len(words) > 1 && name[1]
+		// The next word continues a name: a name, or a capitalized stopword
+		// starting one ("Macron Le Pen").
+		joinsNext := len(words) > 1 && (name[1] || (words[1].capital && !words[1].content()))
 		if name[0] && (ev.mostlyLower(words[0].stems) ||
 			(capitals > 1 && !joinsNext && !ev.nameLike(words[0].stems))) {
 			name[0] = false
@@ -467,15 +469,21 @@ func nameParticle(w aspectWord) bool {
 //
 // Adjacent names join when some candidate's evidence holds them as
 // consecutive words, so a full name stays one span while "<person> <place>"
-// splits. A span with particles must pass two more checks, because the
-// candidates were retrieved for this very query and so tend to repeat its
-// phrase ("<person> in <place>"):
-//   - Some content word of the query must stay outside the span.
-//   - Its last particle run with the following name ("de Gaulle", "in Paris")
-//     must be the dominant context of that name in the independent candidates,
-//     those that hold that name but not the span's earlier names.
+// splits. A span with particles must be the dominant context of its parts,
+// both ways, because "<person> in <place>" and "<first> de <last>" have the
+// same shape:
+//   - Backward, on independent evidence: the last particle run with the
+//     following name ("de Gaulle", "in Paris") must be that name's dominant
+//     context in the candidates that hold it but not the span's earlier
+//     names. The candidates were retrieved for this very query and tend to
+//     repeat its phrase, so those that do are no evidence.
+//   - Forward: the whole span must be the dominant context of its earlier
+//     names. A first name is nearly always followed by the rest of the name,
+//     while a person appears in many places.
 //
-// Without independent evidence, the span does not join.
+// Without independent candidates the evidence cannot tell a name from a
+// phrase. The span then joins only when nothing else is left in the query,
+// which yields no aspects (and no verification) rather than a split name.
 func joinsName(words []aspectWord, name []bool, i, end int, ev aspectEvidence) bool {
 	var forms []string
 	last := -1 // the last particle
@@ -490,13 +498,6 @@ func joinsName(words []aspectWord, name []bool, i, end int, ev aspectEvidence) b
 	}
 	if last < 0 {
 		return true
-	}
-	outside := false
-	for k, w := range words {
-		outside = outside || ((k < i || k >= end) && w.content())
-	}
-	if !outside {
-		return false
 	}
 	run := last
 	for run > i && !name[run-1] {
@@ -521,7 +522,29 @@ func joinsName(words []aspectWord, name []bool, i, end int, ev aspectEvidence) b
 			held++
 		}
 	}
-	return 2*held > independent && independent > 0
+	if len(before) > 0 {
+		withBefore, whole := 0, 0
+		for d := range ev.seqs {
+			if ev.holds(d, before) {
+				withBefore++
+				if ev.phraseAt(d, forms) {
+					whole++
+				}
+			}
+		}
+		if 2*whole <= withBefore {
+			return false
+		}
+	}
+	if independent > 0 {
+		return 2*held > independent
+	}
+	for k, w := range words {
+		if (k < i || k >= end) && w.content() {
+			return false
+		}
+	}
+	return true
 }
 
 // boundMultimodalAspects cuts descriptors to maxMultimodalAspectTextBytes,

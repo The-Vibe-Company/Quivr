@@ -220,6 +220,17 @@ func TestMultimodalAspectsNameParticlesAndLeadingNames(t *testing.T) {
 			[]multimodalAspect{ent("varga"), desc("porto")}},
 		{"a verb is never a particle", "Varga visits Porto", porto,
 			[]multimodalAspect{ent("Varga"), desc("visits"), ent("Porto")}},
+		{"bare name with an interior particle sends nothing", "Anne de Montclair", nil, nil},
+		{"bare name with a leading particle sends nothing", "Paul Le Roux", nil, nil},
+		{"bare person in place splits on independent evidence", "Varga in Porto", porto,
+			[]multimodalAspect{ent("Varga"), desc("Porto")}},
+		{"undecidable bare phrase sends nothing", "Varga in Porto", porto[:3], nil},
+		{"undecidable phrase with a descriptor splits", "Varga in Porto portrait", porto[:3],
+			[]multimodalAspect{ent("Varga"), ent("Porto"), desc("portrait")}},
+		{"capitalized particle after a sentence-initial name", "Paul Le Roux discours",
+			// "Paul" only ever starts a sentence, so the evidence alone does not make it a name.
+			[]string{"Paul Le Roux prononce un discours.", "Paul Le Roux arrive.", "Interview de Le Roux, lundi."},
+			[]multimodalAspect{ent("Paul Le Roux"), desc("discours")}},
 		{"person in place with a descriptor keeps the place out of the entity", "Varga in Porto portrait", porto,
 			[]multimodalAspect{ent("Varga"), ent("Porto"), desc("portrait")}},
 	} {
