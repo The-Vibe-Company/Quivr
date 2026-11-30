@@ -65,6 +65,9 @@ type Store struct {
 	bulkWrites *semaphore.Weighted
 	// publishes coalesces bulk-class Publish calls; nil publishes each alone.
 	publishes *publishCoalescer
+	// embeddings coalesces bulk-class PublishEmbeddings calls; nil publishes
+	// each alone.
+	embeddings *embeddingCoalescer
 }
 
 // legacyVector is the named vector of the built-in space and of every
@@ -317,6 +320,7 @@ func New(endpoint string, apiKey ...string) *Store {
 func newStore(endpoint string, transport http.RoundTripper, apiKey []string) *Store {
 	store := &Store{Endpoint: strings.TrimRight(endpoint, "/"), vectors: &sync.Map{}, vectorSchema: semaphore.NewWeighted(1), bulkWrites: semaphore.NewWeighted(bulkWriteConcurrency)}
 	store.publishes = newPublishCoalescer(store, publishCoalesceDocs, publishCoalesceWait)
+	store.embeddings = newEmbeddingCoalescer(store, publishCoalesceDocs, publishCoalesceWait)
 	store.Client = &http.Client{Timeout: 4 * time.Second, Transport: telemetry.Transport(store.countRequests(store.authenticate(transport, apiKey)), "weaviate.request")}
 	if store.apiKey != "" {
 		store.Client.CheckRedirect = outbound.CheckRedirect
@@ -1070,15 +1074,19 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 // Version's own objects are written or have failed.
 func (s *Store) Publish(ctx context.Context, g content.Generation, org, corpusID, namespace string, v content.Version, seg content.Segmentation) error {
 	if s.publishes.coalesces(ctx) {
-		return s.publishes.publish(ctx, g, org, corpusID, retrieval.DocumentProjection{Namespace: namespace, Version: v, Segmentation: seg})
+		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection}
+		doc := retrieval.DocumentProjection{Namespace: namespace, Version: v, Segmentation: seg}
+		return s.publishes.submit(ctx, key, publishRequest{g: g, org: org, corpusID: corpusID, doc: doc})
 	}
 	return s.publishDirect(ctx, g, org, corpusID, namespace, v, seg)
 }
 
-// Close publishes the documents waiting in a bulk window now and returns once
-// every waiting caller has its result. Later calls publish one at a time.
+// Close publishes the documents and embeddings waiting in a bulk window now
+// and returns once every waiting caller has its result. Later calls publish
+// one at a time.
 func (s *Store) Close() {
 	s.publishes.close()
+	s.embeddings.close()
 }
 
 // publishDirect is Publish for one Version, without a window.
@@ -1438,7 +1446,21 @@ func (s *Store) searchLegacy(ctx context.Context, routes []retrieval.Route, scop
 // PublishEmbeddings attaches named vectors by publishing a replacement
 // snapshot before retiring the unified segment's seed or an older snapshot.
 // Legacy passage and item keyword anchors remain immutable.
+//
+// Bulk-class calls for one tenant of a generation wait up to
+// publishCoalesceWait to share one PublishEmbeddingsBatch call with
+// concurrent siblings; live calls never wait. Either way PublishEmbeddings
+// returns only once the call's own embeddings are written or have failed.
 func (s *Store) PublishEmbeddings(ctx context.Context, g content.Generation, org string, data []content.EmbeddingData) error {
+	if len(data) > 0 && s.embeddings.coalesces(ctx) {
+		key := embeddingKey{org: org, corpusID: data[0].Artifact.CorpusID, generation: g.ID, collection: g.Collection}
+		return s.embeddings.submit(ctx, key, embeddingRequest{g: g, org: org, data: data})
+	}
+	return s.publishEmbeddingsDirect(ctx, g, org, data)
+}
+
+// publishEmbeddingsDirect is PublishEmbeddings for one call, without a window.
+func (s *Store) publishEmbeddingsDirect(ctx context.Context, g content.Generation, org string, data []content.EmbeddingData) error {
 	if !className.MatchString(g.Collection) {
 		return errors.New("invalid embedding projection")
 	}

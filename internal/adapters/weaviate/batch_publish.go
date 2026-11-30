@@ -121,7 +121,7 @@ func (s *Store) PublishDocuments(ctx context.Context, g content.Generation, org,
 			return err
 		}
 		if len(d.Embeddings) > 0 {
-			if err := s.PublishEmbeddings(ctx, g, org, d.Embeddings); err != nil {
+			if err := s.publishEmbeddingsDirect(ctx, g, org, d.Embeddings); err != nil {
 				return err
 			}
 		}
@@ -568,7 +568,7 @@ func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation
 		}
 	}
 	for _, i := range alone {
-		errs[i] = s.PublishEmbeddings(ctx, g, org, docs[i])
+		errs[i] = s.publishEmbeddingsDirect(ctx, g, org, docs[i])
 		progress.remaining[i] = 0
 	}
 	return errs
