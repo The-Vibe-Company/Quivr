@@ -1509,7 +1509,6 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
     query: "port",
     corpus_ids: ["demo", "wires"],
     limit: 50,
-    include_media: true,
     filter: { metadata: predicates },
   });
   assert.deepEqual(found.data.items.map((i) => i.record_id), ["rec_wire"]);
@@ -1526,7 +1525,6 @@ test("the corpora the demo reads: search, feed and Explorer span them, any other
     query: "port",
     corpus_ids: ["demo", "wires"],
     limit: 50,
-    include_media: true,
     filter: { modalities: ["image"] },
   });
   assert.equal((await get("/demo/explore?corpora=demo&modality=video")).status, 422);
@@ -1923,13 +1921,13 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   const expectedCsp =
     "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
-  // Default variant is thumbnail; safe raster image is served inline with strict CSP and ETag.
+  // Default variant is thumbnail; safe raster image is served inline with strict CSP, ETag, and private immutable caching.
   const thumb = await fetch(`${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content`);
   assert.equal(thumb.status, 200);
   assert.equal(thumb.headers.get("content-type"), "image/jpeg");
   assert.equal(thumb.headers.get("content-disposition"), "inline");
   assert.equal(thumb.headers.get("etag"), '"thumb-sha256"');
-  assert.equal(thumb.headers.get("cache-control"), "private, no-cache");
+  assert.equal(thumb.headers.get("cache-control"), "private, max-age=86400, immutable");
   assert.equal(thumb.headers.get("x-content-type-options"), "nosniff");
   assert.equal(thumb.headers.get("content-security-policy"), expectedCsp);
   assert.deepEqual(Buffer.from(await thumb.arrayBuffer()), thumbBytes);
@@ -1945,7 +1943,7 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
     );
     assert.equal(notModified.status, 304, validator);
     assert.equal(notModified.headers.get("etag"), '"thumb-sha256"', validator);
-    assert.equal(notModified.headers.get("cache-control"), "private, no-cache", validator);
+    assert.equal(notModified.headers.get("cache-control"), "private, max-age=86400, immutable", validator);
     assert.equal(notModified.headers.get("x-content-type-options"), "nosniff", validator);
     assert.equal(notModified.headers.get("content-security-policy"), expectedCsp, validator);
     assert.equal((await notModified.arrayBuffer()).byteLength, 0, validator);
@@ -1970,6 +1968,7 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   assert.equal(orig.status, 200);
   assert.equal(orig.headers.get("content-type"), "image/png");
   assert.equal(orig.headers.get("content-disposition"), "inline");
+  assert.equal(orig.headers.get("cache-control"), "private, max-age=86400, immutable");
   assert.equal(orig.headers.get("content-length"), String(largeOriginal.length));
   assert.deepEqual(Buffer.from(await orig.arrayBuffer()), largeOriginal);
 
@@ -1991,43 +1990,49 @@ test("part content proxy streams bytes with corpus fence, ETag 304, variant chec
   assert.equal(mystery.headers.get("content-disposition"), "attachment");
   assert.deepEqual(Buffer.from(await mystery.arrayBuffer()), rawBytes);
 
-  // Cross-corpus records, unknown records, and missing parts stay hidden (404), never streaming content.
-  const beforeCross = seen.length;
+  // Repeated part-content requests for the same authorized record reuse cached corpus auth (1 GET /v0/records/rec_img total).
   assert.equal(
-    (await fetch(`${base}/demo/explore/records/rec_other/versions/v_1/parts/image/content`)).status,
-    404,
+    seen.filter((r) => r.method === "GET" && r.url === "/v0/records/rec_img").length,
+    1,
+    "verified record->corpus auth must be reused across part content requests for the same record",
   );
+
+  // Cross-corpus records, unknown records, and missing parts stay hidden (404, no-store), never streaming content.
+  const beforeCross = seen.length;
+  const crossRes = await fetch(`${base}/demo/explore/records/rec_other/versions/v_1/parts/image/content`);
+  assert.equal(crossRes.status, 404);
+  assert.equal(crossRes.headers.get("cache-control"), "no-store");
   assert.ok(
     seen.slice(beforeCross).every((r) => !r.url.includes("/parts/")),
     "cross-corpus record must be fenced before fetching part content",
   );
   const beforeUnknown = seen.length;
-  assert.equal(
-    (await fetch(`${base}/demo/explore/records/rec_unknown/versions/v_1/parts/image/content`)).status,
-    404,
-  );
+  const unknownRes = await fetch(`${base}/demo/explore/records/rec_unknown/versions/v_1/parts/image/content`);
+  assert.equal(unknownRes.status, 404);
+  assert.equal(unknownRes.headers.get("cache-control"), "no-store");
   assert.ok(
     seen.slice(beforeUnknown).every((r) => !r.url.includes("/parts/")),
     "unknown record must be fenced before fetching part content",
   );
-  assert.equal(
-    (await fetch(`${base}/demo/explore/records/rec_img/versions/v_1/parts/missing/content`)).status,
-    404,
-  );
+  const missingPartRes = await fetch(`${base}/demo/explore/records/rec_img/versions/v_1/parts/missing/content`);
+  assert.equal(missingPartRes.status, 404);
+  assert.equal(missingPartRes.headers.get("cache-control"), "no-store");
 
-  // Invalid variant values and unsafe/malformed path segments are rejected before hitting upstream.
+  // Invalid variant values and unsafe/malformed path segments are rejected with no-store before hitting upstream.
   const beforeBad = seen.length;
   for (const query of ["?variant=full", "?variant="]) {
     const res = await fetch(
       `${base}/demo/explore/records/rec_img/versions/v_1/parts/image/content${query}`,
     );
     assert.equal(res.status, 422, query);
+    assert.equal(res.headers.get("cache-control"), "no-store", query);
   }
   for (const badPart of ["bad%2Fkey", "bad%5Ckey", "bad%00key", "%ZZ"]) {
     const res = await fetch(
       `${base}/demo/explore/records/rec_img/versions/v_1/parts/${badPart}/content`,
     );
     assert.equal(res.status, 400, badPart);
+    assert.equal(res.headers.get("cache-control"), "no-store", badPart);
   }
   assert.equal(
     (await raw(`${base}/demo/explore/records/rec_img/versions/v_1/parts/%2e%2e/content`)).status,
@@ -2620,5 +2625,175 @@ test("POST /demo/uploads/image enforces auth, CSRF, magic bytes, and 10 MiB size
     corePaths.filter((p) => p.includes("/v0/uploads") || p.includes("/v0/records")),
     [],
     `rejected uploads must never reach /v0/uploads or /v0/records (saw: ${corePaths.join(", ")})`,
+  );
+});
+
+test("part content proxy seeds auth from Explorer/Images feeds, keeps 401/503 no-store, and fails closed when a corpus is dropped", async (t) => {
+  const thumbBytes = SAMPLE_JPEG;
+  let extraReadable = true;
+  const seen = [];
+  const makeRecord = (recordId, corpusId) => ({
+    record_id: recordId,
+    source: { corpus_id: corpusId, namespace: "photos", record_key: `${recordId}.jpg` },
+    current_version_id: `ver_${recordId}`,
+  });
+  const makeVersion = (recordId) => ({
+    version_id: `ver_${recordId}`,
+    accepted_at: "2026-10-05T08:00:00Z",
+    manifest: {
+      parts: [
+        {
+          key: "image",
+          role: "image",
+          content: { kind: "blob", blob_id: `blob_${recordId}`, media_type: "image/jpeg" },
+        },
+        {
+          key: "title",
+          role: "title",
+          parent_key: "image",
+          content: { kind: "text", text: `Title ${recordId}` },
+        },
+      ],
+    },
+  });
+
+  const core = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : undefined;
+    const url = new URL(req.url, "http://127.0.0.1");
+    seen.push({ method: req.method, path: url.pathname });
+    const json = (status, data) => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(data));
+    };
+    if (req.method === "GET" && url.pathname === "/v0/corpora") {
+      return json(200, {
+        items: [
+          { corpus_id: "demo", name: "Espace démo" },
+          ...(extraReadable ? [{ corpus_id: "extra", name: "Extra" }] : []),
+        ],
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/v0/corpora/demo") {
+      return json(200, { corpus_id: "demo", name: "Espace démo", effective_retrieval: { fields: [] } });
+    }
+    if (req.method === "GET" && url.pathname === "/v0/corpora/extra") {
+      return extraReadable
+        ? json(200, { corpus_id: "extra", name: "Extra", effective_retrieval: { fields: [] } })
+        : json(404, { code: "not_found" });
+    }
+    if (req.method === "GET" && url.pathname === "/v0/records/count") {
+      return json(200, { count: 1 });
+    }
+    if (req.method === "GET" && url.pathname === "/v0/records") {
+      return json(200, {
+        items: [makeRecord("rec_demo", "demo"), makeRecord("rec_extra", "extra")],
+      });
+    }
+    if (req.method === "POST" && url.pathname === "/v0/records/lookup") {
+      return json(200, {
+        items: body.items.map((entry, index) => ({
+          index,
+          record: makeRecord(entry.record_id, entry.record_id === "rec_extra" ? "extra" : "demo"),
+          ...(entry.version_id ? { version: makeVersion(entry.record_id) } : {}),
+        })),
+      });
+    }
+    if (req.method === "GET" && url.pathname === "/v0/records/rec_flaky") {
+      return json(503, { code: "dependency_unavailable", message: "Unavailable", retryable: true });
+    }
+    if (req.method === "GET" && url.pathname === "/v0/records/rec_extra") {
+      return json(200, makeRecord("rec_extra", "extra"));
+    }
+    const content = url.pathname.match(/^\/v0\/records\/([^/]+)\/versions\/([^/]+)\/parts\/([^/]+)\/content$/);
+    if (req.method === "GET" && content) {
+      res.writeHead(200, {
+        "Content-Type": "image/jpeg",
+        "Content-Length": String(thumbBytes.length),
+        ETag: `"etag-${content[1]}"`,
+      });
+      return res.end(thumbBytes);
+    }
+    json(404, { code: "not_found" });
+  });
+  core.listen(0, "127.0.0.1");
+  await once(core, "listening");
+  t.after(() => {
+    core.closeAllConnections();
+    core.close();
+  });
+
+  const base = await startDemo(t, core.address().port, {
+    DEMO_PASSWORD: "secret",
+    QUIVR_DEMO_CORPORA: "extra",
+  });
+
+  // 1. Unauthenticated thumbnail request fails closed (401, no-store) without hitting core records/parts.
+  const beforeUnauth = seen.length;
+  const unauth = await fetch(`${base}/demo/explore/records/rec_demo/versions/ver_rec_demo/parts/image/content`);
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers.get("cache-control"), "no-store");
+  assert.deepEqual(
+    seen.slice(beforeUnauth).filter((c) => c.path.startsWith("/v0/records/")),
+    [],
+  );
+
+  // Log in for authenticated requests.
+  const login = await fetch(`${base}/demo/login`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ password: "secret" }),
+  });
+  assert.equal(login.status, 200);
+  const cookie = login.headers.get("set-cookie").split(";")[0];
+
+  // 2. Loading /demo/images/feed seeds verified record->corpus auth so subsequent <img> requests skip GET /v0/records/:id.
+  const feedRes = await fetch(`${base}/demo/images/feed`, { headers: { Cookie: cookie } });
+  assert.equal(feedRes.status, 200);
+  const feedData = await feedRes.json();
+  assert.equal(feedData.items.length, 2);
+
+  const beforeThumbs = seen.length;
+  for (const id of ["rec_demo", "rec_extra"]) {
+    const res = await fetch(`${base}/demo/explore/records/${id}/versions/ver_${id}/parts/image/content`, {
+      headers: { Cookie: cookie },
+    });
+    assert.equal(res.status, 200, id);
+    assert.equal(res.headers.get("cache-control"), "private, max-age=86400, immutable", id);
+    assert.deepEqual(Buffer.from(await res.arrayBuffer()), thumbBytes);
+  }
+  const thumbCalls = seen.slice(beforeThumbs);
+  assert.equal(
+    thumbCalls.filter((c) => /^\/v0\/records\/[^/]+$/.test(c.path)).length,
+    0,
+    "thumbnails seeded from /demo/images/feed must not trigger extra GET /v0/records/:id calls",
+  );
+  assert.equal(
+    thumbCalls.filter((c) => c.path.includes("/parts/")).length,
+    2,
+  );
+
+  // 3. Upstream 503 during record authorization returns 503 with Cache-Control: no-store.
+  const flaky = await fetch(`${base}/demo/explore/records/rec_flaky/versions/ver_1/parts/image/content`, {
+    headers: { Cookie: cookie },
+  });
+  assert.equal(flaky.status, 503);
+  assert.equal(flaky.headers.get("cache-control"), "no-store");
+
+  // 4. Dropping "extra" from readable() immediately revokes cached auth and fails closed (404, no-store).
+  extraReadable = false;
+  const refreshed = await fetch(`${base}/demo/corpora`, { headers: { Cookie: cookie } });
+  assert.equal(refreshed.status, 200);
+
+  const beforeRevoked = seen.length;
+  const revoked = await fetch(`${base}/demo/explore/records/rec_extra/versions/ver_rec_extra/parts/image/content`, {
+    headers: { Cookie: cookie },
+  });
+  assert.equal(revoked.status, 404);
+  assert.equal(revoked.headers.get("cache-control"), "no-store");
+  assert.ok(
+    seen.slice(beforeRevoked).every((c) => !c.path.includes("/parts/")),
+    "revoked corpus record must fail closed without fetching part content",
   );
 });

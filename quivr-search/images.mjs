@@ -11,6 +11,8 @@ const MAX_FALLBACK_PAGES = 10;
 const MAX_CORPORA = 16;
 const QUERY_CHARS = 500;
 const HYDRATE_CONCURRENCY = 6;
+const LOOKUP_LIMIT = 100;
+const LOOKUP_RETRY_MS = 5 * 60_000;
 const MAX_VERSIONS = 5000;
 const NO_MODALITY_TTL_MS = 30_000;
 const BLOB_ID_RE = /^[A-Za-z0-9:._-]{1,128}$/;
@@ -55,7 +57,7 @@ const isBlobSchemaRejected = (response) => {
   const field = String(response.data?.field || "").toLowerCase();
   if (field.includes("query_blob_id")) return true;
   const msg = String(response.data?.message || "").toLowerCase();
-  if (msg.includes("modalit") || msg.includes("include_media")) return false;
+  if (msg.includes("modalit")) return false;
   return (
     msg.includes("query_blob_id") ||
     msg.includes("query is required") ||
@@ -97,9 +99,9 @@ const shouldFallbackModality = (response) => {
   )
     return true;
   const field = String(response.data?.field || "").toLowerCase();
-  if (field.includes("modalit") || field.includes("include_media")) return true;
+  if (field.includes("modalit")) return true;
   const msg = String(response.data?.message || "").toLowerCase();
-  return msg.includes("modalit") || msg.includes("include_media");
+  return msg.includes("modalit");
 };
 
 const byScoreThenRank = (a, b) => {
@@ -216,8 +218,91 @@ export function createImages({ upstream, readable, history }) {
     return { call, ms: () => Math.round(coreMs) };
   }
 
+  function rememberVersion(recordId, versionId, data) {
+    if (!versionId || !data) return;
+    versions.delete(versionId);
+    versions.set(versionId, data);
+    if (versions.size > MAX_VERSIONS) versions.delete(versions.keys().next().value);
+    history?.note(recordId, versionId, data?.accepted_at);
+  }
+
+  function rememberSource(recordId, source) {
+    if (!recordId || !source?.corpus_id) return;
+    sources.delete(recordId);
+    sources.set(recordId, source);
+    if (sources.size > MAX_VERSIONS) sources.delete(sources.keys().next().value);
+  }
+
+  let lookupUnsupportedUntil = 0;
+
+  async function prefetch(call, entries, signal) {
+    const absent = new Set();
+    const forbidden = new Set();
+    const wanted = [];
+    const asked = new Set();
+    for (const { record_id: recordId, version_id: versionId, hasSource } of entries) {
+      if (!recordId || asked.has(recordId)) continue;
+      const needsSource = !hasSource && !sources.has(recordId);
+      const needsVersion = Boolean(versionId) && !versions.has(versionId);
+      if (!needsSource && !needsVersion) continue;
+      asked.add(recordId);
+      wanted.push(
+        needsVersion
+          ? { record_id: recordId, version_id: versionId }
+          : { record_id: recordId },
+      );
+    }
+    if (!wanted.length || Date.now() < lookupUnsupportedUntil) {
+      return { absent, forbidden };
+    }
+    for (let at = 0; at < wanted.length; at += LOOKUP_LIMIT) {
+      const items = wanted.slice(at, at + LOOKUP_LIMIT);
+      let response;
+      try {
+        response = await call("/v0/records/lookup", "POST", { items }, 8000, signal);
+      } catch (error) {
+        if (signal?.aborted) throw error;
+        return { absent, forbidden };
+      }
+      const answered =
+        response?.status === 200 && Array.isArray(response.data?.items)
+          ? response.data.items
+          : null;
+      if (
+        [404, 405, 501].includes(response?.status) ||
+        (response?.status === 200 && answered?.length !== items.length)
+      ) {
+        lookupUnsupportedUntil = Date.now() + LOOKUP_RETRY_MS;
+        return { absent, forbidden };
+      }
+      if (!answered) return { absent, forbidden };
+      answered.forEach((item, index) => {
+        const idx =
+          Number.isInteger(item?.index) && item.index >= 0 && item.index < items.length
+            ? item.index
+            : index;
+        const entry = items[idx];
+        if (item?.record?.source?.corpus_id) {
+          rememberSource(entry.record_id, item.record.source);
+        }
+        if (entry.version_id && item?.version?.version_id === entry.version_id) {
+          rememberVersion(entry.record_id, entry.version_id, item.version);
+        } else if (item?.error && !item.error.retryable) {
+          if (item.error.code === "forbidden") forbidden.add(entry.record_id);
+          else if (item.error.code === "not_found") absent.add(entry.record_id);
+        }
+      });
+    }
+    return { absent, forbidden };
+  }
+
   async function fetchVersion(call, recordId, versionId, signal) {
-    if (versions.has(versionId)) return versions.get(versionId);
+    if (versions.has(versionId)) {
+      const cached = versions.get(versionId);
+      versions.delete(versionId);
+      versions.set(versionId, cached);
+      return cached;
+    }
     const response = await call(
       `/v0/records/${encodeURIComponent(recordId)}/versions/${encodeURIComponent(versionId)}`,
       "GET",
@@ -228,14 +313,17 @@ export function createImages({ upstream, readable, history }) {
     if (response.status === 404 || response.status === 403) return null;
     if (response.status !== 200)
       throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
-    versions.set(versionId, response.data);
-    if (versions.size > MAX_VERSIONS) versions.delete(versions.keys().next().value);
-    history?.note(recordId, versionId, response.data?.accepted_at);
+    rememberVersion(recordId, versionId, response.data);
     return response.data;
   }
 
   async function fetchSource(call, recordId, signal) {
-    if (sources.has(recordId)) return sources.get(recordId);
+    if (sources.has(recordId)) {
+      const cached = sources.get(recordId);
+      sources.delete(recordId);
+      sources.set(recordId, cached);
+      return cached;
+    }
     const response = await call(
       `/v0/records/${encodeURIComponent(recordId)}`,
       "GET",
@@ -246,8 +334,7 @@ export function createImages({ upstream, readable, history }) {
     if (response.status === 404 || response.status === 403) return null;
     if (response.status !== 200)
       throw failure(503, "Les images sont momentanément indisponibles. Réessayez.");
-    sources.set(recordId, response.data.source);
-    if (sources.size > MAX_VERSIONS) sources.delete(sources.keys().next().value);
+    rememberSource(recordId, response.data.source);
     return response.data.source;
   }
 
@@ -258,23 +345,49 @@ export function createImages({ upstream, readable, history }) {
       if (!r || r.withdrawn || !r.record_id || !r.current_version_id) continue;
       if (seen.has(r.record_id)) continue;
       seen.add(r.record_id);
+      rememberSource(r.record_id, r.source);
       unique.push(r);
     }
-    const out = new Array(unique.length);
-    const queue = unique.map((record, index) => ({ record, index }));
-    await Promise.all(
-      Array.from({ length: Math.min(HYDRATE_CONCURRENCY, queue.length) }, async () => {
-        for (let next; !signal?.aborted && (next = queue.shift()); ) {
-          const data = await fetchVersion(
-            call,
-            next.record.record_id,
-            next.record.current_version_id,
-            signal,
-          );
-          if (data) out[next.index] = toImageItem(next.record, data);
-        }
-      }),
+    if (!unique.length) return [];
+    const { absent, forbidden } = await prefetch(
+      call,
+      unique.map((record) => ({
+        record_id: record.record_id,
+        version_id: record.current_version_id,
+        hasSource: true,
+      })),
+      signal,
     );
+    signal?.throwIfAborted();
+    const out = new Array(unique.length);
+    const queue = [];
+    for (let index = 0; index < unique.length; index++) {
+      const record = unique[index];
+      if (absent.has(record.record_id) || forbidden.has(record.record_id)) continue;
+      if (versions.has(record.current_version_id)) {
+        const cached = versions.get(record.current_version_id);
+        versions.delete(record.current_version_id);
+        versions.set(record.current_version_id, cached);
+        out[index] = toImageItem(record, cached);
+        continue;
+      }
+      queue.push({ record, index });
+    }
+    if (queue.length > 0) {
+      await Promise.all(
+        Array.from({ length: Math.min(HYDRATE_CONCURRENCY, queue.length) }, async () => {
+          for (let next; !signal?.aborted && (next = queue.shift()); ) {
+            const data = await fetchVersion(
+              call,
+              next.record.record_id,
+              next.record.current_version_id,
+              signal,
+            );
+            if (data) out[next.index] = toImageItem(next.record, data);
+          }
+        }),
+      );
+    }
     signal?.throwIfAborted();
     return out.filter(Boolean);
   }
@@ -702,14 +815,12 @@ export function createImages({ upstream, readable, history }) {
               query,
               corpus_ids: corpusIds,
               limit,
-              include_media: true,
               filter: { modalities: ["image"] },
             }
           : {
               query_blob_id: queryBlobId,
               corpus_ids: corpusIds,
               limit,
-              include_media: true,
               filter: { modalities: ["image"] },
             };
 
@@ -935,116 +1046,194 @@ export function createImages({ upstream, readable, history }) {
       );
 
       const enriched = new Array(hits.length);
-      const queue = hits.map((hit, index) => ({ hit, index }));
-      await Promise.all(
-        Array.from(
-          { length: Math.min(HYDRATE_CONCURRENCY, queue.length) },
-          async () => {
-            for (let next; !signal?.aborted && (next = queue.shift()); ) {
-              const { hit, index } = next;
-              const hitMedia = normalizeMedia(hit.media);
-              const hitHeadline = nonEmpty(hit.headline) || nonEmpty(hit.title);
-              const hitCaption =
-                nonEmpty(hit.caption) || nonEmpty(hit.excerpt?.text);
-              const hitCorpus = nonEmpty(hit.corpus_id);
-              const score = finiteNumber(hit.score);
-              const modality = nonEmpty(hit.modality) || "image";
-              const rank = finiteNumber(hit.rank) ?? index + 1;
-              const explanation = nonEmpty(hit.explanation);
+      const pending = [];
+      for (let index = 0; index < hits.length; index++) {
+        const hit = hits[index];
+        const hitMedia = normalizeMedia(hit.media);
+        const hitHeadline = nonEmpty(hit.headline) || nonEmpty(hit.title);
+        const hitCaption = nonEmpty(hit.caption) || nonEmpty(hit.excerpt?.text);
+        const hitCorpus = nonEmpty(hit.corpus_id);
+        const score = finiteNumber(hit.score);
+        const modality = nonEmpty(hit.modality) || "image";
+        const rank = finiteNumber(hit.rank) ?? index + 1;
+        const explanation = nonEmpty(hit.explanation);
 
-              // Use hydrated hit.media directly when it already carries full metadata.
-              if (hitMedia && hitHeadline && hitCorpus) {
-                enriched[index] = {
-                  record_id: hit.record_id,
-                  version_id: hit.version_id,
-                  corpus_id: hitCorpus,
-                  headline: hitHeadline,
-                  caption: hitCaption !== hitHeadline ? hitCaption : "",
-                  source: nonEmpty(hit.source) || nonEmpty(hit.namespace),
-                  created_at:
-                    nonEmpty(hit.created_at) || nonEmpty(hit.published_at) || null,
-                  media: hitMedia,
-                  modality,
-                  rank,
-                  ...(score !== undefined ? { score } : {}),
-                  ...(explanation ? { explanation } : {}),
-                };
-                continue;
-              }
+        // Use hydrated hit.media directly when it already carries full metadata.
+        if (hitMedia && hitHeadline && hitCorpus) {
+          enriched[index] = {
+            record_id: hit.record_id,
+            version_id: hit.version_id,
+            corpus_id: hitCorpus,
+            headline: hitHeadline,
+            caption: hitCaption !== hitHeadline ? hitCaption : "",
+            source: nonEmpty(hit.source) || nonEmpty(hit.namespace),
+            created_at:
+              nonEmpty(hit.created_at) || nonEmpty(hit.published_at) || null,
+            media: hitMedia,
+            modality,
+            rank,
+            ...(score !== undefined ? { score } : {}),
+            ...(explanation ? { explanation } : {}),
+          };
+          continue;
+        }
 
-              // Otherwise hydrate from the cached Record source & immutable Version.
-              const [source, versionData] = await Promise.all([
-                hitCorpus
-                  ? { corpus_id: hitCorpus, namespace: nonEmpty(hit.namespace) }
-                  : fetchSource(timed.call, hit.record_id, signal),
-                hit.version_id
-                  ? fetchVersion(timed.call, hit.record_id, hit.version_id, signal)
-                  : null,
-              ]);
+        pending.push({
+          hit,
+          index,
+          hitMedia,
+          hitHeadline,
+          hitCaption,
+          hitCorpus,
+          score,
+          modality,
+          rank,
+          explanation,
+        });
+      }
 
-              if (versionData) {
-                const base = toImageItem(
-                  {
-                    record_id: hit.record_id,
-                    source: source || { corpus_id: hitCorpus, namespace: "" },
-                    current_version_id: hit.version_id,
-                  },
-                  versionData,
-                );
-                const mergedMedia = hitMedia
-                  ? { ...(base?.media || {}), ...hitMedia }
-                  : base?.media || null;
-                if (mergedMedia) {
-                  const headline =
-                    hitHeadline || base?.headline || hit.record_id;
-                  const caption =
-                    hitCaption && hitCaption !== headline
-                      ? hitCaption
-                      : base?.caption || "";
-                  enriched[index] = {
-                    record_id: hit.record_id,
-                    version_id: hit.version_id,
-                    corpus_id:
-                      base?.corpus_id || hitCorpus || source?.corpus_id || "",
-                    headline,
-                    caption,
-                    source: base?.source || nonEmpty(hit.source),
-                    created_at: base?.created_at || null,
-                    media: mergedMedia,
-                    modality,
-                    rank,
-                    ...(score !== undefined ? { score } : {}),
-                    ...(explanation ? { explanation } : {}),
-                  };
-                  continue;
-                }
-              }
+      const finalizeHit = (entry, source, versionData) => {
+        const {
+          hit,
+          index,
+          hitMedia,
+          hitHeadline,
+          hitCaption,
+          hitCorpus,
+          score,
+          modality,
+          rank,
+          explanation,
+        } = entry;
+        if (versionData) {
+          const base = toImageItem(
+            {
+              record_id: hit.record_id,
+              source: source || { corpus_id: hitCorpus, namespace: "" },
+              current_version_id: hit.version_id,
+            },
+            versionData,
+          );
+          const mergedMedia = hitMedia
+            ? { ...(base?.media || {}), ...hitMedia }
+            : base?.media || null;
+          if (mergedMedia) {
+            const headline = hitHeadline || base?.headline || hit.record_id;
+            const caption =
+              hitCaption && hitCaption !== headline
+                ? hitCaption
+                : base?.caption || "";
+            enriched[index] = {
+              record_id: hit.record_id,
+              version_id: hit.version_id,
+              corpus_id:
+                base?.corpus_id || hitCorpus || source?.corpus_id || "",
+              headline,
+              caption,
+              source: base?.source || nonEmpty(hit.source),
+              created_at: base?.created_at || null,
+              media: mergedMedia,
+              modality,
+              rank,
+              ...(score !== undefined ? { score } : {}),
+              ...(explanation ? { explanation } : {}),
+            };
+            return;
+          }
+        }
 
-              // Last resort: core hydrated hit.media even if the version fetch missed.
-              if (hitMedia) {
-                const headline = hitHeadline || hitCaption || hit.record_id;
-                enriched[index] = {
-                  record_id: hit.record_id,
-                  version_id: hit.version_id,
-                  corpus_id: hitCorpus || source?.corpus_id || "",
-                  headline,
-                  caption: hitCaption && hitCaption !== headline ? hitCaption : "",
-                  source:
-                    nonEmpty(hit.source) ||
-                    nonEmpty(source?.namespace) ||
-                    nonEmpty(hit.namespace),
-                  created_at: nonEmpty(hit.created_at) || null,
-                  media: hitMedia,
-                  modality,
-                  rank,
-                  ...(score !== undefined ? { score } : {}),
-                  ...(explanation ? { explanation } : {}),
-                };
-              }
+        // Last resort: core hydrated hit.media even if the version fetch missed.
+        if (hitMedia) {
+          const headline = hitHeadline || hitCaption || hit.record_id;
+          enriched[index] = {
+            record_id: hit.record_id,
+            version_id: hit.version_id,
+            corpus_id: hitCorpus || source?.corpus_id || "",
+            headline,
+            caption: hitCaption && hitCaption !== headline ? hitCaption : "",
+            source:
+              nonEmpty(hit.source) ||
+              nonEmpty(source?.namespace) ||
+              nonEmpty(hit.namespace),
+            created_at: nonEmpty(hit.created_at) || null,
+            media: hitMedia,
+            modality,
+            rank,
+            ...(score !== undefined ? { score } : {}),
+            ...(explanation ? { explanation } : {}),
+          };
+        }
+      };
+
+      if (pending.length > 0) {
+        const { absent, forbidden } = await prefetch(
+          timed.call,
+          pending.map(({ hit, hitCorpus }) => ({
+            record_id: hit.record_id,
+            version_id: hit.version_id,
+            hasSource: Boolean(hitCorpus),
+          })),
+          signal,
+        );
+        signal?.throwIfAborted();
+
+        const queue = [];
+        for (const entry of pending) {
+          const { hit, hitCorpus } = entry;
+          if (forbidden.has(hit.record_id)) continue;
+          if (absent.has(hit.record_id)) {
+            const source = hitCorpus
+              ? { corpus_id: hitCorpus, namespace: nonEmpty(hit.namespace) }
+              : null;
+            finalizeHit(entry, source, null);
+            continue;
+          }
+          const inlineSource = hitCorpus
+            ? { corpus_id: hitCorpus, namespace: nonEmpty(hit.namespace) }
+            : null;
+          const cachedSource =
+            inlineSource || (sources.has(hit.record_id) ? sources.get(hit.record_id) : null);
+          const hasCachedVersion = !hit.version_id || versions.has(hit.version_id);
+          if (cachedSource && hasCachedVersion) {
+            if (!inlineSource) {
+              sources.delete(hit.record_id);
+              sources.set(hit.record_id, cachedSource);
             }
-          },
-        ),
-      );
+            let cachedVersion = null;
+            if (hit.version_id) {
+              cachedVersion = versions.get(hit.version_id);
+              versions.delete(hit.version_id);
+              versions.set(hit.version_id, cachedVersion);
+            }
+            finalizeHit(entry, cachedSource, cachedVersion);
+            continue;
+          }
+          queue.push(entry);
+        }
+
+        if (queue.length > 0) {
+          await Promise.all(
+            Array.from(
+              { length: Math.min(HYDRATE_CONCURRENCY, queue.length) },
+              async () => {
+                for (let next; !signal?.aborted && (next = queue.shift()); ) {
+                  const { hit, hitCorpus } = next;
+                  // Fallback to individual cached Record source & immutable Version reads.
+                  const [source, versionData] = await Promise.all([
+                    hitCorpus
+                      ? { corpus_id: hitCorpus, namespace: nonEmpty(hit.namespace) }
+                      : fetchSource(timed.call, hit.record_id, signal),
+                    hit.version_id
+                      ? fetchVersion(timed.call, hit.record_id, hit.version_id, signal)
+                      : null,
+                  ]);
+                  finalizeHit(next, source, versionData);
+                }
+              },
+            ),
+          );
+        }
+      }
       signal?.throwIfAborted();
 
       const items = enriched.filter(Boolean).slice(0, limit);

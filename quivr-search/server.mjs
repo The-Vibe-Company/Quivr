@@ -50,11 +50,15 @@ const corpora = demoCorpora({
   upstream: (...args) => upstream(...args),
   configured: process.env.QUIVR_DEMO_CORPORA,
   onDropped: (ids) => {
+    const dropped = new Set(ids);
     for (const id of ids) {
       liveFeeds.get(id)?.stop();
       liveFeeds.delete(id);
       catalogs.delete(id);
       if (admin?.corpus === id) admin = undefined;
+    }
+    for (const [recordId, entry] of recordCorpora) {
+      if (dropped.has(entry.corpusId)) recordCorpora.delete(recordId);
     }
   },
 });
@@ -330,6 +334,10 @@ const SAFE_INLINE_IMAGES = new Set([
 ]);
 const CONTENT_CSP =
   "default-src 'none'; sandbox; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+// Versioned part content (record_id, version_id, part_key, variant) is
+// immutable and session-scoped; private caching avoids re-fetching grids while
+// keeping shared caches out and error/unauthorized answers no-store.
+const PART_CONTENT_CACHE_CONTROL = "private, max-age=86400, immutable";
 const MAX_IMAGE_UPLOAD_BYTES = 10 * 1024 * 1024;
 const UPLOAD_IMAGE_TYPES = new Set([
   "image/jpeg",
@@ -768,6 +776,125 @@ readdir(resolve(root, "assets"))
   ])
   .catch(() => [])
   .then((paths) => paths.forEach((path) => builtFile(path).catch(() => {})));
+// Short-TTL bounded cache of verified record_id -> corpus_id mappings used by
+// immutable version/part-content authorization. Every hit is still checked
+// against readable() and dropped corpora are evicted immediately on onDropped.
+const RECORD_AUTH_TTL_MS = 60_000;
+const MAX_RECORD_AUTH = 20_000;
+const recordCorpora = new Map();
+const recordAuthInFlight = new Map();
+
+function rememberRecordCorpus(recordId, corpusId) {
+  if (
+    typeof recordId !== "string" ||
+    !recordId ||
+    typeof corpusId !== "string" ||
+    !corpusId
+  )
+    return;
+  recordCorpora.delete(recordId);
+  recordCorpora.set(recordId, {
+    corpusId,
+    until: Date.now() + RECORD_AUTH_TTL_MS,
+  });
+  if (recordCorpora.size > MAX_RECORD_AUTH) {
+    recordCorpora.delete(recordCorpora.keys().next().value);
+  }
+}
+
+async function seedRecordCorpora(items) {
+  if (!Array.isArray(items) || !items.length) return;
+  const allowed = new Set(await readable());
+  for (const item of items) {
+    if (item?.record_id && item?.corpus_id && allowed.has(item.corpus_id)) {
+      rememberRecordCorpus(item.record_id, item.corpus_id);
+    }
+  }
+}
+
+async function fetchRecordCorpus(id, signal) {
+  signal?.throwIfAborted();
+  let entry = recordAuthInFlight.get(id);
+  if (!entry) {
+    const controller = new AbortController();
+    entry = { controller, waiters: 0, done: false, promise: null };
+    recordAuthInFlight.set(id, entry);
+    entry.promise = (async () => {
+      try {
+        return await upstream(
+          `/v0/records/${encodeURIComponent(id)}`,
+          "GET",
+          undefined,
+          8000,
+          controller.signal,
+        );
+      } finally {
+        entry.done = true;
+        if (recordAuthInFlight.get(id) === entry) recordAuthInFlight.delete(id);
+      }
+    })();
+    entry.promise.catch(() => {});
+  }
+  entry.waiters++;
+  let settled = false;
+  let rejectWaiter;
+  const release = (abortReason) => {
+    if (settled) return;
+    settled = true;
+    if (signal) signal.removeEventListener("abort", onAbort);
+    entry.waiters--;
+    if (entry.waiters === 0 && abortReason !== undefined && !entry.done) {
+      entry.controller.abort(abortReason);
+    }
+  };
+  const onAbort = () => {
+    const reason = signal.reason;
+    release(reason);
+    rejectWaiter(reason);
+  };
+  return new Promise((resolve, reject) => {
+    rejectWaiter = reject;
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    entry.promise.then(
+      (value) => {
+        if (settled) return;
+        release();
+        resolve(value);
+      },
+      (error) => {
+        if (settled) return;
+        release();
+        reject(error);
+      },
+    );
+  });
+}
+
+async function authorizeRecordCorpus(id, signal) {
+  const allowed = await readable();
+  const cached = recordCorpora.get(id);
+  if (cached) {
+    if (Date.now() < cached.until) {
+      if (allowed.includes(cached.corpusId)) {
+        recordCorpora.delete(id);
+        recordCorpora.set(id, cached);
+        return { status: 200 };
+      }
+      // Cached corpus is no longer in readable(): evict and fail closed.
+      recordCorpora.delete(id);
+      throw fail(404, "Document introuvable.");
+    }
+    recordCorpora.delete(id);
+  }
+  const record = await fetchRecordCorpus(id, signal);
+  if (record.status >= 500) return record;
+  const corpusId = record.data?.source?.corpus_id;
+  if (record.status !== 200 || !corpusId || !(await readable()).includes(corpusId))
+    throw fail(404, "Document introuvable.");
+  rememberRecordCorpus(id, corpusId);
+  return record;
+}
+
 async function authorizeRecord(id, signal) {
   const record = await upstream(
     `/v0/records/${encodeURIComponent(id)}`,
@@ -777,11 +904,10 @@ async function authorizeRecord(id, signal) {
     signal,
   );
   if (record.status >= 500) return record;
-  if (
-    record.status !== 200 ||
-    !(await readable()).includes(record.data.source?.corpus_id)
-  )
+  const corpusId = record.data?.source?.corpus_id;
+  if (record.status !== 200 || !corpusId || !(await readable()).includes(corpusId))
     throw fail(404, "Document introuvable.");
+  rememberRecordCorpus(id, corpusId);
   return record;
 }
 // Connector routes are fenced to the demo corpus: an instance of any other
@@ -1021,7 +1147,9 @@ async function handle(req, res) {
           if (!res.writableEnded) left.abort();
         });
         if (res.destroyed) left.abort();
-        await send(res, 200, await explorer.page(url.searchParams, left.signal));
+        const page = await explorer.page(url.searchParams, left.signal);
+        await seedRecordCorpora(page.items);
+        await send(res, 200, page);
         return;
       }
       if (path === "/demo/explore/facets" && req.method === "GET") {
@@ -1036,7 +1164,16 @@ async function handle(req, res) {
       }
       const explored = path.match(/^\/demo\/explore\/records\/([\w-]+)$/);
       if (explored && req.method === "GET") {
-        await send(res, 200, await explorer.record(explored[1]));
+        const doc = await explorer.record(explored[1]);
+        if (doc?.record?.record_id && doc?.record?.source?.corpus_id) {
+          await seedRecordCorpora([
+            {
+              record_id: doc.record.record_id,
+              corpus_id: doc.record.source.corpus_id,
+            },
+          ]);
+        }
+        await send(res, 200, doc);
         return;
       }
       const partContent = path.match(
@@ -1055,7 +1192,7 @@ async function handle(req, res) {
           if (!res.writableEnded) left.abort();
         });
         if (res.destroyed) left.abort();
-        const authorized = await authorizeRecord(recordId, left.signal);
+        const authorized = await authorizeRecordCorpus(recordId, left.signal);
         if (authorized.status >= 500) {
           await send(res, authorized.status, authorized.data);
           return;
@@ -1072,7 +1209,7 @@ async function handle(req, res) {
         if (upstreamRes.status === 304) {
           await upstreamRes.body?.cancel();
           const head = {
-            "Cache-Control": "private, no-cache",
+            "Cache-Control": PART_CONTENT_CACHE_CONTROL,
             "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": CONTENT_CSP,
           };
@@ -1107,7 +1244,7 @@ async function handle(req, res) {
           "Content-Disposition": SAFE_INLINE_IMAGES.has(contentType)
             ? "inline"
             : "attachment",
-          "Cache-Control": "private, no-cache",
+          "Cache-Control": PART_CONTENT_CACHE_CONTROL,
           "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": CONTENT_CSP,
         };
@@ -1134,7 +1271,9 @@ async function handle(req, res) {
           if (!res.writableEnded) left.abort();
         });
         if (res.destroyed) left.abort();
-        await send(res, 200, await images.feed(url.searchParams, left.signal));
+        const feed = await images.feed(url.searchParams, left.signal);
+        await seedRecordCorpora(feed.items);
+        await send(res, 200, feed);
         return;
       }
       if (path === "/demo/images/search" && req.method === "POST") {
@@ -1144,6 +1283,7 @@ async function handle(req, res) {
         });
         if (res.destroyed) left.abort();
         const result = await images.search(await jsonBody(req), left.signal);
+        await seedRecordCorpora(result.data?.items);
         if (result.serverTiming) searchPhases.record(result.serverTiming);
         await send(
           res,
@@ -1272,7 +1412,9 @@ async function handle(req, res) {
         );
         const receipt = path.match(/^\/v0\/ingestion-receipts\/([\w-]+)$/);
         if (record) {
-          response = await authorizeRecord(record[1]);
+          response = record[2]
+            ? await authorizeRecordCorpus(record[1])
+            : await authorizeRecord(record[1]);
           if (record[2] && response.status === 200) {
             response = await upstream(path);
             // A Version read here joins the Record's history in the Explorer.

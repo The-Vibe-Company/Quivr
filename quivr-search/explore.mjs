@@ -278,18 +278,9 @@ function isModalityFallbackCandidate(response) {
   )
     return true;
   const field = String(response.data?.field || "").toLowerCase();
-  if (field.includes("modalit") || field.includes("include_media")) return true;
+  if (field.includes("modalit")) return true;
   const msg = String(response.data?.message || "").toLowerCase();
-  return msg.includes("modalit") || msg.includes("include_media");
-}
-
-function isIncludeMediaRejected(response) {
-  if (!response || (response.status !== 400 && response.status !== 422)) return false;
-  const field = String(response.data?.field || "").toLowerCase();
-  const msg = String(response.data?.message || "").toLowerCase();
-  if (field.includes("include_media") || msg.includes("include_media")) return true;
-  const code = rejectionCode(response);
-  return (code === "unknown_field" || code === "invalid_schema") && msg.includes("media");
+  return msg.includes("modalit");
 }
 
 const PERIOD = { year: 4, month: 7, day: 10 };
@@ -809,7 +800,6 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       query: body.query,
       corpus_ids: [id],
       limit: 1,
-      ...(body.include_media ? { include_media: true } : {}),
       filter: { modalities: ["image"] },
     };
     (async () => upstream("/v0/search", "POST", probe, READ_TIMEOUT_MS))()
@@ -1349,7 +1339,6 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
         query,
         corpus_ids: ids,
         limit: SEARCH_LIMIT,
-        include_media: true,
         filter: {
           modalities: ["image"],
           ...(predicates.length ? { metadata: predicates } : {}),
@@ -1428,19 +1417,13 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       }
     } else {
       // modality === "all": unified multimodal search returning text + image hits ranked together.
-      let activeBody = {
+      const activeBody = {
         query,
         corpus_ids: ids,
         limit: SEARCH_LIMIT,
-        include_media: true,
         ...(predicates.length ? { filter: { metadata: predicates } } : {}),
       };
       response = await searchOnce(ids, activeBody, signal, budget);
-      if (response.status !== 200 && isIncludeMediaRejected(response)) {
-        const { include_media: _omitted, ...legacyBody } = activeBody;
-        activeBody = legacyBody;
-        response = await searchOnce(ids, activeBody, signal, budget);
-      }
       if (ids.length > 1 && response.status === 422 && SEARCH_ISOLATED.has(response.data?.code))
         ({ response, left } = await searchApart(ids, activeBody, signal, response, budget));
     }
@@ -1479,81 +1462,120 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       signal,
       Math.min(READ_TIMEOUT_MS, Math.max(1, SEARCH_TIMEOUT_MS - (Date.now() - startedAt))),
     );
-    const records = [];
-    const queue = [...hits.entries()].filter(([, hit]) => !absent.has(hit.record_id));
-    let hydrationFailed = false;
-    await Promise.all(
-      Array.from({ length: Math.min(HYDRATE_CONCURRENCY, Math.max(1, hits.length)) }, async () => {
-        for (let next; !signal?.aborted && (next = queue.shift()); ) {
-          const [index, hit] = next;
-          const remaining = SEARCH_TIMEOUT_MS - (Date.now() - startedAt);
-          if (remaining <= 0) {
-            hydrationFailed = true;
-            break;
-          }
-          const readTimeout = Math.min(READ_TIMEOUT_MS, remaining);
-          const inlineSource = hit.source?.corpus_id ? hit.source : null;
-          if (inlineSource) rememberSource(hit.record_id, inlineSource);
-          const sourcePromise = inlineSource
-            ? Promise.resolve(inlineSource)
-            : sourceOf(hit.record_id, signal, readTimeout).catch((error) => {
-                if (signal?.aborted) throw error;
-                hydrationFailed = true;
-                return null;
-              });
-          const versionController = new AbortController();
-          const abortVersion = () => versionController.abort(signal.reason);
-          if (signal) {
-            if (signal.aborted) versionController.abort(signal.reason);
-            else signal.addEventListener("abort", abortVersion, { once: true });
-          }
-          const versionPromise = hit.version_id
-            ? version(hit.record_id, hit.version_id, versionController.signal, readTimeout).then(
-                (data) => ({ ok: true, data }),
-                (error) => {
-                  if (signal?.aborted) throw error;
-                  return { ok: false, error };
-                },
-              )
-            : Promise.resolve({ ok: true, data: null });
-          // Prevent unhandledRejection if sourcePromise throws before versionPromise is awaited.
-          versionPromise.catch(() => {});
-          let source;
-          try {
-            source = await sourcePromise;
-            if (!source) {
-              // Detach immediately when the Record is absent/unavailable instead of
-              // waiting on an unnecessary Version read or its timeout.
-              versionController.abort(new Error("source unavailable"));
-              continue;
-            }
-            const prefetched = await versionPromise;
-            const hitMedia = normalizeMedia(hit.media);
-            const score = finiteNumber(hit.score);
-            const hitModality = nonEmpty(hit.modality);
-            records[index] = {
-              record_id: hit.record_id,
-              source,
-              withdrawn: false,
-              current_version_id: hit.version_id,
-              ...(prefetched.ok ? { _version: prefetched.data } : { _versionError: prefetched.error }),
-              ...(hitMedia ? { _hitMedia: hitMedia } : {}),
-              ...(score !== undefined ? { _score: score } : {}),
-              ...(hitModality ? { _modality: hitModality } : {}),
-            };
-          } finally {
-            if (signal) signal.removeEventListener("abort", abortVersion);
-          }
-        }
-      }),
-    );
     signal?.throwIfAborted();
-    const hydrated = records.filter(Boolean);
-    if (hits.length > 0 && hydrated.length === 0 && hydrationFailed)
+    const toSearchRow = (hit, source, versionData) => {
+      const hitMedia = normalizeMedia(hit.media);
+      const score = finiteNumber(hit.score);
+      const hitModality = nonEmpty(hit.modality);
+      return {
+        record: {
+          record_id: hit.record_id,
+          source,
+          withdrawn: false,
+          current_version_id: hit.version_id,
+          ...(hitMedia ? { _hitMedia: hitMedia } : {}),
+          ...(score !== undefined ? { _score: score } : {}),
+          ...(hitModality ? { _modality: hitModality } : {}),
+        },
+        version: versionData,
+      };
+    };
+    const hydratedRows = [];
+    const versionErrors = [];
+    const queue = [];
+    let resolvedCount = 0;
+    let hydrationFailed = false;
+    for (let index = 0; index < hits.length; index++) {
+      const hit = hits[index];
+      if (absent.has(hit.record_id)) continue;
+      const inlineSource = hit.source?.corpus_id ? hit.source : null;
+      const cachedSource = inlineSource || (sources.has(hit.record_id) ? sources.get(hit.record_id) : null);
+      const hasCachedVersion = !hit.version_id || versions.has(hit.version_id);
+      if (cachedSource && hasCachedVersion) {
+        if (!inlineSource) {
+          sources.delete(hit.record_id);
+          sources.set(hit.record_id, cachedSource);
+        }
+        let cachedVersion = null;
+        if (hit.version_id) {
+          cachedVersion = versions.get(hit.version_id);
+          versions.delete(hit.version_id);
+          versions.set(hit.version_id, cachedVersion);
+        }
+        resolvedCount++;
+        if (cachedVersion) hydratedRows[index] = toSearchRow(hit, cachedSource, cachedVersion);
+        continue;
+      }
+      queue.push([index, hit]);
+    }
+    if (queue.length > 0) {
+      await Promise.all(
+        Array.from({ length: Math.min(HYDRATE_CONCURRENCY, queue.length) }, async () => {
+          for (let next; !signal?.aborted && (next = queue.shift()); ) {
+            const [index, hit] = next;
+            const remaining = SEARCH_TIMEOUT_MS - (Date.now() - startedAt);
+            if (remaining <= 0) {
+              hydrationFailed = true;
+              break;
+            }
+            const readTimeout = Math.min(READ_TIMEOUT_MS, remaining);
+            const inlineSource = hit.source?.corpus_id ? hit.source : null;
+            if (inlineSource) rememberSource(hit.record_id, inlineSource);
+            const sourcePromise = inlineSource
+              ? Promise.resolve(inlineSource)
+              : sourceOf(hit.record_id, signal, readTimeout).catch((error) => {
+                  if (signal?.aborted) throw error;
+                  hydrationFailed = true;
+                  return null;
+                });
+            const versionController = new AbortController();
+            const abortVersion = () => versionController.abort(signal.reason);
+            if (signal) {
+              if (signal.aborted) versionController.abort(signal.reason);
+              else signal.addEventListener("abort", abortVersion, { once: true });
+            }
+            const versionPromise = hit.version_id
+              ? version(hit.record_id, hit.version_id, versionController.signal, readTimeout).then(
+                  (data) => ({ ok: true, data }),
+                  (error) => {
+                    if (signal?.aborted) throw error;
+                    return { ok: false, error };
+                  },
+                )
+              : Promise.resolve({ ok: true, data: null });
+            // Prevent unhandledRejection if sourcePromise throws before versionPromise is awaited.
+            versionPromise.catch(() => {});
+            let source;
+            try {
+              source = await sourcePromise;
+              if (!source) {
+                // Detach immediately when the Record is absent/unavailable instead of
+                // waiting on an unnecessary Version read or its timeout.
+                versionController.abort(new Error("source unavailable"));
+                continue;
+              }
+              const prefetched = await versionPromise;
+              if (!prefetched.ok) {
+                versionErrors[index] = prefetched.error;
+                continue;
+              }
+              resolvedCount++;
+              if (prefetched.data) hydratedRows[index] = toSearchRow(hit, source, prefetched.data);
+            } finally {
+              if (signal) signal.removeEventListener("abort", abortVersion);
+            }
+          }
+        }),
+      );
+    }
+    signal?.throwIfAborted();
+    const firstVersionError = versionErrors.find(Boolean);
+    if (firstVersionError) throw firstVersionError;
+    if (hits.length > 0 && resolvedCount === 0 && hydrationFailed)
       throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
     const timing = parseServerTiming(response.serverTiming);
     return {
-      items: hydrated,
+      rows: hydratedRows.filter(Boolean),
       ...(excluded.length ? { excluded_corpora: excluded } : {}),
       retrieval_profile: response.data.retrieval_profile,
       // As many passages as asked: more documents may match.
@@ -1629,29 +1651,40 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
 
   // The current Version of each listed Record, in order; withdrawn ones left out.
   async function hydrate(records, signal) {
-    const out = [];
     const shown = records.filter((r) => !r.withdrawn && r.current_version_id);
+    if (!shown.length) return [];
     rememberSources(shown);
     const absent = await prefetch(
       shown
-        .filter((r) => !("_version" in r) && !r._versionError && !versions.has(r.current_version_id))
+        .filter((r) => !versions.has(r.current_version_id))
         .map((r) => ({ record_id: r.record_id, version_id: r.current_version_id })),
       signal,
     );
-    const queue = shown
-      .map((record, index) => ({ record, index }))
-      .filter(({ record }) => !absent.has(record.record_id) || "_version" in record || record._versionError);
-    await Promise.all(
-      Array.from({ length: HYDRATE_CONCURRENCY }, async () => {
-        for (let next; !signal?.aborted && (next = queue.shift()); ) {
-          if (next.record._versionError) throw next.record._versionError;
-          const data = "_version" in next.record
-            ? next.record._version
-            : await version(next.record.record_id, next.record.current_version_id, signal);
-          if (data) out[next.index] = { record: next.record, version: data };
-        }
-      }),
-    );
+    signal?.throwIfAborted();
+    const out = [];
+    const queue = [];
+    for (let index = 0; index < shown.length; index++) {
+      const record = shown[index];
+      if (absent.has(record.record_id)) continue;
+      if (versions.has(record.current_version_id)) {
+        const cached = versions.get(record.current_version_id);
+        versions.delete(record.current_version_id);
+        versions.set(record.current_version_id, cached);
+        out[index] = { record, version: cached };
+        continue;
+      }
+      queue.push({ record, index });
+    }
+    if (queue.length > 0) {
+      await Promise.all(
+        Array.from({ length: Math.min(HYDRATE_CONCURRENCY, queue.length) }, async () => {
+          for (let next; !signal?.aborted && (next = queue.shift()); ) {
+            const data = await version(next.record.record_id, next.record.current_version_id, signal);
+            if (data) out[next.index] = { record: next.record, version: data };
+          }
+        }),
+      );
+    }
     signal?.throwIfAborted();
     return out.filter(Boolean);
   }
@@ -1713,11 +1746,28 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       const modality = modalityOf(params.get("modality"));
       const query = (params.get("q") || "").trim();
       if (query.length > QUERY_CHARS) throw failure(422, "Cette recherche est trop longue.");
-      const data = query
-        ? await search(ids, predicates, query, modality, signal)
-        : await list(ids, predicates, PAGE, params.get("cursor"), modality, signal);
-      const infos = new Map((await Promise.all(ids.map((id) => corpus(id, signal)))).map((c) => [c.corpus_id, c]));
-      const rows = await hydrate(data.items || [], signal);
+      const dataPromise = query
+        ? search(ids, predicates, query, modality, signal)
+        : list(ids, predicates, PAGE, params.get("cursor"), modality, signal);
+      const corporaController = new AbortController();
+      const abortCorpora = () => corporaController.abort(signal.reason);
+      if (signal) {
+        if (signal.aborted) corporaController.abort(signal.reason);
+        else signal.addEventListener("abort", abortCorpora, { once: true });
+      }
+      const corporaPromise = Promise.all(ids.map((id) => corpus(id, corporaController.signal)));
+      // Prevent unhandledRejection if search/list rejects before corporaPromise is awaited.
+      corporaPromise.catch(() => {});
+      let data;
+      let infos;
+      try {
+        data = await dataPromise;
+        infos = new Map((await corporaPromise).map((c) => [c.corpus_id, c]));
+      } finally {
+        if (signal) signal.removeEventListener("abort", abortCorpora);
+        if (!infos) corporaController.abort();
+      }
+      const rows = data.rows ?? (await hydrate(data.items || [], signal));
       const page = {
         items: rows.map((r) => row(r, infos.get(r.record.source?.corpus_id) || { common: COMMON_FIELDS, own: [] })),
       };

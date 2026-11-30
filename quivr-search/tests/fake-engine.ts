@@ -862,7 +862,7 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
             rank: idx + 1,
             score: Number((0.95 - idx * 0.1).toFixed(2)),
             modality: "image",
-            ...(body.include_media ? { media: a.media } : {}),
+            media: a.media,
             excerpt: { text: a.caption || a.body, start: 0, end: (a.caption || a.body).length, coordinate_system: "unicode_code_point" },
           })),
           retrieval_profile: { name: "default", version: "1" },
