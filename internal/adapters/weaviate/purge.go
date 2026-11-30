@@ -158,9 +158,9 @@ func (s *Store) purgeCall(ctx context.Context, method, path string, in, out any)
 			} `json:"error"`
 		}
 		if json.NewDecoder(io.LimitReader(res.Body, 4096)).Decode(&response) == nil && len(response.Error) > 0 {
-			return fmt.Errorf("projection purge HTTP %d: %.1024s", res.StatusCode, s.redact(strings.TrimSpace(response.Error[0].Message)))
+			return &purgeRejected{message: fmt.Sprintf("projection purge HTTP %d: %.1024s", res.StatusCode, s.redact(strings.TrimSpace(response.Error[0].Message)))}
 		}
-		return fmt.Errorf("projection purge HTTP %d (%s)", res.StatusCode, http.StatusText(res.StatusCode))
+		return &purgeRejected{message: fmt.Sprintf("projection purge HTTP %d (%s)", res.StatusCode, http.StatusText(res.StatusCode))}
 	}
 	if out != nil {
 		if err = json.NewDecoder(io.LimitReader(res.Body, 2<<20)).Decode(out); err != nil {
@@ -168,4 +168,39 @@ func (s *Store) purgeCall(ctx context.Context, method, path string, in, out any)
 		}
 	}
 	return nil
+}
+
+// collectionExists reports whether the class is defined. Only a 404 proves
+// absence; any other failure is returned so it is never mistaken for one.
+func (s *Store) collectionExists(ctx context.Context, collection string) (bool, error) {
+	if !className.MatchString(collection) {
+		return false, errors.New("invalid projection collection")
+	}
+	status, err := s.call(ctx, "GET", "/v1/schema/"+collection, nil, nil)
+	if status == http.StatusNotFound {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// purgeRejected is a non-2xx provider reply to a purge request.
+type purgeRejected struct{ message string }
+
+func (e *purgeRejected) Error() string { return e.message }
+
+// collectionRetired reports whether a legacy purge the provider rejected
+// targeted a class an operator has since deleted. Objects of a missing class
+// are already gone. Transport failures and malformed replies say nothing about
+// the class and are never probed.
+func (s *Store) collectionRetired(ctx context.Context, collection string, err error) bool {
+	var rejected *purgeRejected
+	if !errors.As(err, &rejected) || ctx.Err() != nil || !className.MatchString(collection) {
+		return false
+	}
+	reader := &Store{Endpoint: s.Endpoint, Client: s.purgeClient(), apiKey: s.apiKey}
+	exists, err := reader.collectionExists(ctx, collection)
+	return err == nil && !exists
 }
