@@ -592,9 +592,15 @@ type blobCacheKey struct {
 	key          string
 	sha256       string
 	size         int64
+	// derivative keys a derivative object (ReadDerivative) apart from every
+	// canonical text blob: its bytes are never cut as text.
+	derivative bool
 }
 
 func (k blobCacheKey) cacheable() bool {
+	if k.derivative {
+		return k.key != "" && k.sha256 != ""
+	}
 	return k.organization != "" && k.key != "" && k.sha256 != "" && k.size >= 0
 }
 
@@ -611,6 +617,9 @@ type blobCacheEntry struct {
 	index      atomic.Pointer[textIndex]
 	bytes      int64
 	prev, next *blobCacheEntry
+	// dprev and dnext link a derivative entry into the cache's derivative
+	// LRU list as well.
+	dprev, dnext *blobCacheEntry
 }
 
 func newBlobEntry(key blobCacheKey, text string) *blobCacheEntry {
@@ -638,6 +647,12 @@ type HydrationBlobCache struct {
 	head      *blobCacheEntry
 	tail      *blobCacheEntry
 	usedBytes int64
+
+	// derivativeBytes is the share of usedBytes derivative entries hold,
+	// bounded by maxBytes/derivativeShare; dhead and dtail order the
+	// derivative entries alone, most recently used first.
+	derivativeBytes int64
+	dhead, dtail    *blobCacheEntry
 
 	lookups   *telemetry.Counter
 	evictions *telemetry.Counter
@@ -787,6 +802,91 @@ func (c *HydrationBlobCache) resident(key blobCacheKey) *blobCacheEntry {
 	return e
 }
 
+// get returns the cached entry for key, counting the lookup, or nil when key
+// is not resident or not cacheable.
+func (c *HydrationBlobCache) get(key blobCacheKey) *blobCacheEntry {
+	if c == nil || !key.cacheable() {
+		return nil
+	}
+	e := c.resident(key)
+	if e != nil {
+		c.lookups.Add(1, "hit")
+	} else {
+		c.lookups.Add(1, "miss")
+	}
+	return e
+}
+
+// derivativeDigestMarker separates a content-addressed object key's
+// Organization prefix from the hex SHA-256 of its bytes, as Blobs.Put names
+// every object it stores.
+const derivativeDigestMarker = "/sha256/"
+
+// derivativeDigest returns the SHA-256 a content-addressed object key names,
+// or false for any other key.
+func derivativeDigest(objectKey string) (string, bool) {
+	i := strings.LastIndex(objectKey, derivativeDigestMarker)
+	if i <= 0 {
+		return "", false
+	}
+	digest := objectKey[i+len(derivativeDigestMarker):]
+	if len(digest) != sha256.Size*2 {
+		return "", false
+	}
+	for _, c := range digest {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", false
+		}
+	}
+	return digest, true
+}
+
+// derivativeShare is the inverse of the largest share of the cache's byte
+// budget derivative objects may hold together, so image searches never
+// flush more than that share of the canonical text hydration reads. A
+// derivative admitted over the share evicts the least recently used ones.
+const derivativeShare = 8
+
+// ReadDerivative returns the bytes of the immutable derivative object
+// objectKey names, such as a thumbnail, calling read on a miss. A
+// content-addressed key ("<prefix>/sha256/<hex digest>") is cached, and
+// concurrent misses of it share one read, but only once its bytes hash to
+// that digest: other bytes are returned uncached, and any other key is read
+// every time. The key's prefix binds it to one Organization, so a cached
+// object answers only callers that hydrated that exact key. Derivatives hold
+// at most 1/derivativeShare of the cache's byte budget, never share entries
+// with canonical text, and are not counted as hydration lookups. The caller
+// owns the returned bytes. A nil cache always calls read.
+func (c *HydrationBlobCache) ReadDerivative(ctx context.Context, objectKey string, read func(context.Context) ([]byte, error)) ([]byte, error) {
+	digest, ok := derivativeDigest(objectKey)
+	if c == nil || !ok {
+		return read(ctx)
+	}
+	key := blobCacheKey{key: objectKey, sha256: digest, derivative: true}
+	if e := c.resident(key); e != nil {
+		return []byte(e.text), nil
+	}
+	e, err := c.flights.do(ctx, key, func(ctx context.Context) (*blobCacheEntry, error) {
+		// An earlier flight may have admitted the object since this miss.
+		if e := c.resident(key); e != nil {
+			return e, nil
+		}
+		data, err := read(ctx)
+		if err != nil {
+			return nil, err
+		}
+		e := &blobCacheEntry{key: key, text: string(data)}
+		if Hash(data) == digest {
+			e = c.put(e)
+		}
+		return e, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return []byte(e.text), nil
+}
+
 // put admits a new, unshared entry and returns the resident entry for its
 // key: e, or the one already cached. An entry over the budget stays transient.
 func (c *HydrationBlobCache) put(e *blobCacheEntry) *blobCacheEntry {
@@ -803,10 +903,21 @@ func (c *HydrationBlobCache) put(e *blobCacheEntry) *blobCacheEntry {
 		c.mu.Unlock()
 		return existing
 	}
-	evicted := c.evictLocked(e.bytes)
+	evicted := 0
+	if e.key.derivative {
+		if e.bytes > c.maxBytes/derivativeShare {
+			c.mu.Unlock()
+			return e
+		}
+		evicted = c.evictDerivativesLocked(e.bytes)
+	}
+	evicted += c.evictLocked(e.bytes)
 	c.entries[e.key] = e
 	c.pushFront(e)
 	c.usedBytes += e.bytes
+	if e.key.derivative {
+		c.derivativeBytes += e.bytes
+	}
 	c.mu.Unlock()
 	if evicted > 0 {
 		c.evictions.Add(evicted)
@@ -836,6 +947,9 @@ func (c *HydrationBlobCache) runeIndex(e *blobCacheEntry) textIndex {
 	if c.entries[e.key] == e {
 		cost := blobEntryCost(e.key, e.text, ix)
 		c.usedBytes += cost - e.bytes
+		if e.key.derivative {
+			c.derivativeBytes += cost - e.bytes
+		}
 		e.bytes = cost
 		evicted = c.evictLocked(0)
 	}
@@ -851,13 +965,32 @@ func (c *HydrationBlobCache) runeIndex(e *blobCacheEntry) textIndex {
 func (c *HydrationBlobCache) evictLocked(incoming int64) int {
 	evicted := 0
 	for c.usedBytes+incoming > c.maxBytes && c.tail != nil {
-		victim := c.tail
-		c.unlink(victim)
-		delete(c.entries, victim.key)
-		c.usedBytes -= victim.bytes
+		c.removeLocked(c.tail)
 		evicted++
 	}
 	return evicted
+}
+
+// evictDerivativesLocked evicts least recently used derivative entries until
+// incoming more derivative bytes fit their share, and returns how many it
+// evicted.
+func (c *HydrationBlobCache) evictDerivativesLocked(incoming int64) int {
+	evicted := 0
+	for c.derivativeBytes+incoming > c.maxBytes/derivativeShare && c.dtail != nil {
+		c.removeLocked(c.dtail)
+		evicted++
+	}
+	return evicted
+}
+
+// removeLocked drops a resident entry and releases its bytes.
+func (c *HydrationBlobCache) removeLocked(victim *blobCacheEntry) {
+	c.unlink(victim)
+	delete(c.entries, victim.key)
+	c.usedBytes -= victim.bytes
+	if victim.key.derivative {
+		c.derivativeBytes -= victim.bytes
+	}
 }
 
 func (c *HydrationBlobCache) moveToFront(e *blobCacheEntry) {
@@ -877,6 +1010,16 @@ func (c *HydrationBlobCache) pushFront(e *blobCacheEntry) {
 		c.tail = e
 	}
 	c.head = e
+	if e.key.derivative {
+		e.dprev = nil
+		e.dnext = c.dhead
+		if c.dhead != nil {
+			c.dhead.dprev = e
+		} else {
+			c.dtail = e
+		}
+		c.dhead = e
+	}
 }
 
 func (c *HydrationBlobCache) unlink(e *blobCacheEntry) {
@@ -892,6 +1035,20 @@ func (c *HydrationBlobCache) unlink(e *blobCacheEntry) {
 	}
 	e.prev = nil
 	e.next = nil
+	if e.key.derivative {
+		if e.dprev != nil {
+			e.dprev.dnext = e.dnext
+		} else {
+			c.dhead = e.dnext
+		}
+		if e.dnext != nil {
+			e.dnext.dprev = e.dprev
+		} else {
+			c.dtail = e.dprev
+		}
+		e.dprev = nil
+		e.dnext = nil
+	}
 }
 
 // runeIndexStride is the code point spacing of a textIndex's byte offset

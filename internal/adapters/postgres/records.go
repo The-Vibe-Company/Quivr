@@ -20,12 +20,48 @@ var _ content.RecordReader = RecordStore{}
 var _ content.RecordCatalog = RecordStore{}
 var _ content.RelationResolver = RecordStore{}
 
+// recordSQL selects the columns of a Record that recordTargets scans.
+const recordSQL = "SELECT id,corpus_id,namespace,record_key,withdrawn,coalesce(current_version_id,''),record_acl FROM records"
+
+func recordTargets(r *content.Record) []any {
+	return []any{&r.ID, &r.Source.CorpusID, &r.Source.Namespace, &r.Source.RecordKey, &r.Withdrawn, &r.CurrentVersionID, &r.ACL}
+}
+
 func (s RecordStore) Record(ctx context.Context, org, id string) (content.Record, error) {
 	r := content.Record{}
 	args := []any{org, id}
 	where := visibilityPredicate(ctx, &args, "records")
-	err := database(ctx, s.Pool).QueryRow(ctx, "SELECT id,corpus_id,namespace,record_key,withdrawn,coalesce(current_version_id,''),record_acl FROM records WHERE organization=$1 AND id=$2"+where, args...).Scan(&r.ID, &r.Source.CorpusID, &r.Source.Namespace, &r.Source.RecordKey, &r.Withdrawn, &r.CurrentVersionID, &r.ACL)
+	err := database(ctx, s.Pool).QueryRow(ctx, recordSQL+" WHERE organization=$1 AND id=$2"+where, args...).Scan(recordTargets(&r)...)
 	return r, notFound(err)
+}
+
+var _ interface {
+	RecordsByID(context.Context, string, []string) (map[string]content.Record, error)
+} = RecordStore{}
+
+// RecordsByID reads many Records of one Organization in one statement, each
+// exactly as Record reads it. A Record that is absent or not visible is
+// omitted.
+func (s RecordStore) RecordsByID(ctx context.Context, org string, ids []string) (map[string]content.Record, error) {
+	out := make(map[string]content.Record, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	args := []any{org, ids}
+	where := visibilityPredicate(ctx, &args, "records")
+	rows, err := database(ctx, s.Pool).Query(ctx, recordSQL+" WHERE organization=$1 AND id=ANY($2::text[])"+where, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r content.Record
+		if err = rows.Scan(recordTargets(&r)...); err != nil {
+			return nil, err
+		}
+		out[r.ID] = r
+	}
+	return out, rows.Err()
 }
 
 // catalogTimeSQL maps undated Records below every finite acceptance timestamp.
