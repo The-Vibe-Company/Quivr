@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -255,10 +256,18 @@ type ingestAnswer struct {
 	Segments []quivrplugin.Segment `json:"segments"`
 }
 
-// Stage 1 asks for segments only: the caption and metadata are text
-// segments and each image is one full-frame visual segment, with no Blob
-// read and no provider call. Stage 2 then returns the same segments with
-// vectors, reading each image once and sending at most 8 per provider call.
+type countingImageTokenizer struct {
+	byteCounter
+	calls int
+}
+
+func (c *countingImageTokenizer) Encode(ctx context.Context, input []tokenInput) ([]tokenEncoding, error) {
+	c.calls++
+	return c.byteCounter.Encode(ctx, input)
+}
+
+// Stage 1 plans the mixed Version without reading Blobs or embedding.
+// Stage 2 reuses the plan and reads every image through its fresh reference.
 func TestImageSegmentsAndEmbeddings(t *testing.T) {
 	provider := &imageProvider{}
 	server := httptest.NewServer(provider)
@@ -270,7 +279,8 @@ func TestImageSegmentsAndEmbeddings(t *testing.T) {
 	}))
 	defer storage.Close()
 	c := imageConfig(t, server.URL)
-	h := imageHandler(t, c, nil)
+	tokenizer := &countingImageTokenizer{}
+	h := imageHandler(t, c, func(i *ingester) { i.tokenizer = tokenizer })
 
 	req := ingestRequest(c, "", false)
 	req.Parts = []quivrplugin.IngestPart{
@@ -338,6 +348,7 @@ func TestImageSegmentsAndEmbeddings(t *testing.T) {
 	}
 
 	// Stage 2: every image is read from its reference.
+	stage1TokenizerCalls := tokenizer.calls
 	for n := range req.BlobParts[:10] {
 		req.BlobParts[n] = fileBlob(t, req.BlobParts[n].Key, "image/jpeg", images[n])
 	}
@@ -345,6 +356,9 @@ func TestImageSegmentsAndEmbeddings(t *testing.T) {
 	got = invokeIngestion(t, h, c, "segment_and_embed", req)
 	if got.Code != 200 {
 		t.Fatalf("embed: %d %s", got.Code, got.Body)
+	}
+	if stage1TokenizerCalls == 0 || tokenizer.calls != stage1TokenizerCalls {
+		t.Fatalf("tokenizer calls after Stage 1 and Stage 2 = %d and %d, want only Stage 1 to tokenize", stage1TokenizerCalls, tokenizer.calls)
 	}
 	var stage2 ingestAnswer
 	if err := json.Unmarshal(got.Body.Bytes(), &stage2); err != nil {

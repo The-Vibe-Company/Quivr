@@ -390,6 +390,22 @@ type subImager interface {
 	SubImage(r image.Rectangle) image.Image
 }
 
+// jpegCropBuffer satisfies the JPEG encoder's byte writer interface, so it
+// can append compressed bytes directly instead of copying through bufio.
+type jpegCropBuffer []byte
+
+func (b *jpegCropBuffer) Write(p []byte) (int, error) {
+	*b = append(*b, p...)
+	return len(p), nil
+}
+
+func (b *jpegCropBuffer) WriteByte(v byte) error {
+	*b = append(*b, v)
+	return nil
+}
+
+func (*jpegCropBuffer) Flush() error { return nil }
+
 // cropImageBytes extracts a normalized sub-region from a decoded, upright
 // JPEG/PNG/WebP image and re-encodes it (PNG stays PNG, anything else becomes
 // JPEG). If decoding failed (corrupt bytes) or the crop cannot be encoded
@@ -427,19 +443,23 @@ func cropImageBytes(decoded image.Image, format string, raw []byte, mediaType st
 		draw.Draw(dst, dst.Bounds(), decoded, rect.Min, draw.Src)
 		cropped = dst
 	}
-	var buf bytes.Buffer
-	outMediaType := "image/jpeg"
-	var err error
 	if mediaType == "image/png" || format == "png" {
-		outMediaType = "image/png"
-		err = png.Encode(&buf, cropped)
-	} else {
-		err = jpeg.Encode(&buf, cropped, &jpeg.Options{Quality: 90})
+		var buf bytes.Buffer
+		if err := png.Encode(&buf, cropped); err != nil || buf.Len() == 0 || int64(buf.Len()) > maxImageBytes {
+			return raw, mediaType
+		}
+		return buf.Bytes(), "image/png"
 	}
-	if err != nil || buf.Len() == 0 || int64(buf.Len()) > maxImageBytes {
+	// Estimate initial capacity from the original's compressed bytes per
+	// pixel. Cap the estimate since detail can vary across crops.
+	area := int64(rect.Dx()) * int64(rect.Dy())
+	sourceArea := int64(w) * int64(h)
+	capacity := min(256<<10, 1024+int(int64(len(raw))*area/sourceArea))
+	buf := make(jpegCropBuffer, 0, capacity)
+	if err := jpeg.Encode(&buf, cropped, &jpeg.Options{Quality: 90}); err != nil || len(buf) == 0 || int64(len(buf)) > maxImageBytes {
 		return raw, mediaType
 	}
-	return buf.Bytes(), outMediaType
+	return buf, "image/jpeg"
 }
 
 // embedImageSpecs returns one vector per image segment spec, reading each
