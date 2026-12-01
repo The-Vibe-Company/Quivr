@@ -17,7 +17,7 @@ The agent searches with your API key and can cite an exact passage from the resu
 
 - A client that supports local MCP (Model Context Protocol) servers. MCP is how the agent calls Quivr's tools.
 - The `quivr` command and `jq`. Check them with `command -v quivr jq`. If you ran `make dev` from a checkout, use the absolute path to `.scratch/bin/quivr` from that checkout.
-- [A running Quivr](/get-started/launch-quivr) with some searchable documents. To try the ferry example, [add an article](/guides/add-content) first.
+- [A running Quivr](/get-started/launch-quivr) with some searchable documents. To try the ferry example with an empty deployment, [add the article](/guides/add-content#send-an-article-with-a-title) with a setup key that has `corpora:write`, `content:write` and `content:read` with access to all collections.
 - A Quivr address and an API key with `corpora:read`, `content:read` and `search:query` for the collections you want the agent to reach. Grant `content:write` as well if you want it to add text. For the local stack, `eval "$(make -s env)"` sets `QUIVR_API_URL` and `QUIVR_API_KEY`.
 
 ## Ask for a cited answer
@@ -84,7 +84,7 @@ The agent uses `list_corpora` to find the collection IDs and `search` to look fo
 
 ## What happened
 
-[Core search](/plugins/core-retrieve) returned hits with the exact excerpt text and its source. A document is a Record, and a Version identifies the text at a particular revision. To check a citation, use `read_record` with the hit's `record_id` and `version_id`. In `version.manifest.parts`, find the text piece whose `key` matches `part_key`. The excerpt's offsets count Unicode code points, including `start` and excluding `end`.
+Quivr used your deployment’s retrieval plugin, such as [Core search](/plugins/core-retrieve), to find hits. Each hit carries the exact excerpt text and its source. A document is a Record, and a Version identifies the text at a particular revision. To check a citation, use `read_record` with the hit's `record_id` and `version_id`. In `version.manifest.parts`, find the text piece whose `key` matches `part_key`. The excerpt's offsets count Unicode code points, including `start` and excluding `end`.
 
 If tools do not appear, check the command path and reload the client. If Quivr returns `forbidden`, check the API key's permissions and collection grants. The profile limits the tool list. The key controls what each tool can access.
 
