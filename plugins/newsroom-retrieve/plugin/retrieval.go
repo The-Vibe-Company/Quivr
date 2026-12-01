@@ -25,10 +25,11 @@ const (
 )
 
 const (
-	legDense     = "dense"
-	legLexical   = "lex"
-	legDenseView = "dense_view"
-	legLexView   = "lex_view"
+	legDense           = "dense"
+	legLexical         = "lex"
+	legDenseView       = "dense_view"
+	legLexView         = "lex_view"
+	legPhotoThumbnails = "photo_thumbnails"
 )
 
 type namedRequest struct {
@@ -160,6 +161,7 @@ type configuration struct {
 	RerankMultimodalIOBias               float64  `json:"rerank_multimodal_io_bias"`
 	RerankMultimodalAlpha                float64  `json:"rerank_multimodal_alpha"`
 	RerankCaptionlessVLMWeight           float64  `json:"rerank_captionless_vlm_weight"`
+	RerankPhotoRankBound                 int      `json:"rerank_photo_rank_bound"`
 	VisualRegions                        []string `json:"visual_regions"`
 
 	// Stage-1 pure-visual recall reserve (opt-in: 0 disables it).
@@ -403,6 +405,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if !(cfg.RerankPhotoWeight >= 0 && cfg.RerankPhotoWeight <= 1) || cfg.RerankPhotoRichRunes < 0 || cfg.RerankPhotoRichRunes > 4000 {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_photo_weight must be between 0 and 1 and rerank_photo_rich_runes between 0 and 4000")
 	}
+	if cfg.RerankPhotoRankBound < 0 || cfg.RerankPhotoRankBound > 5 {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_photo_rank_bound must be between 0 and 5")
+	}
 	if !(cfg.RerankVisualProtectTau >= 0 && cfg.RerankVisualProtectTau <= 10) || !(cfg.RerankVisualProtect >= 0 && cfg.RerankVisualProtect <= 1) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_protect_tau must be between 0 and 10 and rerank_visual_protect between 0 and 1")
 	}
@@ -501,6 +506,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 
 	specs, _ := round1Specs(req, cfg)
 	var denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate
+	var photoThumbnails map[string]*quivrplugin.CandidateThumbnail
 	extraByName := map[string]*extraLeg{}
 	addExtra := func(name string, weight float64, cands []quivrplugin.Candidate) {
 		if weight <= 0 || len(cands) == 0 {
@@ -523,6 +529,20 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 			name = specs[s.RequestIndex].Name
 		}
 		switch name {
+		case legPhotoThumbnails:
+			if s.Request.GroupBy == "record" {
+				if photoThumbnails == nil {
+					photoThumbnails = make(map[string]*quivrplugin.CandidateThumbnail)
+				}
+				for _, c := range s.Candidates {
+					if c.Thumbnail != nil && len(c.Thumbnail.Data) > 0 {
+						key := recordKey(c)
+						if photoThumbnails[key] == nil {
+							photoThumbnails[key] = c.Thumbnail
+						}
+					}
+				}
+			}
 		case legDense:
 			denseUngrouped = append(denseUngrouped, s.Candidates...)
 		case legVisualDense:
@@ -573,6 +593,17 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	bundles, denseForQPP, pureVisual := fuseAndScoreWithVisualDetailed(req, cfg, denseUngrouped, visualDense, lexicalFull, extras)
 	if len(bundles) == 0 {
 		return quivrplugin.Rank(), nil
+	}
+
+	var photoAnchors []photoAnchor
+	if cfg.anchoredPhotoRerank(req) {
+		photoAnchors = make([]photoAnchor, len(bundles))
+		for i, b := range bundles {
+			if thumbnail := photoThumbnails[b.RecordID]; thumbnail != nil {
+				b.Thumbnail = thumbnail
+			}
+			photoAnchors[i] = photoAnchor{bundle: b, score: b.FinalScore}
+		}
 	}
 
 	var rawVLM map[*recordBundle]float64
@@ -648,7 +679,11 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil), req.Limit), nil
+	eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil)
+	if len(photoAnchors) > 0 {
+		eligible = orderAnchoredPhotos(eligible, photoAnchors, rawVLM, cfg.RerankPhotoRankBound)
+	}
+	return rankTopBundles(eligible, req.Limit), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder
@@ -793,6 +828,23 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 					Thumbnails: cfg.thumbnailsFor(req),
 				},
 			})
+		}
+		if cfg.anchoredPhotoRerank(req) {
+			// Group thumbnail hydration without changing the ungrouped evidence
+			// used for fusion. Spare request slots keep all Stage-1 legs intact.
+			for i, spec := range specs {
+				if len(specs) >= maxRequests {
+					break
+				}
+				if spec.Name != legVisualDense {
+					continue
+				}
+				specs[i].Req.Thumbnails = 0
+				spec.Name = legPhotoThumbnails
+				spec.Req.GroupBy = "record"
+				spec.Req.K = min(spec.Req.K, spec.Req.Thumbnails)
+				specs = append(specs, spec)
+			}
 		}
 		return specs, nil
 	}
