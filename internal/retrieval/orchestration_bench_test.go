@@ -308,7 +308,8 @@ func TestEnforcedFallbackDedupe(t *testing.T) {
 	// Request 0 waits for the fallback request 2 leads; request 1 then fails
 	// and cancels request 2. Request 0 must ask again rather than inherit that
 	// cancellation, so request 1's error is the search's, as when each request
-	// asked on its own.
+	// asked on its own. Request 0's query encoding waits until request 2's
+	// keyword query is in flight, so request 2 leads on every schedule.
 	t.Run("a canceled leader does not decide the error", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			healthy := pluginGeneration("healthy-generation", true, "space", "example.large@1")
@@ -316,7 +317,9 @@ func TestEnforcedFallbackDedupe(t *testing.T) {
 			routes := spaceRouting{"healthy": healthy, "rebuilding": pluginGeneration("rebuilt-generation", true, "example.small@1")}
 			missing := map[string]bool{"rebuilding": true}
 			s := service(&fakeProjection{}, &fakeEmbeddings{})
-			s.Projection = &stallingKeywords{rebuildProjection: &rebuildProjection{missing: missing}}
+			keywords := &stallingKeywords{rebuildProjection: &rebuildProjection{missing: missing}, stalled: make(chan struct{})}
+			s.Projection = keywords
+			s.Embedder = embedAfter{ready: keywords.stalled}
 			s.Routing, s.Registry = routes, rebuildingRegistry{routing: routes, missing: missing}
 			s.Spaces = slowRefusal{}
 			s.Ranker = &wideRanker{scriptedRanker{answer: func(_ context.Context, q plugins.SearchRequest) ([]byte, error) {
@@ -359,16 +362,34 @@ func (slowRefusal) EncodeQuery(_ context.Context, _, _, query string) ([]float32
 	return []float32{0.5, 0.5}, nil
 }
 
+// embedAfter is the built-in space's encoder, answering once ready closes.
+type embedAfter struct {
+	fakeEmbedder
+	ready <-chan struct{}
+}
+
+func (e embedAfter) Embed(ctx context.Context, text string) ([]float32, error) {
+	select {
+	case <-e.ready:
+		return e.fakeEmbedder.Embed(ctx, text)
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // stallingKeywords answers vectors of the served space after 0.5 ms, and
-// stalls its first keyword query until that query is canceled.
+// stalls its first keyword query until that query is canceled, closing
+// stalled once that query is in flight.
 type stallingKeywords struct {
 	*rebuildProjection
 	keywordQueries atomic.Int64
+	stalled        chan struct{}
 }
 
 func (p *stallingKeywords) Search(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
 	switch {
 	case q.Mode == "lexical" && p.keywordQueries.Add(1) == 1:
+		close(p.stalled)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	case q.Mode != "lexical" && q.Space == "space":
