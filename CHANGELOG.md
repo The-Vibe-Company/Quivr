@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.15.1](https://github.com/The-Vibe-Company/quivr/compare/v2.15.0...v2.15.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **retrieval:** make visual_regions full keep whole-image segments ([#4233](https://github.com/The-Vibe-Company/quivr/issues/4233)) ([1c2308b](https://github.com/The-Vibe-Company/quivr/commit/1c2308b4597936cadf8ecdff431c626011f82988))
+
+
+### Performance Improvements
+
+* **postgres:** cut per-record cost and contention of bulk ingestion ([#4231](https://github.com/The-Vibe-Company/quivr/issues/4231)) ([81bdb74](https://github.com/The-Vibe-Company/quivr/commit/81bdb74fd56caa4d69d375bb1818b76d1ecff6bc))
+
 ## [2.15.0](https://github.com/The-Vibe-Company/quivr/compare/v2.14.0...v2.15.0) (2026-12-01)
 
 
