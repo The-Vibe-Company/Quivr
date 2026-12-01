@@ -63,7 +63,9 @@ co-located in the same container and CUDA context; ~16-19 GB of 80 GB in total),
 MM_PREFIX_CACHE ("0"/"off" default or "1"/"on": opt-in VLM shared text-prefix KV cache; off by
 default because live H100 bakeoff measured +7.6 ms slower at K=20 with 0.125 max_abs_diff jitter
 vs use_cache=False; text-4B prefix cache stays enabled),
-MM_IMAGE_MAX_EDGE (default 512, range 256-1024: default max image edge for multimodal reranking).
+MM_IMAGE_MAX_EDGE (default 512, range 256-1024: default max image edge for multimodal reranking),
+MM_ASPECT_VERIFY, MM_ASPECT_TOP_K, MM_ASPECT_IMAGE_EDGE, MM_ASPECT_LAMBDA, MM_ASPECT_THETA,
+MM_ASPECT_INSTRUCTION, and MM_WEAK_CAPTION_IMAGE_ONLY (see the core env parsers for defaults).
 Create secret `quivr-inference` with `INFERENCE_API_KEY`, as for the legacy apps.
 """
 import collections
@@ -137,6 +139,29 @@ MAX_BATCH_TOKENS = 12288  # reranker token budget per forward pass
 MAX_BATCH_SIZE = 32
 STATIC_PREFIX_CACHE_MAX = 8  # bounded LRU of static system+instruction KV caches per reranker
 
+DEPLOY_ENV = {
+    'RERANKER_MODEL': RERANKER_MODEL,
+    'RERANKER_QUANT': RERANKER_QUANT,
+    'RERANKER_ATTN': RERANKER_ATTN,
+    'RERANKER_COMPILE': RERANKER_COMPILE,
+    'RERANKER_FUNNEL': RERANKER_FUNNEL_RAW,
+    'MM_RERANKER_MODEL': MM_RERANKER_MODEL,
+    'MM_PREFIX_CACHE': MM_PREFIX_CACHE,
+    'MM_IMAGE_MAX_EDGE': str(MM_IMAGE_MAX_EDGE),
+    # Preserve raw overrides and let the core supply defaults for omitted keys.
+    **{key: os.environ[key] for key in (
+        'MM_ASPECT_VERIFY',
+        'MM_ASPECT_TOP_K',
+        'MM_ASPECT_IMAGE_EDGE',
+        'MM_ASPECT_LAMBDA',
+        'MM_ASPECT_THETA',
+        'MM_ASPECT_INSTRUCTION',
+        'MM_WEAK_CAPTION_IMAGE_ONLY',
+    ) if key in os.environ},
+}
+core.mm_aspect_config_from_env(DEPLOY_ENV)
+core.mm_weak_caption_image_only_from_env(DEPLOY_ENV)
+
 
 def cache_model(model, revision, license_id, local_dir, ignore_patterns=None, allow_patterns=None):
     from huggingface_hub import ModelCard, hf_hub_download, snapshot_download
@@ -183,16 +208,6 @@ if MM_RERANKER_ENABLED:
     gpu_image = gpu_image.run_function(
         cache_model, args=(MM_RERANKER_MODEL, MM_RERANKER_REVISION, MM_RERANKER_LICENSE, '/models/mm_reranker',
                            None, ['README.md', '*.json', '*.txt', '*.jinja', '*.safetensors', '1_LogitScore/*']))
-DEPLOY_ENV = {
-    'RERANKER_MODEL': RERANKER_MODEL,
-    'RERANKER_QUANT': RERANKER_QUANT,
-    'RERANKER_ATTN': RERANKER_ATTN,
-    'RERANKER_COMPILE': RERANKER_COMPILE,
-    'RERANKER_FUNNEL': RERANKER_FUNNEL_RAW,
-    'MM_RERANKER_MODEL': MM_RERANKER_MODEL,
-    'MM_PREFIX_CACHE': MM_PREFIX_CACHE,
-    'MM_IMAGE_MAX_EDGE': str(MM_IMAGE_MAX_EDGE),
-}
 gpu_image = gpu_image.env({
     'HF_HUB_OFFLINE': '1', 'TRANSFORMERS_OFFLINE': '1', 'TOKENIZERS_PARALLELISM': 'true',
     **DEPLOY_ENV,

@@ -134,25 +134,27 @@ printf 'Authorization: Bearer %s\n' "$RERANKER_API_KEY" |
     "$origin/rerank"
 ```
 
-Both routes return HTTP 401 without a valid token; `/health` returns model and
-revision without starting a GPU. Each `/rerank` result returns zero-based `index`,
-`score`, and unsaturated `raw_score` sorted by descending margin (`raw_score`/`raw_scores: true`
-puts margins in `score`; `return_text: true` echoes texts). Limits: 1–128 texts, 8 KiB
-UTF-8 per query/text, 2 KiB instruction, 8 MiB JSON; overlong pairs return HTTP 400
-unless `truncate: true` (right-truncation default). Qwen formats instruction, query,
-and document and scores `yes - no` logits; sequence classifiers prefix the instruction
-to the query and use the single relevance logit directly.
+Both routes return HTTP 401 without a valid token. `/health` returns model and revision without starting a
+GPU. Each `/rerank` result has zero-based `index`, `score` and unsaturated `raw_score`, sorted by descending
+margin. Set `raw_score: true` (alias `raw_scores: true`) for margins in `score` and `return_text: true` to echo texts.
+Limits are 1–128 texts, 8 KiB UTF-8 per query or text, 2 KiB per instruction and 8 MiB JSON. Overlong pairs return
+HTTP 400 unless `truncate: true` (right-truncation default). Qwen formats instruction, query and document and
+scores `yes - no` logits. Sequence classifiers prefix the instruction to the query and score the relevance logit.
 
-Configure `newsroom.retrieve` with `rerank_endpoint` (`/rerank`), `rerank_protocol: tei`,
-and `RERANKER_API_KEY` (`rerank_score_space: logit`, `rerank_ranking: zscore` default;
-also `prob`, `linear`, `rrf`, `rerank_only`). For one shared H100 hosting both models,
-priority lanes and `/v1/classify`, deploy [`inference_h100.py`](inference_h100.py)
-(`<= 1x H100`, `google/embeddinggemma-2` always BF16). Opt-in flags (all default off):
-`RERANKER_ATTN=fa2|fa3` (padding-free varlen packing; keeps text-4B prefix-KV when shared
-prefixes save >= 35% of tokens), `RERANKER_COMPILE=1` (regional decoder compile
-`mode="default", dynamic=True` + bucket warmup; live H100 BF16 K=20: 70.6 ms, -36.5%,
-0 NaNs, Spearman 0.9998), `RERANKER_QUANT=fp8` (torchao `PerTensor` W8A8, never `PerRow`;
-live H100 + compile K=20: 63.7 ms / 56.8 ms GPU, 0 NaNs, Spearman 0.9944; parity harness
-in [`rerank_funnel.py`](rerank_funnel.py)), `MM_PREFIX_CACHE=1` (opt-in VLM prefix KV; off
-by default after H100 +7.6 ms / 0.125 jitter vs `use_cache=False`), and `RERANKER_FUNNEL`
-(strictly opt-in 0.6B->4B funnel with head protection, affine tail, and `/metrics`).
+Configure `newsroom.retrieve` with `rerank_endpoint` (`/rerank`), `rerank_protocol: tei`, `RERANKER_API_KEY`
+and `rerank_score_space: logit`. Set `rerank_ranking` to `zscore` (default), `prob`, `linear`, `rrf` or `rerank_only`.
+
+## Production recipe for one H100
+
+Create the `quivr-inference` Modal secret with `INFERENCE_API_KEY`. From the repository root:
+
+```sh
+INFERENCE_MIN_CONTAINERS=1 INFERENCE_MAX_CONTAINERS=1 RERANKER_MODEL=Qwen/Qwen3-Reranker-4B \
+  RERANKER_QUANT=bf16 RERANKER_ATTN=sdpa RERANKER_COMPILE=1 RERANKER_FUNNEL='' \
+  MM_RERANKER_MODEL=Qwen/Qwen3-VL-Reranker-2B MM_PREFIX_CACHE=0 MM_IMAGE_MAX_EDGE=320 modal deploy deploy/modal/inference_h100.py
+```
+
+Use 320 px for speed or the 512 px default for more captionless detail. The supported range is 256–1024 px.
+On one H100 80 GB (torch 2.8, torchao 0.13), compiled 4B BF16 took 70.6 ms at K=20 (0 NaNs, Spearman 0.9998).
+The bakeoff recorded 13.0 GB with all three models loaded. Budget about 16–19 GB for the full runtime.
+Keep EmbeddingGemma 2 and VL-2B in BF16. Text reranker FP8 uses `PerTensor` W8A8. `PerRow` produces NaNs.
