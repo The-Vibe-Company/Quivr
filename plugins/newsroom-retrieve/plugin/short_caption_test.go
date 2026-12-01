@@ -20,7 +20,7 @@ import (
 // champion is the Wave-3 W3_Hero_512QPP setting of the short-caption knobs.
 const championShortCaption = `,"rerank_multimodal_scale":5,"rerank_multimodal_bias":-1.9,` +
 	`"rerank_multimodal_io_scale":8,"rerank_multimodal_io_bias":0.6,"rerank_multimodal_alpha":0.75,` +
-	`"rerank_multimodal_short_cap_io_runes":80,"rerank_multimodal_short_cap_trigger_runes":60,` +
+	`"rerank_multimodal_weak_caption":true,"rerank_multimodal_short_cap_io_runes":80,"rerank_multimodal_short_cap_trigger_runes":60,` +
 	`"rerank_multimodal_short_cap_trigger_vis_z":0.5,"rerank_captionless_vlm_weight":0.85,"visual_regions":["full","joint"]`
 
 // sigmoidTEI is a fake TEI /rerank endpoint returning score = sigmoid(raw)
@@ -147,7 +147,7 @@ func TestShortCaptionDefaultsByteIdenticalGolden(t *testing.T) {
 		mm.weakImageOnly, mm.noModes = true, noModes
 		cfg := mmConfig(t, tei.srv.URL, mm.srv.URL, `,"rerank_score_space":"`+space+`","rerank_photo_rich_runes":140`+bridge+extra)
 		r := retriever{client: newRerankHTTPClient()}
-		out, _, err := r.applyDeepRerank(context.Background(), deepReq("harbour storm"), cfg, time.Now(), pool(), cascadeTierFull)
+		out, _, _, err := r.applyDeepRerankWithState(context.Background(), deepReq("harbour storm"), cfg, time.Now(), pool(), cascadeTierFull, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -283,7 +283,7 @@ func TestShortCaptionImageOnlyFlagsWeakCaption(t *testing.T) {
 		strings.Repeat("Harbour cranes in the storm. ", 4), // > 80 runes
 	}
 	weak := func(cfg configuration) []bool {
-		req := buildMultimodalRequest(cfg, query, captionedPhotos(captions...))
+		req := buildMultimodalRequest(cfg, query, captionedPhotos(captions...), nil)
 		out := make([]bool, len(req.Documents))
 		for i, d := range req.Documents {
 			out[i] = d.WeakCaption
@@ -291,15 +291,32 @@ func TestShortCaptionImageOnlyFlagsWeakCaption(t *testing.T) {
 		return out
 	}
 	off, _ := readConfig(json.RawMessage(`{}`))
-	on, _ := readConfig(json.RawMessage(`{"rerank_multimodal_short_cap_io_runes":80}`))
+	flagOnly, _ := readConfig(json.RawMessage(`{"rerank_multimodal_weak_caption":true}`))
+	on, err := readConfig(json.RawMessage(`{"rerank_multimodal_weak_caption":true,"rerank_multimodal_short_cap_io_runes":80}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readConfig(json.RawMessage(`{"rerank_multimodal_short_cap_io_runes":80}`)); err == nil {
+		t.Fatal("short-caption routing must require the weak_caption flag")
+	}
 	if got := weak(off); !reflect.DeepEqual(got, []bool{false, false, false, false}) {
 		t.Fatalf("default weak_caption = %v", got)
+	}
+	if got := weak(flagOnly); !reflect.DeepEqual(got, []bool{false, false, false, false}) {
+		t.Fatalf("weak_caption flag alone = %v", got)
+	}
+	generic := buildMultimodalRequest(off, query, captionedPhotos("A view."), nil)
+	if generic.Documents[0].WeakCaption {
+		t.Fatal("weak_caption must never be sent without rerank_multimodal_weak_caption")
+	}
+	if !buildMultimodalRequest(flagOnly, query, captionedPhotos("A view."), nil).Documents[0].WeakCaption {
+		t.Fatal("rerank_multimodal_weak_caption must flag a generic short caption")
 	}
 	if got := weak(on); !reflect.DeepEqual(got, []bool{true, true, false, false}) {
 		t.Fatalf("short_cap_io_runes=80 weak_caption = %v", got)
 	}
-	noCaption, _ := readConfig(json.RawMessage(`{"rerank_multimodal_short_cap_io_runes":80,"rerank_multimodal_send_caption":false}`))
-	for i, d := range buildMultimodalRequest(noCaption, query, captionedPhotos(captions...)).Documents {
+	noCaption, _ := readConfig(json.RawMessage(`{"rerank_multimodal_weak_caption":true,"rerank_multimodal_short_cap_io_runes":80,"rerank_multimodal_send_caption":false}`))
+	for i, d := range buildMultimodalRequest(noCaption, query, captionedPhotos(captions...), nil).Documents {
 		if d.WeakCaption || d.Text != "" {
 			t.Fatalf("doc %d: without captions nothing is flagged: %+v", i, d)
 		}
@@ -351,7 +368,7 @@ func TestShortCaptionTriggerOverridesConditionalSkip(t *testing.T) {
 					{"long+visual", long, cfgOn, wantSkip},
 				} {
 					p := build(kind, tc.caption)
-					if got := shouldSkipMultimodal(p.head, p.scores, p.mm, nil, nil, nil, tc.cfg); got != tc.skip {
+					if got := shouldSkipMultimodal(p.head, p.scores, p.mm, nil, nil, fusedPureVisual(t, p.head), tc.cfg, "harbour storm", nil); got != tc.skip {
 						t.Fatalf("%s: skip = %v, want %v", tc.name, got, tc.skip)
 					}
 				}
@@ -360,9 +377,9 @@ func TestShortCaptionTriggerOverridesConditionalSkip(t *testing.T) {
 				if kind != "text-only" {
 					p0 := p.mm[0]
 					h := p0.DenseByModality["image"]
-					h.Score = 0.10
+					h.Score, h.BestSeg.Score = 0.10, 0.10
 					p0.DenseByModality["image"] = h
-					if got := shouldSkipMultimodal(p.head, p.scores, p.mm, nil, nil, nil, cfgOn); got != wantSkip {
+					if got := shouldSkipMultimodal(p.head, p.scores, p.mm, nil, nil, fusedPureVisual(t, p.head), cfgOn, "harbour storm", nil); got != wantSkip {
 						t.Fatalf("short caption with weak visual z: skip = %v, want %v", got, wantSkip)
 					}
 				}
@@ -468,7 +485,7 @@ func TestImageOnlyBridgeAndAlphaBlendAcrossPoolsAndScoreSpaces(t *testing.T) {
 					// The relevance floor reads the bridged scores: the short-caption
 					// photo clears it only through the image-only bridge (4.6 vs 0.6).
 					kept := map[string]bool{}
-					for _, b := range applyRelevanceCutoffWithVLM(out, cfg, rawVLM) {
+					for _, b := range applyRelevanceCutoffWithVLM(out, cfg, rawVLM, nil) {
 						kept[b.RecordID] = true
 					}
 					for _, b := range out {
@@ -584,7 +601,7 @@ func TestCaptionlessVLMWeightLetsPixelsRankCaptionlessPhotos(t *testing.T) {
 						pool = append(textBundles(2), pool...)
 					}
 					r := retriever{client: newRerankHTTPClient()}
-					out, _, err := r.applyDeepRerank(context.Background(), deepReq("harbour storm"), cfg, time.Now(), pool, cascadeTierFull)
+					out, _, _, err := r.applyDeepRerankWithState(context.Background(), deepReq("harbour storm"), cfg, time.Now(), pool, cascadeTierFull, nil)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -620,9 +637,9 @@ func TestCallMultimodalRerankerImageOnlyModes(t *testing.T) {
 		weak, noModes bool
 		want          []bool
 	}{
-		{"endpoint honours weak_caption", `,"rerank_multimodal_short_cap_io_runes":80`, true, false, []bool{true, false}},
-		{"endpoint ignores weak_caption", `,"rerank_multimodal_short_cap_io_runes":80`, false, false, []bool{false, false}},
-		{"no modes, captions sent", `,"rerank_multimodal_short_cap_io_runes":80`, true, true, []bool{false, false}},
+		{"endpoint honours weak_caption", `,"rerank_multimodal_weak_caption":true,"rerank_multimodal_short_cap_io_runes":80`, true, false, []bool{true, false}},
+		{"endpoint ignores weak_caption", `,"rerank_multimodal_weak_caption":true,"rerank_multimodal_short_cap_io_runes":80`, false, false, []bool{false, false}},
+		{"no modes, captions sent", `,"rerank_multimodal_weak_caption":true,"rerank_multimodal_short_cap_io_runes":80`, true, true, []bool{false, false}},
 		{"no modes, no captions", `,"rerank_multimodal_send_caption":false`, false, true, []bool{true, true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -630,7 +647,7 @@ func TestCallMultimodalRerankerImageOnlyModes(t *testing.T) {
 			mm.weakImageOnly, mm.noModes = tc.weak, tc.noModes
 			cfg := mmConfig(t, "http://text.example.invalid/rerank", mm.srv.URL, tc.extra)
 			r := retriever{client: newRerankHTTPClient()}
-			margins, imageOnly, err := r.callMultimodalReranker(context.Background(), cfg, "harbour storm", photos)
+			margins, imageOnly, err := r.callMultimodalReranker(context.Background(), cfg, "harbour storm", photos, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -644,5 +661,175 @@ func TestCallMultimodalRerankerImageOnlyModes(t *testing.T) {
 	}
 	if got := decodeMultimodalModes([]byte(`[{"index":1,"mode":"image"},{"index":0,"mode":"image_text"}]`), 2); !reflect.DeepEqual(got, []string{"image_text", "image"}) {
 		t.Fatalf("modes by index = %v", got)
+	}
+}
+
+// Aspect evidence is the whole rerank window (articles and photos), not the
+// photos left after work-shedding / the VLM cap: a capitalized query word the
+// window mostly writes in lower case ("prices rose") is not a name, whatever
+// the one photo sent to the VLM says.
+func TestMultimodalAspectsUseTheRerankWindowAsEvidence(t *testing.T) {
+	const query = "Rose garden"
+	tei := newSigmoidTEI(t, func(string) float64 { return 1 })
+	mm := newMMServer(t, func(int) float64 { return 1 })
+	cfg := mmConfig(t, tei.srv.URL, mm.srv.URL, `,"rerank_multimodal_aspects":true,"rerank_multimodal_top_k":1`)
+	articles := textBundles(3)
+	for i, b := range articles {
+		b.BestSeg.Text = fmt.Sprintf("Bread prices rose again in March while fuel costs rose and rents rose too (%d).", i)
+	}
+	photo := capPhoto(0, "A walled garden in full bloom near the old abbey.", 0.9)
+	window := append([]*recordBundle{photo}, articles...)
+	photosOnly := multimodalAspects(query, []*recordBundle{photo})
+	fromWindow := multimodalAspects(query, window)
+	if reflect.DeepEqual(photosOnly, fromWindow) {
+		t.Fatalf("fixture must tell the two evidence sets apart: %v", photosOnly)
+	}
+	r := retriever{client: newRerankHTTPClient()}
+	if _, _, _, err := r.applyDeepRerankWithState(context.Background(), deepReq(query), cfg, time.Now(), window, cascadeTierFull, nil); err != nil {
+		t.Fatal(err)
+	}
+	if mm.calls() != 1 || len(mm.bodies[0]["documents"].([]any)) != 1 {
+		t.Fatalf("one photo must be sent: calls=%d", mm.calls())
+	}
+	raw, _ := json.Marshal(mm.bodies[0]["aspects"])
+	want, _ := json.Marshal(fromWindow)
+	if len(fromWindow) == 0 {
+		want = []byte("null")
+	}
+	if string(raw) != string(want) {
+		t.Fatalf("aspects sent %s, want the window's %s (photo-only evidence gives %v)", raw, want, photosOnly)
+	}
+}
+
+// STOP rule 11: every knob on at once, end to end through Search on a mixed
+// pool, in both score spaces. Aspects are requested ("<entity> <descriptor>"
+// query), so the conditional skip must not fire even though the text reranker
+// is confident; weak and short captions are flagged and bridged image-only;
+// the captionless strong visual match survives the cutoffs and junk does not.
+func TestAllKnobsOnComposition(t *testing.T) {
+	const query = "Lena Varga portrait"
+	long := "Singer Lena Varga poses for a portrait in her studio, photographed for the spring culture supplement."
+	unrelated := "Fishermen mend their nets on the quay at dawn before the ferry leaves for the islands today."
+	for _, space := range []string{"logit", "prob"} {
+		t.Run(space, func(t *testing.T) {
+			tei := newSigmoidTEI(t, func(doc string) float64 {
+				switch {
+				case strings.Contains(doc, "Singer Lena Varga"), strings.Contains(doc, "Lena Varga."):
+					return 6.5
+				case strings.Contains(doc, "portrait of Lena Varga"):
+					return 5.0 // the article about her
+				default:
+					return -3
+				}
+			})
+			mm := newMMServer(t, func(photo int) float64 {
+				return map[int]float64{0: 1.0, 1: 0.6, 2: 0.8, 3: -1.5, 4: -1.2}[photo]
+			})
+			mm.weakImageOnly = true
+			gap := `,"tail_drop_gap":4.5,"rerank_multimodal_skip_4b_margin":2.5`
+			if space == "prob" {
+				gap = `,"tail_drop_gap":0.9,"rerank_multimodal_skip_4b_margin":0.5`
+			}
+			cfgJSON := fmt.Sprintf(`{"rerank_endpoint":%q,"rerank_multimodal_endpoint":%q,"rerank_score_space":%q,
+				"rerank_top_k":20,"rerank_multimodal_top_k":20,"rerank_parallel_requests":1,"rerank_band_start":0,"rerank_band_end":0,
+				"dense_view_mode":"none","lexical_view_mode":"none",
+				"rerank_multimodal_weak_caption":true,"rerank_multimodal_aspects":true,
+				"rerank_multimodal_depth_policy":"disagreement","rerank_multimodal_rescue_floor":0.45,
+				"visual_reserve_k":6,"rerank_visual_protect_tau":1.0,"rerank_visual_protect":0.65,"rerank_visual_protect_source":"visual_only",
+				"rerank_photo_rich_runes":140,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":-30,"abstention_logit_floor":-2.0,
+				"genre_prior_weight":0.6,"entity_gate_strength":1.0,"split_visual_joint_buckets":true%s%s}`,
+				tei.srv.URL, mm.srv.URL, space, gap, championShortCaption)
+			mkPhoto := func(idx int, vis float64, caption string) quivrplugin.Candidate {
+				id := fmt.Sprintf("P%03d", idx)
+				return quivrplugin.Candidate{SegmentID: id, RecordID: "rec_" + id, PartKey: "image", Modality: "image", Text: caption, Score: vis,
+					Region:    &quivrplugin.ImageRegion{CoordinateSystem: "normalized_bbox", Width: 1, Height: 1, Label: "visual_full"},
+					Thumbnail: &quivrplugin.CandidateThumbnail{MediaType: "image/jpeg", Data: append(append([]byte(nil), testThumb...), byte(idx))}}
+			}
+			visCands := []quivrplugin.Candidate{
+				mkPhoto(0, 0.80, long),
+				mkPhoto(1, 0.70, "Lena Varga."),
+				mkPhoto(2, 0.90, ""), // captionless, strongest pixels
+				mkPhoto(3, 0.50, unrelated),
+				mkPhoto(4, 0.48, "Market stalls."),
+			}
+			textCands := []quivrplugin.Candidate{
+				{SegmentID: "T000", RecordID: "rec_T000", PartKey: "body", Modality: "text", Title: "A portrait of Lena Varga",
+					Text: "A portrait of Lena Varga, the singer, ahead of her spring tour.", Score: 0.78},
+				{SegmentID: "T001", RecordID: "rec_T001", PartKey: "body", Modality: "text", Title: "Weather | Rail | Budget | Markets",
+					Text: "08:30 Weather\n09:15 Rail\n11:00 Budget\n14:00 Markets", Score: 0.60},
+			}
+			req := &quivrplugin.SearchRequest{Round: 2, Profile: "deep", Limit: 10, Configuration: json.RawMessage(cfgJSON),
+				Spaces: []quivrplugin.SearchSpace{
+					{ID: "txt-sp", Role: "served", Indexes: []string{"text"}, QueryModalities: []string{"text"}},
+					{ID: "img-sp", Role: "served", Indexes: []string{"image"}, QueryModalities: []string{"text", "image"}},
+				}}
+			req.Query.Text, req.Query.Mode = query, "hybrid"
+			cfg, err := readConfig(req.Configuration)
+			if err != nil {
+				t.Fatal(err)
+			}
+			specs, err := round1Specs(req, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i, s := range specs {
+				served := quivrplugin.ServedRequest{Round: 1, RequestIndex: i, Request: s.Req}
+				switch s.Name {
+				case legDense:
+					served.Candidates = textCands
+				case legVisualDense:
+					served.Candidates = visCands
+					if !reflect.DeepEqual(s.Req.Filter.RegionLabels, []string{"joint", "visual_full"}) {
+						t.Fatalf("visual leg filter = %+v", s.Req.Filter)
+					}
+				}
+				req.Served = append(req.Served, served)
+			}
+			run := func() []string {
+				ans, err := retriever{client: newRerankHTTPClient()}.Search(context.Background(), req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var got []string
+				for _, h := range ans.Ranking {
+					got = append(got, h.SegmentID)
+				}
+				return got
+			}
+			got := run()
+			if again := run(); !reflect.DeepEqual(again, got) {
+				t.Fatalf("non-deterministic ranking: %v vs %v", got, again)
+			}
+			if mm.calls() != 2 {
+				t.Fatalf("aspects are requested: the VLM must run on every search (calls=%d)", mm.calls())
+			}
+			body := mm.bodies[0]
+			if _, ok := body["aspects"]; !ok {
+				t.Fatalf("aspects must be sent: %v", body)
+			}
+			weak := 0
+			for _, d := range body["documents"].([]any) {
+				if w, _ := d.(map[string]any)["weak_caption"].(bool); w {
+					weak++
+				}
+			}
+			if weak != 3 { // "Lena Varga." (short), captionless, "Market stalls." (short + generic)
+				t.Fatalf("weak_caption flags = %d, want 3: %v", weak, body["documents"])
+			}
+			set := map[string]bool{}
+			for _, id := range got {
+				set[id] = true
+			}
+			for _, id := range []string{"P000", "P001", "P002"} {
+				if !set[id] {
+					t.Fatalf("%s must survive every cutoff: %v", id, got)
+				}
+			}
+			for _, id := range []string{"P003", "P004"} {
+				if set[id] {
+					t.Fatalf("junk photo %s must be dropped: %v", id, got)
+				}
+			}
+		})
 	}
 }

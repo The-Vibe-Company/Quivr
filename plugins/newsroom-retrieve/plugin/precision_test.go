@@ -153,7 +153,7 @@ func TestMixedPoolAffineBridgeSkipsTextPassForVLMPhotos(t *testing.T) {
 	cfg := mmConfig(t, tei.srv.URL, mm.srv.URL, `,"rerank_multimodal_scale":0.5,"rerank_multimodal_bias":-1`)
 	photos := []*recordBundle{photoBundle(0, true, 0.9), photoBundle(1, true, 0.8), photoBundle(2, false, 0.7)}
 	bundles := append(textBundles(3), photos...)
-	_, meta, err := retriever{client: newRerankHTTPClient()}.applyDeepRerank(context.Background(), deepReq("harbour storm"), cfg, time.Now(), bundles, cascadeTierFull)
+	_, meta, _, err := retriever{client: newRerankHTTPClient()}.applyDeepRerankWithState(context.Background(), deepReq("harbour storm"), cfg, time.Now(), bundles, cascadeTierFull, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestSkippedPhotosGetNeutralScoresWhenBothRerankersFail(t *testing.T) {
 	cfg := mmConfig(t, tei.srv.URL, mm.srv.URL, `,"rerank_multimodal_scale":0.5`)
 	photos := []*recordBundle{photoBundle(0, true, 0.9), photoBundle(1, true, 0.8)}
 	bundles := append(textBundles(3), photos...)
-	out, meta, err := retriever{client: newRerankHTTPClient()}.applyDeepRerank(context.Background(), deepReq("harbour storm"), cfg, time.Now(), bundles, cascadeTierFull)
+	out, meta, _, err := retriever{client: newRerankHTTPClient()}.applyDeepRerankWithState(context.Background(), deepReq("harbour storm"), cfg, time.Now(), bundles, cascadeTierFull, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

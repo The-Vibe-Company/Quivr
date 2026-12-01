@@ -72,6 +72,19 @@ func (c configuration) thumbnailsFor(req *quivrplugin.SearchRequest) int {
 	return c.RerankMultimodalTopK
 }
 
+// multimodalRequestAspects returns the aspects to send with a VLM request for
+// query: nil unless rerank_multimodal_aspects is set (an older endpoint
+// rejects the unknown key, so the body stays byte-identical by default). The
+// casing evidence comes from the whole rerank window (articles and photos),
+// not only the photos that survive work-shedding, so it does not depend on
+// the depth policy.
+func (c configuration) multimodalRequestAspects(query string, window []*recordBundle) []multimodalAspect {
+	if !c.RerankMultimodalAspects || !c.multimodalEnabled() {
+		return nil
+	}
+	return multimodalAspects(truncateUTF8Bytes(query, maxMultimodalQueryBytes), window)
+}
+
 // multimodalBridgeEnabled reports whether VLM margins are mapped onto the text
 // reranker's scale by the configured affine bridge.
 func (c configuration) multimodalBridgeEnabled() bool { return c.RerankMultimodalScale > 0 }
@@ -161,7 +174,7 @@ type multimodalResult struct {
 // startMultimodalRerank scores photos on the VLM endpoint in the background,
 // bounded by rerank_multimodal_timeout_ms and ctx. The returned channel
 // yields exactly one result; nil means there is nothing to score.
-func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration, query string, photos []*recordBundle) <-chan multimodalResult {
+func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration, query string, photos []*recordBundle, aspects []multimodalAspect) <-chan multimodalResult {
 	if len(photos) == 0 {
 		return nil
 	}
@@ -169,7 +182,7 @@ func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration,
 	go func() {
 		callCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.RerankMultimodalTimeoutMS)*time.Millisecond)
 		defer cancel()
-		margins, imageOnly, err := r.callMultimodalReranker(callCtx, cfg, query, photos)
+		margins, imageOnly, err := r.callMultimodalReranker(callCtx, cfg, query, photos, aspects)
 		if err != nil {
 			ch <- multimodalResult{err: err}
 			return
@@ -193,8 +206,10 @@ func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration,
 type multimodalDocument struct {
 	Text        string `json:"text,omitempty"`
 	ImageBase64 string `json:"image_base64"`
-	// WeakCaption flags a short caption that says nothing about the query,
-	// or (rerank_multimodal_short_cap_io_runes) any caption that short.
+	// WeakCaption (sent only with rerank_multimodal_weak_caption, as an older
+	// endpoint rejects the unknown key) flags a short caption that says
+	// nothing about the query, or (rerank_multimodal_short_cap_io_runes) any
+	// caption that short.
 	// An endpoint deployed with MM_WEAK_CAPTION_IMAGE_ONLY=on scores such a
 	// photo on its pixels alone, because a generic caption anchors even a VLM
 	// on its text. Other endpoints score it with the caption as usual.
@@ -202,7 +217,8 @@ type multimodalDocument struct {
 }
 
 // multimodalRequest is the POST /v1/rerank-multimodal body. Aspects is set
-// only for "<entity> <descriptor>" queries (see multimodalAspects).
+// only with rerank_multimodal_aspects, for "<entity> <descriptor>" queries
+// (see multimodalAspects and multimodalRequestAspects).
 type multimodalRequest struct {
 	Query       string               `json:"query"`
 	Instruction string               `json:"instruction"`
@@ -211,8 +227,9 @@ type multimodalRequest struct {
 	Aspects     []multimodalAspect   `json:"aspects,omitempty"`
 }
 
-// buildMultimodalRequest builds the VLM request for query and photos.
-func buildMultimodalRequest(cfg configuration, query string, photos []*recordBundle) multimodalRequest {
+// buildMultimodalRequest builds the VLM request for query and photos, with the
+// aspects of multimodalRequestAspects.
+func buildMultimodalRequest(cfg configuration, query string, photos []*recordBundle, aspects []multimodalAspect) multimodalRequest {
 	docs := make([]multimodalDocument, len(photos))
 	var queryStems map[string]bool
 	for i, b := range photos {
@@ -220,10 +237,12 @@ func buildMultimodalRequest(cfg configuration, query string, photos []*recordBun
 		if cfg.multimodalSendCaption() {
 			if text, ok := buildPhotoSurrogate(b, min(cfg.RerankPhotoMaxChars, maxMultimodalDocBytes/4)); ok {
 				docs[i].Text = truncateUTF8Bytes(text, maxMultimodalDocBytes)
-				if queryStems == nil {
-					queryStems = tokenSetOf(query)
+				if cfg.RerankMultimodalWeakCaption {
+					if queryStems == nil {
+						queryStems = tokenSetOf(query)
+					}
+					docs[i].WeakCaption = weakPhotoCaption(b, queryStems) || cfg.shortCaptionImageOnly(b)
 				}
-				docs[i].WeakCaption = weakPhotoCaption(b, queryStems) || cfg.shortCaptionImageOnly(b)
 			}
 		}
 	}
@@ -237,7 +256,7 @@ func buildMultimodalRequest(cfg configuration, query string, photos []*recordBun
 		Instruction: instruction,
 		Documents:   docs,
 		RawScore:    true,
-		Aspects:     multimodalAspects(query, photos),
+		Aspects:     aspects,
 	}
 }
 
@@ -267,8 +286,8 @@ func weakPhotoCaption(b *recordBundle, queryStems map[string]bool) bool {
 // yes/no logit margins in photo order, and which photos were scored on their
 // image alone: those the endpoint reports in "image" mode when every result
 // carries a mode, else (older endpoints) those sent without text.
-func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration, query string, photos []*recordBundle) ([]float64, []bool, error) {
-	mmReq := buildMultimodalRequest(cfg, query, photos)
+func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration, query string, photos []*recordBundle, aspects []multimodalAspect) ([]float64, []bool, error) {
+	mmReq := buildMultimodalRequest(cfg, query, photos, aspects)
 	body, err := json.Marshal(mmReq)
 	if err != nil {
 		return nil, nil, errors.New("could not encode multimodal reranker request")

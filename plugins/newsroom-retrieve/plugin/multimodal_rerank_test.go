@@ -268,7 +268,7 @@ func TestDeepRerankMultimodalReordersPhotosAndKeepsArticles(t *testing.T) {
 	cfg := mmConfig(t, tei.srv.URL, mm.srv.URL, `,"rerank_multimodal_top_k":3`)
 	bundles := append(textBundles(4), photoBundle(0, true, 0.9), photoBundle(1, true, 0.8), photoBundle(2, true, 0.7), photoBundle(3, false, 0.6), photoBundle(4, true, 0.5))
 	r := retriever{client: newRerankHTTPClient()}
-	out, meta, err := r.applyDeepRerank(context.Background(), deepReq("harbour storm"), cfg, time.Now(), bundles, cascadeTierFull)
+	out, meta, _, err := r.applyDeepRerankWithState(context.Background(), deepReq("harbour storm"), cfg, time.Now(), bundles, cascadeTierFull, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +327,7 @@ func TestDeepRerankMultimodalFallsBackToTextMargins(t *testing.T) {
 			bundles := append(textBundles(3), photoBundle(0, true, 0.5), photoBundle(1, true, 0.4))
 			r := retriever{client: newRerankHTTPClient()}
 			started := time.Now()
-			out, meta, err := r.applyDeepRerank(context.Background(), deepReq("harbour"), cfg, started, bundles, cascadeTierFull)
+			out, meta, _, err := r.applyDeepRerankWithState(context.Background(), deepReq("harbour"), cfg, started, bundles, cascadeTierFull, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -355,7 +355,7 @@ func TestDeepRerankMultimodalNeverCalledWhenNotApplicable(t *testing.T) {
 	mm := newMMServer(t, func(int) float64 { return 50 })
 	run := func(cfg configuration, req *quivrplugin.SearchRequest, bundles []*recordBundle) []string {
 		r := retriever{client: newRerankHTTPClient()}
-		out, _, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), bundles, cascadeTierFull)
+		out, _, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), bundles, cascadeTierFull, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -403,7 +403,9 @@ func TestBundlesKeepCandidateThumbnails(t *testing.T) {
 }
 
 func TestMultimodalRequestGoldens(t *testing.T) {
-	cfg := mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", "")
+	const flags = `,"rerank_multimodal_weak_caption":true,"rerank_multimodal_aspects":true`
+	off := mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", "")
+	cfg := mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", flags)
 	const instruction = `"instruction":"Given a news photo search query, judge whether the photo (its visual content and, when present, its caption and metadata) directly illustrates the query"`
 	for _, tc := range []struct {
 		name, query string
@@ -430,13 +432,26 @@ func TestMultimodalRequestGoldens(t *testing.T) {
 		{
 			// Without captions there is no text to weigh: no weak flag, aspects still come from the evidence.
 			name: "captions off", query: "Lena Varga portrait",
-			cfg:      mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", `,"rerank_multimodal_send_caption":false`),
+			cfg:      mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", `,"rerank_multimodal_send_caption":false`+flags),
 			captions: []string{"Singer Lena Varga poses for a portrait.", "A view."},
 			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"image_base64":"/9j/4GpwZWcA"},{"image_base64":"/9j/4GpwZWcB"}],"raw_score":true,"aspects":[{"text":"Lena Varga","role":"entity"},{"text":"portrait","role":"descriptor"}]}`,
 		},
+		{
+			// Flags off (the default): a weak caption sends no weak_caption key.
+			name: "weak caption, flag off", query: "harbour storm", cfg: off,
+			captions: []string{"Storm over the harbour.", "A view."},
+			want:     `{"query":"harbour storm",` + instruction + `,"documents":[{"text":"[CAPTION] Storm over the harbour.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A view.","image_base64":"/9j/4GpwZWcB"}],"raw_score":true}`,
+		},
+		{
+			// Flags off (the default): an entity query sends no aspects key.
+			name: "aspects, flag off", query: "Lena Varga portrait", cfg: off,
+			captions: []string{"Singer Lena Varga poses for a portrait in her studio.", "A portrait of a fisherman at dawn."},
+			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"text":"[CAPTION] Singer Lena Varga poses for a portrait in her studio.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A portrait of a fisherman at dawn.","image_base64":"/9j/4GpwZWcB"}],"raw_score":true}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			raw, err := json.Marshal(buildMultimodalRequest(tc.cfg, tc.query, captionedPhotos(tc.captions...)))
+			photos := captionedPhotos(tc.captions...)
+			raw, err := json.Marshal(buildMultimodalRequest(tc.cfg, tc.query, photos, tc.cfg.multimodalRequestAspects(tc.query, photos)))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -485,17 +500,21 @@ func TestWeakPhotoCaption(t *testing.T) {
 
 func TestCallMultimodalRerankerSendsAspects(t *testing.T) {
 	mm := newMMServer(t, func(photo int) float64 { return float64(photo) })
-	cfg := mmConfig(t, "http://text.example.invalid/rerank", mm.srv.URL, "")
+	cfg := mmConfig(t, "http://text.example.invalid/rerank", mm.srv.URL, `,"rerank_multimodal_aspects":true`)
+	off := mmConfig(t, "http://text.example.invalid/rerank", mm.srv.URL, "")
 	r := retriever{client: newRerankHTTPClient()}
 	photos := captionedPhotos("Singer Lena Varga poses for a portrait in her studio.", "A portrait of a fisherman at dawn.")
-	margins, _, err := r.callMultimodalReranker(context.Background(), cfg, "Lena Varga portrait", photos)
+	if a := off.multimodalRequestAspects("Lena Varga portrait", photos); a != nil {
+		t.Fatalf("aspects must be opt-in, got %v", a)
+	}
+	margins, _, err := r.callMultimodalReranker(context.Background(), cfg, "Lena Varga portrait", photos, cfg.multimodalRequestAspects("Lena Varga portrait", photos))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(margins) != 2 || margins[0] != 0 || margins[1] != 1 {
 		t.Fatalf("unexpected margins %v", margins)
 	}
-	if _, _, err := r.callMultimodalReranker(context.Background(), cfg, "harbour storm", photos); err != nil {
+	if _, _, err := r.callMultimodalReranker(context.Background(), cfg, "harbour storm", photos, cfg.multimodalRequestAspects("harbour storm", photos)); err != nil {
 		t.Fatal(err)
 	}
 	mm.mu.Lock()

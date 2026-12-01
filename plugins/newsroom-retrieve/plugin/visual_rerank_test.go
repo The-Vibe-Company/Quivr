@@ -43,11 +43,11 @@ func TestAdaptiveCascadeFullTierNeverShallowerThanFast(t *testing.T) {
 			req.Query.Text = "harbour cranes"
 			req.Scope.Modalities = []string{"text"}
 			r := retriever{client: newRerankHTTPClient()}
-			_, fast, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), textBundles(60), cascadeTierFast)
+			_, fast, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), textBundles(60), cascadeTierFast, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, full, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), textBundles(60), cascadeTierFull)
+			_, full, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), textBundles(60), cascadeTierFull, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -295,12 +295,12 @@ func TestTailDropGapAndVLMRescueFloorCutoffAndAbstention(t *testing.T) {
 	pool := []*recordBundle{a, b, c, d, e, tailDoc}
 	rawVLM := map[*recordBundle]float64{d: 0.60, e: 0.20}
 
-	if got := ids(applyRelevanceCutoffWithVLM(pool, cfg, rawVLM)); got != "a,b,d" {
+	if got := ids(applyRelevanceCutoffWithVLM(pool, cfg, rawVLM, nil)); got != "a,b,d" {
 		t.Fatalf("tail_drop_gap + rescue_floor = %s, want a,b,d", got)
 	}
 	// Visual protection also shields c from tail_drop_gap.
 	c.VisualProtected = true
-	if got := ids(applyRelevanceCutoffWithVLM(pool, cfg, rawVLM)); got != "a,b,c,d" {
+	if got := ids(applyRelevanceCutoffWithVLM(pool, cfg, rawVLM, nil)); got != "a,b,c,d" {
 		t.Fatalf("visually protected photo must survive tail_drop_gap, got %s", got)
 	}
 	c.VisualProtected = false
@@ -333,5 +333,177 @@ func TestTailDropGapAndVLMRescueFloorCutoffAndAbstention(t *testing.T) {
 	goodText := scored("gt", 4.0)
 	if shouldAbstainWithVLM([]*recordBundle{goodText, junkPhoto}, cfg, map[*recordBundle]float64{junkPhoto: -1.5}) {
 		t.Fatal("passing text article must veto abstention even when photos fail rescue_floor")
+	}
+}
+
+// recordIDs joins the RecordIDs of bs.
+func recordIDs(bs []*recordBundle) string {
+	s := make([]string, len(bs))
+	for i, b := range bs {
+		s[i] = b.RecordID
+	}
+	return strings.Join(s, ",")
+}
+
+// scoredBundle is a reranked Record of a cutoff test: a photo (with a
+// thumbnail) or an article, with its reranker score.
+func scoredBundle(id string, photo bool, score float64) *recordBundle {
+	var b *recordBundle
+	if photo {
+		b = photoBundle(len(id), true, 0)
+	} else {
+		b = textBundles(1)[0]
+	}
+	b.RecordID = id
+	b.RerankScore, b.HasRerankScore = score, true
+	return b
+}
+
+// Rule 8: tail_drop_gap, rerank_multimodal_rescue_floor and
+// rerank_multimodal_skip_4b_margin across photo-only, text-only and mixed
+// pools, in the logit and prob score spaces.
+func TestCutoffAndSkipKnobsAcrossPoolsAndScoreSpaces(t *testing.T) {
+	spaces := map[string]struct {
+		scores    []float64 // ranks 0..3, in the space's scale
+		gap, conf string
+	}{
+		// rank-1 gaps: logit 1, 4, 8 (> 4.5 only for rank 3); prob .05, .35, .75 (> .6 only for rank 3).
+		"logit": {[]float64{6, 5, 2, -2}, "4.5", "2"},
+		"prob":  {[]float64{0.95, 0.9, 0.6, 0.2}, "0.6", "0.5"},
+	}
+	pools := map[string][]bool{ // photo flags of ranks 0..3
+		"photo-only": {true, true, true, true},
+		"text-only":  {false, false, false, false},
+		"mixed":      {false, true, false, true},
+	}
+	for space, sp := range spaces {
+		for pool, photo := range pools {
+			t.Run(space+"/"+pool, func(t *testing.T) {
+				build := func() ([]*recordBundle, map[*recordBundle]float64) {
+					var out []*recordBundle
+					rawVLM := map[*recordBundle]float64{}
+					for i, s := range sp.scores {
+						b := scoredBundle(fmt.Sprintf("r%d", i), photo[i], s)
+						if photo[i] {
+							b.MultimodalScored = true
+							rawVLM[b] = 3 // a confident VLM verdict on every photo
+						}
+						out = append(out, b)
+					}
+					tail := textBundles(1)[0] // never-reranked Stage-1 tail
+					tail.RecordID = "tail"
+					return append(out, tail), rawVLM
+				}
+				base := `{"rerank_score_space":"` + space + `","relevance_cutoff_min_keep":1,"relevance_cutoff_conf":` + sp.conf + `,"tail_drop_gap":` + sp.gap
+				gapOnly, err := readConfig(json.RawMessage(base + `}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				rescue, err := readConfig(json.RawMessage(base + `,"rerank_multimodal_rescue_floor":2}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundles, rawVLM := build()
+				if got := recordIDs(applyRelevanceCutoffWithVLM(bundles, gapOnly, rawVLM, nil)); got != "r0,r1,r2" {
+					t.Fatalf("tail_drop_gap kept %s, want r0,r1,r2 (rank 3 and the unscored tail dropped)", got)
+				}
+				// The rescue floor reads raw VLM margins (logits in both spaces): it
+				// keeps the VLM photo at rank 3, never an article.
+				want := "r0,r1,r2"
+				if photo[3] {
+					want = "r0,r1,r2,r3,tail"
+				}
+				bundles, rawVLM = build()
+				if got := recordIDs(applyRelevanceCutoffWithVLM(bundles, rescue, rawVLM, nil)); got != want {
+					t.Fatalf("rescue floor kept %s, want %s", got, want)
+				}
+
+				// Conditional skip: only in logit space, only with VLM photos.
+				skipCfg, err := readConfig(json.RawMessage(`{"rerank_score_space":"` + space + `","rerank_multimodal_skip_4b_margin":` + sp.conf + `}`))
+				if err != nil {
+					t.Fatal(err)
+				}
+				bundles, _ = build()
+				head := bundles[:4]
+				headScores := make([]float64, len(head))
+				var mmPhotos []*recordBundle
+				for i, b := range head {
+					headScores[i] = sp.scores[0]
+					b.BestSeg.Text = "Storm waves break over the harbour wall as the evening ferry leaves the quay."
+					if photo[i] {
+						mmPhotos = append(mmPhotos, b)
+					}
+				}
+				wantSkip := space == "logit" && len(mmPhotos) > 0
+				if got := shouldSkipMultimodal(head, headScores, mmPhotos, nil, nil, nil, skipCfg, "harbour storm", nil); got != wantSkip {
+					t.Fatalf("skip = %v, want %v", got, wantSkip)
+				}
+			})
+		}
+	}
+
+	// A prob-space gap above 1 could never fire: it is rejected.
+	if _, err := readConfig(json.RawMessage(`{"rerank_score_space":"prob","tail_drop_gap":1.5}`)); err == nil {
+		t.Fatal("tail_drop_gap > 1 must be rejected in prob space")
+	}
+	for _, raw := range []string{`{"rerank_score_space":"prob","tail_drop_gap":1}`, `{"rerank_score_space":"logit","tail_drop_gap":4.5}`} {
+		if _, err := readConfig(json.RawMessage(raw)); err != nil {
+			t.Fatalf("%s: %v", raw, err)
+		}
+	}
+}
+
+// The gap is measured from the reranker score of the Record ranked first by
+// the blend, not from the highest reranker score of the list.
+func TestTailDropGapMeasuresFromRankOne(t *testing.T) {
+	cfg, err := readConfig(json.RawMessage(`{"tail_drop_gap":4.5,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":2}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rank 1 scores 3; rank 2 scores 6 (the max); rank 3 trails rank 1 by 4.4
+	// (kept) but the max by 7.4.
+	pool := []*recordBundle{scoredBundle("a", false, 3), scoredBundle("b", false, 6), scoredBundle("c", false, -1.4)}
+	if got := recordIDs(applyRelevanceCutoffWithVLM(pool, cfg, nil, nil)); got != "a,b,c" {
+		t.Fatalf("kept %s, want a,b,c", got)
+	}
+}
+
+// Under rerank_visual_mode "preserve_rank", pure-visual photos keep their
+// Stage-1 slots without a reranker score: once a scored Record is dropped the
+// unscored tail goes, but pinned photos stay, with or without tail_drop_gap.
+func TestRelevanceCutoffKeepsPinnedPreserveRankPhotos(t *testing.T) {
+	build := func() ([]*recordBundle, map[*recordBundle]bool) {
+		pinnedPhoto := photoBundle(7, true, 0)
+		pinnedPhoto.RecordID = "pinned"
+		tail := textBundles(1)[0]
+		tail.RecordID = "tail"
+		pool := []*recordBundle{scoredBundle("a", false, 6), scoredBundle("b", false, -3), pinnedPhoto, tail}
+		return pool, map[*recordBundle]bool{pinnedPhoto: true}
+	}
+	for name, raw := range map[string]string{
+		"floor":    `{"relevance_floor":0,"relevance_cutoff_min_keep":0}`,
+		"gap":      `{"tail_drop_gap":4.5,"relevance_cutoff_min_keep":0}`,
+		"gap+prob": `{"rerank_score_space":"prob","tail_drop_gap":0.5,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":0.5}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := readConfig(json.RawMessage(raw))
+			if err != nil {
+				t.Fatal(err)
+			}
+			pool, pinned := build()
+			if name == "gap+prob" {
+				pool[0].RerankScore, pool[1].RerankScore = 0.95, 0.1
+			}
+			if got := recordIDs(finalizeDeepCutoffsWithVLM(context.Background(), nil, cfg, pool, nil, pinned)); got != "a,pinned" {
+				t.Fatalf("kept %s, want a,pinned", got)
+			}
+			pool, _ = build()
+			if name == "gap+prob" {
+				pool[0].RerankScore, pool[1].RerankScore = 0.95, 0.1
+			}
+			if got := recordIDs(finalizeDeepCutoffsWithVLM(context.Background(), nil, cfg, pool, nil, nil)); got != "a" {
+				t.Fatalf("without pinning kept %s, want a", got)
+			}
+		})
 	}
 }

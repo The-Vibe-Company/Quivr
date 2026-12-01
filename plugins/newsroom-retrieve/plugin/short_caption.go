@@ -72,6 +72,10 @@ func validateShortCaption(cfg *configuration) error {
 	if !(cfg.RerankCaptionlessVLMWeight >= 0 && cfg.RerankCaptionlessVLMWeight <= 1) {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "rerank_captionless_vlm_weight must be between 0 and 1")
 	}
+	// Short-caption routing rides on the weak_caption hint, so it needs it on.
+	if cfg.RerankMultimodalShortCapIORunes > 0 && !cfg.RerankMultimodalWeakCaption {
+		return quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_short_cap_io_runes requires rerank_multimodal_weak_caption")
+	}
 	// The image-only bridge and the blend both read margins already mapped onto
 	// the text reranker's scale by the main bridge: without it the image+text
 	// margins are z-mapped per query and there is no fixed scale to share.
@@ -123,6 +127,25 @@ func shortCaptionVLMTrigger(head, mmPhotos []*recordBundle, pureVisual map[*reco
 		}
 		_, caption := photoTitleAndCaption(b)
 		if utf8.RuneCountInString(caption) <= cfg.RerankMultimodalShortCapTriggerRunes {
+			return true
+		}
+	}
+	return false
+}
+
+// multimodalSkipVetoed reports whether the conditional VLM skip must not
+// apply: aspects are requested for the query, or a candidate photo has a weak
+// caption (weakPhotoCaption, captionless included) or a short one
+// (rerank_multimodal_short_cap_io_runes). It reads the photos whatever
+// rerank_multimodal_weak_caption sends: the text margin is unreliable for them
+// either way.
+func multimodalSkipVetoed(cfg configuration, query string, mmPhotos []*recordBundle, aspects []multimodalAspect) bool {
+	if len(aspects) > 0 {
+		return true
+	}
+	queryStems := tokenSetOf(query)
+	for _, b := range mmPhotos {
+		if weakPhotoCaption(b, queryStems) || cfg.shortCaptionImageOnly(b) {
 			return true
 		}
 	}

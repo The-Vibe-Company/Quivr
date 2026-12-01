@@ -21,26 +21,16 @@ const (
 )
 
 // bundlePureVisualScore returns the photo's pure-visual (non-joint, non-crop)
-// dense cosine score. When pureVisual was captured during Stage-1 ingestion it
-// is authoritative (even when a joint segment outscored visual_full in the
-// shared "image" bucket); otherwise it falls back to non-joint DenseByModality
-// / DenseScore fields so direct applyDeepRerank unit tests work seamlessly.
+// dense cosine score as captured by Stage-1 fusion
+// (fuseAndScoreWithVisualDetailed), which is authoritative even when a joint
+// segment outscored visual_full in the shared "image" bucket. A photo without
+// a pure-visual hit, or a nil map, has none.
 func bundlePureVisualScore(b *recordBundle, pureVisual map[*recordBundle]float64) (float64, bool) {
 	if b == nil || !isPhotoBundle(b) {
 		return 0, false
 	}
-	if pureVisual != nil {
-		if s, ok := pureVisual[b]; ok {
-			return s, true
-		}
-	}
-	if h, ok := b.DenseByModality["image"]; ok && !isJointImageCandidate(h.BestSeg) && !isVisualCropCandidate(h.BestSeg) {
-		return h.Score, true
-	}
-	if b.HasDense && !isJointImageCandidate(b.BestSeg) && !isVisualCropCandidate(b.BestSeg) {
-		return b.DenseScore, true
-	}
-	return 0, false
+	s, ok := pureVisual[b]
+	return s, ok
 }
 
 // bundleVisualLegScore returns the best visual-leg dense score of a photo for
@@ -415,6 +405,11 @@ func selectMultimodalPhotos(
 // top-3 photo caption margins >= threshold, no reserved pure-visual
 // candidate disagrees with the text verdict, and the short-caption trigger
 // (rerank_multimodal_short_cap_trigger_runes) does not fire.
+//
+// It never skips when aspects are requested for the query (a high caption
+// margin is exactly the "caption names the person" trap aspect verification
+// catches) or when any candidate photo has a weak or short caption the text
+// reranker cannot judge (see multimodalSkipVetoed).
 func shouldSkipMultimodal(
 	head []*recordBundle,
 	headScores []float64,
@@ -422,8 +417,13 @@ func shouldSkipMultimodal(
 	reserved, promoted map[*recordBundle]bool,
 	pureVisual map[*recordBundle]float64,
 	cfg configuration,
+	query string,
+	aspects []multimodalAspect,
 ) bool {
 	if !(cfg.RerankMultimodalSkip4BMargin > 0) || cfg.RerankScoreSpace != "logit" || len(mmPhotos) == 0 {
+		return false
+	}
+	if multimodalSkipVetoed(cfg, query, mmPhotos, aspects) {
 		return false
 	}
 	scoreByBundle := make(map[*recordBundle]float64, len(head))

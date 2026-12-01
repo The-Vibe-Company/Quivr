@@ -119,8 +119,12 @@ func documentListiness(b *recordBundle, phrases [][]string) float64 {
 // applyGenrePrior applies the opt-in post-blend structural genre prior to text
 // documents in head:
 //
-//	z_final -= w * listiness * (1 - aspect_coverage(best_passage))
+//	final -= w * scale * listiness * (1 - aspect_coverage(best_passage))
 //
+// The weight is in z units: under the zscore blend (rerank_ranking "zscore")
+// final scores are z-scores and scale is 1; under the other rankings (rrf,
+// linear, rerank_only) scale is the standard deviation of the head's final
+// scores, so the penalty has the same relative strength on their scales.
 // When genre_prior_weight is 0 (default) or the query has no aspects, head is
 // untouched. Photo Records are never penalized.
 func applyGenrePrior(query string, head []*recordBundle, cfg configuration) {
@@ -151,6 +155,14 @@ func applyGenrePrior(query string, head []*recordBundle, cfg configuration) {
 	if len(textIdx) == 0 {
 		return
 	}
+	scale := 1.0
+	if cfg.RerankRanking != "zscore" {
+		finals := make([]float64, len(head))
+		for i, b := range head {
+			finals[i] = b.FinalScore
+		}
+		_, scale = meanSD(finals)
+	}
 	idfs := computePoolIDF(aspects, passageSets)
 	for pos, i := range textIdx {
 		b := head[i]
@@ -159,7 +171,7 @@ func applyGenrePrior(query string, head []*recordBundle, cfg configuration) {
 			continue
 		}
 		coverage := scoreAspectCoverage(aspects, idfs, passageSets[pos])
-		b.FinalScore -= cfg.GenrePriorWeight * listiness * (1.0 - coverage)
+		b.FinalScore -= cfg.GenrePriorWeight * scale * listiness * (1.0 - coverage)
 	}
 }
 

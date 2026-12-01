@@ -147,6 +147,10 @@ type configuration struct {
 	RerankMultimodalAgreeMargin  float64 `json:"rerank_multimodal_agree_margin"`
 	RerankMultimodalRescueFloor  float64 `json:"rerank_multimodal_rescue_floor"`
 	RerankMultimodalSkip4BMargin float64 `json:"rerank_multimodal_skip_4b_margin"`
+	// Opt-in VLM request extensions (default false: the request body is
+	// byte-identical for endpoints that reject unknown keys).
+	RerankMultimodalWeakCaption bool `json:"rerank_multimodal_weak_caption"`
+	RerankMultimodalAspects     bool `json:"rerank_multimodal_aspects"`
 	// Short-caption image-only routing, image-only bridge, VLM/text blend and
 	// captionless VLM weight (opt-in; see short_caption.go).
 	RerankMultimodalShortCapIORunes      int      `json:"rerank_multimodal_short_cap_io_runes"`
@@ -416,6 +420,11 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if !(cfg.TailDropGap >= 0 && cfg.TailDropGap <= 50) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "tail_drop_gap must be between 0 and 50")
 	}
+	// In "prob" space reranker scores lie in [0, 1], so a larger gap can never
+	// fire: reject it instead of silently disabling the cutoff.
+	if cfg.RerankScoreSpace != "logit" && cfg.TailDropGap > 1 {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "tail_drop_gap must be at most 1 when rerank_score_space is \"prob\"")
+	}
 	if cfg.RerankMultimodalDepthPolicy == "" {
 		cfg.RerankMultimodalDepthPolicy = multimodalDepthFixed
 	}
@@ -610,7 +619,13 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 					}
 					logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 				}
-				return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM), req.Limit), nil
+				pinned := make(map[*recordBundle]bool, pinnedCount)
+				for i, b := range bundles {
+					if isPinned[i] {
+						pinned[b] = true
+					}
+				}
+				return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned), req.Limit), nil
 			}
 		}
 
@@ -635,7 +650,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM), req.Limit), nil
+	return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil), req.Limit), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder
@@ -1639,18 +1654,6 @@ func logDeepDecision(
 	req.Logger().InfoContext(ctx, "newsroom deep retrieval decision", attrs...)
 }
 
-func (r retriever) applyDeepRerank(
-	ctx context.Context,
-	req *quivrplugin.SearchRequest,
-	cfg configuration,
-	started time.Time,
-	bundles []*recordBundle,
-	tier cascadeTier,
-) ([]*recordBundle, rerankExecMeta, error) {
-	out, meta, _, err := r.applyDeepRerankWithState(ctx, req, cfg, started, bundles, tier, nil)
-	return out, meta, err
-}
-
 func (r retriever) applyDeepRerankWithState(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
@@ -1715,11 +1718,15 @@ func (r retriever) applyDeepRerankWithState(
 	// apply optional disagreement depth routing and visual recall reserve.
 	possibleScored := possibleScoredBundles(req, cfg, bundles[:topK], bundles, tier, reservedSet)
 	mmPhotos := selectMultimodalPhotos(req, cfg, bundles[:topK], possibleScored, pureVisual, reservedSet)
+	var mmAspects []multimodalAspect
+	if len(mmPhotos) > 0 {
+		mmAspects = cfg.multimodalRequestAspects(req.Query.Text, bundles[:topK])
+	}
 	deferVLM := cfg.RerankMultimodalSkip4BMargin > 0 && cfg.RerankScoreSpace == "logit" && len(mmPhotos) > 0
 	var neutral []int // indices into all of photos given a neutral score
 	var mmCh <-chan multimodalResult
 	if !deferVLM {
-		mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos)
+		mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects)
 	}
 	var mmRes *multimodalResult
 	opts := newSurrogateOpts(cfg, req.Query.Text)
@@ -1776,11 +1783,11 @@ func (r retriever) applyDeepRerankWithState(
 	}
 	mmTag := ""
 	if deferVLM {
-		if shouldSkipMultimodal(head, all[:len(head)], mmPhotos, reservedSet, promotedSet, pureVisual, cfg) {
+		if shouldSkipMultimodal(head, all[:len(head)], mmPhotos, reservedSet, promotedSet, pureVisual, cfg, req.Query.Text, mmAspects) {
 			meta.MultimodalSkipped = true
 			mmTag = "mm_skip"
 		} else {
-			mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos)
+			mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects)
 		}
 	}
 	var rawVLM map[*recordBundle]float64
