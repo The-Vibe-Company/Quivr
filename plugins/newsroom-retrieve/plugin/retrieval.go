@@ -609,10 +609,12 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	var rawVLM map[*recordBundle]float64
-	var fastOrder []*recordBundle
+	var fastPage []*recordBundle
 	if deepRerankActive(req, cfg) {
 		if cfg.RelevanceCutoffFill && req.Limit > 0 {
-			fastOrder = slices.Clone(bundles)
+			// Fast has no reranker scores for abstention or the relevance floor.
+			// Snapshot the same fused page fast returns before deep reorders it.
+			fastPage = slices.Clone(resultPage(bundles, req.Limit))
 		}
 		if cfg.RerankVisualMode == "preserve_rank" {
 			isPinned, textBundles, pinnedCount := partitionPureVisual(bundles)
@@ -661,7 +663,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 					}
 				}
 				eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned)
-				return rankTopBundles(fillShortDeepResults(eligible, fastOrder, req.Limit), req.Limit), nil
+				return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit), req.Limit), nil
 			}
 		}
 
@@ -690,7 +692,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	if len(photoAnchors) > 0 {
 		eligible = orderAnchoredPhotos(eligible, photoAnchors, rawVLM, cfg.RerankPhotoRankBound)
 	}
-	return rankTopBundles(fillShortDeepResults(eligible, fastOrder, req.Limit), req.Limit), nil
+	return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit), req.Limit), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder
@@ -715,14 +717,17 @@ func (c configuration) blendParams(gateLo, gateHi float64) blendParams {
 	}
 }
 
-func rankTopBundles(bundles []*recordBundle, reqLimit int) *quivrplugin.SearchAnswer {
-	limit := reqLimit
-	if limit <= 0 || limit > len(bundles) {
-		limit = len(bundles)
+func resultPage(bundles []*recordBundle, limit int) []*recordBundle {
+	if limit > 0 && limit < len(bundles) {
+		return bundles[:limit]
 	}
-	ranked := make([]quivrplugin.RankedHit, limit)
-	for i := 0; i < limit; i++ {
-		b := bundles[i]
+	return bundles
+}
+
+func rankTopBundles(bundles []*recordBundle, reqLimit int) *quivrplugin.SearchAnswer {
+	page := resultPage(bundles, reqLimit)
+	ranked := make([]quivrplugin.RankedHit, len(page))
+	for i, b := range page {
 		ranked[i] = quivrplugin.RankedHit{
 			SegmentID:   b.BestSeg.SegmentID,
 			Score:       b.FinalScore,

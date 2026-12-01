@@ -449,7 +449,7 @@ configuration:
       relevance_cutoff_fill:
         type: boolean
         default: false
-        description: Opt in to filling a shortened deep result to the requested limit with remaining fused candidates in Stage-1 order. Preserves the surviving deep prefix and leaves empty results empty.
+        description: Opt in to filling a shortened deep result up to the requested limit with remaining candidates from the returned fast page, in fast order. Preserves the surviving deep prefix and leaves empty results empty.
       abstention_logit_floor:
         type: number
         minimum: -30
