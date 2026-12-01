@@ -68,6 +68,9 @@ unset `QUIVR_LEGACY_TEXT_EMBED_PIN` on the API, workers and migration process.
 Coordinate this removal across processes.
 
 If you need to roll back during the transition, keep both encoders reachable.
-Restore the saved routing and rebuild any Corpus already moved to the new
-space before removing the new encoder. Changing routing alone does not
-convert its stored vectors.
+Restore the saved routing and remove the old owner from `ingestion.retained`
+on each process. The Railway entrypoint automatically marks the legacy pin
+as retained, so use a custom engine configuration with both pins for this
+rollback. Without that change, a restart will remove the restored routes.
+Rebuild any Corpus already moved to the new space before removing the new
+encoder. The stored vectors change when the rebuild activates.
