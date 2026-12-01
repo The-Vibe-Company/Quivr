@@ -3069,6 +3069,24 @@
       "schema_valid": true,
       "errors": [],
       "description": "Plugin API 0.21 round 2 request carrying k > 100, include_lead, title, common_metadata, passage_ordinal, total_passages, and lead_passage."
+    },
+    {
+      "file": "requests/retrieval/search-round-2-depicted-persons.json",
+      "schema": "retrieval-search-request.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "description": "Plugin API 0.25 round 2 request whose image candidate's common_metadata carries persons, the people the photo shows."
+    },
+    {
+      "file": "requests/retrieval/search-round-2-too-many-persons.json",
+      "schema": "retrieval-search-request.schema.json",
+      "valid": false,
+      "schema_valid": false,
+      "errors": [
+        "schema_violation"
+      ],
+      "description": "common_metadata persons holds at most 32 names."
     }
   ]
 }
