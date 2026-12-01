@@ -98,6 +98,18 @@ func TestAllKnobsOnComposition(t *testing.T) {
 			if hit := compositionHit(t, deep, "P002"); !strings.Contains(hit.Explanation, ",mm)") {
 				t.Fatalf("captionless photo must have a visual verdict, got %q", hit.Explanation)
 			}
+			t.Run("progressive extension with VLM blend", func(t *testing.T) {
+				current := map[string]any{"rerank_depth_policy": "joint_15_20"}
+				parent := run("deep", limit, current)
+				textBefore, visualBefore := tei.sent(), mm.calls()
+				current["rerank_progressive_skip_vl_text"] = true
+				head := run("deep", limit, current)
+				if !reflect.DeepEqual(parent.Ranking, head.Ranking) ||
+					tei.sent()-textBefore != limit || mm.calls()-visualBefore != 1 {
+					t.Fatalf("composed progressive search must keep its blended text scores: parent=%v head=%v",
+						rankIDs(parent), rankIDs(head))
+				}
+			})
 			unprotected := run("deep", limit, map[string]any{"rerank_visual_protect": 0})
 			if slices.Contains(rankIDs(unprotected), "P003") {
 				t.Fatalf("weak VLM verdict must drop P003 without visual protection, got %v", rankIDs(unprotected))

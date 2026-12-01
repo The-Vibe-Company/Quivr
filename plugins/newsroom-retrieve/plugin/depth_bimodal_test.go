@@ -3,6 +3,8 @@ package plugin
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -85,6 +87,87 @@ func TestJoint1520SingleRequestFailureFallsBackToStage1(t *testing.T) {
 	}
 	if got := rankIDs(ans); !slices.Equal(got, stage1IDs(layout)[:20]) || !strings.Contains(ans.Ranking[0].Explanation, "fallback=error") {
 		t.Fatalf("expected the Stage-1 order with a full fallback, got %v (%q)", got, ans.Ranking[0].Explanation)
+	}
+}
+
+func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
+	for _, space := range []string{"logit", "prob"} {
+		for _, tc := range []struct {
+			name, settings                  string
+			photoOnly, failure, expectEmpty bool
+			saved                           int
+		}{
+			{name: "mixed probe", saved: 4},
+			{name: "photo only", photoOnly: true, saved: 11},
+			{name: "blend uses text", settings: `,"rerank_multimodal_alpha":0.75`},
+			{name: "conditional VL needs text", settings: `,"rerank_multimodal_skip_4b_margin":3`},
+			{name: "VL failure recovers full extension", failure: true, saved: -6},
+			{name: "abstention", settings: `,"relevance_floor":20,"abstention_logit_floor":20,"abstention_carz_floor":20`, expectEmpty: true, saved: 4},
+		} {
+			if tc.expectEmpty && space != "logit" {
+				continue
+			}
+			t.Run(space+"/"+tc.name, func(t *testing.T) {
+				run := func(enabled bool) (*quivrplugin.SearchAnswer, [][]string, int) {
+					f := newTEI(t, func(doc string, _ int) float64 { return 2 - .1*float64(docIndex(doc)) })
+					mm := newMMServer(t, func(photo int) float64 { return 1 - .15*float64(photo) })
+					if tc.failure {
+						mm.status = http.StatusServiceUnavailable
+					}
+					extra := fmt.Sprintf(`,"rerank_multimodal_endpoint":%q,"rerank_depth_policy":"joint_15_20",
+						"rerank_score_space":%q,"rerank_band_end":0,"rerank_multimodal_scale":2`, mm.srv.URL, space)
+					if enabled {
+						extra += `,"rerank_progressive_skip_vl_text":true`
+					}
+					layout, scope := strings.Repeat("TP", 12), []string(nil)
+					if tc.photoOnly {
+						layout, scope = strings.Repeat("P", 12), []string{"image"}
+					}
+					req := poolRequest(f.srv.URL, extra+ambiguousPriors+tc.settings, layout, scope, 10)
+					photos := req.Served[len(req.Served)-1].Candidates
+					for i := range photos {
+						// This extension photo requires 4B because it lacks pixels.
+						if i != 6 {
+							photos[i].Thumbnail = photoBundle(i, true, 0).Thumbnail
+						}
+					}
+					answer, err := (retriever{client: newRerankHTTPClient()}).Search(t.Context(), req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					var batches [][]string
+					docs := 0
+					for i := range f.count() {
+						batch := f.ids(i)
+						batches = append(batches, batch)
+						docs += len(batch)
+					}
+					if mm.calls() != 1 {
+						t.Fatalf("expected one VL call, got %d", mm.calls())
+					}
+					return answer, batches, docs
+				}
+				want, parentBatches, parentDocs := run(false)
+				got, headBatches, headDocs := run(true)
+				saved := tc.saved
+				if space == "prob" && tc.name == "conditional VL needs text" {
+					saved = 4 // the conditional VL gate only operates in logit space
+				}
+				if parentDocs-headDocs != saved || !reflect.DeepEqual(got.Ranking, want.Ranking) {
+					t.Fatalf("want identical ranking and %d fewer 4B docs, parent=%v head=%v, parent ranking=%v head ranking=%v",
+						saved, parentBatches, headBatches, rankIDs(want), rankIDs(got))
+				}
+				if !tc.photoOnly && !slices.Equal(headBatches[0], parentBatches[0]) {
+					t.Fatalf("probe changed: parent=%v head=%v", parentBatches[0], headBatches[0])
+				}
+				if tc.expectEmpty && len(got.Ranking) != 0 {
+					t.Fatalf("expected abstention, got %v", rankIDs(got))
+				}
+				if tc.failure && !slices.Equal(headBatches[len(headBatches)-1], parentBatches[len(parentBatches)-1]) {
+					t.Fatalf("fallback must restore the original full extension: parent=%v head=%v", parentBatches, headBatches)
+				}
+			})
+		}
 	}
 }
 
