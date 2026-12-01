@@ -380,6 +380,18 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 			q:    content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: filteredRoutes}, SourceNamespaces: []string{"priv"}, Fields: []content.FacetField{{Field: "metadata.published_at", Type: "datetime", Interval: "month", Limit: 10}}},
 		},
 		{
+			name: "mixed_fields_exact_anyof",
+			ctx:  visibility.WithPrincipals(ctx, []string{"user:alice"}),
+			q: content.FacetQuery{
+				Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: filteredRoutes},
+				Fields: []content.FacetField{
+					{Field: "metadata.language", Type: "string", Limit: 2},
+					{Field: "metadata.subjects", Type: "string_array", Limit: 3},
+					{Field: "metadata.published_at", Type: "datetime", Interval: "day", Limit: 2},
+				},
+			},
+		},
+		{
 			name:  "string_array_sampled_below",
 			ctx:   ctx,
 			q:     content.FacetQuery{Records: content.RecordQuery{CorpusIDs: []string{"ca", "cb"}, FilterRoutes: routes[:2]}, Fields: []content.FacetField{{Field: "metadata.subjects", Type: "string_array", Limit: 10}}},
@@ -407,7 +419,7 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 				t.Fatalf("expected a sample to read projection_metadata")
 			}
 			pmSQL, pmArgs := facetRowsSQL(tc.ctx, org, tc.q, tc.below)
-			want := runSQL(tc.ctx, 1, pmSQL, pmArgs)
+			want := runSQL(tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
 			if strings.HasPrefix(tc.name, "datetime") && len(want[0]) < 2 {
 				t.Fatalf("pm buckets = %#v; a date case needs several buckets to compare", want)
 			}
@@ -560,7 +572,7 @@ func TestFacetsFilterValuesIndexParity(t *testing.T) {
 		t.Fatalf("unexpected projection_metadata_filter_values scan when filter_indexed=false")
 	}
 	pmSQL, pmArgs = facetRowsSQL(tc.ctx, org, tc.q, "")
-	want := runSQL(tc.ctx, 1, pmSQL, pmArgs)
+	want := runSQL(tc.ctx, len(tc.q.Fields), pmSQL, pmArgs)
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("fallback buckets = %#v, want %#v", got, want)
 	}

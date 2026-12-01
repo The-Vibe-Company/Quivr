@@ -288,22 +288,28 @@ func lockParallelQueueAggregates(ctx context.Context, tx pgx.Tx, organizations [
 	return rows.Err()
 }
 
+// Only pending receipts/intents can enter the metric, and prior memberships
+// supply the keys to remove. The partial indexes avoid walking terminal history.
 func collectParallelQueueMetricKeys(ctx context.Context, tx pgx.Tx, organizations, records []string) ([]queueMetricKey, error) {
 	rows, err := tx.Query(ctx, `WITH targets AS MATERIALIZED (
  SELECT DISTINCT organization,record_id FROM unnest($1::text[],$2::text[]) keys(organization,record_id)
 ), keys AS (
  SELECT 'ingestion'::text AS source,r.organization,r.id AS work_id,0::bigint AS sequence
- FROM targets t JOIN ingestion_receipts r ON (r.organization,r.record_id)=(t.organization,t.record_id)
+ FROM targets t JOIN ingestion_receipts r ON (r.organization,r.record_id)=(t.organization,t.record_id) AND r.state='pending'
  UNION ALL
  SELECT 'evaluation'::text,i.organization,i.subscription_version_id,i.sequence
- FROM targets t JOIN evaluation_intents i ON (i.organization,i.record_id)=(t.organization,t.record_id)
+ FROM targets t JOIN evaluation_intents i ON (i.organization,i.record_id)=(t.organization,t.record_id) AND i.state='pending'
  UNION ALL
  SELECT 'delivery'::text,d.organization,d.id,0::bigint
  FROM targets t JOIN matches m ON (m.organization,m.record_id)=(t.organization,t.record_id)
  JOIN deliveries d ON (d.organization,d.match_id)=(m.organization,m.id)
  UNION ALL
  SELECT i.source,i.organization,i.work_id,i.sequence
- FROM targets t JOIN queue_metric_items i ON (i.organization,i.record_id)=(t.organization,t.record_id)
+ FROM targets t CROSS JOIN (VALUES ('delivery'),('evaluation'),('ingestion')) sources(source)
+ JOIN LATERAL (
+  SELECT source,organization,work_id,sequence FROM queue_metric_items
+  WHERE (source,organization,record_id)=(sources.source,t.organization,t.record_id) OFFSET 0
+ ) i ON true
 )
  SELECT DISTINCT source,organization,work_id,sequence FROM keys
  ORDER BY source,organization,work_id,sequence`, organizations, records)

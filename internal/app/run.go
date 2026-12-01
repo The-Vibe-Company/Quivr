@@ -605,6 +605,15 @@ func Run(command string, args ...string) error {
 	if err != nil {
 		return err
 	}
+	// Let operators attribute idle connections and long transactions to the
+	// service using them. Preserve a name supplied by the deployment.
+	if _, named := poolConfig.ConnConfig.RuntimeParams["application_name"]; !named {
+		name := "quivr-" + command
+		if command == "worker" && len(workerSettings.Queues) == 1 {
+			name += "-" + workerSettings.Queues[0]
+		}
+		poolConfig.ConnConfig.RuntimeParams["application_name"] = name
+	}
 	postgres.AttachDependencyMetrics(poolConfig, dependencyMetrics)
 	// Fit worker activity slots into this process's pool before workers start.
 	requestedSlots := workerSettings.Slots

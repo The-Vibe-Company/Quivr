@@ -306,6 +306,9 @@ func (s IngestionEvaluationStore) CompleteIngestionEvaluation(ctx context.Contex
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if _, err = tx.Exec(ctx, `SELECT pg_advisory_xact_lock_shared($1)`, journalModeLock); err != nil {
+		return err
+	}
 	var record string
 	err = tx.QueryRow(ctx, `UPDATE ingestion_evaluations SET state=$3,diagnostic=$4,completed_at=now() WHERE organization=$1 AND id=$2 AND state='queued' RETURNING record_id`, org, id, state, raw).Scan(&record)
 	if err == pgx.ErrNoRows {
@@ -314,7 +317,7 @@ func (s IngestionEvaluationStore) CompleteIngestionEvaluation(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	if err = observeQueueStateRecords(ctx, tx, []string{org}, []string{record}); err != nil {
+	if err = observeQueueStateWrite(ctx, tx, []string{org}, []string{record}); err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
