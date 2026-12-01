@@ -20,7 +20,7 @@ For an individual document revision, use `GET /v0/admin/documents/{version_id}/t
 
 ## Reprocess quarantined documents
 
-Quarantine holds a document revision with its failure reason so you can retry it after fixing the cause. Use a key with `plugins:admin` from the Corpus's Organization and with a grant on the Corpus. Add `operations:read` to follow the reprocess and `operations:write` to control it.
+Quarantine holds a document revision with its failure reason so you can retry it after fixing the cause. Use a key with `plugins:admin` from the Corpus's Organization and with a grant on the Corpus. Use `operations:read` to follow the reprocess. Pausing, resuming and rerunning require `operations:write` and `plugins:admin`. Canceling requires `operations:write`. On a deployment with split listeners, list quarantine and start the reprocess on the [private listener](/operate/manage-plugins#steps). Read and control the operation on the regular API.
 
 <Steps>
 <Step title="Fix the plugin and list the affected revisions">
@@ -40,7 +40,7 @@ List the Corpus's quarantined revisions again and try searches for recovered doc
 
 Only one reprocess per Corpus can run at a time. Use `POST /v0/operations/{operation_id}/pause`, `/resume` or `/cancel` with an `idempotency_key` to manage it. To retry the revisions still held in the same scope with the plan now active, use `/rerun` on the finished task. See the [API reference](/reference/api) for the request fields.
 
-If a previous change stranded a rebuild with `pinned_plugin_unavailable`, cancel the stalled task, wait for it to finish canceling, and [start a new rebuild](/operate/vector-model#rebuild-a-collection) under the active plan. Reprocess the quarantined documents with a new key.
+If a previous change stranded a rebuild with `pinned_plugin_unavailable`, cancel the stalled task, wait for it to finish canceling, and [start a new rebuild](/operate/vector-model#rebuild-a-collection) under the active plan. Dry-run and reprocess with a new key, the affected Corpus and `code: "pinned_plugin_unavailable"`.
 
 ## Reset and reload an installation
 

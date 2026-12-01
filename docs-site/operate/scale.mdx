@@ -31,7 +31,7 @@ A slot runs one worker activity. An ingestion activity can handle up to 16 docum
 | Search slows during writes | Check vector index I/O and memory. Slow bulk writes or lower rebuild concurrency. |
 | Search slows after idle time | Compare cold and warm queries. Check memory pressure and disk latency. |
 
-Read `GET /v0/admin/queues` with a dedicated queue key containing only `queues:read` and `corpora: ["*"]`. Use separate keys for application and operator requests. Watch `waiting`, `in_progress` and `oldest_waiting_age_seconds` for each lane. Bulk waiting includes estimates for background work whose scopes can overlap. A `503` means the signal is unavailable. Use the maximum across replicas when aggregating installation-wide queue metrics. See [worker autoscaling](../operate/deploy.mdx#scale-workers-on-backlog) for deployment settings.
+Read `GET /v0/admin/queues` with a dedicated queue key containing only `queues:read` and `corpora: ["*"]`. Use separate keys for application and operator requests. If `admin_listen` is set, send this request there and configure the queue key under `admin_keys`. Watch `waiting`, `in_progress` and `oldest_waiting_age_seconds` for each lane. Bulk waiting includes estimates for background work whose scopes can overlap. A `503` means the signal is unavailable. Use the maximum across replicas when aggregating installation-wide queue metrics. See [worker autoscaling](../operate/deploy.mdx#scale-workers-on-backlog) for deployment settings.
 
 ## Run a large import
 

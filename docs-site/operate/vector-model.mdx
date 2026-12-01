@@ -34,7 +34,7 @@ A backfill fills the existing index. A rebuild prepares a replacement before swi
 
 <a className="md:hidden" href="/images/diagrams/vector-index-timeline.png">Open the full-size diagram</a>
 
-Use a key with `plugins:admin` that grants the target Corpus. Add `operations:read` to follow a backfill and `corpora:read` to check the collection's spaces. To pause, resume or cancel a backfill, use `operations:write`.
+Use a key with `plugins:admin` that grants the target Corpus. To follow a backfill, use `operations:read`. Checking spaces requires `corpora:read`. Pausing and resuming require both `plugins:admin` and `operations:write`. Canceling requires `operations:write`. If your deployment uses separate listeners, send admin routes to the [private listener](/operate/manage-plugins#steps) and read or control the operation on the regular API.
 
 <Steps>
 <Step title="Estimate the work">

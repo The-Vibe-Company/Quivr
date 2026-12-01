@@ -26,7 +26,7 @@ A pin can also include `configuration` for plugin settings, `routes` for file fo
 
 ## Steps
 
-Use a key with `plugins:admin`. Send admin requests to your Quivr API address, or to the admin listener if your deployment uses a separate one. Registry changes affect the whole deployment. To inspect plugin statistics, use an `observability:read` key that grants every Corpus in its Organization. A [Corpus](/overview/glossary#content) is a collection of documents.
+Use a key with `plugins:admin`. When `admin_listen` is set, use the private listener and a key from `admin_keys` for `/v0/admin/*`. Read `/v0/operations/{operation_id}` on the regular API with a separate `plugins:admin` key from `keys` for activation, rollback or space promotion. Registry changes affect the whole deployment. To inspect plugin statistics, use an `observability:read` key that grants every Corpus in its Organization. A [Corpus](/overview/glossary#content) is a collection of documents.
 
 Record the current plan before activating, and keep its plugins reachable so you can restore it.
 
@@ -50,7 +50,7 @@ A retry with the same key and request returns the same registration. Use a new k
 Follow the response's `Location` or read `GET /v0/admin/plugins/{registration_id}`. Wait for `validated`. If it is `rejected`, inspect `check.checks`, fix the build or fixtures, and register with a new key.
 </Step>
 <Step title="Activate and check">
-Send `POST /v0/admin/plugins/{registration_id}/activate`. Follow the returned `Location` with the same operator key until the background task reports `succeeded` or `failed`. Read `errors` if it fails. On success, compare `admin.plan_id` with the active plan and try the paths the plugin serves.
+Send `POST /v0/admin/plugins/{registration_id}/activate`. Follow the returned `Location` with `plugins:admin` until the background task reports `succeeded` or `failed`. Read `errors` if it fails. On success, compare `admin.plan_id` with the active plan and try the paths the plugin serves.
 
 Check `GET /v0/admin/stats/plugins?window=1h` for errors and latency. For ingestion changes, also list documents [held after a failure](/operate/troubleshoot) since the switch.
 </Step>

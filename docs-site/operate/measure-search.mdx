@@ -12,7 +12,7 @@ Measure a search change against your current setup on the same queries and docum
 3. Record the Quivr revision, plugin builds and settings, search profile, test machine and dataset version. Keep a separate held-out set for the final check.
 4. Measure relevance at the result depth users see. The evaluation tools report metrics such as `nDCG@10`, which gives more weight to relevant results near the top. Also record p95 latency, the rate of errors or fallbacks, and any reported provider spend.
 
-The repository's `make eval` runner searches public datasets. See the [evaluation guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/agents/evaluation.md) for its setup and report fields. On a running deployment, `GET /v0/admin/stats/searches` reports operational counts and latency by search mode and profile. Use a key with `observability:read` and grants for all Corpora in its Organization.
+The repository's `make eval` runner searches public datasets. See the [evaluation guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/agents/evaluation.md) for its setup and report fields. On a running deployment, `GET /v0/admin/stats/searches` reports operational counts and latency by search mode and profile. Use a key with `observability:read` and grants for all Corpora in its Organization. If `admin_listen` is set, send the request there with a key from `admin_keys`.
 
 ## Log and compare
 
