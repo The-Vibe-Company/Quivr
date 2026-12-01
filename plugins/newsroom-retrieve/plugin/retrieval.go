@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -127,6 +128,8 @@ type configuration struct {
 	RelevanceFloor         *float64 `json:"relevance_floor"`
 	RelevanceCutoffConf    float64  `json:"relevance_cutoff_conf"`
 	RelevanceCutoffMinKeep int      `json:"relevance_cutoff_min_keep"`
+	RelevanceCutoffFill    bool     `json:"relevance_cutoff_fill"`
+	RelevanceFillMinPrefix int      `json:"relevance_fill_min_prefix"`
 	TailDropGap            float64  `json:"tail_drop_gap"`
 
 	// Multimodal (photo + caption) VLM reranking (opt-in: an empty endpoint
@@ -423,6 +426,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if !(cfg.TailDropGap >= 0 && cfg.TailDropGap <= 50) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "tail_drop_gap must be between 0 and 50")
 	}
+	if cfg.RelevanceFillMinPrefix < 0 || cfg.RelevanceFillMinPrefix > maxCandidates {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "relevance_fill_min_prefix must be between 0 and 400")
+	}
 	if cfg.RerankMultimodalDepthPolicy == "" {
 		cfg.RerankMultimodalDepthPolicy = multimodalDepthFixed
 	}
@@ -576,7 +582,13 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	var rawVLM map[*recordBundle]float64
+	var fastPage []*recordBundle
 	if deepRerankActive(req, cfg) {
+		if cfg.RelevanceCutoffFill && req.Limit > 0 {
+			// Fast has no reranker scores for abstention or the relevance floor.
+			// Snapshot the same fused page fast returns before deep reorders it.
+			fastPage = slices.Clone(resultPage(bundles, req.Limit))
+		}
 		if cfg.RerankVisualMode == "preserve_rank" {
 			isPinned, textBundles, pinnedCount := partitionPureVisual(bundles)
 			if pinnedCount > 0 {
@@ -623,7 +635,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 						pinned[b] = true
 					}
 				}
-				return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned), req.Limit), nil
+				eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned)
+				return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix), req.Limit), nil
 			}
 		}
 
@@ -648,7 +661,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil), req.Limit), nil
+	eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil)
+	return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix), req.Limit), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder
@@ -673,14 +687,17 @@ func (c configuration) blendParams(gateLo, gateHi float64) blendParams {
 	}
 }
 
-func rankTopBundles(bundles []*recordBundle, reqLimit int) *quivrplugin.SearchAnswer {
-	limit := reqLimit
-	if limit <= 0 || limit > len(bundles) {
-		limit = len(bundles)
+func resultPage(bundles []*recordBundle, limit int) []*recordBundle {
+	if limit > 0 && limit < len(bundles) {
+		return bundles[:limit]
 	}
-	ranked := make([]quivrplugin.RankedHit, limit)
-	for i := 0; i < limit; i++ {
-		b := bundles[i]
+	return bundles
+}
+
+func rankTopBundles(bundles []*recordBundle, reqLimit int) *quivrplugin.SearchAnswer {
+	page := resultPage(bundles, reqLimit)
+	ranked := make([]quivrplugin.RankedHit, len(page))
+	for i, b := range page {
 		ranked[i] = quivrplugin.RankedHit{
 			SegmentID:   b.BestSeg.SegmentID,
 			Score:       b.FinalScore,

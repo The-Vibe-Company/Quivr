@@ -352,6 +352,116 @@ func TestRelevanceCutoffMinKeepZeroCanEmpty(t *testing.T) {
 	}
 }
 
+func TestDeepCutoffFill(t *testing.T) {
+	const limit = 3
+	const fill = `,"relevance_cutoff_fill":true`
+	for _, tc := range []struct {
+		name, layout, winner string
+		scope                []string
+	}{
+		{"text", "TTTT", "T003", []string{"text"}},
+		{"photo", "PPPP", "P003", []string{"image"}},
+		{"mixed", "TPTP", "P001", []string{"text", "image"}},
+	} {
+		for _, space := range []string{"logit", "prob"} {
+			t.Run(tc.name+"/"+space, func(t *testing.T) {
+				tei := newSigmoidTEI(t, func(doc string) float64 {
+					if strings.Contains(doc, tc.winner) {
+						return 6
+					}
+					return -8
+				})
+				config := fmt.Sprintf(`,"rerank_score_space":%q,"rerank_ranking":"rerank_only","relevance_floor":0.5,"relevance_cutoff_conf":0.6,"relevance_cutoff_min_keep":0,"abstention_logit_floor":0.5,"abstention_carz_floor":20`, space)
+				ranker := retriever{client: newRerankHTTPClient()}
+				run := func(req *quivrplugin.SearchRequest) []string {
+					t.Helper()
+					answer, err := ranker.Search(t.Context(), req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return rankIDs(answer)
+				}
+
+				fast := poolRequest(tei.srv.URL, config+fill, tc.layout, tc.scope, limit)
+				fast.Profile = "default"
+				fastIDs := run(fast)
+				remaining := slices.DeleteFunc(fastIDs, func(id string) bool { return id == tc.winner })
+				if len(remaining) < limit-1 {
+					t.Fatalf("fixture needs two distinct fast candidates besides %s, got %v", tc.winner, remaining)
+				}
+				want := append([]string{tc.winner}, remaining[:limit-1]...)
+				if got := run(poolRequest(tei.srv.URL, config, tc.layout, tc.scope, limit)); !slices.Equal(got, want[:1]) {
+					t.Fatalf("omitted fill option must return only the candidate above the cutoff, got %v", got)
+				}
+				if got := run(poolRequest(tei.srv.URL, config+fill, tc.layout, tc.scope, limit)); !slices.Equal(got, want) {
+					t.Fatalf("deep hit followed by remaining fast candidates: got %v, want %v", got, want)
+				}
+
+				rejectAll := newSigmoidTEI(t, func(string) float64 { return -8 })
+				if got := run(poolRequest(rejectAll.srv.URL, config+fill, tc.layout, tc.scope, limit)); len(got) != 0 {
+					t.Fatalf("rejected query must still abstain with fill enabled, got %v", got)
+				}
+			})
+		}
+	}
+}
+
+func TestDeepCutoffFillMinimumPrefix(t *testing.T) {
+	const layout = "TTTTTTT"
+	const config = `,"relevance_cutoff_fill":true,"relevance_fill_min_prefix":5,"rerank_ranking":"rerank_only","relevance_floor":0.5,"relevance_cutoff_conf":0.6,"relevance_cutoff_min_keep":0,"abstention_logit_floor":0.5`
+	for _, tc := range []struct {
+		prefix int
+		want   []string
+	}{
+		{4, []string{"T003", "T004", "T005", "T006"}},
+		{5, []string{"T002", "T003", "T004", "T005", "T006", "T000", "T001"}},
+		{0, nil},
+	} {
+		t.Run(fmt.Sprint(tc.prefix), func(t *testing.T) {
+			rejected := idRange("T", 0, len(layout)-tc.prefix)
+			tei := newSigmoidTEI(t, func(doc string) float64 {
+				for _, id := range rejected {
+					if strings.Contains(doc, id) {
+						return -8
+					}
+				}
+				return 6
+			})
+			req := poolRequest(tei.srv.URL, config, layout, []string{"text"}, len(layout))
+			answer, err := retriever{client: newRerankHTTPClient()}.Search(t.Context(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := rankIDs(answer); !slices.Equal(got, tc.want) {
+				t.Fatalf("prefix %d: got %v, want %v", tc.prefix, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDeepCutoffFillUsesOnlyReturnedFastPage(t *testing.T) {
+	winner := &recordBundle{RecordID: "deep-hit", FinalScore: 2}
+	shared := &recordBundle{RecordID: "shared-hit", FinalScore: 1}
+	fastOnly := &recordBundle{RecordID: "fast-hit", FinalScore: 0.5}
+	nextFast := &recordBundle{RecordID: "next-fast-hit", FinalScore: 3}
+	fastCut := &recordBundle{RecordID: "fast-cut", FinalScore: 0.25}
+	fused := []*recordBundle{shared, fastOnly, nextFast, fastCut}
+
+	// A short fast page can include a shared hit and still contribute its
+	// remaining hit alongside a record that only deep kept.
+	got := fillShortDeepResults([]*recordBundle{winner, shared}, resultPage(fused, 3), 5, 0)
+	if !slices.Equal(got, []*recordBundle{winner, shared, fastOnly, nextFast}) {
+		ids := make([]string, 0, len(got))
+		for _, b := range got {
+			ids = append(ids, b.RecordID)
+		}
+		t.Fatalf("expected [deep-hit shared-hit fast-hit next-fast-hit] without fast-cut, got %v", ids)
+	}
+	if got[3].FinalScore != got[2].FinalScore {
+		t.Fatalf("a filled hit with higher deep score must be clamped to its predecessor: got %v after %v", got[3].FinalScore, got[2].FinalScore)
+	}
+}
+
 // --- 4. Query-focused surrogates and the metadata header -------------------
 
 func longArticle() *recordBundle {
