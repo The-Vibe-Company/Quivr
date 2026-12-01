@@ -928,7 +928,7 @@ func TestPrecisionConfigDefaultsAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AbstentionLogitFloor != nil || cfg.AbstentionCARZFloor != 4.2 || cfg.RerankMultimodalScale != 0 || cfg.RerankMultimodalBias != 0 ||
+	if cfg.SoftAbstention || cfg.AbstentionLogitFloor != nil || cfg.AbstentionCARZFloor != 4.2 || cfg.RerankMultimodalScale != 0 || cfg.RerankMultimodalBias != 0 ||
 		cfg.RerankQuerySnippets || cfg.RerankMetadataHeader || cfg.BM25SoftAndRatio != 0 || cfg.BM25SoftAndMinAspects != 3 ||
 		cfg.SplitVisualJointBuckets || cfg.CARZJointMu != 0.53 || cfg.CARZJointSigma != 0.032 ||
 		cfg.EntityGateMode != "single" || cfg.EntityGateProximity != 0 || cfg.NearDupJaccard != 0 || cfg.RelevanceCutoffMinKeep != 3 {
@@ -941,18 +941,19 @@ func TestPrecisionConfigDefaultsAndBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, raw := range map[string]string{
-		"scale":       `{"rerank_multimodal_scale":-1}`,
-		"scale_hi":    `{"rerank_multimodal_scale":11}`,
-		"bias":        `{"rerank_multimodal_bias":31}`,
-		"abst":        `{"abstention_logit_floor":31}`,
-		"carz":        `{"abstention_carz_floor":-1}`,
-		"ratio":       `{"bm25_soft_and_ratio":1.5}`,
-		"min_aspects": `{"bm25_soft_and_min_aspects":1}`,
-		"joint_sigma": `{"carz_joint_sigma":0}`,
-		"joint_mu":    `{"carz_joint_mu":2}`,
-		"gate_mode":   `{"entity_gate_mode":"pairs"}`,
-		"proximity":   `{"entity_gate_proximity":3}`,
-		"near_dup":    `{"near_dup_jaccard":1.1}`,
+		"scale":                    `{"rerank_multimodal_scale":-1}`,
+		"scale_hi":                 `{"rerank_multimodal_scale":11}`,
+		"bias":                     `{"rerank_multimodal_bias":31}`,
+		"abst":                     `{"abstention_logit_floor":31}`,
+		"carz":                     `{"abstention_carz_floor":-1}`,
+		"soft_abstention_no_floor": `{"soft_abstention":true}`,
+		"ratio":                    `{"bm25_soft_and_ratio":1.5}`,
+		"min_aspects":              `{"bm25_soft_and_min_aspects":1}`,
+		"joint_sigma":              `{"carz_joint_sigma":0}`,
+		"joint_mu":                 `{"carz_joint_mu":2}`,
+		"gate_mode":                `{"entity_gate_mode":"pairs"}`,
+		"proximity":                `{"entity_gate_proximity":3}`,
+		"near_dup":                 `{"near_dup_jaccard":1.1}`,
 	} {
 		if _, err := readConfig(json.RawMessage(raw)); err == nil {
 			t.Fatalf("%s: expected invalid_configuration for %s", name, raw)

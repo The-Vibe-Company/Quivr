@@ -1578,9 +1578,10 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     if (hits.length > 0 && resolvedCount === 0 && hydrationFailed)
       throw failure(503, "La recherche est momentanément indisponible. Réessayez.");
     const timing = parseServerTiming(response.serverTiming);
+    const rows = hydratedRows.filter(Boolean);
     return {
-      rows: hydratedRows.filter(Boolean),
-      ...(lowConfidence ? { low_confidence: true } : {}),
+      rows,
+      ...(lowConfidence && rows.length ? { low_confidence: true } : {}),
       ...(excluded.length ? { excluded_corpora: excluded } : {}),
       retrieval_profile: response.data.retrieval_profile,
       // As many passages as asked: more documents may match.

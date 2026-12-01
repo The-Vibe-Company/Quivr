@@ -591,7 +591,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 			// Snapshot the same fused page fast returns before deep reorders it.
 			fastPage = slices.Clone(resultPage(bundles, req.Limit))
 		}
-		if cfg.SoftAbstention && cfg.AbstentionLogitFloor != nil {
+		if cfg.SoftAbstention {
 			// Save Stage-1 IDs, scores and explanations before reranking mutates the bundles.
 			softPage = rankTopBundles(bundles, req.Limit)
 		}

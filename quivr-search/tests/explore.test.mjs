@@ -1536,7 +1536,15 @@ test("Explorer coalesced reads isolate caller aborts and avoid retrying failed o
   const missingSourceExplorer = createExplorer({
     upstream: async (path, _method, _body, _timeout, signal) => {
       if (path === "/v0/search") {
-        return { status: 200, data: { items: [{ record_id: "rec_gone", version_id: "ver_gone", rank: 1 }] } };
+        return {
+          status: 200,
+          data: {
+            items: [{
+              record_id: "rec_gone", version_id: "ver_gone", rank: 1,
+              explanation: "newsroom(asinh_rrf,legs=1) [newsroom:low_confidence=abstained]",
+            }],
+          },
+        };
       }
       if (path === "/v0/records/rec_gone") return { status: 404, data: { code: "not_found" } };
       if (path === "/v0/records/rec_gone/versions/ver_gone") {
@@ -1555,6 +1563,7 @@ test("Explorer coalesced reads isolate caller aborts and avoid retrying failed o
   });
   const emptyPage = await missingSourceExplorer.page(new URLSearchParams({ q: "gone" }));
   assert.deepEqual(emptyPage.items, []);
+  assert.equal(emptyPage.low_confidence, undefined);
   assert.equal(orphanedVersionAborted, true, "missing source must abort orphaned version prefetch instead of waiting");
 });
 
