@@ -38,10 +38,11 @@ old pin and its credentials.
 
 Check the active plan after redeploy. It should show `multimodal.embed` as
 `ingestion-default` and no ingestion routes or evaluation roles for
-`text.embed`. On an affected Corpus, check that `vector-spaces` lists the old
-served space. Search for a Version with vectors in that space and confirm the
-hits still carry its old `vector_space_id`. Use a query with a known result
-when the old Corpus has partial vector coverage.
+`text.embed`. On an affected Corpus, read `vector-spaces` and confirm it lists
+the old served text space. Wait for known, current coverage. When that space
+has complete coverage, run a semantic search with a known result and confirm
+the hits carry its old `vector_space_id`. If the old space has partial coverage,
+record the shortfall and proceed to the rebuild.
 
 ## Rebuild each Corpus
 
