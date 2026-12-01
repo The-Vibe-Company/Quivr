@@ -24,7 +24,7 @@ may let object writes precede vector visibility, and memtable memory multiplies 
 
 `GOMEMLIMIT` is a soft Go runtime budget, not an RSS cap. The large profile leaves about 47 GB outside its 16 GiB runtime target for file cache and other memory. Size total RAM for index data on disk + compressed vector cache and graph + runtime/import/rebuild headroom. Recheck this budget as data grows; 64 GB is a starting allocation, not a capacity guarantee. Keep RQ-8, schema disabled and the `none` vectorizer.
 
-The engine declares RQ-8 `rescoreLimit: 0`, including existing default-compressed indexes, to avoid full-precision rescoring reads. Explicit positive limits remain supported. Object fetches and BM25 still need file-cache residency and storage IOPS; prefer SSD/NVMe or provisioned random-read throughput. See [cold-index sizing](../docs-site/run-quivr/scale-quivr.mdx#cold-index-search).
+The engine defaults RQ-8 to `rescore_limit: -1` and applies it to existing RQ-8 indexes in place. Full-precision rescoring, object fetches, and BM25 benefit from file-cache residency and storage IOPS. Prefer SSD/NVMe or provisioned random-read throughput. To disable RQ-8 rescoring, drain the old engine processes and start their replacements with `rescore_limit: 0`. See [cold-index sizing](../docs-site/run-quivr/scale-quivr.mdx#cold-index-search).
 
 ## Declared settings
 
