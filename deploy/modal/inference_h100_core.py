@@ -910,16 +910,25 @@ MM_SYSTEM = ('Judge whether the Document meets the requirements based on the Que
              'provided. Note that the answer can only be "yes" or "no".')
 MM_INSTRUCTION = ('Given a news photo search query, judge whether the photo (its visual content and, '
                   'when present, its caption and metadata) directly illustrates the query')
-_MM_KEYS = frozenset({'query', 'instruction', 'documents', 'max_image_edge', 'raw_score', 'aspects'})
-_MM_DOCUMENT_KEYS = frozenset({'text', 'image', 'image_base64', 'weak_caption'})
-_MM_IMAGE_KEYS = frozenset({'data', 'media_type'})
+# Wire compatibility: unknown keys (at the top level, in a document, an image or an aspect) are ignored,
+# so a newer plugin can send fields this server does not know yet; a known key with a malformed value is
+# still a 400. Score-changing modes are per-request opt-ins and are echoed in the response, so a plugin
+# can tell which score distribution it got (see mm_response_ranks).
+MM_MAX_BUDGET_MS = 60_000
 
-# Aspect-decomposed entity verification (opt-in, MM_ASPECT_VERIFY=on). An `<entity> <descriptor>` query
-# ("<person> portrait") carries `aspects: [{text, role: entity|descriptor}]`. Pass 1 is unchanged. Pass 2
-# rescores the pass-1 top MM_ASPECT_TOP_K with the entity span(s) as the query, an identity-strict
-# instruction and a larger image edge, and each margin becomes m - lambda * softplus(theta - m_entity).
-# A photo that matches only the descriptor then sinks. Off (the default) costs nothing and returns the
-# pass-1 margins unchanged.
+# Aspect verification outcome, echoed as `aspect_status` when the request sets `aspect_verify: true`.
+MM_ASPECT_VERIFIED = 'verified'  # pass 2 ran: the margins are the aspect-combined ones
+MM_ASPECT_DISABLED = 'disabled'  # the server does not allow it (MM_ASPECT_VERIFY off): pass-1 margins
+MM_ASPECT_NO_ENTITY = 'no_entity'  # the request has no entity aspect: pass-1 margins
+MM_ASPECT_SKIPPED_BUDGET = 'skipped_budget'  # too little of `budget_ms` left for pass 2: pass-1 margins
+MM_ASPECT_FAILED = 'failed'  # pass 2 failed (overload, GPU error, input too long): pass-1 margins
+
+# Aspect-decomposed entity verification: a per-request opt-in (`aspect_verify: true`) that the server
+# allows only with MM_ASPECT_VERIFY=on. An `<entity> <descriptor>` query ("<person> portrait") carries
+# `aspects: [{text, role: entity|descriptor}]`. Pass 1 is unchanged. Pass 2 rescores the pass-1 top
+# MM_ASPECT_TOP_K with the entity span(s) as the query, an identity-strict instruction and a larger image
+# edge, and each margin becomes m - lambda * softplus(theta - m_entity). A photo that matches only the
+# descriptor then sinks. Not requested (the default) costs nothing and returns the pass-1 margins unchanged.
 MM_MAX_ASPECTS = 8
 MM_MAX_ASPECT_ENTITIES = 2
 MM_MAX_ASPECT_TEXT_BYTES = 256
@@ -964,18 +973,20 @@ def _env_switch(env, name):
 
 
 def mm_weak_caption_image_only_from_env(env=None):
-    """Read `MM_WEAK_CAPTION_IMAGE_ONLY` (on / off, default off).
+    """Read `MM_WEAK_CAPTION_IMAGE_ONLY` (on / off, default off): whether the server allows the mode.
 
-    When on, a document that has an image and is flagged `weak_caption` (a short caption that says
-    nothing about the query) is scored on its image alone: a generic caption anchors even a VLM on its
-    text. When off, the flag is accepted and ignored.
+    The mode itself is a per-request opt-in (`weak_caption_image_only: true`). When requested and
+    allowed, a document that has an image and is flagged `weak_caption` (a short caption that says
+    nothing about the query) is scored on its image alone, and reported in `image_only` mode: a generic
+    caption anchors even a VLM on its text. Otherwise the flag is accepted and ignored.
     """
     return _env_switch(os.environ if env is None else env, 'MM_WEAK_CAPTION_IMAGE_ONLY')
 
 
 @dataclasses.dataclass(frozen=True)
 class MultimodalAspectConfig:
-    """Aspect-decomposed entity verification knobs (MM_ASPECT_*). Disabled by default."""
+    """Aspect-decomposed entity verification knobs (MM_ASPECT_*). `verify` is the ceiling: with it off
+    (the default) a request's `aspect_verify` opt-in is refused, and echoed as `disabled`."""
     verify: bool = False
     top_k: int = MM_ASPECT_DEFAULT_TOP_K
     instruction: str = MM_ASPECT_INSTRUCTION
@@ -1031,6 +1042,7 @@ MM_ASPECT_CONFIG = mm_aspect_config_from_env()
 class MultimodalDocument:
     text: str | None
     image: bytes | None  # encoded JPEG / PNG / WebP, <= MM_MAX_IMAGE_BYTES
+    image_only: bool = False  # its weak caption was dropped (weak_caption_image_only requested and allowed)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1041,6 +1053,21 @@ class MultimodalRerankRequest:
     max_image_edge: int = MM_DEFAULT_IMAGE_EDGE
     raw_score: bool = False
     aspects: tuple = ()  # ((text, 'entity' | 'descriptor'), ...) in query order
+    aspect_verify: bool = False  # per-request opt-in to aspect verification (echoed in the response)
+    weak_caption_image_only: bool = False  # per-request opt-in to image-only weak captions (echoed per doc)
+    budget_ms: int | None = None  # time the GPU container may spend; pass 2 is skipped when it runs short
+
+
+class MultimodalMargins(list):
+    """Margins of a multimodal rerank (a plain list to every caller) plus the aspect verification outcome.
+
+    `aspect_status` is one of the MM_ASPECT_* outcomes when the request set `aspect_verify`, else None.
+    A list subclass, so it crosses the Modal boundary and compares equal to the bare margins.
+    """
+
+    def __init__(self, margins=(), aspect_status=None):
+        super().__init__(margins)
+        self.aspect_status = aspect_status
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1072,7 +1099,7 @@ def sniff_image_type(data):
 
 def _mm_image(value):
     if isinstance(value, dict):
-        if not set(value) <= _MM_IMAGE_KEYS or 'data' not in value:
+        if 'data' not in value:
             raise InvalidRequest('documents')
         media_type = value.get('media_type')
         if media_type is not None and media_type not in MM_IMAGE_MEDIA_TYPES:
@@ -1098,7 +1125,7 @@ def _mm_aspects(value):
         raise InvalidRequest('aspects')
     aspects = []
     for aspect in value:
-        if not isinstance(aspect, dict) or set(aspect) != _MM_ASPECT_KEYS:
+        if not isinstance(aspect, dict) or not _MM_ASPECT_KEYS <= set(aspect):
             raise InvalidRequest('aspects')
         role = aspect['role']
         if not isinstance(role, str) or role not in MM_ASPECT_ROLES:
@@ -1115,16 +1142,32 @@ def mm_entity_query(aspects):
     return ' '.join(entities) if entities else None
 
 
+def _mm_bool(body, name):
+    value = body.get(name, False)
+    if type(value) is not bool:
+        raise InvalidRequest(name)
+    return value
+
+
 def parse_multimodal_rerank_request(body, *, default_max_image_edge=None, weak_caption_image_only=None):
     """Validate a /v1/rerank-multimodal body on CPU, before any GPU dispatch.
 
-    With `weak_caption_image_only` (default: MM_WEAK_CAPTION_IMAGE_ONLY), a document with an image and
-    `weak_caption: true` keeps only its image, so it is scored, and reported, in `image` mode.
+    Unknown keys are ignored (a newer plugin may send fields this server does not know); known keys
+    with malformed values are rejected. `weak_caption_image_only` (default: MM_WEAK_CAPTION_IMAGE_ONLY)
+    is the server ceiling: only a request that also sets `weak_caption_image_only: true` has each
+    document with an image and `weak_caption: true` keep only its image, so it is scored, and reported,
+    in `image_only` mode.
     """
-    if not isinstance(body, dict) or not set(body) <= _MM_KEYS:
+    if not isinstance(body, dict):
         raise InvalidRequest()
-    image_only = (mm_weak_caption_image_only_from_env() if weak_caption_image_only is None
-                  else bool(weak_caption_image_only))
+    allowed = (mm_weak_caption_image_only_from_env() if weak_caption_image_only is None
+               else bool(weak_caption_image_only))
+    requested = _mm_bool(body, 'weak_caption_image_only')
+    aspect_verify = _mm_bool(body, 'aspect_verify')
+    budget_ms = body.get('budget_ms')
+    if 'budget_ms' in body and (type(budget_ms) is not int or not 1 <= budget_ms <= MM_MAX_BUDGET_MS):
+        raise InvalidRequest('budget_ms')
+    image_only = requested and allowed
     query = _mm_text(body.get('query'), MM_MAX_QUERY_BYTES, 'query', required=True)
     instruction = _mm_text(body.get('instruction'), MM_MAX_INSTRUCTION_BYTES, 'instruction', required=False)
     documents = body.get('documents')
@@ -1132,7 +1175,7 @@ def parse_multimodal_rerank_request(body, *, default_max_image_edge=None, weak_c
         raise InvalidRequest('documents')
     parsed = []
     for document in documents:
-        if not isinstance(document, dict) or not set(document) <= _MM_DOCUMENT_KEYS:
+        if not isinstance(document, dict):
             raise InvalidRequest('documents')
         if 'image' in document and 'image_base64' in document:
             raise InvalidRequest('documents')
@@ -1144,9 +1187,9 @@ def parse_multimodal_rerank_request(body, *, default_max_image_edge=None, weak_c
         weak_caption = document.get('weak_caption', False)
         if type(weak_caption) is not bool:
             raise InvalidRequest('documents')
-        if weak_caption and image_only and image is not None:
-            text = None
-        parsed.append(MultimodalDocument(text, image))
+        dropped = weak_caption and image_only and image is not None and text is not None
+        parsed.append(MultimodalDocument(None, image, image_only=True) if dropped
+                      else MultimodalDocument(text, image))
     fallback_edge = (mm_image_max_edge_from_env() if default_max_image_edge is None
                      else validate_mm_image_max_edge(default_max_image_edge))
     edge = body.get('max_image_edge', fallback_edge)
@@ -1156,7 +1199,8 @@ def parse_multimodal_rerank_request(body, *, default_max_image_edge=None, weak_c
     if type(raw_score) is not bool:
         raise InvalidRequest('raw_score')
     aspects = _mm_aspects(body['aspects']) if 'aspects' in body else ()
-    return MultimodalRerankRequest(query, instruction, tuple(parsed), edge, raw_score, aspects)
+    return MultimodalRerankRequest(query, instruction, tuple(parsed), edge, raw_score, aspects,
+                                   aspect_verify, requested, budget_ms)
 
 
 def mm_messages(instruction, query, text, has_image):
@@ -1357,19 +1401,32 @@ def close_mm_images(request):
                 pass
 
 
-def mm_response_ranks(margins, request):
-    """Same shape and ordering as /rerank: sorted by margin in logit space, with each doc's mode."""
+def mm_response_ranks(margins, request, aspect_status=None):
+    """Same shape and ordering as /rerank: sorted by margin in logit space, with each doc's mode.
+
+    `mode` is `image_text`, `text`, `image` (no text was sent) or `image_only` (a weak caption that was
+    dropped: only when the request opted in to `weak_caption_image_only` and the server allowed it).
+    When the request set `aspect_verify`, every rank also echoes the response-level outcome:
+    `aspect_verified` (pass-2 margins) and `aspect_status` (one of the MM_ASPECT_* outcomes). A request
+    that opts in to neither gets exactly the pre-handshake bytes.
+    """
     if len(margins) != len(request.documents) or any(
             type(margin) not in (int, float) or not math.isfinite(margin) for margin in margins):
         raise RuntimeError('invalid rerank margins')
+    if request.aspect_verify and aspect_status is None:
+        raise RuntimeError('missing aspect verification outcome')
     ranks = []
     for index in sorted(range(len(margins)), key=margins.__getitem__, reverse=True):
         margin = margins[index]
         document = request.documents[index]
         mode = 'image_text' if document.image is not None and document.text else (
-            'image' if document.image is not None else 'text')
-        ranks.append({'index': index, 'score': margin if request.raw_score else rr.sigmoid(margin),
-                      'raw_score': margin, 'mode': mode})
+            'image_only' if document.image_only else 'image' if document.image is not None else 'text')
+        rank = {'index': index, 'score': margin if request.raw_score else rr.sigmoid(margin),
+                'raw_score': margin, 'mode': mode}
+        if request.aspect_verify:
+            rank['aspect_verified'] = aspect_status == MM_ASPECT_VERIFIED
+            rank['aspect_status'] = aspect_status
+        ranks.append(rank)
     return ranks
 
 
@@ -1413,6 +1470,7 @@ class InferenceFrontend:
         self._prepare_score = prepare_score
         self._prepare_mm_score = prepare_mm_score
         self._mm_aspect = MM_ASPECT_CONFIG if mm_aspect is None else mm_aspect
+        self._clock = clock
         self._scheduler = PriorityScheduler(execute, clock=clock, config=config, prefetch=prefetch)
         self._worker = None
 
@@ -1497,28 +1555,45 @@ class InferenceFrontend:
         return (await self._scheduler.submit_score(Lane.L0, [score]))[0]
 
     async def rerank_multimodal(self, request):
-        """Score the pairs; with MM_ASPECT_VERIFY on and an entity aspect, verify the top ones.
+        """Score the pairs; when the request opts in (`aspect_verify`), the server allows it
+        (MM_ASPECT_VERIFY on) and an entity aspect is present, verify the top ones.
 
         Pass 2 goes through the same decode, prepare and scheduler path as pass 1, as a second L0
         slice of the pass-1 top `top_k` with the entity query, the aspect instruction and a larger
-        image edge. Without it (the default), the pass-1 margins are returned as they are.
+        image edge. It is best effort: when it fails for any reason, or when less of `budget_ms` is
+        left than pass 1 took (the estimate of pass 2), the pass-1 margins are returned. Without the
+        opt-in the result is the bare pass-1 margin list, exactly as before; with it, a
+        `MultimodalMargins` whose `aspect_status` says which margins they are. None when a pass-1
+        pair exceeds the model window.
         """
+        started = self._clock()
         margins = await self._score_multimodal(request.query, request.instruction or MM_INSTRUCTION,
                                                request.documents, request.max_image_edge)
-        aspect = self._mm_aspect
-        entity = mm_entity_query(request.aspects) if aspect.verify and margins is not None else None
-        if entity is None:
+        if margins is None:
+            return None
+        if not request.aspect_verify:
             return margins
+        aspect = self._mm_aspect
+        entity = mm_entity_query(request.aspects)
+        if not aspect.verify:
+            return MultimodalMargins(margins, MM_ASPECT_DISABLED)
+        if entity is None:
+            return MultimodalMargins(margins, MM_ASPECT_NO_ENTITY)
+        if request.budget_ms is not None:
+            elapsed = self._clock() - started
+            if request.budget_ms / 1000 - elapsed < elapsed:
+                return MultimodalMargins(margins, MM_ASPECT_SKIPPED_BUDGET)
         verified = mm_aspect_top_indices(margins, aspect.top_k)
         try:
             entity_margins = await self._score_multimodal(
                 entity, aspect.instruction, [request.documents[index] for index in verified],
                 max(request.max_image_edge, aspect.image_edge))
-        except Overloaded:
-            return margins  # verification is best effort: the pass-1 ranking still stands
-        if entity_margins is None:
-            return margins
-        return mm_aspect_margins(margins, verified, entity_margins, aspect.lam, aspect.theta)
+            if entity_margins is None:
+                return MultimodalMargins(margins, MM_ASPECT_FAILED)
+            combined = mm_aspect_margins(margins, verified, entity_margins, aspect.lam, aspect.theta)
+        except Exception:  # noqa: BLE001 - pass 2 is best effort: the pass-1 margins still stand
+            return MultimodalMargins(margins, MM_ASPECT_FAILED)
+        return MultimodalMargins(combined, MM_ASPECT_VERIFIED)
 
     async def _score_multimodal(self, query, instruction, documents, max_image_edge):
         """Decode the documents' images concurrently on CPU, then score all pairs as ONE L0 slice.
@@ -1778,7 +1853,8 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
                 result = rr.response_ranks(margins, request) if margins is not None else None
             elif path == MM_RERANK_ROUTE:
                 margins = await backend.rerank_multimodal(request)
-                result = mm_response_ranks(margins, request) if margins is not None else None
+                result = (mm_response_ranks(margins, request, getattr(margins, 'aspect_status', None))
+                          if margins is not None else None)
             else:
                 margins = await backend.classify(request)
                 result = classify_response(margins, request, reranker_model) if margins is not None else None
