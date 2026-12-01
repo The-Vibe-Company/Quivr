@@ -48,19 +48,24 @@ fi
 Confirm the upload and poll while verification is in progress. The command exports `BLOB_ID` only after Quivr reports `verified`.
 
 ```bash
+unset BLOB_ID
 upload_id=$(jq -er .upload_id upload.json)
-upload_status='{}'
-for attempt in {1..30}; do
-  upload_status=$(curl -fsS --max-time 10 -X POST \
-    "$QUIVR_API_URL/v0/uploads/$upload_id/confirm" \
-    -H "Authorization: Bearer $QUIVR_API_KEY") || break
-  [ "$(jq -r .state <<< "$upload_status")" = verifying ] || break
-  sleep 1
-done
-
-jq '{state, blob_id, error}' <<< "$upload_status"
-if BLOB_ID=$(jq -er 'select(.state == "verified") | .blob_id | strings' <<< "$upload_status"); then
-  export BLOB_ID
+if upload_status=$(
+  for attempt in {1..30}; do
+    status=$(curl -fsS --max-time 10 -X POST \
+      "$QUIVR_API_URL/v0/uploads/$upload_id/confirm" \
+      -H "Authorization: Bearer $QUIVR_API_KEY") || exit "$?"
+    [ "$(jq -r .state <<< "$status")" = verifying ] || break
+    sleep 1
+  done
+  printf '%s\n' "$status"
+); then
+  jq '{state, blob_id, error}' <<< "$upload_status"
+  if BLOB_ID=$(jq -er 'select(.state == "verified") | .blob_id | strings' <<< "$upload_status"); then
+    export BLOB_ID
+  fi
+else
+  printf '%s\n' 'The upload confirmation request failed.' >&2
 fi
 ```
 
@@ -90,28 +95,30 @@ export RECEIPT_ID='<the receipt_id above>'
 ```
 
 ```bash
-receipt='{}'
-for attempt in {1..30}; do
-  receipt=$(curl -fsS --max-time 10 "$QUIVR_API_URL/v0/ingestion-receipts/$RECEIPT_ID" \
-    -H "Authorization: Bearer $QUIVR_API_KEY") || break
-  if jq -e '.availability.searchable == true
-       or .outcome == "conflict"
-       or .availability.state == "quarantined"
-       or (.availability.state == "retrieval_ready" and .availability.is_current == false)
-       or .processing.state == "blocked"' <<< "$receipt" >/dev/null; then
-    break
-  fi
-  sleep 1
-done
-jq '{state, outcome, processing, availability, diagnostics}' <<< "$receipt"
+(
+  receipt='{}'
+  for attempt in {1..30}; do
+    receipt=$(curl -fsS --max-time 10 "$QUIVR_API_URL/v0/ingestion-receipts/$RECEIPT_ID" \
+      -H "Authorization: Bearer $QUIVR_API_KEY") || exit "$?"
+    if jq -e '.availability.searchable == true
+         or .outcome == "conflict"
+         or .availability.state == "quarantined"
+         or (.availability.state == "retrieval_ready" and .availability.is_current == false)
+         or .processing.state == "blocked"' <<< "$receipt" >/dev/null; then
+      break
+    fi
+    sleep 1
+  done
+  jq '{state, outcome, processing, availability, diagnostics}' <<< "$receipt"
+)
 ```
 
-Continue to search when `availability.searchable` is true. If the photo is still processing after the last poll, run the polling block again. If it shows a conflict, quarantine or blocked processing, check the diagnostics and the media type route. A ready Version with `is_current: false` is no longer the one search can return.
+When `availability.searchable` is true, you can search indexed captions by keyword. If the photo is still processing after the last poll, run the polling block again. If it shows a conflict, quarantine or blocked processing, check the diagnostics and the media type route. A ready Version with `is_current: false` is no longer the one search can return.
 
 </Step>
 <Step title="Describe the scene">
 
-Search the `gallery` source for a description. Check the returned Record IDs and thumbnails. If the photo only just became searchable, allow time for meaning search to finish preparing it.
+Search the `gallery` source for a description. Check the returned Record IDs and thumbnails. Scene and similar-image search rely on image enrichment. The receipt can already report `availability.searchable: true` while enrichment is running or blocked. When `processing.phase` is `enrichment`, wait if it is queued, running or retrying. If `processing.state` is `blocked`, check the diagnostics and fix the cause before running either image search.
 
 ```bash
 curl -fsS -X POST "$QUIVR_API_URL/v0/search" \
