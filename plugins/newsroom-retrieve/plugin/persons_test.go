@@ -153,3 +153,32 @@ func TestMetadataTokenSetCountsPersonsLikeSubjects(t *testing.T) {
 		t.Fatalf("blank persons produced tokens %v", got)
 	}
 }
+
+// Depicted persons are record-level text evidence like subjects: a photo they
+// describe is not pure-visual, and a short caption whose persons name the
+// query's subject is not weak.
+func TestPersonsCountAsPhotoTextEvidence(t *testing.T) {
+	photo := func(caption string, persons ...string) *recordBundle {
+		return &recordBundle{
+			RecordID:       "rec_p",
+			BestSeg:        quivrplugin.Candidate{SegmentID: "img_p", RecordID: "rec_p", Modality: "image", Text: caption},
+			HasBestSeg:     true,
+			Modality:       "image",
+			CommonMetadata: &quivrplugin.CommonMetadata{Persons: persons},
+		}
+	}
+	if !isPureVisualBundle(photo("")) {
+		t.Fatal("a photo without any text evidence must stay pure-visual")
+	}
+	if isPureVisualBundle(photo("", "Jean-Baptiste Example", "Marie-Claire Sample")) {
+		t.Fatal("persons beyond pureVisualMaxTextRunes must count as text evidence")
+	}
+
+	query := tokenSetOf("Obama president")
+	if !weakPhotoCaption(photo("Leaders at the summit."), query) {
+		t.Fatal("a short caption sharing no word with the query is weak")
+	}
+	if weakPhotoCaption(photo("Leaders at the summit.", "Barack Obama"), query) {
+		t.Fatal("persons naming the query's subject must keep the caption from being weak")
+	}
+}

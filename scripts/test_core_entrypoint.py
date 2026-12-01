@@ -23,6 +23,20 @@ ENV = {'QUIVR_API_KEY': 'placeholder-api-key', 'DATABASE_URL': 'postgres://place
        'S3_ACCESS_KEY': 'placeholder-access', 'S3_SECRET_KEY': 'placeholder-secret'}
 
 
+def negotiated_plugin_api(api_range):
+    """The highest supported Plugin API the range admits, as the engine negotiates it (None if none):
+    signing is required when that version speaks signed_calls (0.14), even for a range starting earlier."""
+    generated = (ROOT / 'sdks' / 'python' / 'src' / 'quivr_plugin' / 'api_versions.py').read_text()
+    supported = re.search(r'SUPPORTED_PLUGIN_API_VERSIONS = \(([^)]*)\)', generated).group(1)
+    versions = [tuple(int(n) for n in v.split('.')) for v in re.findall(r'"([0-9.]+)"', supported)]
+    tests = {'>=': lambda v, b: v >= b, '>': lambda v, b: v > b, '<=': lambda v, b: v <= b,
+             '<': lambda v, b: v < b, '=': lambda v, b: v == b}
+    comparators = [(op or '=', tuple(int(n) for n in bound.split('.')))
+                   for op, bound in re.findall(r'(>=|<=|>|<|=)?\s*(\d+\.\d+\.\d+)', api_range)]
+    admitted = [v for v in versions if all(tests[op](v, bound) for op, bound in comparators)]
+    return max(admitted) if admitted else None
+
+
 class CoreEntrypointTest(unittest.TestCase):
     def test_weaviate_transport_is_optional_and_keeps_the_address(self):
         self.assertNotIn('weaviate_grpc_address', core_entrypoint.build_config(ENV))
@@ -697,10 +711,11 @@ class CoreEntrypointTest(unittest.TestCase):
         rings = json.loads(core_entrypoint.engine_signing_environment({**ENV, 'QUIVR_DEMO_PLUGINS': '1'})['QUIVR_ENGINE_PLUGIN_KEYS'])
         for pin in pins:
             text = (ROOT / pathlib.PurePosixPath(pin['manifest']).relative_to('/app')).read_text()
-            low = re.search(r'plugin_api"?:\s*"?>=(\d+)\.(\d+)\.', text)
+            api_range = re.search(r'plugin_api"?:\s*"([^"]+)"', text).group(1)
             plugin_id = re.search(r'^"?id"?:\s*"?([^\s",]+)', text, re.M).group(1)
-            if low and (int(low.group(1)), int(low.group(2))) >= (0, 14):
-                self.assertIn(plugin_id, rings, pin['manifest'])
+            negotiated = negotiated_plugin_api(api_range)
+            if negotiated is not None and negotiated >= (0, 14, 0):
+                self.assertIn(plugin_id, rings, f"{pin['manifest']} negotiates {negotiated}")
         self.assertEqual(ids, {'alerts', 'pdf-text', 'newsml-g2', 'connector.rss', 'connector.x_list', 'connector.m365_mail', 'connector.object_storage_archive', 'image-metadata', 'connector.object_storage_prefix', 'core.ingest', 'core.retrieve'})
         pdf = next(p for p in pins if 'pdf-text' in p['manifest'])
         self.assertEqual(pdf['routes'], [{'media_type': 'application/pdf', 'mode': 'required'}])
@@ -781,6 +796,17 @@ class CoreEntrypointTest(unittest.TestCase):
         engine = json.loads(core_entrypoint.engine_signing_environment(ENV)['QUIVR_ENGINE_PLUGIN_KEYS'])
         children = {name: child for name, _, _, child in core_entrypoint.sidecar_commands(ENV, role='api')}
         self.assertEqual(json.loads(children['core-retrieve']['QUIVR_PLUGIN_SIGNING_KEYS']), engine['core.retrieve'])
+
+    def test_negotiated_plugin_api_takes_the_highest_admitted_version(self):
+        # A range starting before signed_calls (0.14) that extends through it negotiates a signed version.
+        self.assertEqual(negotiated_plugin_api('>=0.12.0 <0.15.0'), (0, 14, 0))
+        self.assertEqual(negotiated_plugin_api('>=0.1.0 <0.2.0'), (0, 1, 0))
+        self.assertEqual(negotiated_plugin_api('>=0.25.0 <0.26.0'), (0, 25, 0))
+        self.assertEqual(negotiated_plugin_api('>=0.12.0 <1.0.0'), max(
+            tuple(int(n) for n in v.split('.')) for v in re.findall(r'"([0-9.]+)"', re.search(
+                r'SUPPORTED_PLUGIN_API_VERSIONS = \(([^)]*)\)',
+                (ROOT / 'sdks' / 'python' / 'src' / 'quivr_plugin' / 'api_versions.py').read_text()).group(1))))
+        self.assertIsNone(negotiated_plugin_api('>=999.0.0'))
 
     def test_archive_signing_ring_is_shared_only_with_its_sidecar(self):
         plugin_id = 'connector.object_storage_archive'

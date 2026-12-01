@@ -191,6 +191,11 @@ type declaredExtensions struct {
 	plugin  string
 	schemas map[string]map[string]*jsonschema.Schema
 	errs    map[string]error
+	// noPersons refuses common metadata persons from a plugin whose range
+	// admits a Plugin API before 0.25 (depicted_persons): its declared
+	// contract has no such key. Content without a plugin may carry it.
+	noPersons bool
+	pluginAPI string
 }
 
 // maxCompiledExtensions bounds the compiled-schema cache. Only the manifests
@@ -232,7 +237,8 @@ func newDeclaredExtensions(m *Manifest) *declaredExtensions {
 }
 
 // extensionsKey identifies everything a compiled validator depends on: no
-// manifest, or the plugin ID its violations name and its declared schemas.
+// manifest, or the plugin ID its violations name, its plugin_api range (which
+// decides depicted persons) and its declared schemas.
 // Map keys marshal sorted and each raw schema compacted.
 func extensionsKey(m *Manifest) ([sha256.Size]byte, bool) {
 	h := sha256.New()
@@ -244,8 +250,10 @@ func extensionsKey(m *Manifest) ([sha256.Size]byte, bool) {
 			return [sha256.Size]byte{}, false
 		}
 		id, _ := json.Marshal(m.ID)
+		pluginAPI, _ := json.Marshal(m.Compatibility.PluginAPI)
 		h.Write([]byte{1})
 		h.Write(id)
+		h.Write(pluginAPI)
 		h.Write(declared)
 	}
 	var key [sha256.Size]byte
@@ -269,6 +277,8 @@ func compileDeclaredExtensions(m *Manifest) *declaredExtensions {
 		return d
 	}
 	d.plugin = m.ID
+	d.noPersons = !m.SupportsDepictedPersons()
+	d.pluginAPI = m.Compatibility.PluginAPI
 	for namespace, versions := range m.Extensions {
 		// Common metadata is built in and authoritative. A plugin never owns
 		// this namespace, even if an old manifest happens to repeat it.
@@ -342,6 +352,11 @@ func (d *declaredExtensions) Validate(_ context.Context, exts content.Extensions
 			}
 			return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: path + "/data",
 				Detail: fmt.Sprintf("%q data does not match its declared schema version %q: %s", ns, ext.SchemaVersion, detail)}
+		}
+		if _, ok := ext.Data[commonMetadataPersons]; ok && d.noPersons && ns == content.CommonMetadataNamespace {
+			return &Violation{Kind: content.ErrInvalid, Code: CodeInvalidExtension, Path: path + "/data/" + commonMetadataPersons,
+				Detail: fmt.Sprintf("%q persons requires a plugin_api range admitting only Plugin API %s or later; plugin %q declares %q",
+					ns, FeatureSince(FeatureDepictedPersons), d.plugin, d.pluginAPI)}
 		}
 
 	}

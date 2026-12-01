@@ -507,7 +507,8 @@ func fuseImageToImage(visualCands []quivrplugin.Candidate) []*recordBundle {
 // short record-level text evidence that a text-only cross-encoder reranker
 // would mis-score. Inspects the semantic title and caption (see
 // photoTitleAndCaption) plus the descriptive CommonMetadata (subjects, tags,
-// place, country, author) so captioned photos whose BestSeg is an image segment
+// place, country, author, and the depicted persons the photo surrogate's
+// [PERSONS] line carries) so captioned photos whose BestSeg is an image segment
 // are not wrongly pinned out of reranking. Non-semantic fields — Source,
 // PublishedAt and bare media filenames — never count as evidence.
 func isPureVisualBundle(b *recordBundle) bool {
@@ -531,7 +532,7 @@ func isPureVisualBundle(b *recordBundle) bool {
 	add(title)
 	add(caption)
 	if m := b.CommonMetadata; m != nil {
-		for _, list := range [][]string{m.Subjects, m.Tags, m.Place, m.Country, m.Author} {
+		for _, list := range [][]string{m.Subjects, m.Tags, m.Place, m.Country, m.Author, m.Persons} {
 			for _, v := range list {
 				add(v)
 			}

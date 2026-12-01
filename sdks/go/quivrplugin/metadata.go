@@ -26,7 +26,8 @@ type CommonMetadata struct {
 	Place       []string `json:"place,omitempty"`
 	// Persons names the people shown in the media (Plugin API 0.25), such as
 	// IPTC PersonInImage: never people only mentioned in the text. Emit it only
-	// from a plugin whose plugin_api range starts at 0.25.0 or later.
+	// from a plugin whose plugin_api range starts at 0.25.0 or later: the engine
+	// refuses it (invalid_extension) from a range admitting an older version.
 	Persons []string `json:"persons,omitempty"`
 }
 
