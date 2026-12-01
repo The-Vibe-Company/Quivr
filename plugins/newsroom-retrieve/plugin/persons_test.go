@@ -113,7 +113,7 @@ func TestPhotoSurrogatePersonsSection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := buildMultimodalRequest(cfg, "Obama president", []*recordBundle{b})
+	req := buildMultimodalRequest(cfg, "Obama president", []*recordBundle{b}, nil)
 	if len(req.Documents) != 1 || !strings.HasPrefix(req.Documents[0].Text, "[TITLE] Foreign ministers meet in Marseille\n[PERSONS] John Kerry\n[CAPTION] ") {
 		t.Fatalf("VLM document text %q", req.Documents[0].Text)
 	}

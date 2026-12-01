@@ -181,6 +181,9 @@ type configuration struct {
 	BM25SoftAndRatio      float64 `json:"bm25_soft_and_ratio"`
 	BM25SoftAndMinAspects int     `json:"bm25_soft_and_min_aspects"`
 
+	// Lexical coverage scaling of the BM25 legs (opt-in: 0 disables).
+	LexicalCoveragePower float64 `json:"lexical_coverage_power"`
+
 	// Separate visual_full and joint image calibration buckets (opt-in).
 	SplitVisualJointBuckets bool    `json:"split_visual_joint_buckets"`
 	CARZJointMu             float64 `json:"carz_joint_mu"`
@@ -1225,6 +1228,10 @@ func fuseAndScoreWithVisualDetailed(
 
 	// Primary BM25 leg.
 	lexStats := computeLegStats(lexicalFull)
+	lexScale := 1.0
+	if req != nil {
+		lexScale = cfg.lexicalCoverageScale(req.Query.Text, lexicalFull)
+	}
 	for i, c := range lexicalFull {
 		b := getBundle(c, false)
 		if !b.HasLexical || c.Score > b.LexicalScore {
@@ -1351,7 +1358,7 @@ func fuseAndScoreWithVisualDetailed(
 			legs++
 		}
 		if b.HasLexical {
-			fused += cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, cfg.fusionSpec(b.effectiveModality()))
+			fused += lexScale * cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, cfg.fusionSpec(b.effectiveModality()))
 			legs++
 		}
 		for li, el := range extras {
@@ -1374,7 +1381,11 @@ func fuseAndScoreWithVisualDetailed(
 						fused += el.Weight * bestCal
 					}
 				} else {
-					fused += el.Weight * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.fusionSpec(b.effectiveModality()))
+					w := el.Weight
+					if el.Name == legLexView {
+						w *= lexScale
+					}
+					fused += w * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.fusionSpec(b.effectiveModality()))
 				}
 				legs++
 			}
@@ -1879,7 +1890,11 @@ func (r retriever) applyDeepRerankWithState(
 				HasVisualScore: hasVis,
 			}
 		}
-		blended, protected := visualAwareBlend(scores, baseScores, info, cfg.blendParams(gateLo, gateHi))
+		bp := cfg.blendParams(gateLo, gateHi)
+		if len(vlmScored) > 0 { // the margins replaced the photos' scores
+			bp.ExtraGate = vlmGateMargins(cfg, reranked, rawVLM)
+		}
+		blended, protected := visualAwareBlend(scores, baseScores, info, bp)
 		applyCaptionlessVLMWeight(cfg.RerankCaptionlessVLMWeight, blended, protected, scores, baseScores, reranked, vlmScored, vlmImageOnly)
 		if pen := cfg.entityGate(req.Query.Text, reranked); pen != nil {
 			for i := range blended {

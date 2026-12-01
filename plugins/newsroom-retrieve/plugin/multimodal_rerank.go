@@ -464,12 +464,11 @@ func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores 
 		return 0
 	}
 	vlm := make([]float64, len(idx))
-	text := make([]float64, len(idx))
 	for j, i := range idx {
-		vlm[j], text[j] = margins[scored[i]], scores[i]
+		vlm[j] = margins[scored[i]]
 	}
 	vMean, vSD := meanSD(vlm)
-	tMean, tSD := meanSD(text)
+	tMean, tSD := textAnchor(scored, scores, idx)
 	if !(vSD > 1e-9) || math.IsNaN(tMean) {
 		return 0
 	}
@@ -480,6 +479,73 @@ func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores 
 		scores[i] = tMean + tSD*(vlm[j]-vMean)/vSD
 	}
 	return len(idx)
+}
+
+// vlmGateMargins returns the VLM's own yes/no margins of the head photos it
+// scored, for the confidence gate. On a mixed window overlayMultimodalMargins
+// maps them onto the text reranker's scale by their z-score, which keeps the
+// VLM's order but not its verdict: when the text reranker finds the whole head
+// irrelevant (uncaptioned photos, a caption that only shares a false friend
+// with the query), a photo the VLM is sure about still lands under the gate,
+// and the search keeps its Stage-1 order. Both rerankers emit yes/no logit
+// margins, so the gate reads the VLM's too. With the affine bridge the photos'
+// scores already are the calibrated margins, and in "prob" space the gate is
+// off, so it returns nil there.
+func vlmGateMargins(cfg configuration, head []*recordBundle, rawVLM map[*recordBundle]float64) []float64 {
+	if cfg.multimodalBridgeEnabled() || cfg.RerankScoreSpace != "logit" || len(rawVLM) == 0 {
+		return nil
+	}
+	var out []float64
+	for _, b := range head {
+		if m, ok := rawVLM[b]; ok {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// textAnchor returns the mean and spread of the text reranker scores the VLM
+// margins are mapped onto. Only scores the text reranker could form from text
+// count: a photo without caption, title, persons or metadata is sent as the
+// no-caption marker, so its text score is the same "cannot judge" value for
+// every such photo and would pin the VLM's verdicts to it (and keep the
+// confidence gate shut) on a head of uncaptioned photos. The anchor is the
+// readable VLM photos when there are at least two, else every readable
+// document of the scored set (a single one centres the photos on its score
+// and the caller keeps the VLM's own spread), else (nothing readable) all the
+// VLM photos.
+func textAnchor(scored []*recordBundle, scores []float64, idx []int) (float64, float64) {
+	pick := func(cands []int) []float64 {
+		var out []float64
+		for _, i := range cands {
+			if textJudgeable(scored[i]) {
+				out = append(out, scores[i])
+			}
+		}
+		return out
+	}
+	if anchor := pick(idx); len(anchor) >= 2 {
+		return meanSD(anchor)
+	}
+	all := make([]int, len(scored))
+	for i := range all {
+		all[i] = i
+	}
+	if anchor := pick(all); len(anchor) >= 1 {
+		return meanSD(anchor)
+	}
+	text := make([]float64, len(idx))
+	for j, i := range idx {
+		text[j] = scores[i]
+	}
+	return meanSD(text)
+}
+
+// textJudgeable reports whether the text reranker saw any text for b: true for
+// articles and for photos whose surrogate is not the no-caption marker.
+func textJudgeable(b *recordBundle) bool {
+	s, isPhoto := buildPhotoSurrogate(b, 4000)
+	return !isPhoto || s != photoNoCaptionMarker
 }
 
 func meanSD(xs []float64) (float64, float64) {

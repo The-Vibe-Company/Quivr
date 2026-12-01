@@ -489,6 +489,12 @@ configuration:
         maximum: 32
         default: 3
         description: Fewest distinct lexical query tokens for bm25_soft_and_ratio to apply.
+      lexical_coverage_power:
+        type: number
+        minimum: 0
+        maximum: 4
+        default: 0
+        description: Opt-in. Above 0, scales the fused contribution of the BM25 legs (primary and question view) by c^power, where c is the share of the query's content words found in at least one lexical candidate (title, text, passage, lead, metadata). A query whose words the corpus does not know, such as a French query over English captions, then cannot let a single shared word (a false friend like "basket") outweigh the visual and dense legs. Queries with fewer than two content words, and queries whose words all appear in the lexical candidates (c = 1), are never scaled; c is read from the returned candidates (lexical_k), not the whole corpus vocabulary. 0 keeps the plain fusion.
       split_visual_joint_buckets:
         type: boolean
         default: false
