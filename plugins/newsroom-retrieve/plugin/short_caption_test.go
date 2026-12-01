@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -736,6 +737,7 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				"rerank_multimodal_weak_caption":true,"rerank_multimodal_aspects":true,
 				"rerank_multimodal_depth_policy":"disagreement","rerank_multimodal_rescue_floor":0.45,
 				"visual_reserve_k":6,"rerank_visual_protect_tau":1.0,"rerank_visual_protect":0.65,"rerank_visual_protect_source":"visual_only",
+				"relevance_floor":-10,"rerank_query_snippets":true,"rerank_metadata_header":true,"rerank_photo_weight":0.8,"rerank_bimodal_div_lambda":0.2,
 				"rerank_photo_rich_runes":140,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":-30,"abstention_logit_floor":-2.0,
 				"genre_prior_weight":0.6,"entity_gate_strength":1.0,"split_visual_joint_buckets":true%s%s}`,
 				tei.srv.URL, mm.srv.URL, space, gap, championShortCaption)
@@ -829,6 +831,19 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				if set[id] {
 					t.Fatalf("junk photo %s must be dropped: %v", id, got)
 				}
+			}
+
+			req.Profile = "default"
+			fast := run()
+			if len(fast) <= len(got) {
+				t.Fatalf("fixture needs a shortened deep page: fast %v, deep %v", fast, got)
+			}
+			req.Profile = "deep"
+			req.Configuration = json.RawMessage(strings.TrimSuffix(cfgJSON, "}") +
+				fmt.Sprintf(`,"relevance_cutoff_fill":true,"relevance_fill_min_prefix":%d}`, len(got)))
+			want := append(slices.Clone(got), slices.DeleteFunc(fast, func(id string) bool { return set[id] })...)
+			if filled := run(); !slices.Equal(filled, want) {
+				t.Fatalf("expected surviving deep prefix followed by distinct fast hits: got %v, want %v", filled, want)
 			}
 		})
 	}

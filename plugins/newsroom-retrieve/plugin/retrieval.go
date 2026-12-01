@@ -129,6 +129,7 @@ type configuration struct {
 	RelevanceCutoffConf    float64  `json:"relevance_cutoff_conf"`
 	RelevanceCutoffMinKeep int      `json:"relevance_cutoff_min_keep"`
 	RelevanceCutoffFill    bool     `json:"relevance_cutoff_fill"`
+	RelevanceFillMinPrefix int      `json:"relevance_fill_min_prefix"`
 	TailDropGap            float64  `json:"tail_drop_gap"`
 
 	// Multimodal (photo + caption) VLM reranking (opt-in: an empty endpoint
@@ -425,6 +426,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if !(cfg.TailDropGap >= 0 && cfg.TailDropGap <= 50) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "tail_drop_gap must be between 0 and 50")
 	}
+	if cfg.RelevanceFillMinPrefix < 0 || cfg.RelevanceFillMinPrefix > maxCandidates {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "relevance_fill_min_prefix must be between 0 and 400")
+	}
 	if cfg.RerankMultimodalDepthPolicy == "" {
 		cfg.RerankMultimodalDepthPolicy = multimodalDepthFixed
 	}
@@ -632,7 +636,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 					}
 				}
 				eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned)
-				return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit), req.Limit), nil
+				return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix), req.Limit), nil
 			}
 		}
 
@@ -658,7 +662,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil)
-	return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit), req.Limit), nil
+	return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix), req.Limit), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder

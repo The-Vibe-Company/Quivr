@@ -610,8 +610,8 @@ func finalizeDeepCutoffsWithVLM(
 
 // fillShortDeepResults keeps the eligible deep prefix and fills from the
 // returned fast page. An empty ranking is the cutoff's abstention decision.
-func fillShortDeepResults(eligible, fastPage []*recordBundle, limit int) []*recordBundle {
-	if len(eligible) == 0 || len(eligible) >= limit || len(fastPage) == 0 {
+func fillShortDeepResults(eligible, fastPage []*recordBundle, limit, minPrefix int) []*recordBundle {
+	if len(eligible) < max(1, minPrefix) || len(eligible) >= limit || len(fastPage) == 0 {
 		return eligible
 	}
 	seen := make(map[*recordBundle]bool, len(eligible))
