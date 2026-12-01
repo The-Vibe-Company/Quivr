@@ -8,7 +8,9 @@ This page lists what Quivr 2.0 does not do, and the limits you are most likely t
 
 ## What Quivr does not do
 
-- **Media support.** Image search requires an image-capable deployment. See [Search images](/guides/search-images). The shipped search plugins support text and images. The PDF reader extracts selectable text. Quivr can store scanned PDFs, but the bundled reader has no optical character recognition (OCR).
+- **Audio and video.** No shipped plugin searches audio or video contents. [Image search](/guides/search-images) requires an image-capable deployment.
+- **Scanned PDFs.** The [PDF reader](/plugins/pdf-text) extracts selectable text and has no optical character recognition (OCR). Run OCR before ingestion to make scanned pages searchable.
+- **Microsoft 365 mail.** Search covers the subject and body. The connector can store attachment files, but their text is not extracted for mail search.
 - **Files it can read.** Text files (`text/*`) are read directly. Other file types need a reader plugin; Quivr ships one for PDF. Anything else is refused.
 - **No user accounts, quotas or billing.** Quivr is an engine: an API key belongs to an organization, not to a person. Your application manages its users, their limits and what they pay.
 - **No emails or push notifications to people.** Quivr records matches and can send webhooks to your system; telling people is your application's job.
