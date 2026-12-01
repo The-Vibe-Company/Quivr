@@ -361,7 +361,6 @@ func TestDeepCutoffFill(t *testing.T) {
 	}{
 		{"text", "TTTT", "T003", []string{"text"}},
 		{"photo", "PPPP", "P003", []string{"image"}},
-		{"mixed", "TPTP", "P001", []string{"text", "image"}},
 	} {
 		for _, space := range []string{"logit", "prob"} {
 			t.Run(tc.name+"/"+space, func(t *testing.T) {

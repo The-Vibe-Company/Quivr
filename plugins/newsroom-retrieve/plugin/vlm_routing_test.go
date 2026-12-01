@@ -430,40 +430,16 @@ func TestVisualReservePromotesPureVisualPhotosIntoWindowAndVLM(t *testing.T) {
 	}
 }
 
-func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
+// TestConditionalVLMSkipVetoes checks the conditions that require a VLM
+// verdict. TestAllKnobsOnComposition owns the positive skip contract through
+// Search in the logit/work-shedding/conditional case and checks that the
+// corresponding probability case still invokes the VLM.
+func TestConditionalVLMSkipVetoes(t *testing.T) {
 	req := deepReq("harbour cranes", "image")
 	r := retriever{client: newRerankHTTPClient()}
 
-	// Case 1: High-confidence top-3 caption margins (>= 4.5) and no reserved
-	// pure-visual disagreement -> VLM is skipped.
-	t.Run("skips_on_confident_top3_captions", func(t *testing.T) {
-		tei := newTEI(t, func(_ string, idx int) float64 {
-			if idx < 3 {
-				return 5.5 - 0.3*float64(idx) // 5.5, 5.2, 4.9 >= 4.5
-			}
-			return -1.0
-		})
-		mm := newMMServer(t, func(photo int) float64 { return float64(photo) })
-		cfg := mmConfig(t, tei.srv.URL, mm.srv.URL, `,"rerank_multimodal_skip_4b_margin":4.5,"visual_reserve_k":2`)
-		photos := []*recordBundle{
-			vlmPhotoWithScores(0, 0.85, 9, 0.95, true, "Harbour cranes A"),
-			vlmPhotoWithScores(1, 0.82, 8, 0.90, true, "Harbour cranes B"),
-			vlmPhotoWithScores(2, 0.80, 7, 0.85, true, "Harbour cranes C"),
-			vlmPhotoWithScores(3, 0.50, 1, 0.50, true, "Other harbour scene"),
-		}
-		out, meta, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), photos, cascadeTierFull, fusedPureVisual(t, photos))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if mm.calls() != 0 || !meta.MultimodalSkipped || !strings.Contains(out[0].Explanation, "mm_skip") {
-			t.Fatalf("expected VLM skip, got calls=%d skipped=%v exp=%q", mm.calls(), meta.MultimodalSkipped, out[0].Explanation)
-		}
-	})
-
-	// Case 1b: the same confident captions never skip the VLM when a candidate
-	// has a weak caption (the text reranker cannot judge it), when it has a
-	// short caption routed image-only, or when aspects are requested for an
-	// "<entity> <descriptor>" query (the caption-names-the-person trap).
+	// Even with confident text scores, weak or image-only captions and an
+	// aspect request each require a visual verdict.
 	for _, tc := range []struct {
 		name, query, extra, caption string
 	}{
@@ -507,7 +483,7 @@ func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
 		})
 	}
 
-	// Case 2: Low top-3 caption margin (< 4.5) -> VLM runs.
+	// Low top-three caption margins require VLM.
 	t.Run("runs_vlm_when_top3_below_margin", func(t *testing.T) {
 		tei := newTEI(t, func(_ string, idx int) float64 {
 			if idx < 2 {
@@ -532,7 +508,7 @@ func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
 		}
 	})
 
-	// Case 3: Top-3 captions are >= 4.5, BUT a reserved pure-visual candidate
+	// Top-3 captions are >= 4.5, BUT a reserved pure-visual candidate
 	// has a generic caption (text score -2.0) -> disagreement forces VLM to run!
 	t.Run("runs_vlm_when_reserved_pure_visual_disagrees", func(t *testing.T) {
 		tei := newTEI(t, func(doc string, _ int) float64 {
