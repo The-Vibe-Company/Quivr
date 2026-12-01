@@ -43,8 +43,17 @@ if [ "${GITHUB_ACTIONS:-}" = true ]; then
   export GOPROXY=off
 fi
 
+check_go_module() (
+  cd "$root/$1"
+  echo "Go vet: $1"
+  "$GO" vet ./...
+  echo "Go unit tests: $1"
+  # Emit fresh unit-test execution evidence even when the Go cache is warm.
+  GO="$GO" GOFLAGS="${GOFLAGS:+$GOFLAGS }-count=1" python3 "$root/scripts/check.py" --go "$1"
+)
+
 python3 sdks/go/scripts/sync_schemas.py --check
-(cd sdks/go && "$GO" vet ./... && GO="$GO" python3 "$root/scripts/check.py" --go "$PWD")
+check_go_module sdks/go
 
 quivr=$(GO="$GO" python3 "$root/scripts/go_bin_cache.py" ensure --name quivr --cwd "$root" --package ./cmd/quivr --materialize "$work/quivr-go")
 (cd "$root/sdks/go" && "$GO" build -o "$work/go-conformance-peer" ./quivrplugin/testdata/conformance)
@@ -84,7 +93,7 @@ for mod in "$root"/plugins/*/go.mod; do
   [ -e "$mod" ] || continue
   dir=$(dirname "$mod"); id=$(basename "$dir")
   cd "$dir"
-  "$GO" vet ./... && GO="$GO" python3 "$root/scripts/check.py" --go "$PWD"
+  check_go_module "plugins/$id"
   "$GO" build -o /dev/null .
   if [ "$id" = multimodal-embed ]; then
     python3 "$root/scripts/multimodal_embed_plugin.py" --quivr "$quivr" --out "$work/multimodal-embed"
@@ -132,4 +141,4 @@ for mod in "$root"/plugins/*/go.mod; do
 done
 
 # Multi-call Go plugins bundle (deploy/plugins): vet and test role dispatch/builds.
-(cd "$root/deploy/plugins" && "$GO" vet ./... && GO="$GO" python3 "$root/scripts/check.py" --go "$PWD")
+check_go_module deploy/plugins

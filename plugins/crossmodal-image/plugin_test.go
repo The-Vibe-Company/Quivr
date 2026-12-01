@@ -131,6 +131,13 @@ func TestNormalizerPreservesBlobAndExtractsMetadata(t *testing.T) {
 	}
 }
 
+func textQueryRequest(configuration json.RawMessage, space, text string) *quivrplugin.QueryRequest {
+	req := &quivrplugin.QueryRequest{Configuration: configuration, Space: space}
+	req.Query.Modality = "text"
+	req.Query.Text = text
+	return req
+}
+
 func TestNaturalLanguageQueriesRankMatchingImagesAndGridRegions(t *testing.T) {
 	redSquare := makePNG(t, 32, 32, func(x, y int) color.NRGBA {
 		return color.NRGBA{R: 235, G: 25, B: 25, A: 255}
@@ -165,25 +172,11 @@ func TestNaturalLanguageQueriesRankMatchingImagesAndGridRegions(t *testing.T) {
 		t.Fatalf("unexpected full region: %+v", redSegs)
 	}
 
-	qRed, err := pl.EmbedQuery(context.Background(), &quivrplugin.QueryRequest{
-		Configuration: json.RawMessage(`{}`),
-		Space:         visionSpaceID,
-		Query: struct {
-			Modality string `json:"modality"`
-			Text     string `json:"text"`
-		}{Modality: "text", Text: "red square signal marker"},
-	})
+	qRed, err := pl.EmbedQuery(context.Background(), textQueryRequest(json.RawMessage(`{}`), visionSpaceID, "red square signal marker"))
 	if err != nil {
 		t.Fatalf("EmbedQuery red: %v", err)
 	}
-	qBlue, err := pl.EmbedQuery(context.Background(), &quivrplugin.QueryRequest{
-		Configuration: json.RawMessage(`{}`),
-		Space:         visionSpaceID,
-		Query: struct {
-			Modality string `json:"modality"`
-			Text     string `json:"text"`
-		}{Modality: "text", Text: "dark blue wide coastal landscape"},
-	})
+	qBlue, err := pl.EmbedQuery(context.Background(), textQueryRequest(json.RawMessage(`{}`), visionSpaceID, "dark blue wide coastal landscape"))
 	if err != nil {
 		t.Fatalf("EmbedQuery blue: %v", err)
 	}
@@ -205,14 +198,7 @@ func TestNaturalLanguageQueriesRankMatchingImagesAndGridRegions(t *testing.T) {
 	if len(gridSegs) != 5 {
 		t.Fatalf("expected 5 regions (full + 2x2), got %d", len(gridSegs))
 	}
-	qTopLeftRed, err := pl.EmbedQuery(context.Background(), &quivrplugin.QueryRequest{
-		Configuration: json.RawMessage(`{}`),
-		Space:         visionSpaceID,
-		Query: struct {
-			Modality string `json:"modality"`
-			Text     string `json:"text"`
-		}{Modality: "text", Text: "red top left region"},
-	})
+	qTopLeftRed, err := pl.EmbedQuery(context.Background(), textQueryRequest(json.RawMessage(`{}`), visionSpaceID, "red top left region"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -287,14 +273,7 @@ func TestHTTPBackendAuthAndErrorScrubbing(t *testing.T) {
 	if len(segs) != 1 || gotAuth != "Bearer super-secret-token" {
 		t.Fatalf("unexpected http result: len=%d auth=%q", len(segs), gotAuth)
 	}
-	qVec, err := pl.EmbedQuery(context.Background(), &quivrplugin.QueryRequest{
-		Configuration: cfg,
-		Space:         externalSpaceID,
-		Query: struct {
-			Modality string `json:"modality"`
-			Text     string `json:"text"`
-		}{Modality: "text", Text: "blue sky"},
-	})
+	qVec, err := pl.EmbedQuery(context.Background(), textQueryRequest(cfg, externalSpaceID, "blue sky"))
 	if err != nil || len(qVec) != vectorDims {
 		t.Fatalf("http EmbedQuery: err=%v len=%d", err, len(qVec))
 	}
@@ -305,14 +284,7 @@ func TestHTTPBackendAuthAndErrorScrubbing(t *testing.T) {
 	// Verify backend error responses never leak secret tokens or backend URLs.
 	for _, status := range []int{http.StatusUnauthorized, http.StatusInternalServerError} {
 		failStatus = status
-		_, err = pl.EmbedQuery(context.Background(), &quivrplugin.QueryRequest{
-			Configuration: cfg,
-			Space:         externalSpaceID,
-			Query: struct {
-				Modality string `json:"modality"`
-				Text     string `json:"text"`
-			}{Modality: "text", Text: "blue sky"},
-		})
+		_, err = pl.EmbedQuery(context.Background(), textQueryRequest(cfg, externalSpaceID, "blue sky"))
 		if err == nil {
 			t.Fatalf("status %d: expected error", status)
 		}
@@ -346,14 +318,7 @@ func TestHTTPBackendAuthAndErrorScrubbing(t *testing.T) {
 	}))
 	defer retrySrv.Close()
 	retryCfg := json.RawMessage(`{"backend":"http","base_url":"` + retrySrv.URL + `","auth":"none"}`)
-	_, err = pl.EmbedQuery(context.Background(), &quivrplugin.QueryRequest{
-		Configuration: retryCfg,
-		Space:         externalSpaceID,
-		Query: struct {
-			Modality string `json:"modality"`
-			Text     string `json:"text"`
-		}{Modality: "text", Text: "blue sky"},
-	})
+	_, err = pl.EmbedQuery(context.Background(), textQueryRequest(retryCfg, externalSpaceID, "blue sky"))
 	if err == nil || queryAttempts != 1 {
 		t.Fatalf("EmbedQuery should fail fast on 1 attempt: err=%v attempts=%d", err, queryAttempts)
 	}
