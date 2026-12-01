@@ -493,6 +493,10 @@ configuration:
         maximum: 32
         default: 3
         description: Fewest distinct lexical query tokens for bm25_soft_and_ratio to apply.
+      photo_phrase_lexical:
+        type: boolean
+        default: false
+        description: Reweight image-only BM25 candidates using capped content-term coverage and ordered caption proximity. This also scores the translated leg when enabled.
       lexical_coverage_power:
         type: number
         minimum: 0

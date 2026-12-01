@@ -182,6 +182,7 @@ type configuration struct {
 	// Soft-AND BM25 keyword match (opt-in: 0 keeps the plain or).
 	BM25SoftAndRatio      float64 `json:"bm25_soft_and_ratio"`
 	BM25SoftAndMinAspects int     `json:"bm25_soft_and_min_aspects"`
+	PhotoPhraseLexical    bool    `json:"photo_phrase_lexical"`
 
 	// Lexical coverage scaling of the BM25 legs (opt-in: 0 disables).
 	LexicalCoveragePower float64 `json:"lexical_coverage_power"`
@@ -1270,6 +1271,11 @@ func fuseAndScoreWithVisualDetailed(
 	if req != nil {
 		lexScale = cfg.lexicalCoverageScale(req.Query.Text, lexicalFull)
 	}
+	usePhotoPhrases := cfg.PhotoPhraseLexical && req != nil && isImageOnlyScope(req.Scope.Modalities) && !isImageQuery(req)
+	var nativePhrase, translatedPhrase photoLexicalQuery
+	if usePhotoPhrases {
+		nativePhrase = cfg.photoLexicalQuery(req.Query.Text)
+	}
 	for i, c := range lexicalFull {
 		b := getBundle(c, false)
 		if !b.HasLexical || c.Score > b.LexicalScore {
@@ -1284,7 +1290,8 @@ func fuseAndScoreWithVisualDetailed(
 		}
 	}
 
-	// Secondary query-view legs (question-stripped dense & BM25).
+	// Secondary query-view and translated BM25 legs.
+	var translatedRecords []quivrplugin.Candidate
 	extraStats := make([]legStats, len(extras))
 	extraWeights := make([]float64, len(extras))
 	extraModStats := make([]map[string]modalityBucket, len(extras))
@@ -1300,6 +1307,10 @@ func fuseAndScoreWithVisualDetailed(
 			extraWeights[li] *= lexScale
 		case legLexTranslated:
 			extraWeights[li] *= cfg.lexicalCoverageScale(el.Query, records)
+			if usePhotoPhrases {
+				translatedPhrase = cfg.photoLexicalQuery(el.Query)
+				translatedRecords = records
+			}
 		}
 		for i, c := range records {
 			b := getBundle(c, fromDense)
@@ -1404,7 +1415,12 @@ func fuseAndScoreWithVisualDetailed(
 			legs++
 		}
 		if b.HasLexical {
-			fused += lexScale * cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, cfg.fusionSpec(b.effectiveModality()))
+			spec := cfg.fusionSpec(b.effectiveModality())
+			score := normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, spec)
+			if nativePhrase.minimum > 0 {
+				score = nativePhrase.score(lexicalFull[b.LexicalRank-1], score, spec)
+			}
+			fused += lexScale * cfg.LexicalWeight * score
 			legs++
 		}
 		for li, el := range extras {
@@ -1427,7 +1443,12 @@ func fuseAndScoreWithVisualDetailed(
 						fused += el.Weight * bestCal
 					}
 				} else {
-					fused += extraWeights[li] * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.fusionSpec(b.effectiveModality()))
+					spec := cfg.fusionSpec(b.effectiveModality())
+					score := normalizeLegScore(h.Score, h.Rank, extraStats[li], spec)
+					if el.Name == legLexTranslated && translatedPhrase.minimum > 0 {
+						score = translatedPhrase.score(translatedRecords[h.Rank-1], score, spec)
+					}
+					fused += extraWeights[li] * score
 				}
 				legs++
 			}

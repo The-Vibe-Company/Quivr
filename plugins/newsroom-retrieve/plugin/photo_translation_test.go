@@ -33,9 +33,12 @@ func TestPhotoQueryTranslationStaysInBM25(t *testing.T) {
 			defer translator.Close()
 			tei := newTEI(t, func(string, int) float64 { return 0.6 })
 			mm := newMMServer(t, func(i int) float64 { return float64(i) })
-			extra := fmt.Sprintf(`,"photo_bm25_translation_endpoint":%q,"rerank_score_space":%q,"lexical_coverage_power":1`, translator.URL, scoreSpace)
-			req := photoOnlyRequest(tei.srv.URL, mm.srv.URL, extra, 3)
+			extra := fmt.Sprintf(`,"photo_bm25_translation_endpoint":%q,"rerank_score_space":%q,"lexical_coverage_power":1,"clean_lexical_query":true,"bm25_soft_and_ratio":0.66,"bm25_soft_and_min_aspects":2,"lexical_view_mode":"question","dense_view_mode":"question","fusion":"rrf"`, translator.URL, scoreSpace)
+			const phrase = `,"photo_phrase_lexical":true`
+			req := photoOnlyRequest(tei.srv.URL, mm.srv.URL, extra+phrase, 4)
 			photos := req.Served[0].Candidates
+			photos[2].Text = "Children wait at a park. They watch basketball practice."
+			photos[3].Text = "Children playing basketball indoors."
 			req.Round, req.Query.Text, req.Query.Mode = 1, query, "hybrid"
 			req.Served = nil
 			r := retriever{client: newRerankHTTPClient()}
@@ -54,19 +57,44 @@ func TestPhotoQueryTranslationStaysInBM25(t *testing.T) {
 				if got.Primitive != want.primitive || got.QueryText != want.text {
 					t.Fatalf("leg %d = %+v, want %s %q", i, got, want.primitive, want.text)
 				}
+				candidates := photos[i : i+1]
+				if want.text == english {
+					candidates = photos[i:]
+				}
 				req.Served = append(req.Served, quivrplugin.ServedRequest{
-					Round: 1, RequestIndex: i, Request: got, Candidates: photos[i : i+1],
+					Round: 1, RequestIndex: i, Request: got, Candidates: candidates,
 				})
 			}
 
-			req.Round = 2
+			req.Round, req.Profile = 2, "default"
+			withoutPhrase := *req
+			withoutPhrase.Configuration = photoOnlyRequest(tei.srv.URL, mm.srv.URL, extra, 4).Configuration
+			for _, test := range []struct {
+				request              *quivrplugin.SearchRequest
+				wantFirst, wantLater string
+			}{
+				{&withoutPhrase, "P002", "P003"},
+				{req, "P003", "P002"},
+			} {
+				stage1, err := r.Search(context.Background(), test.request)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ids := rankIDs(stage1)
+				first, later := slices.Index(ids, test.wantFirst), slices.Index(ids, test.wantLater)
+				if first < 0 || later < 0 || first >= later {
+					t.Fatalf("stage-1 order %v: want %s before %s", ids, test.wantFirst, test.wantLater)
+				}
+			}
+
+			req.Profile = "deep"
 			answer, err := r.Search(context.Background(), req)
 			if err != nil {
 				t.Fatal(err)
 			}
 			got := rankIDs(answer)
 			slices.Sort(got)
-			if want := []string{"P000", "P001", "P002"}; !slices.Equal(got, want) {
+			if want := []string{"P000", "P001", "P002", "P003"}; !slices.Equal(got, want) {
 				t.Fatalf("ranking must fuse candidates from all legs, got %v, want %v", got, want)
 			}
 			mm.mu.Lock()
@@ -141,7 +169,7 @@ func TestPhotoOptionsPreserveBilingualTextSearch(t *testing.T) {
 				}
 				for _, query := range []string{"basketball coach near a school", "entraîneur de basket devant une école"} {
 					off := run(query, "")
-					on := run(query, fmt.Sprintf(`,"photo_bm25_translation_endpoint":%q`, translator.URL))
+					on := run(query, fmt.Sprintf(`,"photo_bm25_translation_endpoint":%q,"photo_phrase_lexical":true`, translator.URL))
 					if !bytes.Equal(off, on) {
 						t.Fatalf("photo options changed %q: got %s, want %s", query, on, off)
 					}
