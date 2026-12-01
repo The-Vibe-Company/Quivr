@@ -21,9 +21,12 @@ from urllib.request import build_opener, ProxyHandler, HTTPRedirectHandler
 PLUGIN_ROOT = pathlib.Path('/app/plugins')
 PLUGIN_PYTHON = '/opt/quivr-plugins/bin/python'
 PLUGINS = [
+    # newsml-g2 speaks Plugin API 0.25 (signed calls since 0.14): api and worker sign
+    # every call to it with its packaged ring (engine_signing_environment).
     {'id': 'newsml-g2', 'module': 'newsml_g2', 'port': 9905, 'always': True,
      'routes': [{'media_type': 'application/vnd.iptc.g2.newsitem+xml', 'mode': 'required'},
-                {'media_type': 'application/vnd.iptc.g2.newsmessage+xml', 'mode': 'required'}]},
+                {'media_type': 'application/vnd.iptc.g2.newsmessage+xml', 'mode': 'required'}],
+     'signing_id': 'newsml-g2'},
     {'id': 'pdf-text', 'module': 'pdf_text', 'port': 9900,
      'routes': [{'media_type': 'application/pdf', 'mode': 'required'}]},
     # TYPESAFE_API_KEY, or ALERTS_CLASSIFY_URL with its ALERTS_CLASSIFY_* settings (CLASSIFY_VARIABLES), lets
@@ -582,7 +585,7 @@ def engine_signing_environment(env):
         raise ValueError('Invalid engine plugin signing configuration: duplicate JSON member in QUIVR_ENGINE_PLUGIN_KEYS') from None
     except (ValueError, TypeError):
         raise ValueError('Invalid engine plugin signing configuration') from None
-    for connector in runtime_connectors(env):
+    for connector in [*runtime_connectors(env), *PLUGINS]:
         plugin_id = connector.get('signing_id')
         if plugin_id and plugin_id not in keys:
             secret = hmac.new(env['QUIVR_CURSOR_KEY'].encode(),
@@ -653,6 +656,8 @@ def sidecar_commands(env, role='worker', *, signing=None):
         child = {'PATH': env.get('PATH', '/usr/local/bin:/usr/bin:/bin'), 'PYTHONUNBUFFERED': '1',
                  'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(plugin['port']),
                  'QUIVR_PLUGIN_MANIFEST': str(directory / 'quivr-plugin.yaml')}
+        if plugin.get('signing_id'):
+            child['QUIVR_PLUGIN_SIGNING_KEYS'] = json.dumps(rings[plugin['signing_id']])
         child.update({name: env[name] for name in plugin.get('secrets', []) if env.get(name, '').strip()})
         if plugin['id'] == 'alerts':
             child.update(classify_environment(env))

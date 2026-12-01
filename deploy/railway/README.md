@@ -123,7 +123,7 @@ says, so feed instances keep polling. It logs `quivr-rss: serving connector.rss@
 
 The core image includes the [`NewsML-G2 normalizer`](../../plugins/newsml-g2/README.md), pinned by api and worker
 with required routes for `application/vnd.iptc.g2.newsitem+xml` and `application/vnd.iptc.g2.newsmessage+xml`.
-The worker runs it on `127.0.0.1:9905`, regardless of `QUIVR_DEMO_PLUGINS`: the always-pinned archive connector needs it.
+The worker runs it on `127.0.0.1:9905`, regardless of `QUIVR_DEMO_PLUGINS`: the always-pinned archive connector needs it. It speaks Plugin API 0.25, so its calls are signed with a ring derived from `QUIVR_CURSOR_KEY` (as for `image-metadata`) unless `QUIVR_ENGINE_PLUGIN_KEYS` names `newsml-g2`.
 
 ## Credential key (optional)
 

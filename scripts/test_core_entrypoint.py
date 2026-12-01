@@ -588,6 +588,9 @@ class CoreEntrypointTest(unittest.TestCase):
             self.assertEqual(child['QUIVR_PLUGIN_PORT'], '9905')
             self.assertEqual(child['QUIVR_PLUGIN_MANIFEST'], newsml['manifest'])
             self.assertFalse(set(ENV.values()) & set(child.values()))
+            # Plugin API 0.25 (signed calls): the sidecar verifies with the ring the engine signs with.
+            engine_rings = json.loads(core_entrypoint.engine_signing_environment(env)['QUIVR_ENGINE_PLUGIN_KEYS'])
+            self.assertEqual(json.loads(child['QUIVR_PLUGIN_SIGNING_KEYS']), engine_rings['newsml-g2'])
             self.assertNotIn('newsml-g2', {name for name, *_ in core_entrypoint.sidecar_commands(env, 'api')})
             connectors = [p for p in pins if p['endpoint'] in ('http://127.0.0.1:9920', 'http://127.0.0.1:9930')]
             self.assertEqual(connectors, [{'manifest': '/app/plugins/rss/quivr-plugin.yaml', 'endpoint': 'http://127.0.0.1:9920', 'configuration': {}},
@@ -689,6 +692,15 @@ class CoreEntrypointTest(unittest.TestCase):
             else:
                 self.assertIn(f'COPY {source.parent} /app/{source.parent}', dockerfile)
             ids.add(re.search(r'^id: (\S+)$', (ROOT / source).read_text(), re.M).group(1))
+        # Every pin whose range admits Plugin API 0.14 (signed_calls) or later gets an engine signing
+        # ring: without one, api and worker refuse to start (config_missing QUIVR_ENGINE_PLUGIN_KEYS).
+        rings = json.loads(core_entrypoint.engine_signing_environment({**ENV, 'QUIVR_DEMO_PLUGINS': '1'})['QUIVR_ENGINE_PLUGIN_KEYS'])
+        for pin in pins:
+            text = (ROOT / pathlib.PurePosixPath(pin['manifest']).relative_to('/app')).read_text()
+            low = re.search(r'plugin_api"?:\s*"?>=(\d+)\.(\d+)\.', text)
+            plugin_id = re.search(r'^"?id"?:\s*"?([^\s",]+)', text, re.M).group(1)
+            if low and (int(low.group(1)), int(low.group(2))) >= (0, 14):
+                self.assertIn(plugin_id, rings, pin['manifest'])
         self.assertEqual(ids, {'alerts', 'pdf-text', 'newsml-g2', 'connector.rss', 'connector.x_list', 'connector.m365_mail', 'connector.object_storage_archive', 'image-metadata', 'connector.object_storage_prefix', 'core.ingest', 'core.retrieve'})
         pdf = next(p for p in pins if 'pdf-text' in p['manifest'])
         self.assertEqual(pdf['routes'], [{'media_type': 'application/pdf', 'mode': 'required'}])
@@ -783,6 +795,7 @@ class CoreEntrypointTest(unittest.TestCase):
             'object-storage-archive': 'connector.object_storage_archive',
             'image-metadata': 'image-metadata',
             'object-storage-prefix': 'connector.object_storage_prefix',
+            'newsml-g2': 'newsml-g2',
         }
         self.assertEqual(json.loads(children['object-storage-archive']['QUIVR_PLUGIN_SIGNING_KEYS']), ring)
         secrets = set()
