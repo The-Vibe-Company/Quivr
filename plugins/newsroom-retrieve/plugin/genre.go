@@ -124,7 +124,8 @@ func documentListiness(b *recordBundle, phrases [][]string) float64 {
 // The weight is in z units: under the zscore blend (rerank_ranking "zscore")
 // final scores are z-scores and scale is 1; under the other rankings (rrf,
 // linear, rerank_only) scale is the standard deviation of the head's final
-// scores, so the penalty has the same relative strength on their scales.
+// scores, so the penalty has the same relative strength on their scales (a
+// flat head keeps the unit scale, so the prior can still break the tie).
 // When genre_prior_weight is 0 (default) or the query has no aspects, head is
 // untouched. Photo Records are never penalized.
 func applyGenrePrior(query string, head []*recordBundle, cfg configuration) {
@@ -161,7 +162,9 @@ func applyGenrePrior(query string, head []*recordBundle, cfg configuration) {
 		for i, b := range head {
 			finals[i] = b.FinalScore
 		}
-		_, scale = meanSD(finals)
+		if _, sd := meanSD(finals); sd > 1e-9 {
+			scale = sd
+		}
 	}
 	idfs := computePoolIDF(aspects, passageSets)
 	for pos, i := range textIdx {

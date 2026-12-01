@@ -453,8 +453,11 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 // anything was dropped also drops the never-reranked Stage-1 tail. A broad
 // query whose documents clear the floor and gap is untouched, and the result is
 // emptied only when relevance_cutoff_min_keep is 0. Scores are in
-// rerank_score_space (tail_drop_gap is bounded by 1 in "prob", see
-// readConfig); the rescue floor reads raw VLM margins, always logits.
+// rerank_score_space, so tail_drop_gap is on that scale: with a probability
+// endpoint in "prob" space scores lie in [0, 1] and a gap of 1 or more never
+// fires, while "prob" also passes through endpoints returning raw logits in
+// score, where logit-scale gaps apply. The rescue floor reads raw VLM
+// margins, always logits.
 func applyRelevanceCutoff(bundles []*recordBundle, cfg configuration) []*recordBundle {
 	return applyRelevanceCutoffWithVLM(bundles, cfg, nil, nil)
 }

@@ -290,6 +290,16 @@ func TestGenrePriorPenaltyScalesWithNonZScoreRankings(t *testing.T) {
 	if got := penalty("zscore", 0.01); got != z {
 		t.Fatalf("zscore penalty must not depend on the score scale: %v vs %v", got, z)
 	}
+	// A flat non-zscore head keeps the unit scale: the prior still demotes.
+	flatCfg, _ := readConfig(json.RawMessage(`{"genre_prior_weight":0.6,"rerank_ranking":"rerank_only"}`))
+	flat := head(1)
+	for _, b := range flat {
+		b.FinalScore = 2
+	}
+	applyGenrePrior(query, flat, flatCfg)
+	if math.Abs((2-flat[0].FinalScore)-z) > 1e-12 {
+		t.Fatalf("flat head penalty = %v, want the unit-scale %v", 2-flat[0].FinalScore, z)
+	}
 	_, sd := meanSD([]float64{1.5, 1.3, 0.2})
 	for _, ranking := range []string{"rrf", "linear", "rerank_only"} {
 		for _, scale := range []float64{1, 0.01} {

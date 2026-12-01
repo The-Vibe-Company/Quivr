@@ -603,7 +603,7 @@ configuration:
         minimum: 0
         maximum: 50
         default: 0
-        description: Opt-in top-1 logit drop gap cutoff in rerank_score_space (0 disables). When the top document clears relevance_cutoff_conf, drops reranked Records at rank >= relevance_cutoff_min_keep whose score trails top1 by more than tail_drop_gap (unless visually protected, neutral, or rescued by rerank_multimodal_rescue_floor), plus the unscored Stage-1 tail. The gap is measured from the reranker score of the Record ranked first by the blend. In "prob" score space it must be at most 1. Pinned preserve_rank photos are never dropped as unscored tail.
+        description: Opt-in top-1 logit drop gap cutoff in rerank_score_space (0 disables). When the top document clears relevance_cutoff_conf, drops reranked Records at rank >= relevance_cutoff_min_keep whose score trails top1 by more than tail_drop_gap (unless visually protected, neutral, or rescued by rerank_multimodal_rescue_floor), plus the unscored Stage-1 tail. The gap is measured from the reranker score of the Record ranked first by the blend, on the rerank_score_space scale (with a probability endpoint in "prob" space a gap of 1 or more never fires; "prob" pass-through of raw logits uses logit-scale gaps). Pinned preserve_rank photos are never dropped as unscored tail.
       genre_prior_weight:
         type: number
         minimum: 0
@@ -621,7 +621,7 @@ configuration:
       rerank_multimodal_weak_caption:
         type: boolean
         default: false
-        description: Opt-in weak_caption hint on VLM documents (false keeps the request body byte-identical; endpoints older than the hint reject the key). When true, a photo whose short caption shares no content word with the query (or, with rerank_multimodal_short_cap_io_runes, any caption that short) is flagged so an endpoint deployed with MM_WEAK_CAPTION_IMAGE_ONLY=on scores it on its pixels alone. Deploy the endpoint first.
+        description: Opt-in weak_caption hint on VLM documents (false keeps the request body byte-identical; endpoints older than the hint reject the key). When true and captions are sent (rerank_multimodal_send_caption), a photo whose caption is under 80 runes (or absent) and whose title, caption, place, country, subjects, tags and author share no content word with the query (or, with rerank_multimodal_short_cap_io_runes, whose caption has at most that many runes) is flagged so an endpoint deployed with MM_WEAK_CAPTION_IMAGE_ONLY=on scores it on its pixels alone. Deploy the endpoint first.
       rerank_multimodal_aspects:
         type: boolean
         default: false

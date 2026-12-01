@@ -420,11 +420,6 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if !(cfg.TailDropGap >= 0 && cfg.TailDropGap <= 50) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "tail_drop_gap must be between 0 and 50")
 	}
-	// In "prob" space reranker scores lie in [0, 1], so a larger gap can never
-	// fire: reject it instead of silently disabling the cutoff.
-	if cfg.RerankScoreSpace != "logit" && cfg.TailDropGap > 1 {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "tail_drop_gap must be at most 1 when rerank_score_space is \"prob\"")
-	}
 	if cfg.RerankMultimodalDepthPolicy == "" {
 		cfg.RerankMultimodalDepthPolicy = multimodalDepthFixed
 	}

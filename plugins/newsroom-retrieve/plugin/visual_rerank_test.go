@@ -442,14 +442,21 @@ func TestCutoffAndSkipKnobsAcrossPoolsAndScoreSpaces(t *testing.T) {
 		}
 	}
 
-	// A prob-space gap above 1 could never fire: it is rejected.
-	if _, err := readConfig(json.RawMessage(`{"rerank_score_space":"prob","tail_drop_gap":1.5}`)); err == nil {
-		t.Fatal("tail_drop_gap > 1 must be rejected in prob space")
+	// "prob" also passes through endpoints that return raw logits in score, so
+	// a gap above 1 is valid there (documented): it applies on the logit scale
+	// those scores carry, and never fires on true probabilities.
+	passThrough, err := readConfig(json.RawMessage(`{"rerank_score_space":"prob","tail_drop_gap":4.5,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":2}`))
+	if err != nil {
+		t.Fatalf("a logit-scale gap must stay valid in prob pass-through: %v", err)
 	}
-	for _, raw := range []string{`{"rerank_score_space":"prob","tail_drop_gap":1}`, `{"rerank_score_space":"logit","tail_drop_gap":4.5}`} {
-		if _, err := readConfig(json.RawMessage(raw)); err != nil {
-			t.Fatalf("%s: %v", raw, err)
-		}
+	logits := []*recordBundle{scoredBundle("a", false, 6), scoredBundle("b", false, 5), scoredBundle("c", false, -2)}
+	if got := recordIDs(applyRelevanceCutoffWithVLM(logits, passThrough, nil, nil)); got != "a,b" {
+		t.Fatalf("prob pass-through of raw logits kept %s, want a,b", got)
+	}
+	probs := []*recordBundle{scoredBundle("a", false, 0.99), scoredBundle("b", false, 0.5), scoredBundle("c", false, 0.01)}
+	probCfg, _ := readConfig(json.RawMessage(`{"rerank_score_space":"prob","tail_drop_gap":1.5,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":0.5}`))
+	if got := recordIDs(applyRelevanceCutoffWithVLM(probs, probCfg, nil, nil)); got != "a,b,c" {
+		t.Fatalf("a gap above 1 never fires on true probabilities, kept %s", got)
 	}
 }
 
