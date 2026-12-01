@@ -133,7 +133,6 @@ class ParseRequestTest(unittest.TestCase):
             'too many documents': dict(documents=[{'text': 'x'}] * 33),
             'no documents': dict(documents=[]),
             'empty document': dict(documents=[{}]),
-            'unknown document key': dict(documents=[{'text': 'x', 'url': 'http://example.invalid/a.jpg'}]),
             'both image forms': dict(documents=[{'image': {'data': b64(JPEG_MAGIC)}, 'image_base64': b64(JPEG_MAGIC)}]),
             'oversized image': dict(documents=[{'image_base64': b64(big)}]),
             'invalid base64': dict(documents=[{'image_base64': '***'}]),
@@ -148,13 +147,51 @@ class ParseRequestTest(unittest.TestCase):
             'edge too large': dict(max_image_edge=2048),
             'edge not int': dict(max_image_edge=512.0),
             'raw_score not bool': dict(raw_score=1),
-            'unknown top-level key': dict(model='x'),
+            'aspect_verify not bool': dict(aspect_verify=1),
+            'aspect_verify null': dict(aspect_verify=None),
+            'aspect_verify string': dict(aspect_verify='true'),
+            'weak_caption_image_only not bool': dict(weak_caption_image_only='on'),
+            'weak_caption_image_only null': dict(weak_caption_image_only=None),
+            'budget_ms zero': dict(budget_ms=0),
+            'budget_ms too large': dict(budget_ms=core.MM_MAX_BUDGET_MS + 1),
+            'budget_ms float': dict(budget_ms=250.0),
+            'budget_ms bool': dict(budget_ms=True),
+            'budget_ms string': dict(budget_ms='250'),
+            'budget_ms null': dict(budget_ms=None),
+            'unknown document key cannot stand in for content': dict(documents=[{'url': 'http://example.invalid/a.jpg'}]),
+            'image object without data': dict(documents=[{'image': {'media_type': 'image/jpeg'}}]),
         }
         for name, overrides in cases.items():
             with self.subTest(name), self.assertRaises(core.InvalidRequest):
                 self.parse(**overrides)
         with self.assertRaises(core.InvalidRequest):
             core.parse_multimodal_rerank_request(['not', 'an', 'object'])
+        for name, param in (('aspect_verify', 'aspect_verify'), ('weak_caption_image_only', 'weak_caption_image_only'),
+                            ('budget_ms', 'budget_ms')):
+            with self.subTest(param=name), self.assertRaises(core.InvalidRequest) as caught:
+                self.parse(**{name: 'x'})
+            self.assertEqual(caught.exception.param, param)
+
+    def test_unknown_keys_from_newer_plugins_are_ignored_at_every_level(self):
+        # Rule 9: a newer plugin may send keys this server does not know; they never change the request.
+        plain = self.parse(documents=[{'text': 'caption', 'image': {'data': b64(JPEG_MAGIC)}}],
+                           aspects=[{'text': 'harbour', 'role': 'entity'}])
+        noisy = self.parse(
+            model='x', future_knob={'nested': [1, 2]}, rerank_policy='v9',
+            documents=[{'text': 'caption', 'image': {'data': b64(JPEG_MAGIC), 'width': 640}, 'url': 'u',
+                        'thumbnail_version': 3}],
+            aspects=[{'text': 'harbour', 'role': 'entity', 'weight': 0.5}])
+        self.assertEqual(noisy, plain)
+
+    def test_opt_ins_default_off_and_parse_when_sent(self):
+        default = self.parse()
+        self.assertEqual((default.aspect_verify, default.weak_caption_image_only, default.budget_ms),
+                         (False, False, None))
+        request = self.parse(aspect_verify=True, weak_caption_image_only=True, budget_ms=400)
+        self.assertEqual((request.aspect_verify, request.weak_caption_image_only, request.budget_ms),
+                         (True, True, 400))
+        self.assertEqual(self.parse(budget_ms=core.MM_MAX_BUDGET_MS).budget_ms, core.MM_MAX_BUDGET_MS)
+        self.assertEqual(self.parse(budget_ms=1).budget_ms, 1)
 
 
 class PromptTest(unittest.TestCase):
@@ -341,6 +378,33 @@ class ResponseTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             core.mm_response_ranks([1.0], request)
 
+    def test_echo_fields_only_when_requested(self):
+        documents = (core.MultimodalDocument('t', JPEG_MAGIC), core.MultimodalDocument(None, JPEG_MAGIC, image_only=True))
+        plain = core.mm_response_ranks([1.0, 2.0], core.MultimodalRerankRequest('q', None, documents))
+        self.assertEqual([set(r) for r in plain], [{'index', 'score', 'raw_score', 'mode'}] * 2)
+        self.assertEqual([r['mode'] for r in plain], ['image_only', 'image_text'])
+        # A status passed for a request that did not opt in is not echoed: defaults stay byte-identical.
+        self.assertEqual(core.mm_response_ranks([1.0, 2.0], core.MultimodalRerankRequest('q', None, documents),
+                                                core.MM_ASPECT_VERIFIED), plain)
+        opted = core.MultimodalRerankRequest('q', None, documents, aspect_verify=True)
+        for status in (core.MM_ASPECT_VERIFIED, core.MM_ASPECT_DISABLED, core.MM_ASPECT_NO_ENTITY,
+                       core.MM_ASPECT_SKIPPED_BUDGET, core.MM_ASPECT_FAILED):
+            with self.subTest(status):
+                ranks = core.mm_response_ranks([1.0, 2.0], opted, status)
+                self.assertEqual([(r['aspect_verified'], r['aspect_status']) for r in ranks],
+                                 [(status == 'verified', status)] * 2)
+                self.assertEqual([{k: r[k] for k in plain[0]} for r in ranks], plain)
+        with self.assertRaises(RuntimeError):  # never guess which distribution an opted-in request got
+            core.mm_response_ranks([1.0, 2.0], opted)
+
+    def test_margins_cross_the_modal_boundary_with_their_status(self):
+        import pickle
+        margins = core.MultimodalMargins([1.0, -2.0], core.MM_ASPECT_FAILED)
+        for value in (pickle.loads(pickle.dumps(margins)), core.from_wire(margins)):
+            self.assertIsInstance(value, core.MultimodalMargins)
+            self.assertEqual((value, value.aspect_status), ([1.0, -2.0], 'failed'))
+        self.assertIsNone(core.MultimodalMargins([0.5]).aspect_status)
+
 
 class MultimodalBackend(FakeBackend):
     async def rerank_multimodal(self, request):
@@ -373,6 +437,7 @@ class RouteTest(unittest.IsolatedAsyncioTestCase):
         headers = [] if token is None else [(b'authorization', token.encode())]
         await app({'type': 'http', 'method': method, 'path': path, 'headers': headers}, receive, send)
         start, response = messages
+        self.last_raw = response['body']
         return start['status'], dict(start['headers']), json.loads(response['body']), backend
 
     async def test_disabled_answers_503_after_auth_and_never_calls_the_backend(self):
@@ -402,6 +467,9 @@ class RouteTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body, [{'index': 0, 'score': 1.5, 'raw_score': 1.5, 'mode': 'image_text'},
                                 {'index': 1, 'score': -2.0, 'raw_score': -2.0, 'mode': 'text'}])
+        # Byte-identical to the pre-handshake response when no opt-in is sent.
+        self.assertEqual(self.last_raw, b'[{"index": 0, "score": 1.5, "raw_score": 1.5, "mode": "image_text"}, '
+                                        b'{"index": 1, "score": -2.0, "raw_score": -2.0, "mode": "text"}]')
         ((kind, request),) = backend.calls
         self.assertEqual(kind, 'rerank_multimodal')
         self.assertEqual(request.documents[0].image, JPEG_MAGIC)
@@ -997,11 +1065,11 @@ ASPECTS = [{'text': 'Lena Varga', 'role': 'entity'}, {'text': 'portrait', 'role'
 
 
 class AspectParseTest(unittest.TestCase):
-    def parse(self, weak_caption_image_only=False, **overrides):
+    def parse(self, allowed=False, **overrides):
         body = {'query': 'Lena Varga portrait',
                 'documents': [{'text': 'caption', 'image_base64': b64(JPEG_MAGIC)}]}
         body.update(overrides)
-        return core.parse_multimodal_rerank_request(body, weak_caption_image_only=weak_caption_image_only)
+        return core.parse_multimodal_rerank_request(body, weak_caption_image_only=allowed)
 
     def test_accepts_aspects_in_query_order(self):
         self.assertEqual(self.parse().aspects, ())
@@ -1025,7 +1093,6 @@ class AspectParseTest(unittest.TestCase):
             'not an object': ['Lena Varga'],
             'missing role': [{'text': 'Lena Varga'}],
             'missing text': [{'role': 'entity'}],
-            'unknown key': [{**entity, 'weight': 1}],
             'unknown role': [{'text': 'Lena Varga', 'role': 'person'}],
             'unhashable role': [{'text': 'Lena Varga', 'role': ['entity']}],
             'blank text': [{'text': '  ', 'role': 'entity'}],
@@ -1037,26 +1104,41 @@ class AspectParseTest(unittest.TestCase):
                 self.parse(aspects=aspects)
             self.assertEqual(caught.exception.param, 'aspects')
 
-    def test_weak_caption_is_image_only_only_when_enabled_and_an_image_remains(self):
+    def test_weak_caption_is_image_only_only_when_requested_allowed_and_an_image_remains(self):
         documents = [{'text': 'A view.', 'image_base64': b64(JPEG_MAGIC), 'weak_caption': True},
                      {'text': 'caption only', 'weak_caption': True},
                      {'text': 'Lena Varga in her studio', 'image_base64': b64(JPEG_MAGIC), 'weak_caption': False},
-                     {'text': 'unflagged', 'image_base64': b64(JPEG_MAGIC)}]
-        off = self.parse(documents=documents)
-        self.assertEqual([d.text for d in off.documents],
-                         ['A view.', 'caption only', 'Lena Varga in her studio', 'unflagged'])
-        on = self.parse(weak_caption_image_only=True, documents=documents)
+                     {'text': 'unflagged', 'image_base64': b64(JPEG_MAGIC)},
+                     {'image_base64': b64(JPEG_MAGIC), 'weak_caption': True}]
+        sent = ['A view.', 'caption only', 'Lena Varga in her studio', 'unflagged', None]
+
+        def modes(request):
+            return [r['mode'] for r in sorted(core.mm_response_ranks([5.0, 4.0, 3.0, 2.0, 1.0], request),
+                                              key=lambda r: r['index'])]
+
+        # The server env is only the ceiling: without the per-request opt-in nothing changes, even when allowed.
+        for allowed, requested in ((False, False), (True, False), (False, True)):
+            with self.subTest(allowed=allowed, requested=requested):
+                request = self.parse(allowed, documents=documents, weak_caption_image_only=requested)
+                self.assertEqual([d.text for d in request.documents], sent)
+                self.assertEqual([d.image_only for d in request.documents], [False] * 5)
+                self.assertEqual(request.weak_caption_image_only, requested)
+                self.assertEqual(modes(request), ['image_text', 'text', 'image_text', 'image_text', 'image'])
+        on = self.parse(True, documents=documents, weak_caption_image_only=True)
         self.assertEqual([d.text for d in on.documents],
-                         [None, 'caption only', 'Lena Varga in her studio', 'unflagged'])
-        self.assertEqual([r['mode'] for r in sorted(core.mm_response_ranks([4.0, 3.0, 2.0, 1.0], on),
-                                                    key=lambda r: r['index'])],
-                         ['image', 'text', 'image_text', 'image_text'])
+                         [None, 'caption only', 'Lena Varga in her studio', 'unflagged', None])
+        self.assertEqual([d.image_only for d in on.documents], [True, False, False, False, False])
+        # Echoed per document: only a caption the server actually dropped reads `image_only`.
+        self.assertEqual(modes(on), ['image_only', 'text', 'image_text', 'image_text', 'image'])
         for bad in (1, 'true', None):
             with self.subTest(bad), self.assertRaises(core.InvalidRequest):
                 self.parse(documents=[{'text': 't', 'image_base64': b64(JPEG_MAGIC), 'weak_caption': bad}])
         with patch.dict(os.environ, {'MM_WEAK_CAPTION_IMAGE_ONLY': 'on'}):
-            env_on = core.parse_multimodal_rerank_request({'query': 'q', 'documents': documents[:1]})
-        self.assertIsNone(env_on.documents[0].text)
+            env_default = core.parse_multimodal_rerank_request({'query': 'q', 'documents': documents[:1]})
+            env_requested = core.parse_multimodal_rerank_request(
+                {'query': 'q', 'documents': documents[:1], 'weak_caption_image_only': True})
+        self.assertEqual(env_default.documents[0].text, 'A view.')
+        self.assertIsNone(env_requested.documents[0].text)
 
 
 class AspectConfigTest(unittest.TestCase):
@@ -1148,61 +1230,97 @@ class AspectMathTest(unittest.TestCase):
                              sorted(outside, key=lambda i: (-margins[i], i)))
 
 
+class FakeClock:
+    """Deterministic monotonic clock: `execute` advances it by the simulated GPU time of a slice."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
 class AspectFrontendTest(unittest.IsolatedAsyncioTestCase):
     """Pass 2 runs through the real frontend and scheduler; `execute` counts the GPU slices."""
 
-    async def run_frontend(self, n, aspects, config, *, pass2_error=None, max_image_edge=512):
-        slices, decoded = [], []
+    ENTITY = (('Lena Varga', 'entity'), ('portrait', 'descriptor'))
+
+    async def run_frontend(self, n, aspects, config, *, pass2_error=None, pass2_none=False, max_image_edge=512,
+                           aspect_verify=True, budget_ms=None, pass1_s=0.0, prepare_error_edge=None):
+        slices, decoded, opened = [], [], []
+        clock = FakeClock()
 
         async def execute(piece):
             (score,) = piece.payloads
             slices.append(score)
-            if len(slices) == 2 and pass2_error is not None:
-                raise pass2_error
             if len(slices) == 1:  # pass 1: doc i scores i, so the top-K is the last K documents
+                clock.now += pass1_s
                 return [[float(int(text[3:])) for text, _ in score.documents]]
+            if pass2_error is not None:
+                raise pass2_error
+            if pass2_none:
+                return [None]
             # pass 2: odd documents show the entity, even ones only match the descriptor
             return [[4.0 if int(text[3:]) % 2 else -4.0 for text, _ in score.documents]]
 
         def prepare_mm(data, edge):
             decoded.append(edge)
-            return FakeImage()
+            if edge == prepare_error_edge and decoded.count(edge) == 2:
+                raise core.InvalidRequest('documents')
+            image = FakeImage()
+            opened.append(image)
+            return image
 
-        frontend = core.InferenceFrontend(execute, prepare_mm=prepare_mm, mm_aspect=config)
+        frontend = core.InferenceFrontend(execute, prepare_mm=prepare_mm, mm_aspect=config, clock=clock)
         try:
             request = core.MultimodalRerankRequest('Lena Varga portrait', None, tuple(
                 core.MultimodalDocument(f'doc{i}', JPEG_MAGIC) for i in range(n)), max_image_edge=max_image_edge,
-                aspects=aspects)
+                aspects=aspects, aspect_verify=aspect_verify, budget_ms=budget_ms)
             margins = await frontend.rerank_multimodal(request)
         finally:
             frontend.close()
+        self.opened = opened
         return margins, slices, decoded
 
-    async def test_off_is_identical_with_zero_pass2_calls(self):
-        aspects = (('Lena Varga', 'entity'), ('portrait', 'descriptor'))
-        baseline, slices, decoded = await self.run_frontend(20, (), core.MultimodalAspectConfig())
+    async def test_not_requested_is_identical_with_zero_pass2_calls_whatever_the_env(self):
+        baseline, slices, decoded = await self.run_frontend(20, (), core.MultimodalAspectConfig(), aspect_verify=False)
         self.assertEqual((len(slices), decoded), (1, [512] * 20))
-        for config, request_aspects in ((core.MultimodalAspectConfig(), aspects),
-                                        (core.MultimodalAspectConfig(verify=True), ()),
-                                        (core.MultimodalAspectConfig(verify=True), (('portrait', 'descriptor'),))):
-            with self.subTest(config=config, aspects=request_aspects):
-                margins, slices, decoded = await self.run_frontend(20, request_aspects, config)
+        self.assertIs(type(baseline), list)  # the default path returns the bare margins, as before
+        # Env on (the ceiling) but no per-request opt-in: the score distribution never changes.
+        for config in (core.MultimodalAspectConfig(), core.MultimodalAspectConfig(verify=True)):
+            with self.subTest(config=config):
+                margins, slices, decoded = await self.run_frontend(20, self.ENTITY, config, aspect_verify=False)
                 self.assertEqual(margins, baseline)
+                self.assertIs(type(margins), list)
+                self.assertEqual((len(slices), decoded), (1, [512] * 20))
+        with patch.object(core, 'MM_ASPECT_CONFIG', core.MultimodalAspectConfig(verify=True)):
+            margins, slices, _ = await self.run_frontend(20, self.ENTITY, None, aspect_verify=False)
+        self.assertEqual((margins, len(slices)), (baseline, 1))
+
+    async def test_requested_but_refused_echoes_why_with_pass1_margins(self):
+        baseline, _, _ = await self.run_frontend(20, (), core.MultimodalAspectConfig(), aspect_verify=False)
+        cases = ((core.MultimodalAspectConfig(), self.ENTITY, 'disabled'),
+                 (core.MultimodalAspectConfig(verify=True), (), 'no_entity'),
+                 (core.MultimodalAspectConfig(verify=True), (('portrait', 'descriptor'),), 'no_entity'))
+        for config, aspects, status in cases:
+            with self.subTest(status=status, aspects=aspects):
+                margins, slices, decoded = await self.run_frontend(20, aspects, config)
+                self.assertEqual((margins, margins.aspect_status), (baseline, status))
                 self.assertEqual((len(slices), decoded), (1, [512] * 20))
         # Without mm_aspect, the frontend uses MM_ASPECT_CONFIG, read from the environment at import.
         with patch.object(core, 'MM_ASPECT_CONFIG', core.mm_aspect_config_from_env({})):
-            margins, slices, _ = await self.run_frontend(20, aspects, None)
-        self.assertEqual((margins, len(slices)), (baseline, 1))
+            margins, slices, _ = await self.run_frontend(20, self.ENTITY, None)
+        self.assertEqual((margins, margins.aspect_status, len(slices)), (baseline, 'disabled', 1))
         with patch.object(core, 'MM_ASPECT_CONFIG', core.MultimodalAspectConfig(verify=True)):
-            _, slices, _ = await self.run_frontend(20, aspects, None)
-        self.assertEqual(len(slices), 2)
+            margins, slices, _ = await self.run_frontend(20, self.ENTITY, None)
+        self.assertEqual((margins.aspect_status, len(slices)), ('verified', 2))
 
     async def test_on_verifies_min_k_n_top_documents_at_the_aspect_edge(self):
-        aspects = (('Lena Varga', 'entity'), ('portrait', 'descriptor'))
         config = core.MultimodalAspectConfig(verify=True)
         for n, expected in ((20, 8), (5, 5)):
             with self.subTest(n=n):
-                margins, slices, decoded = await self.run_frontend(n, aspects, config)
+                margins, slices, decoded = await self.run_frontend(n, self.ENTITY, config)
+                self.assertEqual(margins.aspect_status, 'verified')
                 self.assertEqual(len(slices), 2)
                 first, second = slices
                 self.assertEqual((first.query, first.instruction), ('Lena Varga portrait', core.MM_INSTRUCTION))
@@ -1215,46 +1333,186 @@ class AspectFrontendTest(unittest.IsolatedAsyncioTestCase):
                 for i, margin in enumerate(margins):
                     self.assertAlmostEqual(margin, i - penalty.get(i, worst))
         # The aspect edge never zooms out below the request's own edge.
-        _, _, decoded = await self.run_frontend(4, aspects, config, max_image_edge=768)
+        _, _, decoded = await self.run_frontend(4, self.ENTITY, config, max_image_edge=768)
         self.assertEqual(decoded, [768] * 8)
 
     async def test_descriptor_only_photos_sink_below_entity_photos(self):
         # Entity margins +4 / -4 differ in penalty by lam * ~8; with lam = 3 that outweighs the pass-1
         # spread (7), so every entity photo outranks every descriptor-only one. With lam = 1 the gap
         # is ~4 logits: a soft demotion, by design.
-        aspects = (('Lena Varga', 'entity'), ('portrait', 'descriptor'))
-        strict, _, _ = await self.run_frontend(8, aspects, core.MultimodalAspectConfig(verify=True, lam=3.0))
+        strict, _, _ = await self.run_frontend(8, self.ENTITY, core.MultimodalAspectConfig(verify=True, lam=3.0))
         self.assertEqual(sorted(range(8), key=strict.__getitem__, reverse=True), [7, 5, 3, 1, 6, 4, 2, 0])
-        soft, _, _ = await self.run_frontend(8, aspects, core.MultimodalAspectConfig(verify=True))
+        soft, _, _ = await self.run_frontend(8, self.ENTITY, core.MultimodalAspectConfig(verify=True))
         self.assertEqual(sorted(range(8), key=soft.__getitem__, reverse=True), [7, 5, 3, 6, 1, 4, 2, 0])
 
-    async def test_pass2_overload_keeps_pass1_margins_and_other_errors_propagate(self):
-        aspects = (('Lena Varga', 'entity'), ('portrait', 'descriptor'))
+    async def test_any_pass2_failure_keeps_pass1_margins_with_a_flag(self):
         config = core.MultimodalAspectConfig(verify=True)
-        baseline, _, _ = await self.run_frontend(10, (), config)
-        margins, slices, _ = await self.run_frontend(10, aspects, config, pass2_error=core.Overloaded(1))
-        self.assertEqual((margins, len(slices)), (baseline, 2))
+        baseline, _, _ = await self.run_frontend(10, (), config, aspect_verify=False)
+        cases = {'overloaded': dict(pass2_error=core.Overloaded(1)),
+                 'gpu error': dict(pass2_error=RuntimeError('gpu')),
+                 'cuda oom': dict(pass2_error=MemoryError()),
+                 'input too long': dict(pass2_none=True),
+                 'decode at the aspect edge': dict(prepare_error_edge=640)}
+        for name, kwargs in cases.items():
+            with self.subTest(name):
+                margins, slices, _ = await self.run_frontend(10, self.ENTITY, config, **kwargs)
+                self.assertEqual((margins, margins.aspect_status), (baseline, 'failed'))
+                self.assertEqual(len(slices), 1 if name == 'decode at the aspect edge' else 2)
+        # A decode failure in pass 2 still closes every pass-2 image it had opened.
+        await self.run_frontend(10, self.ENTITY, config, prepare_error_edge=640)
+        self.assertTrue(all(image.closed for image in self.opened[10:]))
+        # Pass-1 failures are not swallowed: there are no margins to fall back to.
         with self.assertRaises(RuntimeError):
-            await self.run_frontend(10, aspects, config, pass2_error=RuntimeError('gpu'))
+            await self._pass1_failure(config)
+
+    async def _pass1_failure(self, config):
+        async def execute(piece):
+            raise RuntimeError('gpu')
+
+        frontend = core.InferenceFrontend(execute, prepare_mm=lambda data, edge: FakeImage(), mm_aspect=config)
+        try:
+            await frontend.rerank_multimodal(core.MultimodalRerankRequest(
+                'q', None, (core.MultimodalDocument('doc0', JPEG_MAGIC),), aspects=self.ENTITY, aspect_verify=True))
+        finally:
+            frontend.close()
+
+    async def test_pass2_is_skipped_when_the_remaining_budget_is_short(self):
+        config = core.MultimodalAspectConfig(verify=True)
+        baseline, _, _ = await self.run_frontend(10, (), config, aspect_verify=False)
+        # Pass 1 takes 125 ms (exact in binary); pass 2 is estimated to take as long, so it needs
+        # >= 125 ms of the budget left, i.e. budget_ms >= 250.
+        for budget_ms, status, count in ((50, 'skipped_budget', 1), (125, 'skipped_budget', 1),
+                                         (249, 'skipped_budget', 1), (250, 'verified', 2),
+                                         (5000, 'verified', 2), (None, 'verified', 2)):
+            with self.subTest(budget_ms=budget_ms):
+                margins, slices, _ = await self.run_frontend(10, self.ENTITY, config, budget_ms=budget_ms,
+                                                             pass1_s=0.125)
+                self.assertEqual((margins.aspect_status, len(slices)), (status, count))
+                if status == 'skipped_budget':
+                    self.assertEqual(margins, baseline)
+        # The budget never affects a request that did not opt in.
+        margins, slices, _ = await self.run_frontend(10, self.ENTITY, config, budget_ms=1, pass1_s=0.125,
+                                                     aspect_verify=False)
+        self.assertEqual((margins, len(slices)), (baseline, 1))
+
+    async def test_cancellation_during_pass2_still_propagates(self):
+        started, slices = asyncio.Event(), []
+
+        async def execute(piece):
+            slices.append(piece)
+            if len(slices) == 1:
+                return [[0.0]]
+            started.set()
+            await asyncio.Event().wait()  # pass 2 never finishes on its own
+
+        frontend = core.InferenceFrontend(execute, prepare_mm=lambda data, edge: FakeImage(),
+                                          mm_aspect=core.MultimodalAspectConfig(verify=True))
+        try:
+            task = asyncio.create_task(frontend.rerank_multimodal(core.MultimodalRerankRequest(
+                'q', None, (core.MultimodalDocument('doc0', JPEG_MAGIC),), aspects=self.ENTITY, aspect_verify=True)))
+            await asyncio.wait_for(started.wait(), 5)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        finally:
+            frontend.close()
 
 
 class AspectRouteTest(RouteTest):
     async def test_aspects_and_weak_captions_reach_the_backend(self):
         body = {'query': 'Lena Varga portrait', 'aspects': ASPECTS, 'raw_score': True, 'documents': [
             {'text': 'A view.', 'image_base64': b64(JPEG_MAGIC), 'weak_caption': True}, {'text': 'article text'}]}
+        # The env alone (old or new plugin without the opt-in) never changes what is scored.
+        for env in ('off', 'on'):
+            with self.subTest(env=env), patch.dict(os.environ, {'MM_WEAK_CAPTION_IMAGE_ONLY': env}):
+                status, _, ranks, backend = await self.call(core.MM_RERANK_ROUTE, body)
+                self.assertEqual(status, 200)
+                ((_, request),) = backend.calls
+                self.assertEqual(request.aspects, (('Lena Varga', 'entity'), ('portrait', 'descriptor')))
+                self.assertFalse(request.aspect_verify)
+                self.assertEqual(request.documents[0].text, 'A view.')
+                self.assertEqual([r['mode'] for r in ranks], ['image_text', 'text'])
+                self.assertNotIn('aspect_verified', ranks[0])
+        opted = {**body, 'weak_caption_image_only': True}
         with patch.dict(os.environ, {'MM_WEAK_CAPTION_IMAGE_ONLY': 'off'}):
-            status, _, ranks, backend = await self.call(core.MM_RERANK_ROUTE, body)
-        self.assertEqual(status, 200)
-        ((_, request),) = backend.calls
-        self.assertEqual(request.aspects, (('Lena Varga', 'entity'), ('portrait', 'descriptor')))
-        self.assertEqual(request.documents[0].text, 'A view.')
+            status, _, ranks, backend = await self.call(core.MM_RERANK_ROUTE, opted)
+        self.assertEqual((status, backend.calls[0][1].documents[0].text), (200, 'A view.'))
+        self.assertEqual([r['mode'] for r in ranks], ['image_text', 'text'])  # refused: echoed as image_text
         with patch.dict(os.environ, {'MM_WEAK_CAPTION_IMAGE_ONLY': 'on'}):
-            status, _, ranks, backend = await self.call(core.MM_RERANK_ROUTE, body)
+            status, _, ranks, backend = await self.call(core.MM_RERANK_ROUTE, opted)
         self.assertEqual(status, 200)
         self.assertIsNone(backend.calls[0][1].documents[0].text)
-        self.assertEqual([r['mode'] for r in ranks], ['image', 'text'])
+        self.assertEqual([r['mode'] for r in ranks], ['image_only', 'text'])
         status, _, error, _ = await self.call(core.MM_RERANK_ROUTE, {**body, 'aspects': [{'text': 'x'}]})
         self.assertEqual((status, error['error']['param']), (400, 'aspects'))
+
+    async def test_unknown_keys_are_tolerated_and_malformed_opt_ins_rejected(self):
+        status, _, ranks, _ = await self.call(core.MM_RERANK_ROUTE, {**self.body, 'future_knob': {'x': 1}})
+        self.assertEqual(status, 200)
+        baseline_raw = self.last_raw
+        await self.call(core.MM_RERANK_ROUTE, self.body)
+        self.assertEqual(baseline_raw, self.last_raw)
+        for name, value in (('aspect_verify', 'yes'), ('weak_caption_image_only', 1), ('budget_ms', -5)):
+            with self.subTest(name):
+                status, _, error, backend = await self.call(core.MM_RERANK_ROUTE, {**self.body, name: value})
+                self.assertEqual((status, error['error']['code'], error['error']['param']),
+                                 (400, 'invalid_request', name))
+                self.assertEqual(backend.calls, [])
+
+    async def test_aspect_outcome_is_echoed_on_every_rank(self):
+        body = {**self.body, 'aspects': ASPECTS, 'aspect_verify': True}
+        for status_value in ('verified', 'failed'):
+            with self.subTest(status_value):
+                backend = MultimodalBackend(margins=core.MultimodalMargins([1.5, -2.0], status_value))
+                status, _, ranks, _ = await self.call(core.MM_RERANK_ROUTE, body, backend=backend)
+                self.assertEqual(status, 200)
+                self.assertEqual([(r['aspect_verified'], r['aspect_status']) for r in ranks],
+                                 [(status_value == 'verified', status_value)] * 2)
+        # A backend that does not report the outcome cannot be labelled: fail rather than guess.
+        status, _, error, _ = await self.call(core.MM_RERANK_ROUTE, body)
+        self.assertEqual((status, error['error']['code']), (503, 'reranking_failed'))
+
+    async def test_all_opt_ins_compose_through_the_real_frontend(self):
+        # Every score-changing opt-in at once (aspect_verify + weak_caption_image_only + budget_ms +
+        # raw_score + max_image_edge), through create_app and the real frontend and scheduler.
+        slices, decoded = [], []
+
+        async def execute(piece):
+            (score,) = piece.payloads
+            slices.append(score)
+            if len(slices) == 1:
+                return [[2.0, 1.0, 0.5]]
+            return [[4.0 if text is None else -4.0 for text, _ in score.documents]]
+
+        def prepare_mm(data, edge):
+            decoded.append(edge)
+            return FakeImage()
+
+        frontend = core.InferenceFrontend(execute, prepare_mm=prepare_mm,
+                                          mm_aspect=core.MultimodalAspectConfig(verify=True, top_k=2))
+        body = {'query': 'Lena Varga portrait', 'aspects': ASPECTS, 'raw_score': True, 'max_image_edge': 384,
+                'aspect_verify': True, 'weak_caption_image_only': True, 'budget_ms': 60000, 'future_knob': 1,
+                'documents': [{'text': 'A view.', 'image_base64': b64(JPEG_MAGIC), 'weak_caption': True},
+                              {'text': 'Lena Varga at home', 'image_base64': b64(JPEG_MAGIC)},
+                              {'text': 'article text'}]}
+        try:
+            with patch.dict(os.environ, {'MM_WEAK_CAPTION_IMAGE_ONLY': 'on'}):
+                status, _, ranks, _ = await self.call(core.MM_RERANK_ROUTE, body, backend=frontend)
+        finally:
+            frontend.close()
+        self.assertEqual(status, 200)
+        first, second = slices
+        self.assertEqual([text for text, _ in first.documents], [None, 'Lena Varga at home', 'article text'])
+        self.assertEqual([text for text, _ in second.documents], [None, 'Lena Varga at home'])
+        self.assertEqual(decoded, [384, 384, 640, 640])
+        penalty = {0: core.softplus(-4.0), 1: core.softplus(4.0)}
+        expected = {0: 2.0 - penalty[0], 1: 1.0 - penalty[1], 2: 0.5 - max(penalty.values())}
+        self.assertEqual([r['index'] for r in ranks], sorted(expected, key=expected.get, reverse=True))
+        for rank in ranks:
+            self.assertAlmostEqual(rank['raw_score'], expected[rank['index']])
+            self.assertEqual(rank['score'], rank['raw_score'])
+            self.assertEqual((rank['aspect_verified'], rank['aspect_status']), (True, 'verified'))
+        self.assertEqual({r['index']: r['mode'] for r in ranks}, {0: 'image_only', 1: 'image_text', 2: 'text'})
 
 
 if __name__ == '__main__':

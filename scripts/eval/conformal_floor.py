@@ -37,6 +37,24 @@ Field semantics:
     ``top_k``, and ``embedder``. All records must share one canonical SHA-256
     ``pipeline_hash``; mixed hashes are refused because conformal and LTT
     guarantees break under distribution/pipeline drift.
+  - Score-scale fingerprint (``SCORE_SCALE_PIPELINE_KEYS``, in ``pipeline``):
+    every server/plugin knob that changes the reranker score distribution the
+    floors are fitted on -- ``reranker_quant`` (RERANKER_QUANT),
+    ``reranker_compile`` (RERANKER_COMPILE), ``reranker_funnel``
+    (RERANKER_FUNNEL), the VLM (``mm_reranker``, ``mm_instruction_sha``,
+    ``mm_image_max_edge``), ``mm_weak_caption_image_only``
+    (MM_WEAK_CAPTION_IMAGE_ONLY x the per-request opt-in), aspect verification
+    (``mm_aspect_verify``: MM_ASPECT_VERIFY x the per-request ``aspect_verify``
+    opt-in, plus ``mm_aspect_top_k``, ``mm_aspect_image_edge``,
+    ``mm_aspect_lambda``, ``mm_aspect_theta``, ``mm_aspect_instruction_sha``),
+    ``modality_calibration`` (modality centering), ``rerank_multimodal_scale`` /
+    ``rerank_multimodal_bias`` (the VLM bridge) and ``rerank_score_space``.
+    Values are JSON scalars; ``null`` states that a knob does not apply (e.g.
+    no VLM). The CLI refuses a calibration whose
+    records do not state all of them (``unpinned_score_scale``), so a
+    calibration fitted before a knob existed cannot be reused silently; pass
+    ``--allow-unpinned-score-scale`` only for legacy research inputs (the
+    artifact is then stamped ``score_scale_pinned: false``).
 
 Also includes a reader (``load_eval_run_records``) for existing ``scripts/eval``
 run outputs (``report.json`` or run directory with optional ``candidate.json``,
@@ -72,6 +90,28 @@ DEFAULT_LOGIT_GRID = (-3.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 3.0)
 DEFAULT_CARZ_GRID = (3.5, 4.2, 5.0, 6.0)
 
 REQUIRED_PIPELINE_KEYS = ('reranker', 'instruction_sha', 'top_k', 'embedder')
+# Every knob that changes the score distribution the floors are fitted on (Rule 10). They live in
+# PipelineSpec.extra, so they are part of pipeline_hash, and a calibration that does not state them is
+# refused by the CLI (and by calibrate(require_score_scale=True)).
+SCORE_SCALE_PIPELINE_KEYS = (
+    'reranker_quant',               # RERANKER_QUANT
+    'reranker_compile',             # RERANKER_COMPILE
+    'reranker_funnel',              # RERANKER_FUNNEL
+    'mm_reranker',                  # MM_RERANKER_MODEL (+ revision): the VLM itself
+    'mm_instruction_sha',           # rerank_multimodal_instruction sent to the VLM
+    'mm_image_max_edge',            # MM_IMAGE_MAX_EDGE / max_image_edge
+    'mm_weak_caption_image_only',   # MM_WEAK_CAPTION_IMAGE_ONLY ceiling x per-request opt-in
+    'mm_aspect_verify',             # MM_ASPECT_VERIFY ceiling x per-request aspect_verify
+    'mm_aspect_top_k',              # MM_ASPECT_TOP_K
+    'mm_aspect_image_edge',         # MM_ASPECT_IMAGE_EDGE
+    'mm_aspect_lambda',             # MM_ASPECT_LAMBDA
+    'mm_aspect_theta',              # MM_ASPECT_THETA
+    'mm_aspect_instruction_sha',    # MM_ASPECT_INSTRUCTION
+    'modality_calibration',         # per-modality centering of dense scores
+    'rerank_multimodal_scale',      # VLM -> text affine bridge
+    'rerank_multimodal_bias',
+    'rerank_score_space',           # logit | probability
+)
 CAL_SPLITS = frozenset({'cal', 'calibration', 'train', 'dev', 'working'})
 EVAL_SPLITS = frozenset({'eval', 'heldout', 'held_out', 'test', 'val', 'validation'})
 
@@ -95,6 +135,13 @@ class CalibrationRefusal(ValueError):
 
 def _is_finite_number(value: Any) -> bool:
     return type(value) in (int, float) and math.isfinite(value)
+
+
+def _is_score_scale_value(value: Any) -> bool:
+    # Any JSON int is exact (and hashes exactly); math.isfinite would overflow on a huge one.
+    if value is None or type(value) in (str, bool, int):
+        return True
+    return type(value) is float and math.isfinite(value)
 
 
 def _validate_alpha(alpha: float) -> Fraction:
@@ -128,6 +175,28 @@ class PipelineSpec:
             raise ValueError(f'pipeline.top_k must be a positive integer; got {self.top_k!r}')
         if not isinstance(self.extra, dict):
             raise ValueError('pipeline.extra must be a dict')
+        for key in SCORE_SCALE_PIPELINE_KEYS:
+            if key in self.extra and not _is_score_scale_value(self.extra[key]):
+                raise ValueError(
+                    f'pipeline.{key} must be a string, boolean, finite number or null; '
+                    f'got {self.extra[key]!r}'
+                )
+
+    def missing_score_scale_keys(self) -> list[str]:
+        """Score-scale knobs this pipeline does not state (empty when fully fingerprinted)."""
+        return [key for key in SCORE_SCALE_PIPELINE_KEYS if key not in self.extra]
+
+    def require_score_scale(self) -> None:
+        """Refuse a pipeline whose score-scale fingerprint is incomplete (a possibly stale calibration)."""
+        missing = self.missing_score_scale_keys()
+        if missing:
+            raise CalibrationRefusal(
+                'unpinned_score_scale',
+                'refusing calibration: pipeline does not state the score-scale knobs '
+                f'{", ".join(missing)}; a calibration fitted without them may be stale for the deployed '
+                'score distribution (state null for a knob that does not apply)',
+                details={'missing_score_scale_keys': missing},
+            )
 
     @classmethod
     def from_dict(cls, raw: Any) -> 'PipelineSpec':
@@ -387,7 +456,10 @@ def _infer_pipeline_from_eval_run(
     if isinstance(system_entry.get('pipeline'), dict):
         merged.update(system_entry['pipeline'])
     if pipeline_override:
-        merged.update({k: v for k, v in pipeline_override.items() if v is not None})
+        # A null override means "keep the artifact's value", except for a score-scale knob, where
+        # null is the explicit "does not apply" fingerprint value.
+        merged.update({k: v for k, v in pipeline_override.items()
+                       if v is not None or k in SCORE_SCALE_PIPELINE_KEYS})
 
     missing = [k for k in REQUIRED_PIPELINE_KEYS if k not in merged]
     if missing:
@@ -1086,12 +1158,21 @@ def calibrate(
     carz_grid: Sequence[float] | None = None,
     auto_split_ratio: float | None = None,
     seed: int = 42,
+    require_score_scale: bool = False,
 ) -> dict[str, Any]:
-    """Run full calibration (pipeline pinning, split-conformal sweep, LTT grid, held-out eval)."""
+    """Run full calibration (pipeline pinning, split-conformal sweep, LTT grid, held-out eval).
+
+    With ``require_score_scale`` (the CLI default), a pipeline that does not state every
+    ``SCORE_SCALE_PIPELINE_KEYS`` knob is refused (``unpinned_score_scale``). Either way the result
+    records ``score_scale_pinned`` and the missing keys.
+    """
     if method not in ('ltt', 'split_conformal'):
         raise ValueError(f'method must be "ltt" or "split_conformal"; got {method!r}')
 
     pinned_hash, pinned_spec = pin_pipeline_hash(records)
+    if require_score_scale:
+        pinned_spec.require_score_scale()
+    missing_score_scale = pinned_spec.missing_score_scale_keys()
     cal_records, heldout_records = partition_splits(
         records,
         auto_split_ratio=auto_split_ratio,
@@ -1137,6 +1218,8 @@ def calibrate(
         'schema_version': 1,
         'pipeline_hash': pinned_hash,
         'pipeline': pinned_spec.to_canonical_dict(),
+        'score_scale_pinned': not missing_score_scale,
+        'missing_score_scale_keys': missing_score_scale,
         'method': method,
         'target_alpha': float(target_alpha),
         'delta': float(delta),
@@ -1199,11 +1282,26 @@ def render_markdown_report(result: dict[str, Any]) -> str:
         f"- **Instruction SHA:** `{pipe['instruction_sha']}`",
         f"- **Top-K:** `{pipe['top_k']}`",
         f"- **Embedder:** `{pipe['embedder']}`",
+    ]
+    for key in SCORE_SCALE_PIPELINE_KEYS:
+        if key in pipe:
+            lines.append(f"- **{key}:** `{json.dumps(pipe[key])}`")
+    lines.extend([
         '',
         '> **Drift guardrail:** Finite-sample guarantees require exchangeability under this exact '
-        'pipeline hash. Recalibrate whenever the reranker model, instruction prompt, top-K, or '
-        'embedder changes.',
+        'pipeline hash. Recalibrate whenever the reranker model, instruction prompt, top-K, '
+        'embedder, or any score-scale knob changes.',
         '',
+    ])
+    missing = result.get('missing_score_scale_keys') or []
+    if missing:
+        lines.extend([
+            '> **Unpinned score scale:** this calibration does not state '
+            + ', '.join(f'`{key}`' for key in missing)
+            + '; it cannot prove it matches the deployed score distribution. Do not deploy its floors.',
+            '',
+        ])
+    lines.extend([
         '## Dataset Splits',
         '',
         '| Split | Total | No-Answer | Answerable |',
@@ -1218,7 +1316,7 @@ def render_markdown_report(result: dict[str, Any]) -> str:
         '| alpha | Status | n0 | k | Order Stat tau | Logit Floor | Held-Out No-Ans FPR | '
         'Held-Out Abstention | Held-Out Ans False-Abst |',
         '| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |',
-    ]
+    ])
 
     for alpha_key in sorted(result['split_conformal'], key=float):
         sc = result['split_conformal'][alpha_key]
@@ -1342,6 +1440,13 @@ def build_parser() -> argparse.ArgumentParser:
         help='Optional stratified calibration fraction in (0, 1) when input lacks split separation.',
     )
     parser.add_argument('--seed', type=int, default=42, help='Deterministic RNG seed (default: 42).')
+    parser.add_argument(
+        '--allow-unpinned-score-scale',
+        action='store_true',
+        help='Calibrate records whose pipeline does not state every score-scale knob '
+             f'({", ".join(SCORE_SCALE_PIPELINE_KEYS)}). Legacy research inputs only: the artifact is '
+             'stamped score_scale_pinned=false. By default such a calibration is refused (exit 2).',
+    )
     parser.add_argument('--out-dir', help='Directory to write newsroom_config.json, calibration.json, report.md.')
     parser.add_argument('--config-out', help='Path to write pure newsroom.retrieve JSON config fragment.')
     parser.add_argument('--report-out', help='Path to write Markdown calibration report.')
@@ -1379,6 +1484,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             carz_grid=carz_grid,
             auto_split_ratio=args.auto_split_ratio,
             seed=args.seed,
+            require_score_scale=not args.allow_unpinned_score_scale,
         )
     except CalibrationRefusal as refusal:
         print(json.dumps(refusal.to_dict(), indent=2, allow_nan=False), file=sys.stderr)

@@ -23,6 +23,48 @@ BASE_PIPELINE = cf.PipelineSpec(
     embedder='google/embeddinggemma-2',
 )
 
+# A fully fingerprinted deployment: every knob that changes the score distribution is stated.
+SCORE_SCALE = {
+    'reranker_quant': 'bf16',
+    'reranker_compile': False,
+    'reranker_funnel': None,
+    'mm_reranker': 'Qwen/Qwen3-VL-Reranker-2B@rev-a',
+    'mm_instruction_sha': '0f8c3d7b2a9e',
+    'mm_aspect_verify': False,
+    'mm_aspect_top_k': 8,
+    'mm_aspect_image_edge': 640,
+    'mm_aspect_lambda': 1.0,
+    'mm_aspect_theta': 0.0,
+    'mm_aspect_instruction_sha': '9a8b7c6d5e4f',
+    'mm_weak_caption_image_only': False,
+    'mm_image_max_edge': 512,
+    'modality_calibration': 'minmax',
+    'rerank_multimodal_scale': 0.0,
+    'rerank_multimodal_bias': 0.0,
+    'rerank_score_space': 'logit',
+}
+# A changed value for each knob, as a deploy or plugin config change would produce.
+SCORE_SCALE_CHANGED = {
+    'reranker_quant': 'fp8',
+    'reranker_compile': True,
+    'reranker_funnel': 'Qwen/Qwen3-Reranker-0.6B:30:5',
+    'mm_reranker': None,
+    'mm_instruction_sha': '111111111111',
+    'mm_aspect_verify': True,
+    'mm_aspect_top_k': 16,
+    'mm_aspect_image_edge': 768,
+    'mm_aspect_lambda': 3.0,
+    'mm_aspect_theta': 0.5,
+    'mm_aspect_instruction_sha': '222222222222',
+    'mm_weak_caption_image_only': True,
+    'mm_image_max_edge': 640,
+    'modality_calibration': 'carz_moor_gap',
+    'rerank_multimodal_scale': 0.8,
+    'rerank_multimodal_bias': -1.25,
+    'rerank_score_space': 'probability',
+}
+PINNED_PIPELINE = cf.PipelineSpec.from_dict({**BASE_PIPELINE.to_canonical_dict(), **SCORE_SCALE})
+
 
 def make_record(
     qid: str,
@@ -260,6 +302,77 @@ class EdgeCasesAndRefusalsTest(unittest.TestCase):
             make_record('nan', top1_margin=float('nan'))
 
 
+class ScoreScaleFingerprintTest(unittest.TestCase):
+    """Rule 10: every score-changing knob is part of the PipelineSpec fingerprint."""
+
+    def test_fixtures_cover_exactly_the_required_knobs(self):
+        self.assertEqual(set(SCORE_SCALE), set(cf.SCORE_SCALE_PIPELINE_KEYS))
+        self.assertEqual(set(SCORE_SCALE_CHANGED), set(cf.SCORE_SCALE_PIPELINE_KEYS))
+        for key in ('reranker_quant', 'reranker_compile', 'reranker_funnel', 'mm_aspect_verify',
+                    'mm_weak_caption_image_only', 'mm_image_max_edge', 'modality_calibration',
+                    'rerank_multimodal_scale', 'rerank_multimodal_bias', 'mm_reranker', 'mm_aspect_top_k',
+                    'mm_aspect_image_edge', 'mm_aspect_lambda', 'mm_aspect_theta', 'mm_aspect_instruction_sha'):
+            self.assertIn(key, cf.SCORE_SCALE_PIPELINE_KEYS)
+        self.assertEqual(PINNED_PIPELINE.missing_score_scale_keys(), [])
+        PINNED_PIPELINE.require_score_scale()
+
+    def test_every_knob_changes_the_hash_and_mixed_calibrations_are_refused(self):
+        for key, changed in SCORE_SCALE_CHANGED.items():
+            with self.subTest(key=key):
+                variant = cf.PipelineSpec.from_dict({**PINNED_PIPELINE.to_canonical_dict(), key: changed})
+                self.assertNotEqual(variant.pipeline_hash(), PINNED_PIPELINE.pipeline_hash())
+                records = [make_record('q1', pipeline=PINNED_PIPELINE), make_record('q2', pipeline=variant)]
+                with self.assertRaises(cf.CalibrationRefusal) as ctx:
+                    cf.calibrate(records, require_score_scale=True)
+                self.assertEqual(ctx.exception.code, 'mixed_pipeline_hash')
+                self.assertEqual(ctx.exception.details['differing_fields'], [key])
+        # Stating a knob as null (does not apply) is a different fingerprint from leaving it out.
+        dropped = {k: v for k, v in PINNED_PIPELINE.to_canonical_dict().items() if k != 'reranker_funnel'}
+        self.assertNotEqual(cf.PipelineSpec.from_dict(dropped).pipeline_hash(), PINNED_PIPELINE.pipeline_hash())
+
+    def test_unpinned_pipelines_are_refused_when_required(self):
+        cal = [make_record(f'c{i}', top1_margin=-3.0 + i * 0.01) for i in range(40)]
+        with self.assertRaises(cf.CalibrationRefusal) as ctx:
+            cf.calibrate(cal, require_score_scale=True)
+        self.assertEqual(ctx.exception.code, 'unpinned_score_scale')
+        self.assertEqual(ctx.exception.details['missing_score_scale_keys'], list(cf.SCORE_SCALE_PIPELINE_KEYS))
+        for key in cf.SCORE_SCALE_PIPELINE_KEYS:
+            with self.subTest(missing=key):
+                partial = cf.PipelineSpec.from_dict(
+                    {k: v for k, v in PINNED_PIPELINE.to_canonical_dict().items() if k != key})
+                records = [make_record(f'p{i}', top1_margin=-3.0 + i * 0.01, pipeline=partial) for i in range(40)]
+                with self.assertRaises(cf.CalibrationRefusal) as ctx:
+                    cf.calibrate(records, require_score_scale=True)
+                self.assertEqual(ctx.exception.details['missing_score_scale_keys'], [key])
+                self.assertIn(key, str(ctx.exception))
+        pinned = [make_record(f'k{i}', top1_margin=-3.0 + i * 0.01, pipeline=PINNED_PIPELINE) for i in range(40)]
+        result = cf.calibrate(pinned, require_score_scale=True)
+        self.assertEqual((result['score_scale_pinned'], result['missing_score_scale_keys']), (True, []))
+        self.assertEqual({k: result['pipeline'][k] for k in SCORE_SCALE}, SCORE_SCALE)
+        report = cf.render_markdown_report(result)
+        self.assertIn('**rerank_multimodal_scale:** `0.0`', report)
+        self.assertNotIn('Unpinned score scale', report)
+        # Library default stays lenient (legacy callers) but stamps the artifact.
+        legacy = cf.calibrate(cal)
+        self.assertEqual((legacy['score_scale_pinned'], legacy['missing_score_scale_keys']),
+                         (False, list(cf.SCORE_SCALE_PIPELINE_KEYS)))
+        self.assertIn('Unpinned score scale', cf.render_markdown_report(legacy))
+
+    def test_knob_values_must_be_json_scalars(self):
+        for bad in ({'x': 1}, [1], float('nan'), float('inf')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                cf.PipelineSpec.from_dict({**PINNED_PIPELINE.to_canonical_dict(), 'reranker_quant': bad})
+        for good in (None, 'fp8', True, 0, -1.5, 10 ** 400):
+            with self.subTest(good=good):
+                cf.PipelineSpec.from_dict({**PINNED_PIPELINE.to_canonical_dict(), 'rerank_multimodal_bias': good})
+        # A huge JSON integer is a valid (exact) value, never an OverflowError from the CLI.
+        huge = json.loads('{"x": 1' + '0' * 400 + '}')['x']
+        spec = cf.PipelineSpec.from_dict({**PINNED_PIPELINE.to_canonical_dict(), 'mm_aspect_top_k': huge})
+        self.assertEqual(len(spec.pipeline_hash()), 64)
+        # Unrelated extra keys keep their existing free-form behaviour.
+        cf.PipelineSpec.from_dict({**PINNED_PIPELINE.to_canonical_dict(), 'notes': {'free': ['form']}})
+
+
 class EvalRunReaderAndCLITest(unittest.TestCase):
     def test_reads_scripts_eval_run_output_directory(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -304,11 +417,62 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
             self.assertAlmostEqual(by_id['q2'].top1_carz, 2.1)
             self.assertEqual(by_id['q1'].pipeline.embedder, 'google/embeddinggemma-2')
             self.assertEqual(by_id['q1'].pipeline_hash, by_id['q2'].pipeline_hash)
+            self.assertEqual(by_id['q1'].pipeline.missing_score_scale_keys(), list(cf.SCORE_SCALE_PIPELINE_KEYS))
+
+            # --pipeline pins the score-scale knobs; an explicit null ("does not apply") survives the
+            # override, while a null core field still means "keep the artifact's value".
+            override = {**SCORE_SCALE, 'reranker_funnel': None, 'mm_reranker': None, 'embedder': None}
+            pinned = cf.load_eval_run_records(run_dir, pipeline_override=override)
+            spec = pinned[0].pipeline
+            self.assertEqual(spec.missing_score_scale_keys(), [])
+            self.assertIsNone(spec.extra['reranker_funnel'])
+            self.assertIsNone(spec.extra['mm_reranker'])
+            self.assertEqual(spec.embedder, 'google/embeddinggemma-2')
+            spec.require_score_scale()
+            # Through the CLI: pinned, the run passes the fingerprint gate (and two queries are then too
+            # few to calibrate); unpinned, it is refused before any fit.
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = cf.main(['--input', str(run_dir), '--pipeline', json.dumps(override),
+                                '--json-out', str(run_dir / 'cal.json')])
+            self.assertEqual(code, 2)
+            cal = json.loads((run_dir / 'cal.json').read_text(encoding='utf-8'))
+            self.assertEqual((cal['refusal_code'], cal['score_scale_pinned']), ('insufficient_samples', True))
+            self.assertEqual({k: cal['pipeline'][k] for k in SCORE_SCALE},
+                             {**SCORE_SCALE, 'reranker_funnel': None, 'mm_reranker': None})
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = cf.main(['--input', str(run_dir), '--json-out', str(run_dir / 'unpinned.json')])
+            self.assertEqual(code, 2)
+            self.assertIn('unpinned_score_scale', err.getvalue())
+            self.assertFalse((run_dir / 'unpinned.json').exists())
 
     def test_cli_smoke_on_example_fixture_and_refusal_exit_code(self):
-        sample_path = EXAMPLE_DIR / 'calibration_sample.jsonl'
-        self.assertTrue(sample_path.is_file())
+        legacy_path = EXAMPLE_DIR / 'calibration_sample.jsonl'
+        self.assertTrue(legacy_path.is_file())
         with tempfile.TemporaryDirectory() as tmp:
+            # The example fixture predates the score-scale fingerprint: the CLI refuses it by default.
+            err_buf = io.StringIO()
+            with contextlib.redirect_stderr(err_buf):
+                stale_code = cf.main(['--input', str(legacy_path), '--out-dir', str(pathlib.Path(tmp) / 'stale')])
+            self.assertEqual(stale_code, 2)
+            self.assertIn('unpinned_score_scale', err_buf.getvalue())
+            self.assertFalse((pathlib.Path(tmp) / 'stale').exists())
+            # ...and calibrates it only on explicit request, stamping the artifact as unpinned.
+            legacy_out = pathlib.Path(tmp) / 'legacy'
+            self.assertEqual(cf.main(['--input', str(legacy_path), '--allow-unpinned-score-scale',
+                                      '--out-dir', str(legacy_out)]), 0)
+            legacy_json = json.loads((legacy_out / 'calibration.json').read_text(encoding='utf-8'))
+            self.assertFalse(legacy_json['score_scale_pinned'])
+            self.assertIn('Unpinned score scale', (legacy_out / 'report.md').read_text(encoding='utf-8'))
+
+            sample_path = pathlib.Path(tmp) / 'pinned.jsonl'
+            pinned_rows = []
+            for line in legacy_path.read_text(encoding='utf-8').splitlines():
+                row = json.loads(line)
+                row['pipeline'].update(SCORE_SCALE)
+                pinned_rows.append(json.dumps(row))
+            sample_path.write_text('\n'.join(pinned_rows) + '\n', encoding='utf-8')
             out_dir = pathlib.Path(tmp) / 'out'
             code = cf.main([
                 '--input', str(sample_path),
@@ -332,7 +496,9 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
 
             cal_json = json.loads((out_dir / 'calibration.json').read_text(encoding='utf-8'))
             self.assertTrue(cal_json['feasible'])
+            self.assertTrue(cal_json['score_scale_pinned'])
             self.assertEqual(len(cal_json['pipeline_hash']), 64)
+            self.assertNotEqual(cal_json['pipeline_hash'], legacy_json['pipeline_hash'])
             he = cal_json['heldout_evaluation']
             self.assertGreaterEqual(he['no_answer_abstention_rate'], 0.8)
             self.assertLessEqual(he['answerable_false_abstention_rate'], 0.03)
