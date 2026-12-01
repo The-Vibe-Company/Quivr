@@ -48,7 +48,7 @@ Look up Quivr's terms as you follow the tour or use the API. The linked pages sh
 | **Owner** | An optional [alert field](/guides/alerts) for an identifier from your app. Quivr stores and returns it as given. |
 | **Match** | A recorded [alert decision](/overview/how-quivr-works#alerts-on-new-content) that a document version meets the rule, with the reason. |
 | **Destination** | A configured address for [sending alert notifications](/guides/alerts). |
-| **Delivery** | A [match notification](/guides/alerts) for one destination. Sending it can take several attempts. |
+| **Delivery** | A [match notification](/guides/alerts) for one destination. The webhook can arrive more than once. Use its event ID to recognize repeats. |
 | **Webhook** | An HTTP request Quivr sends to tell your app about [a match](/guides/alerts). |
 | **Change feed and cursor** | The [ordered stream of changes](/guides/follow-changes) and the position your app can use to resume reading it. |
 

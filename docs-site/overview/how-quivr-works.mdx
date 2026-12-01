@@ -10,9 +10,7 @@ Quivr keeps each version of a document and prepares it for search and alerts. Fo
 
 You send the notice to a **collection**, called a Corpus in the API. In that collection, a source name and a key identify the document. For a ferry notice, the key could be its URL. The API calls this document a **Record**.
 
-Quivr accepts the submission and gives your app a receipt to track processing. The worker reads any file through a format plugin for that file type, when needed. The resulting version contains **parts**, named pieces such as the title, body, or a PDF page. An ingestion plugin cuts searchable content into passages, which Quivr adds to its search index.
-
-Quivr turns the parts of the notice into passages readers can find.
+Quivr accepts the submission and gives your app a receipt to track processing. The worker reads any file through a format plugin for that file type, when needed. The resulting version contains **parts**, named pieces such as the title, body, or a PDF page. An ingestion plugin cuts the content into passages. Readers can find those passages once Quivr adds them to the search index.
 
 <Frame>
   <img className="block dark:hidden" src="/images/diagrams/overview-document-path.png" alt="A ferry notice goes from submission and receipt to a version with parts, then to searchable passages." />
