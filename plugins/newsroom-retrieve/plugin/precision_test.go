@@ -406,6 +406,25 @@ func TestDeepCutoffFill(t *testing.T) {
 	}
 }
 
+func TestDeepCutoffFillUsesOnlyReturnedFastPage(t *testing.T) {
+	winner := &recordBundle{RecordID: "deep-hit", FinalScore: 2}
+	shared := &recordBundle{RecordID: "shared-hit", FinalScore: 1}
+	fastOnly := &recordBundle{RecordID: "fast-hit", FinalScore: 0.5}
+	fastCut := &recordBundle{RecordID: "fast-cut", FinalScore: 0.25}
+	fused := []*recordBundle{shared, fastOnly, fastCut}
+
+	// A short fast page can include a shared hit and still contribute its
+	// remaining hit alongside a record that only deep kept.
+	got := fillShortDeepResults([]*recordBundle{winner, shared}, resultPage(fused, 2), 4)
+	if !slices.Equal(got, []*recordBundle{winner, shared, fastOnly}) {
+		ids := make([]string, 0, len(got))
+		for _, b := range got {
+			ids = append(ids, b.RecordID)
+		}
+		t.Fatalf("expected [deep-hit shared-hit fast-hit] without fast-cut, got %v", ids)
+	}
+}
+
 // --- 4. Query-focused surrogates and the metadata header -------------------
 
 func longArticle() *recordBundle {
