@@ -35,10 +35,10 @@ func TestCandidateCommonMetadataStripsPersonsForOlderRanges(t *testing.T) {
 			if tc.name == "escaped key" && strings.Contains(tc.raw, "persons") {
 				t.Fatal("the escaped key case must not hold the literal key")
 			}
-			if got := plugins.CandidateCommonMetadata(current, raw); string(got) != tc.raw {
+			if got := current.StrictAPI().CandidateCommonMetadata(raw); string(got) != tc.raw {
 				t.Fatalf("0.25 range changed metadata: %s", got)
 			}
-			got := plugins.CandidateCommonMetadata(old, raw)
+			got := old.StrictAPI().CandidateCommonMetadata(raw)
 			switch tc.want {
 			case "=":
 				if string(got) != tc.raw {
@@ -55,7 +55,7 @@ func TestCandidateCommonMetadataStripsPersonsForOlderRanges(t *testing.T) {
 			}
 		})
 	}
-	if got := plugins.CandidateCommonMetadata(nil, json.RawMessage(`{"persons":["a"]}`)); got != nil {
+	if got := (*plugins.Manifest)(nil).StrictAPI().CandidateCommonMetadata(json.RawMessage(`{"persons":["a"]}`)); got != nil {
 		t.Fatalf("nil manifest got %s, want persons removed", got)
 	}
 }

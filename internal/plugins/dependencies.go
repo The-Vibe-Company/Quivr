@@ -47,28 +47,28 @@ func (m *Manifest) SupportsSearchBudget() bool {
 	return true
 }
 
-// strictlySpeaks reports whether every supported Plugin API version admitted by
-// the manifest's declared range speaks feature. This protects older plugins
-// whose strict request schemas reject fields added in newer Plugin API versions.
-func (m *Manifest) strictlySpeaks(feature Feature) bool {
+// StrictAPI resolves the features safe to send to every implementation
+// admitted by the manifest. Plugin API features accumulate, so the oldest
+// supported version in the range defines that set.
+func (m *Manifest) StrictAPI() API {
 	if m == nil {
-		return false
+		return API{}
 	}
 	r, err := ParseRange(m.Compatibility.PluginAPI)
 	if err != nil {
-		return false
-	}
-	version, ok := NegotiatePluginAPI(r)
-	if !ok || !ResolveAPI(version).Speaks(feature) {
-		return false
+		return API{}
 	}
 	for _, version := range SupportedPluginAPIVersions {
 		v, _ := ParseVersion(version)
-		if r.Contains(v) && !ResolveAPI(version).Speaks(feature) {
-			return false
+		if r.Contains(v) {
+			return ResolveAPI(version)
 		}
 	}
-	return true
+	return API{}
+}
+
+func (m *Manifest) strictlySpeaks(feature Feature) bool {
+	return m.StrictAPI().Speaks(feature)
 }
 
 // SupportsCoverageSnapshots requires the declared range to exclude older

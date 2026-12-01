@@ -266,10 +266,10 @@ const commonMetadataPersons = "persons"
 // before 0.25 validates common metadata with additionalProperties false, so
 // persons is removed for it; an object left empty is omitted. Metadata that is
 // not a JSON object passes through unchanged for the candidate encoder to judge.
-func CandidateCommonMetadata(m *Manifest, raw json.RawMessage) json.RawMessage {
+func (a API) CandidateCommonMetadata(raw json.RawMessage) json.RawMessage {
 	// Without "persons" or an escape sequence the object cannot hold that key.
 	if len(raw) == 0 || (!bytes.Contains(raw, []byte(commonMetadataPersons)) && bytes.IndexByte(raw, '\\') < 0) ||
-		m.SupportsDepictedPersons() {
+		a.Speaks(FeatureDepictedPersons) {
 		return raw
 	}
 	var fields map[string]json.RawMessage

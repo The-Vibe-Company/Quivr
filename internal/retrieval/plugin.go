@@ -321,7 +321,6 @@ func (s Service) rank(ctx, parentCtx context.Context, scope corpus.Scope, q Requ
 			return s.runDefaultFallback(fallbackCtx, scope, q, routes, out, started, chain, nil, defRanker, defLocal, DegradationRerankerBudgetExceeded)
 		}
 	}
-	chain.setEnforce(s.Ranker.Manifest().SupportsSearchBudget())
 	return s.rankProfile(ctx, parentCtx, scope, q, routes, out, started, chain, nil, nil, canFallback)
 }
 
@@ -332,7 +331,6 @@ func (s Service) runDefaultFallback(ctx context.Context, scope corpus.Scope, q R
 	if chain == nil {
 		chain = &searchChain{}
 	}
-	chain.setEnforce(defRanker.Manifest().SupportsSearchBudget())
 	res, err := fb.rankProfile(ctx, ctx, scope, q, routes, out, started, chain, nil, timing, false)
 	if err != nil {
 		return res, err
@@ -378,6 +376,11 @@ func (s Service) buildUsage(m *plugins.Manifest, localProfile string, started ti
 
 func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope, q Request, routes []Route, out Result, started time.Time, chain *searchChain, ancestors []*profileSpend, carriedTiming *Phases, canFallback bool) (Result, error) {
 	m := s.Ranker.Manifest()
+	api := m.StrictAPI()
+	budget := m.SupportsSearchBudget()
+	if len(ancestors) == 0 {
+		chain.setEnforce(budget)
+	}
 	profile := m.Contributions.Retrieval.Profiles[q.Profile]
 	timing := carriedTiming
 	if timing == nil {
@@ -393,7 +396,7 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 		if query, err = normalizeQuery(q.Query); err != nil {
 			return out, ErrUnsupported
 		}
-	} else if !m.SupportsMultimodalRetrieval() {
+	} else if !api.Speaks(plugins.FeatureMultimodalRetrieval) {
 		// Older request schemas carry no image query.
 		return out, ErrUnsupported
 	}
@@ -451,7 +454,7 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 		return out, ErrUnsupported
 	}
 	searchScope := plugins.SearchScope{CorpusIDs: q.CorpusIDs, SourceNamespaces: q.SourceNamespaces}
-	if m.SupportsMultimodalRetrieval() {
+	if api.Speaks(plugins.FeatureMultimodalRetrieval) {
 		// Older request schemas reject the member; the core enforces the
 		// modality scope on every candidate request either way.
 		searchScope.Modalities = q.Modalities
@@ -467,7 +470,7 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 	})
 	// Narrow hydration to the requested scope as well as the caller's grants.
 	scope.Corpora = q.CorpusIDs
-	sv := server{s: s, scope: scope, routes: routes, spaces: spaces, plan: plan, hydrated: map[string]content.Hydrated{}, vectors: map[string][]float32{}, timing: timing, chain: chain, frames: frames, requestedProfile: out.Profile, localProfile: q.Profile, canFallback: canFallback}
+	sv := server{s: s, api: api, scope: scope, routes: routes, spaces: spaces, plan: plan, hydrated: map[string]hydratedCandidate{}, vectors: map[string][]float32{}, timing: timing, chain: chain, frames: frames, requestedProfile: out.Profile, localProfile: q.Profile, canFallback: canFallback}
 	for {
 		callerDone := parentCtx != nil && parentCtx.Err() != nil
 		if sv.fallback != nil && !callerDone {
@@ -494,14 +497,14 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 		}
 		phase := time.Now()
 		request := session.Request()
-		if !m.SupportsCoverageSnapshots() {
+		if !api.Speaks(plugins.FeatureCoverageSnapshots) {
 			request.Spaces = slices.Clone(request.Spaces)
 			for i := range request.Spaces {
 				request.Spaces[i].Coverage.Unknown = false
 				request.Spaces[i].Coverage.AgeMS = nil
 			}
 		}
-		if m.SupportsSearchBudget() {
+		if budget {
 			deadline, _ := ctx.Deadline()
 			request.Budget = &plugins.SearchBudget{RemainingTimeMS: int(max(0, time.Until(deadline).Milliseconds())), RemainingCostCents: chain.remainingCost(frames)}
 		}
@@ -562,7 +565,7 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 		if answer.Ranking != nil {
 			out.Degraded = chain.degradations()
 			for _, h := range answer.Ranking.Hits {
-				out.Hits = append(out.Hits, Hit{Hydrated: sv.hydrated[h.SegmentID], Explanation: h.Explanation, Score: h.Score})
+				out.Hits = append(out.Hits, Hit{Hydrated: sv.hydrated[h.SegmentID].Hydrated, Explanation: h.Explanation, Score: h.Score})
 			}
 			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
 			if out.Usage.OverObjective {
@@ -794,17 +797,18 @@ const maxHydrationBatches = 3
 // server serves the candidate requests of one search.
 type server struct {
 	s      Service
+	api    plugins.API
 	scope  corpus.Scope
 	routes []Route
 	spaces []plugins.SearchSpace
 	plan   spacePlan
 	mu     sync.Mutex
-	// hydrated caches the segments hydrated earlier in the search.
-	hydrated map[string]content.Hydrated
-	// absent caches the candidates an unenforced hydration found absent (not
-	// current or not readable), so no later wave, round or lead lookup of the
-	// search reads them again.
-	absent map[absentKey]bool
+	// hydrated indexes hydrated segments for ranking replies and transcript checks.
+	hydrated map[string]hydratedCandidate
+	// The hydration caches are local to this profile invocation's fixed scope.
+	// Delegated reads always hydrate against the live authorization fence.
+	leads  map[segmentationKey]*content.Lead
+	absent map[candidateKey]bool
 	// vectors caches query encodings when no pin-aware encoder is configured.
 	vectors map[string][]float32
 	// keywordCandidates avoids querying the same fallback partition for every
@@ -1388,12 +1392,6 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 		return nil
 	}
 
-	type hydrateKey struct {
-		segmentID        string
-		generationID     string
-		evaluationPlugin string
-		evaluationSpace  string
-	}
 	type legWave struct {
 		candidates []content.Candidate
 		indices    []int
@@ -1401,11 +1399,12 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 
 	// Lead passages of opted-in legs resolve inside the wave's own hydration
 	// lookup when the repository inlines them.
-	inlineLeads := sv.s.Ranker.Manifest().SupportsRichRetrievalCandidates() && sv.s.Content.HydratesLeads()
+	inlineLeads := sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) && sv.s.Content.HydratesLeads()
 	for batch := 1; ; batch++ {
 		waves := make([]legWave, len(requests))
 		var combined []content.Candidate
-		dedup := map[hydrateKey]int{}
+		dedup := map[candidateKey]int{}
+		overlap := false
 		for i, st := range states {
 			if st == nil {
 				continue
@@ -1427,17 +1426,14 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 			st.next += len(wave)
 			idxs := make([]int, len(wave))
 			for j, f := range wave {
-				key := hydrateKey{
-					segmentID:        f.SegmentID,
-					generationID:     f.GenerationID,
-					evaluationPlugin: f.EvaluationPlugin,
-					evaluationSpace:  f.EvaluationSpace,
-				}
+				key := candidateKeyOf(f)
 				idx, ok := dedup[key]
 				if !ok {
 					idx = len(combined)
 					dedup[key] = idx
 					combined = append(combined, f)
+				} else {
+					overlap = true
 				}
 				if inlineLeads && c.IncludeLead {
 					combined[idx].IncludeLead = true
@@ -1455,6 +1451,12 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 		if err != nil {
 			return err
 		}
+		// Each leg supplies its own score and optional attachments. Reuse
+		// the common candidate fields for overlapping hits in this wave.
+		var projected map[int]plugins.Candidate
+		if overlap {
+			projected = make(map[int]plugins.Candidate)
+		}
 		for i, wave := range waves {
 			if len(wave.candidates) == 0 {
 				continue
@@ -1462,7 +1464,8 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 			st := states[i]
 			c := requests[i]
 			for j, f := range wave.candidates {
-				h, ok := hydrated[wave.indices[j]]
+				idx := wave.indices[j]
+				h, ok := hydrated[idx]
 				if !ok {
 					continue
 				}
@@ -1477,7 +1480,15 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 					}
 					st.records[h.RecordID] = true
 				}
-				st.out = append(st.out, sv.candidate(h, f.Score, ""))
+				candidate, ok := projected[idx]
+				if !ok {
+					candidate = sv.candidate(h, 0, "")
+					if overlap {
+						projected[idx] = candidate
+					}
+				}
+				candidate.Score = f.Score
+				st.out = append(st.out, candidate)
 				st.hydrated = append(st.hydrated, h)
 				sv.chain.addVisibleCandidate(visibilityCandidate(h, q))
 				if len(st.out) == c.K {
@@ -1486,7 +1497,7 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 			}
 		}
 	}
-	if sv.s.Ranker.Manifest().SupportsRichRetrievalCandidates() {
+	if sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) {
 		var leadOuts [][]plugins.Candidate
 		var leadHydrated [][]content.Hydrated
 		for i, st := range states {
@@ -1503,7 +1514,7 @@ func (sv *server) hydrateRound(ctx context.Context, q Request, requests []plugin
 			}
 		}
 	}
-	if sv.s.ThumbnailBytes != nil && sv.s.Ranker.Manifest().SupportsCandidateThumbnails() {
+	if sv.s.ThumbnailBytes != nil && sv.api.Speaks(plugins.FeatureCandidateThumbnails) {
 		for i, st := range states {
 			if st != nil && requests[i].Thumbnails > 0 && len(st.out) > 0 {
 				sv.timing.Hydration += sv.s.attachThumbnails(ctx, st.out, st.hydrated, requests[i].Thumbnails)
@@ -1551,36 +1562,58 @@ func fetchFor(k int, routes []Route, field string) int {
 	return fetch(k)
 }
 
-// absentKey identifies a candidate as content.Service.Hydrate locates it.
-type absentKey struct {
+// candidateKey identifies a lookup within a fixed organization and scope.
+type candidateKey struct {
 	segmentID, generationID, versionID string
 	evaluationPlugin, evaluationSpace  string
 }
 
-func absentKeyOf(f content.Candidate) absentKey {
-	return absentKey{f.SegmentID, f.GenerationID, f.VersionID, f.EvaluationPlugin, f.EvaluationSpace}
+func candidateKeyOf(f content.Candidate) candidateKey {
+	return candidateKey{f.SegmentID, f.GenerationID, f.VersionID, f.EvaluationPlugin, f.EvaluationSpace}
 }
 
-// hydrate rechecks and reads candidates from canonical storage in one batch,
-// reusing segments hydrated earlier in the search. A candidate the caller may
-// not read, or that is no longer current, is absent; outside visibility
-// enforcement it stays absent for the rest of the search, as a hydrated
-// segment stays cached.
+type hydratedCandidate struct {
+	content.Hydrated
+	// Only the exact canonical lookup can reuse this entry. Composed hits
+	// and delegated reads leave the key unset.
+	key candidateKey
+}
+
+type segmentationKey struct {
+	versionID, segmentationID, generationID string
+	evaluationPlugin, evaluationSpace       string
+}
+
+func segmentationKeyOf(h content.Hydrated, f content.Candidate) segmentationKey {
+	return segmentationKey{h.VersionID, h.SegmentationID, h.GenerationID, f.EvaluationPlugin, f.EvaluationSpace}
+}
+
+// hydrate reads candidates from canonical storage in one batch. Within the
+// same unrestricted profile invocation, repeated lookups reuse metadata and
+// an inline lead resolved for another passage of the same segmentation.
 func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[int]content.Hydrated, error) {
-	out := map[int]content.Hydrated{}
+	out := make(map[int]content.Hydrated, len(found))
 	_, enforced := visibility.Principals(ctx)
 	var batch []content.Candidate
 	var at []int
 	inlineLeads := sv.s.Content.HydratesLeads()
 	sv.mu.Lock()
 	for i, f := range found {
-		// A hit hydrated without its lead is hydrated again when one is asked for.
-		if h, cached := sv.hydrated[f.SegmentID]; cached && !enforced && (!f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0) {
-			out[i] = h
-			continue
-		}
-		if !enforced && sv.absent[absentKeyOf(f)] {
-			continue
+		if !enforced {
+			key := candidateKeyOf(f)
+			if entry, cached := sv.hydrated[f.SegmentID]; cached && entry.key == key {
+				h := entry.Hydrated
+				if f.IncludeLead && inlineLeads && h.Lead == nil && h.Segment.Derivation.Ordinal > 0 {
+					h.Lead = sv.leads[segmentationKeyOf(h, f)]
+				}
+				if !f.IncludeLead || !inlineLeads || h.Lead != nil || h.Segment.Derivation.Ordinal <= 0 {
+					out[i] = h
+					continue
+				}
+			}
+			if sv.absent[key] {
+				continue
+			}
 		}
 		batch, at = append(batch, f), append(at, i)
 	}
@@ -1597,22 +1630,44 @@ func (sv *server) hydrate(ctx context.Context, found []content.Candidate) (map[i
 		return nil, unavailable(err)
 	}
 	sv.mu.Lock()
-	for j, h := range hydrated {
-		out[at[j]] = h
-		sv.hydrated[h.Segment.ID] = h
-	}
-	if !enforced {
-		for j, f := range batch {
-			if _, ok := hydrated[j]; ok {
-				continue
+	defer sv.mu.Unlock()
+	for j, f := range batch {
+		h, ok := hydrated[j]
+		if enforced {
+			if ok {
+				out[at[j]] = h
+				sv.hydrated[h.Segment.ID] = hydratedCandidate{Hydrated: h}
 			}
-			if sv.absent == nil {
-				sv.absent = map[absentKey]bool{}
-			}
-			sv.absent[absentKeyOf(f)] = true
+			continue
 		}
+		key := candidateKeyOf(f)
+		if !ok {
+			if sv.absent == nil {
+				sv.absent = make(map[candidateKey]bool)
+			}
+			sv.absent[key] = true
+			// Keep the original transcript entry for ranking or rechecks,
+			// but disable further reuse of this lookup.
+			if entry, exists := sv.hydrated[f.SegmentID]; exists && entry.key == key {
+				entry.key = candidateKey{}
+				sv.hydrated[f.SegmentID] = entry
+			}
+			continue
+		}
+		// An empty inline lead can mean the candidate is itself the lead.
+		// Only a concrete lead can be shared with a different passage.
+		if h.Lead != nil && h.Lead.SegmentID != "" && h.SegmentationID != "" && h.VersionID != "" {
+			if sv.leads == nil {
+				sv.leads = make(map[segmentationKey]*content.Lead)
+			}
+			sv.leads[segmentationKeyOf(h, f)] = h.Lead
+		}
+		if entry := sv.hydrated[h.Segment.ID]; entry.key == key && h.Lead == nil {
+			h.Lead = entry.Lead
+		}
+		out[at[j]] = h
+		sv.hydrated[h.Segment.ID] = hydratedCandidate{Hydrated: h, key: key}
 	}
-	sv.mu.Unlock()
 	return out, nil
 }
 
@@ -1779,14 +1834,14 @@ func ownerTotal(c content.SpaceCoverage, legacy int64) int64 {
 func (sv *server) candidate(h content.Hydrated, score float64, explanation string) plugins.Candidate {
 	c := plugins.Candidate{SegmentID: h.Segment.ID, RecordID: h.RecordID, VersionID: h.VersionID, PartKey: h.Segment.PartKey,
 		Text: h.Segment.AnchorText(), Start: h.Segment.Start, End: h.Segment.End, Score: score, Explanation: explanation}
-	if len(h.Segment.Derivation.SourceRanges) > 0 && sv.s.Ranker.Manifest().SupportsMultiPartSegments() {
+	if len(h.Segment.Derivation.SourceRanges) > 0 && sv.api.Speaks(plugins.FeatureMultiPartSegments) {
 		c.PassageText = h.Segment.Text
 		c.SourceSeparator = h.Segment.Derivation.SourceSeparator
 		for _, r := range h.Segment.Derivation.SourceRanges {
 			c.SourceRanges = append(c.SourceRanges, plugins.SourceRange{PartKey: r.PartKey, Start: r.Start, End: r.End})
 		}
 	}
-	if h.Segment.Derivation.Region != nil && sv.s.Ranker.Manifest().SupportsMultimodalIngestion() {
+	if h.Segment.Derivation.Region != nil && sv.api.Speaks(plugins.FeatureMultimodalIngestion) {
 		r := h.Segment.Derivation.Region
 		c.Region = &plugins.ImageRegion{
 			CoordinateSystem: r.CoordinateSystem,
@@ -1799,15 +1854,15 @@ func (sv *server) candidate(h content.Hydrated, score float64, explanation strin
 			Label:            r.Label,
 		}
 	}
-	if sv.s.Ranker.Manifest().SupportsMultimodalRetrieval() {
+	if sv.api.Speaks(plugins.FeatureMultimodalRetrieval) {
 		c.Modality = h.Segment.Derivation.InferredModality()
 	}
-	if sv.s.Ranker.Manifest().SupportsRichRetrievalCandidates() {
+	if sv.api.Speaks(plugins.FeatureRichRetrievalCandidates) {
 		if title := truncateRunes(h.Title, maxCandidateTitleRunes); title != "" {
 			c.Title = title
 		}
 		if len(h.CommonMetadata) > 0 && h.CommonMetadata[0] == '{' && string(h.CommonMetadata) != "{}" {
-			c.CommonMetadata = plugins.CandidateCommonMetadata(sv.s.Ranker.Manifest(), h.CommonMetadata)
+			c.CommonMetadata = sv.api.CandidateCommonMetadata(h.CommonMetadata)
 		}
 		ord := max(0, h.Segment.Derivation.Ordinal)
 		c.PassageOrdinal = &ord
