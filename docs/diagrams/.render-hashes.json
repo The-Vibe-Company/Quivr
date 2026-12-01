@@ -54,6 +54,26 @@
     "newsroom-retrieve.png": "4d59092d4f842e230618a21c78f67c68a1c9295fd1bcf523be2fa803c46b8c98",
     "scene": "26cb8622f7d8398e089ae88b00b439008956a89cf266ae96ed91cfe476b4376e"
   },
+  "overview-document-path": {
+    "overview-document-path-dark.png": "8031bee0d6739db03f2d661f64ba8790ac162296d6529c6e476971285baf1a91",
+    "overview-document-path.png": "fe474d41130a30f8e881714852ae1aec0c693dbd5d72437037438a4920dc1384",
+    "scene": "9c8d0e7cecbaaafdcee171b65705afc05eb545c5c51406c1d2bbf233f3760677"
+  },
+  "overview-plugin-jobs": {
+    "overview-plugin-jobs-dark.png": "fcd7512a5ba53a54174c2eba13d9b7abec16bda5d581fe8d0e0c5f558dca10c8",
+    "overview-plugin-jobs.png": "4eab325154f8553c112e0c9e48b6c2ee75699aabf65da0752e7f049134560eb0",
+    "scene": "a658ed6a6e24abec83ad3e60436c03cfb05279bba13917faaf337cfe2841d55f"
+  },
+  "overview-search-readiness": {
+    "overview-search-readiness-dark.png": "8f0dfaed2393a66c2f72dd98d635adea489634242d7630694709b783da3a94a2",
+    "overview-search-readiness.png": "59659ab884cb7d0a69cc3c3e697f7afed71fe770d0ac43da252c9bb5c3332004",
+    "scene": "ac3469f434e1cee33c5dcf2140240591b3c8cea6f42b0fdebdb370692c7177a4"
+  },
+  "overview-version-history": {
+    "overview-version-history-dark.png": "c3c1b59c5ce7e7ec3ed35267e78fda3c8af1988368778528c11dd5257a17089a",
+    "overview-version-history.png": "851a09b318dea9ca54a4c84ccd440d6b9ad1b5b8aecd7b1c8e30d9cd1e30807c",
+    "scene": "f82723f47090a412374bb6262588e7d88530cb524b47af08eb6fc4fbb17243fe"
+  },
   "pdf-text": {
     "pdf-text-dark.png": "18670e20f357b4b49a878d383ee009e2a44983c765dbd2a9c26ef8b259efb986",
     "pdf-text.png": "1f9696beaedae0c97921d35b2c0dec6d2fb3276b2232035822c703a4bdcb184d",
