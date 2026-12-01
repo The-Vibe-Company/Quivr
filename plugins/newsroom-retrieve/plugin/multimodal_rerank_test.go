@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -379,5 +380,183 @@ func TestBundlesKeepCandidateThumbnails(t *testing.T) {
 	}
 	if byID["r1"] == nil || byID["r1"].Thumbnail != thumb || byID["r2"] == nil || byID["r2"].Thumbnail != nil {
 		t.Fatalf("bundle thumbnails not propagated: %+v", byID)
+	}
+}
+
+func TestMultimodalRequestGoldens(t *testing.T) {
+	cfg := mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", "")
+	const instruction = `"instruction":"Given a news photo search query, judge whether the photo (its visual content and, when present, its caption and metadata) directly illustrates the query"`
+	for _, tc := range []struct {
+		name, query string
+		cfg         configuration
+		captions    []string
+		want        string
+	}{
+		{
+			// No entity aspect and no weak caption: the body is the pre-aspect shape, byte for byte.
+			name: "without aspects", query: "harbour storm", cfg: cfg,
+			captions: []string{"Storm waves hit the harbour wall at night, flooding the quay and the old fish market."},
+			want:     `{"query":"harbour storm",` + instruction + `,"documents":[{"text":"[CAPTION] Storm waves hit the harbour wall at night, flooding the quay and the old fish market.","image_base64":"/9j/4GpwZWcA"}],"raw_score":true}`,
+		},
+		{
+			name: "weak caption flagged", query: "harbour storm", cfg: cfg,
+			captions: []string{"Storm over the harbour.", "A view."},
+			want:     `{"query":"harbour storm",` + instruction + `,"documents":[{"text":"[CAPTION] Storm over the harbour.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A view.","image_base64":"/9j/4GpwZWcB","weak_caption":true}],"raw_score":true}`,
+		},
+		{
+			name: "with aspects", query: "Lena Varga portrait", cfg: cfg,
+			captions: []string{"Singer Lena Varga poses for a portrait in her studio.", "A portrait of a fisherman at dawn."},
+			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"text":"[CAPTION] Singer Lena Varga poses for a portrait in her studio.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A portrait of a fisherman at dawn.","image_base64":"/9j/4GpwZWcB"}],"raw_score":true,"aspects":[{"text":"Lena Varga","role":"entity"},{"text":"portrait","role":"descriptor"}]}`,
+		},
+		{
+			// Without captions there is no text to weigh: no weak flag, aspects still come from the evidence.
+			name: "captions off", query: "Lena Varga portrait",
+			cfg:      mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", `,"rerank_multimodal_send_caption":false`),
+			captions: []string{"Singer Lena Varga poses for a portrait.", "A view."},
+			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"image_base64":"/9j/4GpwZWcA"},{"image_base64":"/9j/4GpwZWcB"}],"raw_score":true,"aspects":[{"text":"Lena Varga","role":"entity"},{"text":"portrait","role":"descriptor"}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := json.Marshal(buildMultimodalRequest(tc.cfg, tc.query, captionedPhotos(tc.captions...)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(raw) != tc.want {
+				t.Fatalf("request body\n got: %s\nwant: %s", raw, tc.want)
+			}
+		})
+	}
+}
+
+func TestWeakPhotoCaption(t *testing.T) {
+	query := tokenSetOf("harbour storm")
+	long := "Fishermen repair their nets on the quay while the morning ferry leaves for the islands."
+	weak := func(b *recordBundle) bool { return weakPhotoCaption(b, query) }
+	for caption, want := range map[string]bool{
+		"":                        true,  // captionless
+		"A view.":                 true,  // short and generic
+		"Storm over the harbour.": false, // short but about the query
+		"Harbours":                false, // stems match
+		long:                      false, // long enough to carry its own evidence
+	} {
+		if got := weak(captionedPhoto(0, caption)); got != want {
+			t.Errorf("weakPhotoCaption(%q) = %v, want %v", caption, got, want)
+		}
+	}
+	// Metadata the endpoint would drop with the caption counts as evidence too.
+	tagged := captionedPhoto(0, "A view.")
+	tagged.CommonMetadata = &quivrplugin.CommonMetadata{Subjects: []string{"Harbour storm"}}
+	if weak(tagged) {
+		t.Fatal("a photo whose metadata matches the query must keep its text")
+	}
+	tagged.CommonMetadata = &quivrplugin.CommonMetadata{Subjects: []string{"Weather"}, PublishedAt: "2024-01-02"}
+	if !weak(tagged) {
+		t.Fatal("unrelated metadata does not make a generic caption informative")
+	}
+	// Surrogate labels, the no-caption marker and dates are not evidence.
+	for _, q := range []string{"photo caption", "topics author", "harbour 2024"} {
+		if !weakPhotoCaption(tagged, tokenSetOf(q)) && q != "harbour 2024" {
+			t.Errorf("labels matched query %q", q)
+		}
+	}
+	if !weakPhotoCaption(tagged, tokenSetOf("2024 storm")) || !weakPhotoCaption(captionedPhoto(0, ""), tokenSetOf("photo")) {
+		t.Fatal("a date or the no-caption marker must not count as overlap")
+	}
+}
+
+func TestCallMultimodalRerankerSendsAspects(t *testing.T) {
+	mm := newMMServer(t, func(photo int) float64 { return float64(photo) })
+	cfg := mmConfig(t, "http://text.example.invalid/rerank", mm.srv.URL, "")
+	r := retriever{client: newRerankHTTPClient()}
+	photos := captionedPhotos("Singer Lena Varga poses for a portrait in her studio.", "A portrait of a fisherman at dawn.")
+	margins, err := r.callMultimodalReranker(context.Background(), cfg, "Lena Varga portrait", photos)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(margins) != 2 || margins[0] != 0 || margins[1] != 1 {
+		t.Fatalf("unexpected margins %v", margins)
+	}
+	if _, err := r.callMultimodalReranker(context.Background(), cfg, "harbour storm", photos); err != nil {
+		t.Fatal(err)
+	}
+	mm.mu.Lock()
+	defer mm.mu.Unlock()
+	want := []any{map[string]any{"text": "Lena Varga", "role": "entity"}, map[string]any{"text": "portrait", "role": "descriptor"}}
+	if got := mm.bodies[0]["aspects"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("aspects sent = %#v, want %#v", got, want)
+	}
+	if _, ok := mm.bodies[1]["aspects"]; ok {
+		t.Fatalf("a query without an entity aspect must omit the field: %v", mm.bodies[1])
+	}
+}
+
+func TestMultimodalBridgeIsTheSameScaleForPhotoOnlyAndMixedPools(t *testing.T) {
+	const scale, bias = 0.5, -1.0
+	vlm := []float64{7, -4, 0.5}
+	for _, space := range []string{"logit", "prob"} {
+		cfg, err := readConfig(json.RawMessage(fmt.Sprintf(`{"rerank_score_space":%q,"rerank_multimodal_scale":%v,"rerank_multimodal_bias":%v}`, space, scale, bias)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Affine in both spaces: the bridge is calibrated onto the configured text
+		// scale, and "prob" also carries endpoints returning raw logits in score.
+		want := make([]float64, len(vlm))
+		for i, m := range vlm {
+			want[i] = scale*m + bias
+		}
+		photos := []*recordBundle{photoBundle(0, true, 1), photoBundle(1, true, 1), photoBundle(2, true, 1)}
+		margins := map[*recordBundle]float64{photos[0]: vlm[0], photos[1]: vlm[1], photos[2]: vlm[2]}
+		text := textBundles(2)
+		textScores := map[string][]float64{"logit": {5, -3}, "prob": {0.9, 0.1}}[space]
+		for _, pool := range []struct {
+			name   string
+			scored []*recordBundle
+			photo  []int // positions of photos[0..2] in scored
+			text   []int // positions of the articles
+		}{
+			{"photo-only", photos, []int{0, 1, 2}, nil},
+			{"mixed", []*recordBundle{text[0], photos[0], text[1], photos[1], photos[2]}, []int{1, 3, 4}, []int{0, 2}},
+		} {
+			t.Run(space+"/"+pool.name, func(t *testing.T) {
+				if !cfg.multimodalReplacesText(len(pool.text) == 0) {
+					t.Fatal("a bridged VLM score must replace the text pass")
+				}
+				scores := make([]float64, len(pool.scored))
+				for j, i := range pool.text {
+					scores[i] = textScores[j]
+				}
+				if n := applyMultimodalMargins(cfg, pool.scored, scores, margins); n != len(vlm) {
+					t.Fatalf("replaced %d photos, want %d", n, len(vlm))
+				}
+				for j, i := range pool.photo {
+					if math.Abs(scores[i]-want[j]) > 1e-12 {
+						t.Fatalf("photo %d = %v, want bridged %v (scores %v)", j, scores[i], want[j], scores)
+					}
+				}
+				for j, i := range pool.text {
+					if scores[i] != textScores[j] {
+						t.Fatalf("article %d changed to %v", j, scores[i])
+					}
+				}
+			})
+		}
+	}
+
+	// Without the bridge, a logit photo-only pool still uses raw margins and a
+	// probability-space photo-only pool still z-maps onto the text scores.
+	for space, wantRaw := range map[string]bool{"logit": true, "prob": false} {
+		cfg, err := readConfig(json.RawMessage(fmt.Sprintf(`{"rerank_score_space":%q}`, space)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		photos := []*recordBundle{photoBundle(0, true, 1), photoBundle(1, true, 1)}
+		scores := []float64{0.2, 0.4}
+		applyMultimodalMargins(cfg, photos, scores, map[*recordBundle]float64{photos[0]: 6, photos[1]: -6})
+		if raw := scores[0] == 6 && scores[1] == -6; raw != wantRaw {
+			t.Fatalf("%s without bridge: scores %v (raw=%v, want raw=%v)", space, scores, raw, wantRaw)
+		}
+		if !wantRaw && !(scores[0] > scores[1]) {
+			t.Fatalf("%s without bridge must follow the VLM order: %v", space, scores)
+		}
 	}
 }

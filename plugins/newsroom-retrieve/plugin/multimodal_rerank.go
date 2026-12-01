@@ -38,6 +38,10 @@ const (
 	// longer query is cut on a rune boundary rather than refused.
 	maxMultimodalQueryBytes = 2048
 	maxMultimodalDocBytes   = 8 * 1024
+	// weakCaptionMaxRunes is the caption length under which a photo whose
+	// title and caption share no content word with the query is flagged
+	// weak_caption (see weakPhotoCaption).
+	weakCaptionMaxRunes = 80
 )
 
 // defaultMultimodalInstruction asks about the pixels, not only the caption:
@@ -73,8 +77,8 @@ func (c configuration) multimodalBridgeEnabled() bool { return c.RerankMultimoda
 // multimodalReplacesText reports whether a successful multimodal call fully
 // determines the scores of its photos, whatever the text reranker said about
 // them: either every document of the scored set is a VLM photo and scores are
-// in logit space (the margins are used as they are), or the affine bridge is
-// configured. The text reranker pass over those photos is then redundant and
+// in logit space (the margins are used as they are, or bridged when the bridge
+// is set), or the affine bridge is configured. The text reranker pass over those photos is then redundant and
 // is skipped (they are text-scored only if the multimodal call fails).
 func (c configuration) multimodalReplacesText(allScoredAreVLMPhotos bool) bool {
 	return (allScoredAreVLMPhotos && c.RerankScoreSpace == "logit") || c.multimodalBridgeEnabled()
@@ -159,17 +163,36 @@ func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration,
 type multimodalDocument struct {
 	Text        string `json:"text,omitempty"`
 	ImageBase64 string `json:"image_base64"`
+	// WeakCaption flags a short caption that says nothing about the query.
+	// An endpoint deployed with MM_WEAK_CAPTION_IMAGE_ONLY=on scores such a
+	// photo on its pixels alone, because a generic caption anchors even a VLM
+	// on its text. Other endpoints score it with the caption as usual.
+	WeakCaption bool `json:"weak_caption,omitempty"`
 }
 
-// callMultimodalReranker posts the photos to the VLM endpoint and returns their
-// yes/no logit margins in photo order.
-func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration, query string, photos []*recordBundle) ([]float64, error) {
+// multimodalRequest is the POST /v1/rerank-multimodal body. Aspects is set
+// only for "<entity> <descriptor>" queries (see multimodalAspects).
+type multimodalRequest struct {
+	Query       string               `json:"query"`
+	Instruction string               `json:"instruction"`
+	Documents   []multimodalDocument `json:"documents"`
+	RawScore    bool                 `json:"raw_score"`
+	Aspects     []multimodalAspect   `json:"aspects,omitempty"`
+}
+
+// buildMultimodalRequest builds the VLM request for query and photos.
+func buildMultimodalRequest(cfg configuration, query string, photos []*recordBundle) multimodalRequest {
 	docs := make([]multimodalDocument, len(photos))
+	var queryStems map[string]bool
 	for i, b := range photos {
 		docs[i].ImageBase64 = base64.StdEncoding.EncodeToString(b.Thumbnail.Data)
 		if cfg.multimodalSendCaption() {
 			if text, ok := buildPhotoSurrogate(b, min(cfg.RerankPhotoMaxChars, maxMultimodalDocBytes/4)); ok {
 				docs[i].Text = truncateUTF8Bytes(text, maxMultimodalDocBytes)
+				if queryStems == nil {
+					queryStems = tokenSetOf(query)
+				}
+				docs[i].WeakCaption = weakPhotoCaption(b, queryStems)
 			}
 		}
 	}
@@ -177,12 +200,42 @@ func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration
 	if instruction == "" {
 		instruction = defaultMultimodalInstruction
 	}
-	body, err := json.Marshal(struct {
-		Query       string               `json:"query"`
-		Instruction string               `json:"instruction"`
-		Documents   []multimodalDocument `json:"documents"`
-		RawScore    bool                 `json:"raw_score"`
-	}{truncateUTF8Bytes(query, maxMultimodalQueryBytes), instruction, docs, true})
+	query = truncateUTF8Bytes(query, maxMultimodalQueryBytes)
+	return multimodalRequest{
+		Query:       query,
+		Instruction: instruction,
+		Documents:   docs,
+		RawScore:    true,
+		Aspects:     multimodalAspects(query, photos),
+	}
+}
+
+// weakPhotoCaption reports whether a photo's caption is weak for the query.
+// The caption must be shorter than weakCaptionMaxRunes (or absent), and the
+// values the document sends (title, caption, place, country, subjects, tags
+// and author, without labels or dates) must share no content word with the
+// query. A photo whose metadata names the query's subject keeps its text.
+func weakPhotoCaption(b *recordBundle, queryStems map[string]bool) bool {
+	title, caption := photoTitleAndCaption(b)
+	if utf8.RuneCountInString(caption) >= weakCaptionMaxRunes {
+		return false
+	}
+	values := title + " " + caption
+	if m := b.CommonMetadata; m != nil {
+		values += " " + joinUniqueTrimmed(m.Place, m.Country, m.Subjects, m.Tags, m.Author)
+	}
+	for stem := range tokenSetOf(values) {
+		if queryStems[stem] {
+			return false
+		}
+	}
+	return true
+}
+
+// callMultimodalReranker posts the photos to the VLM endpoint and returns their
+// yes/no logit margins in photo order.
+func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration, query string, photos []*recordBundle) ([]float64, error) {
+	body, err := json.Marshal(buildMultimodalRequest(cfg, query, photos))
 	if err != nil {
 		return nil, errors.New("could not encode multimodal reranker request")
 	}
@@ -240,8 +293,9 @@ func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration
 // (and the articles' scores) unchanged in scale while the photos' order and
 // relative strength come from the pixels. Fewer than two photos, or photos the
 // VLM cannot tell apart, keep their text scores in the mixed case. When
-// rerank_multimodal_scale is set, the mixed case instead maps every VLM margin
-// m to scale*m + bias, a calibrated bridge that needs no text score at all.
+// rerank_multimodal_scale is set, every VLM margin m instead maps to
+// scale*m + bias in every case, photo-only or mixed: a calibrated bridge onto
+// the text reranker's configured scale that needs no text score at all.
 // Every replaced photo is marked MultimodalScored.
 func applyMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, margins map[*recordBundle]float64) int {
 	n := overlayMultimodalMargins(cfg, scored, scores, margins)
@@ -268,15 +322,21 @@ func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores 
 	if len(idx) == 0 {
 		return 0
 	}
-	if len(idx) == len(scored) && cfg.RerankScoreSpace == "logit" {
-		for _, i := range idx {
-			scores[i] = margins[scored[i]]
-		}
-		return len(idx)
-	}
+	// The bridge comes first: a calibrated scale must be the same whether or not
+	// the query also scored articles, or the shared floors (relevance_floor,
+	// abstention_logit_floor) would read photo-only searches on another scale.
+	// It stays affine in both score spaces: it is calibrated onto the text
+	// reranker's configured scale, and "prob" also carries endpoints that return
+	// raw logits in score (see logitSpace), where a sigmoid would be wrong.
 	if cfg.multimodalBridgeEnabled() {
 		for _, i := range idx {
 			scores[i] = cfg.RerankMultimodalScale*margins[scored[i]] + cfg.RerankMultimodalBias
+		}
+		return len(idx)
+	}
+	if len(idx) == len(scored) && cfg.RerankScoreSpace == "logit" {
+		for _, i := range idx {
+			scores[i] = margins[scored[i]]
 		}
 		return len(idx)
 	}
