@@ -34,7 +34,7 @@ def draw(output):
     for y, title, role in (
         (144, "PostgreSQL", "Stores records"),
         (258, "Temporal", "Tracks background work"),
-        (372, "S3 storage", "Stores original files"),
+        (372, "S3-compatible storage", "Stores original files"),
         (486, "Weaviate", "Indexes content for search"),
         (600, "Embedding encoder", "Represents meaning as numbers"),
     ):
@@ -45,10 +45,10 @@ def draw(output):
         scene,
         frame,
         str(output),
-        alt="Quivr runs with PostgreSQL, Temporal, S3 storage, Weaviate and an embedding encoder.",
+        alt="Quivr runs with PostgreSQL, Temporal, S3-compatible storage, Weaviate and an embedding encoder.",
         long=(
             "The API and background worker run with PostgreSQL for records, Temporal for "
-            "background work, and S3 storage for original files. The embedding encoder represents "
+            "background work, and S3-compatible storage for original files. The embedding encoder represents "
             "meaning as numbers, and Weaviate indexes content for search."
         ),
     )
