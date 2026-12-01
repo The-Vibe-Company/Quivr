@@ -278,27 +278,34 @@ INSERT INTO projection_generations(id,collection,profile_version) VALUES('gen','
 			}
 			return got
 		}
-		measure := func(b *testing.B, query content.FacetQuery) []content.Facet {
+		measure := func(name string, query content.FacetQuery) []content.Facet {
 			b.Helper()
-			if b.N != 1 {
-				b.Fatal("use -benchtime 1x (one facet query per sample)")
+			var got []content.Facet
+			var measured bool
+			if !b.Run(name, func(b *testing.B) {
+				if b.N != 1 {
+					b.Fatal("use -benchtime 1x (one facet query per sample)")
+				}
+				resetStats()
+				b.ResetTimer()
+				got = read(b, query)
+				b.StopTimer()
+				report(b)
+				measured = true
+			}) {
+				b.FailNow()
 			}
-			resetStats()
-			b.ResetTimer()
-			got := read(b, query)
-			b.StopTimer()
-			report(b)
+			if !measured {
+				// A sub-benchmark filter can omit one lane. Its untimed
+				// result still supplies the publication parity check.
+				got = read(b, query)
+			}
 			return got
 		}
 		singleQuery := q
 		singleQuery.Fields = q.Fields[:1]
-		var single, multi []content.Facet
-		if !b.Run("single", func(b *testing.B) { single = measure(b, singleQuery) }) {
-			b.FailNow()
-		}
-		if !b.Run("multi", func(b *testing.B) { multi = measure(b, q) }) {
-			b.FailNow()
-		}
+		single := measure("single", singleQuery)
+		multi := measure("multi", q)
 		checkFacets := func(phase string, single, multi []content.Facet, group1, group2 int64) {
 			b.Helper()
 			if len(multi) != len(q.Fields) {
@@ -313,9 +320,13 @@ INSERT INTO projection_generations(id,collection,profile_version) VALUES('gen','
 					b.Fatalf("%s %s facet mismatch: single=%+v multi=%+v", phase, field.Field, single, multi[i])
 				}
 			}
-			counts := map[any]int64{}
+			counts := map[string]int64{}
 			for _, bucket := range multi[0].Buckets {
-				counts[bucket.Value] = bucket.Count
+				value, ok := bucket.Value.(string)
+				if !ok {
+					b.Fatalf("%s category bucket value=%v (%T), want string", phase, bucket.Value, bucket.Value)
+				}
+				counts[value] = bucket.Count
 			}
 			if counts["group-1"] != group1 || counts["group-2"] != group2 {
 				b.Fatalf("%s category counts=%v, want group-1=%d group-2=%d", phase, counts, group1, group2)
