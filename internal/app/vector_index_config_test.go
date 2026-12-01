@@ -80,7 +80,8 @@ func TestVectorIndexRuntimeAndProjectionSettings(t *testing.T) {
 		}
 	}
 	registered := cfg.projectionSpaces(nil)
-	if len(registered) != 1 || registered[0].Index == nil || *registered[0].Index != (content.VectorIndex{Quantization: "rq-8"}) {
-		t.Fatalf("registered %+v, want only recorded RQ-8 format", registered)
+	want := content.VectorIndex{Quantization: "rq-8", InitialRescoreLimit: 256}
+	if len(registered) != 1 || registered[0].Index == nil || *registered[0].Index != want {
+		t.Fatalf("registered %+v, want recorded index %+v", registered, want)
 	}
 }

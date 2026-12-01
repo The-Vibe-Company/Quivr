@@ -27,6 +27,7 @@ func TestVectorNamesFromV211(t *testing.T) {
 		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"rq-8","rescore_limit":64,"ef":256}}]}`, "s_12c2659a5265a18dc19f5fb0"},
 		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"rq-1","rescore_limit":64}}]}`, "s_4a48d5b6f77fe9cf6891ed58"},
 		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"none"}}]}`, "s_274df7db4395c5dfa509cc0f"},
+		{`{"SpacesProjected":true,"spaces":[{"id":"example.space@1","index":{"quantization":"rq-8","initial_rescore_limit":-1}}]}`, "s_f3e618503db3ff7d92bfc45b"},
 	} {
 		var g content.Generation
 		if err := json.Unmarshal([]byte(tc.generation), &g); err != nil {
@@ -42,7 +43,7 @@ func TestNamedVectorRuntimeSettings(t *testing.T) {
 	const (
 		collection = "DynamicEfTest"
 		space      = "example.space@1"
-		name       = "s_12c2659a5265a18dc19f5fb0"
+		name       = "s_f3e618503db3ff7d92bfc45b"
 	)
 	type namedVector struct {
 		VectorIndexType   string         `json:"vectorIndexType"`
@@ -82,14 +83,14 @@ func TestNamedVectorRuntimeSettings(t *testing.T) {
 	g := content.Generation{
 		ID: "g1", Collection: collection, SpaceID: space, SpacesProjected: true,
 		Spaces: []content.GenerationSpace{{ID: space, Index: &content.VectorIndex{
-			Quantization: content.QuantizationRQ8, RescoreLimit: 64, EF: 256,
+			Quantization: content.QuantizationRQ8, InitialRescoreLimit: 64,
 		}}},
 	}
 	for i, tc := range []struct {
 		index   content.VectorIndex
 		rescore int
 	}{
-		{content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 64, EF: 256}, 64},
+		{content.VectorIndex{Quantization: content.QuantizationNone, EF: 256}, 64},
 		{content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 128, EF: -1, DynamicEFMin: 140, DynamicEFMax: 260, DynamicEFFactor: 5}, 128},
 		{content.VectorIndex{Quantization: content.QuantizationNone, EF: 192}, 128},
 		{content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: -1, EF: 128}, -1},
@@ -110,13 +111,11 @@ func TestNamedVectorRuntimeSettings(t *testing.T) {
 				mu.Unlock()
 			}, nil
 		}
-		if i > 0 {
-			store.RuntimeIndex = func(key string) content.VectorIndex {
-				if key != space {
-					t.Errorf("runtime lookup got key %q, want %q", key, space)
-				}
-				return index
+		store.RuntimeIndex = func(key string) content.VectorIndex {
+			if key != space {
+				t.Errorf("runtime lookup got key %q, want %q", key, space)
 			}
+			return index
 		}
 		_, err := store.Search(context.Background(), []retrieval.Route{{CorpusID: "c1", Generation: g}},
 			corpus.Scope{Organization: "org-1", Corpora: []string{"*"}},

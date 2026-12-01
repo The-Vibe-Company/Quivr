@@ -226,12 +226,18 @@ func applyHNSWQuerySettings(config map[string]any, index *content.VectorIndex) {
 }
 
 func (s *Store) runtimeIndex(sp content.GenerationSpace) (*content.VectorIndex, bool) {
-	if s.RuntimeIndex == nil {
-		return sp.Index, true
+	if s.RuntimeIndex == nil && sp.Index == nil {
+		return nil, true
 	}
 	index := content.VectorIndex{Quantization: content.QuantizationRQ8}
 	if sp.Index != nil {
 		index = *sp.Index
+		if index.InitialRescoreLimit != 0 {
+			index.RescoreLimit = index.InitialRescoreLimit
+		}
+	}
+	if s.RuntimeIndex == nil {
+		return &index, true
 	}
 	runtime := s.RuntimeIndex(sp.ID)
 	index.EF = runtime.EF

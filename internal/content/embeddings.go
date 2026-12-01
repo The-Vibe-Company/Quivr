@@ -66,9 +66,9 @@ const (
 
 // VectorIndex is how the search index stores one space's vectors: an HNSW
 // graph over vectors compressed by Quantization. A compressed index keeps
-// the full-precision vectors on disk and rescores the best RescoreLimit
-// candidates with them. Use -1 to let Weaviate choose, or 0 to disable RQ-8
-// rescoring and keep the RQ-1 default. EF sets HNSW query-time ef. Zero uses
+// the full-precision vectors on disk. A rescore limit of -1 rescores the whole
+// candidate shortlist. Zero disables RQ-8 rescoring or uses Weaviate's RQ-1
+// rescore default. EF sets HNSW query-time ef. Zero uses
 // the index default and -1 selects dynamic ef. DynamicEFMin, DynamicEFMax,
 // and DynamicEFFactor configure how Weaviate derives ef from the query limit.
 // Zero uses the index default for each dynamic setting.
@@ -79,6 +79,10 @@ type VectorIndex struct {
 	DynamicEFMin    int    `json:"dynamic_ef_min,omitempty"`
 	DynamicEFMax    int    `json:"dynamic_ef_max,omitempty"`
 	DynamicEFFactor int    `json:"dynamic_ef_factor,omitempty"`
+	// InitialRescoreLimit is the fallback for creating a graph after its
+	// deployment changes quantization. Older generations use RescoreLimit
+	// for that fallback and for their historical named-vector identity.
+	InitialRescoreLimit int `json:"initial_rescore_limit,omitempty"`
 }
 
 // DefaultVectorIndex compresses vectors to 8 bits and enables automatic

@@ -14,8 +14,8 @@ import (
 
 // VectorIndexSetting is how the search index stores a space's vectors. An
 // omitted space setting takes the deployment's, except that a space set to
-// "none" has nothing to rescore. A limit of -1 lets Weaviate choose. A limit
-// of 0 disables RQ-8 rescoring and keeps the RQ-1 default. EF of -1 selects
+// "none" has nothing to rescore. A limit of -1 rescores the whole shortlist.
+// Zero disables RQ-8 rescoring or uses the RQ-1 default. EF of -1 selects
 // dynamic ef. Zero uses Weaviate's default for EF and the dynamic ef settings.
 type VectorIndexSetting struct {
 	Quantization    string `json:"quantization,omitempty"`
@@ -79,12 +79,13 @@ func (c VectorIndexConfig) forKey(key string) content.VectorIndex {
 	return c.For(key, id)
 }
 
-// projectionSpaces records the configuration that determines a new graph's
-// identity. The deployment separately supplies query-time controls to Weaviate.
+// projectionSpaces records a new graph's index format and fallback rescore
+// limit. The deployment separately supplies query controls to Weaviate.
 func (cfg Config) projectionSpaces(pins *plugins.PinSet) []content.RegisteredSpace {
 	spaces := cfg.DeploymentSpaces(pins)
 	for i := range spaces {
 		index := spaces[i].Index
+		index.InitialRescoreLimit = index.RescoreLimit
 		index.RescoreLimit = 0
 		index.EF = 0
 		index.DynamicEFMin = 0
