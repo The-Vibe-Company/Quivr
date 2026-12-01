@@ -1,5 +1,7 @@
 # core.retrieve
 
+[Public plugin guide](https://docs.quivr.thevibecompany.co/plugins/core-retrieve) · [Search profile configuration](https://docs.quivr.thevibecompany.co/operate/search-profiles#core-retrieval-settings).
+
 The first-party retrieval plugin, pinned by default beside the api; the engine refuses to start without one.
 
 ## What it does
@@ -34,9 +36,7 @@ Set these keys in the plugin pin's `configuration`; both core profiles use them.
 | `hybrid_fusion` | `relative_score` (default) normalizes each side's scores then weights them; `ranked` uses reciprocal rank fusion with constant 60. |
 
 Weight and fusion affect hybrid mode only; ranking remains capped by the search limit.
-Omitting settings preserves default request bytes. See
-[Search profiles](https://docs.quivr.thevibecompany.co/operate/search-profiles#core-retrieval-settings)
-for a deployment example, trial mapping and Jev shortlist settings.
+Omitting settings preserves default request bytes.
 
 ## Profiles
 

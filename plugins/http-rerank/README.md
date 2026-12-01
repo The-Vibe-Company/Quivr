@@ -1,5 +1,7 @@
 # HTTP cross-encoder reranking
 
+[Public plugin guide](https://docs.quivr.thevibecompany.co/plugins/http-rerank).
+
 `http.rerank/default` and `http.rerank/deep` ask a base retrieval profile
 for candidates, send the query and candidate text to a configured cross-encoder,
 and rank the same segments. The base profile inherits the search mode and

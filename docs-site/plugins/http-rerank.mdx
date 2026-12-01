@@ -9,29 +9,51 @@ import { plugin } from "/snippets/plugins/http.rerank.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+The HTTP reranker passes a shortlist to your scoring service before Quivr returns it.
+
+<div style={{ maxWidth: "30rem" }}>
+  <Frame>
+    <img className="block dark:hidden" src="/images/diagrams/http-rerank.png" alt="The HTTP reranker reorders Core search's shortlist using scores from your service." />
+    <img className="hidden dark:block" src="/images/diagrams/http-rerank-dark.png" alt="The HTTP reranker reorders Core search's shortlist using scores from your service." />
+  </Frame>
+</div>
 
 ## What it does
 
-Use it when you have a TEI- or Cohere-compatible rerank service. Use [Core search](/plugins/core-retrieve) if you want to rank results entirely inside Quivr.
+Use the HTTP reranker to add a second ranking pass to Core search. You choose the scoring model, called a cross-encoder because it reads the query and candidate text together. Its service must speak the TEI or Cohere rerank protocol.
 
 ## Before you start
 
-Have a working base search profile, the service URL and an API key if the service needs one.
+Keep Core search pinned. Have the full rerank service URL and a model name if the service speaks Cohere. To compare searches, use an API key with `content:read` and `search:query` on a searchable collection.
 
 ## Enable it
 
 <Steps>
-  <Step title="Pin the reranker">
-    Follow [Pin a plugin](/operate/manage-plugins#pin-a-plugin) and set the rerank service endpoint and protocol.
+  <Step title="Pin the HTTP reranker">
+    Run the plugin from `plugins/http-rerank` using its manifest's run command. Follow [Pin a plugin](/operate/manage-plugins#pin-a-plugin) to register its manifest and running URL. In the pin's `configuration`, set `endpoint` to the full URL of the scoring service. Leave `protocol` as `tei` for TEI. For a Cohere-compatible service, set `protocol` to `cohere` and supply `model`.
+  </Step>
+  <Step title="Map a search profile">
+    Keep `default` mapped to `core.retrieve/default` and map a separate alias, such as `reranked`, to `http.rerank/deep` in [search profiles](/reference/configuration#search-profiles).
   </Step>
 </Steps>
 
+<Warning>
+The plugin sends your query and shortlisted passages to the scoring service. Use HTTPS for remote endpoints. For Bearer authentication, set `RERANKER_API_KEY` in the plugin process and use an HTTPS endpoint.
+</Warning>
+
 ## Use it
 
-### Run a reranked query
+### Compare the first and second ranking
 
-Select the plugin’s profile as described in [search profiles](/operate/search-profiles).
+Use the same collection, query and mode from the [search guide](/guides/search). Run it once with `profile` set to `default`, then with `profile` set to `reranked`. Compare hit order and look for `HTTP reranker:` in the explanations. If you choose a different base profile via `base_profile`, compare against that profile instead.
+
+### Reranking options
+
+| Plugin | What scores the shortlist |
+| --- | --- |
+| [Jev reranker](/plugins/jev-rerank) | Paid TypeSafe Jev service over Core search's hybrid results. |
+| [HTTP reranker](/plugins/http-rerank) | A scoring model you choose, behind a TEI- or Cohere-compatible endpoint. |
+| [Newsroom search](/plugins/newsroom-retrieve) | The `deep` profile can rerank its own shortlist through an endpoint you configure. |
 
 ## Settings
 
@@ -39,12 +61,12 @@ Select the plugin’s profile as described in [search profiles](/operate/search-
 
 ## What it produces
 
-The plugin uses remote scores to reorder candidates from the base profile.
+The plugin reorders the shortlisted passages using the service's scores. The default sorts by those scores. You can also combine them with Core search's scores or ranks. Core search keeps the original query mode and collection scope.
 
 ## Limits and troubleshooting
 
-Check that the endpoint expects the configured protocol and accepts the plugin’s credential.
+The service must return one indexed score per passage. Check the full URL, protocol and credentials if results stay in base order. By default, Quivr keeps the base ranking on a scoring error or timeout. Set `fallback_on_error` to `false` to make the plugin return a retryable `reranker_unavailable` error. Quivr can still return results from the deployment’s default profile when engine-level profile fallback applies.
 
 ## Related plugins
 
-[Core search](/plugins/core-retrieve) · [Jev reranker](/plugins/jev-rerank)
+[Core search](/plugins/core-retrieve) · [Jev reranker](/plugins/jev-rerank) · [Newsroom search](/plugins/newsroom-retrieve)

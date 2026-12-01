@@ -1,8 +1,18 @@
 {
+  "alerts": {
+    "alerts-dark.png": "9bd5eabc19a41f51b6f543697dd49982f0c6688e6c07b38a77022183c2a34f9a",
+    "alerts.png": "4358b900b1ba44f348ab747efc2e9d992b659e7061a7a737cd74198b0bed290b",
+    "scene": "2e18dbf476d499e0f642c97de5ac26904a6bd8ebb7e9b7a8afc50f3e28126197"
+  },
   "core-ingest": {
     "core-ingest-dark.png": "7cec13bcd9cedd00564da32b575236de7cff84df5e1c030f655f3ecf363f579a",
     "core-ingest.png": "eca8eb43b203bec119b8ab0eb033dff379dcb0db1523def5a9254a1501e12eb0",
     "scene": "02ef6df05c4d1b8e532ddf011fccba08c006a5e853ee764ef5313c94a37a4fbc"
+  },
+  "core-retrieve": {
+    "core-retrieve-dark.png": "05c37b3b90b446ca01aadaf9d4381583abfd8df6545a00b0cb53e6fc240df55e",
+    "core-retrieve.png": "77e5c3e49bf72908307b183885c49fb4bedede27f426b88cbbdbd8a1668a633b",
+    "scene": "d7784a489a2f5f27ee57808da4e48b7eaec2970ce5f0c88b7b7ef0b41c257e07"
   },
   "crossmodal-image": {
     "crossmodal-image-dark.png": "00208015ae42d9dced62479c5a4647742ba0a6cd2d198cca60e0d5efa0b630ab",
@@ -14,10 +24,20 @@
     "get-started-stack.png": "deb823b3466a319da7a40d747a8e31bc283873e14b4325f501f893cca7d59e1c",
     "scene": "3f492f55d5820c8df613e19a8cae6876decce3233c7ae2e1dc12c01d6e70c3b4"
   },
+  "http-rerank": {
+    "http-rerank-dark.png": "62441d1f1a1fd5b7aa993a3b34a68a35d0c17b3cad2dd0efad4ff81cb8a31720",
+    "http-rerank.png": "7efa55a3c65d50957b28c8bfcb3bfeef7b5cf4034ef3ba3522d1892ba62c8069",
+    "scene": "0eae360c3c234d372b1f881495ff3c2914d18efd0002f77347cb6543bc80cf99"
+  },
   "image-metadata": {
     "image-metadata-dark.png": "21d77fc76d9590e86ab0218895bf1b3b4c8f0e6caba8cce58b8a0f2de15f4c1a",
     "image-metadata.png": "5146991a5a7a34171f26e6987190209763230cc6e2dba7d7d12411e31383c567",
     "scene": "8d45a25a07c280732f243dcba57ac704c5a00abcb9628ba93279e5885e5c2f6b"
+  },
+  "jev-rerank": {
+    "jev-rerank-dark.png": "4d65b6f39f8c3db623a0a2207e12a366716259c5ee3e0c8db5923066beeb08e4",
+    "jev-rerank.png": "d23dbb1aec01aede5142b7a37a2ce3ec40e441b32de679337c719e328b5420a5",
+    "scene": "d875ed095c510b8b1d55b3da10e71e907a1b78ef115d77ebc07eb0e8ac226719"
   },
   "multimodal-embed": {
     "multimodal-embed-dark.png": "2c921de41c91ac2a48d7312f7e5f3a927fc82803ce8ee8abe66c43f993917bc9",
@@ -28,6 +48,11 @@
     "newsml-g2-dark.png": "be2a3c700f6470a6535a4546f783180a762f72bb78a9e58f16882c14e5225355",
     "newsml-g2.png": "bfbb4917f96a0b1a057045788f07999e3cc78b3724dd5dbb4b57d0c0a125de12",
     "scene": "da6574836b95a5e72893ef69ac555b21f261353103053769cd0067cf8353a127"
+  },
+  "newsroom-retrieve": {
+    "newsroom-retrieve-dark.png": "7ad490911396dbf65dcbcd2d427aeef85587bea87dfd55680f262969baa09db4",
+    "newsroom-retrieve.png": "4d59092d4f842e230618a21c78f67c68a1c9295fd1bcf523be2fa803c46b8c98",
+    "scene": "26cb8622f7d8398e089ae88b00b439008956a89cf266ae96ed91cfe476b4376e"
   },
   "pdf-text": {
     "pdf-text-dark.png": "18670e20f357b4b49a878d383ee009e2a44983c765dbd2a9c26ef8b259efb986",

@@ -1,0 +1,1 @@
+Newsroom search takes indexed articles and photos and ranks them for the results list.

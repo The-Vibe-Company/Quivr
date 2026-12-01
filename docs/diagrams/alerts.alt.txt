@@ -1,0 +1,1 @@
+The alerts plugin checks new searchable content before Quivr stores matches and sends notices.

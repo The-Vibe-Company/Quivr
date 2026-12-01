@@ -1,0 +1,1 @@
+The HTTP reranker reorders Core search's shortlist using scores from your service.

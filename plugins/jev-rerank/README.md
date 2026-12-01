@@ -1,5 +1,7 @@
 # Jev reranking
 
+[Public plugin guide](https://docs.quivr.thevibecompany.co/plugins/jev-rerank).
+
 An optional retrieval plugin (`jev.rerank`), not an engine dependency. Pin it
 beside `core.retrieve` to enable Jev in `deep`. Jev 1.0.1 serves only `deep`
 and requires `core.retrieve`'s `default` profile (version `>=1.1.0 <2.0.0`) and Plugin API 0.13.

@@ -9,29 +9,57 @@ import { plugin } from "/snippets/plugins/alerts.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+Alerts check new searchable content against rules you set.
+
+<div style={{ maxWidth: "30rem" }}>
+  <Frame>
+    <img className="block dark:hidden" src="/images/diagrams/alerts.png" alt="The alerts plugin checks new searchable content before Quivr stores matches and sends notices." />
+    <img className="hidden dark:block" src="/images/diagrams/alerts-dark.png" alt="The alerts plugin checks new searchable content before Quivr stores matches and sends notices." />
+  </Frame>
+</div>
 
 ## What it does
 
-Use it to catch future records that match a rule. Use [search](/guides/search) to look through records already in a collection.
+A saved query describes what you want to watch and which collections to watch. A subscription switches that rule on for new documents. The alerts plugin decides whether each document fits and gives evidence for its decision.
 
 ## Before you start
 
-Have a collection with incoming content. Described alerts may need a classifier or TypeSafe credentials.
+Use a searchable collection (Corpus) that your API key is allowed to access. The key needs `monitoring:write` to create or preview alerts and `monitoring:read` to read matches and delivery history. A vector is the stored representation Quivr uses to compare the meaning of a description and a document.
+
+| Rule kind | What you need |
+| --- | --- |
+| `keywords` | Words, phrases or metadata filters. By default, this runs as soon as the document is searchable. |
+| `meaning` | A description, query and document vectors in the same space, and a similarity threshold set for that space or subscription. |
+| `described` | A description and, by default, TypeSafe Jev or a configured classifier. The rule can also explicitly select vectors. |
+| `keywords_or_meaning` | Either a keyword match or a meaning match. A keyword match can decide it immediately. |
+| `keywords_and_meaning` | Both checks must match. A failed keyword check can decide it immediately. |
+
+Both combined kinds require `match`, `description` and `meaning_check`. Set `meaning_check` to `vectors` for local matching or `classifier` to use the configured classifier. Without an open classifier endpoint, `classifier` uses Jev. See [Meaning and described alerts](/guides/alerts#meaning-alerts) for the rule fields.
 
 ## Enable it
 
 <Steps>
-  <Step title="Create an alert rule">
-    If the plugin is available, follow [Alerts](/guides/alerts) to choose a rule and create an alert.
+  <Step title="Check the kinds your installation offers">
+    Single Machine pins keyword alerts. On Railway, `QUIVR_DEMO_PLUGINS=1` enables the same pin. On Railway the pin also offers `described` when you set `TYPESAFE_API_KEY` or `ALERTS_CLASSIFY_URL`. Regular local dev offers keyword, meaning and combined rules, and adds `described` with `TYPESAFE_API_KEY`.
+  </Step>
+  <Step title="Choose kinds for a custom installation">
+    Run the plugin using the command in its manifest. Follow [Pin a plugin](/operate/manage-plugins#pin-a-plugin) with the manifest in `plugins/alerts` and the running plugin's URL. Set the pin's `kinds` to the checks you want to offer. For the open classifier, set `ALERTS_CLASSIFY_URL` in the plugin process to the full `/v1/classify` URL. It takes precedence over Jev and receives the article text.
   </Step>
 </Steps>
 
 ## Use it
 
-### Watch for a keyword
+### Preview a rule and watch for new matches
 
-Follow [Keyword alerts](/guides/alerts#keyword-alerts) and add matching content to see the resulting alert.
+Start with the harbour rule in [Keyword alerts](/guides/alerts#keyword-alerts). Before you switch it on, send the proposed saved query as `definition` and the alert's `evaluator` to `POST /v0/subscription-previews`. Inspect `matches` and evidence from recent eligible documents. The `not_ready` count tells you how many documents are still waiting for inputs. Check `complete` to see whether the preview ran out of time. The preview saves nothing and creates no deliveries.
+
+Then create the saved query and subscription as shown in the guide. Add a matching document after activation and list its stored match. Delete the subscription when you're done testing.
+
+### Match the outcome you describe
+
+For an open classifier, write the outcome in the rule, for example “A ferry route is suspended.” The built-in instruction treats the opposite outcome, such as service resuming, as a negative example. Preview both kinds of article before using the rule.
+
+Set `ALERTS_CLASSIFY_ARTICLE_PROBES=true` only with a rule that uses a calibrated blend of vector similarity and the classifier score. When at least one eligible rule uses that combined score, the endpoint answers two extra questions once per article about reversals or cancellations and about decreases. The rule needs a query vector, a `stage1_gate_threshold` and all three `joint_*` settings. Probe scores affect the combined decision, and a probe failure fails that evaluation. Jev uses its own scoring without these probes.
 
 ## Settings
 
@@ -39,11 +67,11 @@ Follow [Keyword alerts](/guides/alerts#keyword-alerts) and add matching content 
 
 ## What it produces
 
-Quivr saves a match with evidence for the decision and announces the match on the change feed.
+Quivr stores a match with its reason and records a change feed event. To receive a signed webhook as well, configure a [webhook destination](/reference/configuration#webhook-destinations) and set `destination_id` on the subscription. Deduplicate retries by `webhook-id`. Corrections and withdrawals can send follow-up notices. [Delivery](/guides/alerts#delivery) explains retries and how to read the change feed.
 
 ## Limits and troubleshooting
 
-If a described alert is unavailable, check the configured meaning check service and its credentials.
+Meaning rules can wait for the document's vectors. Local meaning scores need a threshold for the vector space or a subscription override. If a described rule is refused, check the pin's allowed kinds. If a preview reports `evaluator_unavailable`, check whether the plugin and its configured classifier are reachable.
 
 ## Related plugins
 
