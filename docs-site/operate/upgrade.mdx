@@ -41,7 +41,7 @@ Use this sequence for a deployment that can run overlapping instances. A rolling
 
 ## Check it worked
 
-Check the API and worker [readiness probes](/operate/deploy#check-that-it-is-ready), ingest a document, and confirm it appears in search. `quivr storage status` checks the PostgreSQL schema.
+Check the API and worker [readiness probes](/operate/deploy#check-that-it-is-ready), ingest a document, and confirm it appears in search. `quivr storage status` checks the PostgreSQL schema. Use the [index setup diagnostics](#diagnose-migration-and-index-setup) if the schema or indexes are still pending.
 
 ### Diagnose migration and index setup
 

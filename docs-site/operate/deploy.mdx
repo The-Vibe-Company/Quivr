@@ -72,7 +72,7 @@ Run the image's `configure` command with that model configuration and save the g
 
 ## Check that it is ready
 
-On the private probe address of each API and worker instance, request `GET /readyz`. HTTP 204 means ready. A 503 response or an unreachable probe calls for a check of startup logs, migration status and service connectivity. The worker also checks Temporal, S3 and Weaviate. Test [ingestion](/guides/add-content) and [search](/guides/search) before sending production traffic. Those requests exercise the plugins.
+On the private probe address of each API and worker instance, request `GET /readyz`. HTTP 204 means ready. A 503 response or an unreachable probe calls for a check of startup logs, migration status and service connectivity. The worker also checks Temporal, S3 and Weaviate. Test [ingestion](/guides/add-content) and [search](/guides/search) before sending production traffic. Those requests exercise the plugins. The worker probe port opens after the schema check. Configure startup checks to allow the full `migration_wait` plus dependency startup time before liveness checks can restart a waiting worker.
 
 To confirm which release is running, check the startup log for the version and revision. The private `/metrics` endpoint also exposes `quivr_build_info`.
 
@@ -80,13 +80,17 @@ To confirm which release is running, check the startup log for the version and r
 
 Repeat a [search](/guides/search) in lexical, semantic and hybrid modes during an import. Compare the response's `usage.phases.index_query_ms` with the `weaviate.request` spans for its `X-Trace-ID`. The spans end at response headers. The API timing includes reading and decoding the response and selecting passages. Compare search latency and import throughput before changing [index capacity](/operate/scale).
 
+The keyword leg of lexical and hybrid search has bounded candidate and passage scans. The item-keyword path can refill once at twice the initial candidate depth, up to 2,400 candidates. If many candidates lack passages from the active ingestion plugin, search can return fewer matches than requested or change hybrid ordering.
+
 ## Scale workers on backlog
 
 Workers can serve `live`, `bulk`, or both queues. Separate them to give live work its own capacity during imports. Watch `quivr_queue_waiting_documents` and `quivr_queue_oldest_waiting_age_seconds` on private probes. The readings represent the whole installation. Aggregate replicas with `max`. Check [capacity and backlog](/operate/scale) before adding replicas, especially if shared services are already saturated.
 
 ### The quivr-autoscaler binary
 
-The experimental `quivr-autoscaler` polls the queue API and adjusts one target service on Kubernetes or Railway. Run one controller per target and give it a dedicated `queues:read` key. Set an explicit minimum and maximum based on dependency capacity. See the [autoscaler setup](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/railway/autoscaler/README.md) for environment variables and the [configuration reference](/reference/configuration#api-keys) for key scopes.
+The experimental `quivr-autoscaler` polls the queue API and adjusts one target service. Run one controller per target and set replica bounds based on dependency capacity. Set `QUIVR_QUEUE_URL` to the full private `/v0/admin/queues` endpoint. Set `QUIVR_QUEUE_KEY` to a dedicated key, distinct from API and operator keys, with only `queues:read` and `corpora: ["*"]`. See [API key scopes](/reference/configuration#api-keys).
+
+On Kubernetes, set `QUIVR_AUTOSCALER_BACKEND=kubernetes` and `QUIVR_AUTOSCALER_KUBERNETES_DEPLOYMENT` to the Deployment name. Run the autoscaler in the same namespace and grant its service account `get` and `patch` on `deployments/scale` for that target only. For Railway, follow the [autoscaler setup](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/railway/autoscaler/README.md).
 
 ## Next
 
