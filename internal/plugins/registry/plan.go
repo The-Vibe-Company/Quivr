@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -396,8 +397,9 @@ type Reconciliation struct {
 // role, against the configuration that last applied (snapshot; nil when none
 // was recorded). A role the configuration changed since then is added,
 // replaced or removed; a role it did not change keeps the plan's value, so an
-// operator activation survives restarts. Without a snapshot, or without an
-// active plan, the configuration's plan applies whole. When the merged plan
+// operator activation survives restarts. An explicitly retained ingestion
+// owner keeps its configured membership and loses every route. Without a
+// snapshot or an active plan, the configuration applies whole. When the merged plan
 // breaks a startup rule, the configuration's plan applies whole too.
 // registrations must hold the active plan's members and the configured ones.
 func Reconcile(configured Seed, snapshot map[string]string, active *Plan, registrations map[string]Registration) Reconciliation {
@@ -494,6 +496,25 @@ func Reconcile(configured Seed, snapshot map[string]string, active *Plan, regist
 			merged[role] = c
 		} else if set && current.RegistrationID == before {
 			delete(merged, role)
+		}
+	}
+	for _, role := range sortedKeys(merged) {
+		current := merged[role]
+		pluginID := registrations[current.RegistrationID].PluginID
+		if !slices.Contains(configured.Retained, pluginID) {
+			continue
+		}
+		replacement, selected := want[role]
+		if !isIngestionRoutingRole(role) && role != ingestionMembershipRole(pluginID) ||
+			selected && current.RegistrationID == replacement.RegistrationID {
+			continue
+		}
+		if selected {
+			merged[role] = replacement
+			overridden = append(overridden, Override{Role: role, Active: current.describe(), Configured: replacement.describe()})
+		} else {
+			delete(merged, role)
+			overridden = append(overridden, Override{Role: role, Active: current.describe(), Configured: "(removed)"})
 		}
 	}
 	out := make([]Assignment, 0, len(merged))

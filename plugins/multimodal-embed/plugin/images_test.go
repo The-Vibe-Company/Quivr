@@ -28,9 +28,8 @@ import (
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
-// The configuration keys as operators write them. Omitting enable_images
-// keeps the released text-only manifest and space; enabling it declares
-// image indexing and queries under Plugin API 0.23 in a new space.
+// Omission enables images for the new owner. A legacy pin with the same
+// literal configuration retains its text-only schema and space.
 func TestImageConfigurationKeys(t *testing.T) {
 	base := `"format":"openai","base_url":"http://127.0.0.1:9","auth":"bearer","model":"test-model","dimensions":8`
 	parse := func(t *testing.T, extra string) (configuration, error) {
@@ -39,7 +38,7 @@ func TestImageConfigurationKeys(t *testing.T) {
 	}
 	declared := func(t *testing.T, c configuration) (api string, space map[string]any, props map[string]any) {
 		t.Helper()
-		raw, err := c.manifest([]string{"text-embed"})
+		raw, err := c.manifest([]string{"multimodal-embed"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -80,7 +79,7 @@ func TestImageConfigurationKeys(t *testing.T) {
 		return string(b)
 	}
 
-	text, err := parse(t, "")
+	text, err := parse(t, `,"plugin_id":"text.embed"`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,11 +102,11 @@ func TestImageConfigurationKeys(t *testing.T) {
 		t.Fatalf("text-only configuration serializes image settings: %s", raw)
 	}
 
-	images, err := parse(t, `,"enable_images":true`)
+	images, err := parse(t, "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if images.ImageMaxEdge != 512 || images.spaceID() == textSpace {
+	if images.ImageMaxEdge != 512 || images.spaceID() != "multimodal.embed.test-model-8-a5f95a6271c1a565" {
 		t.Fatalf("image settings %d in space %s", images.ImageMaxEdge, images.spaceID())
 	}
 	api, space, props = declared(t, images)
@@ -127,11 +126,20 @@ func TestImageConfigurationKeys(t *testing.T) {
 		t.Fatalf("image_max_edge 1024 %v shares space %s", err, larger.spaceID())
 	}
 
+	cpu, err := parse(t, `,"enable_images":false`)
+	if err != nil || cpu.EnableImages {
+		t.Fatalf("explicit CPU configuration: images=%v, error=%v", cpu.EnableImages, err)
+	}
+	if api, space, props := declared(t, cpu); api != ">=0.18.0 <0.19.0" || modalities(space, "indexes") != `["text"]` || fmt.Sprint(props["enable_images"]) != "map[const:false]" {
+		t.Fatalf("CPU-only manifest %s %v %v", api, space, props["enable_images"])
+	}
+
 	for _, extra := range []string{
-		`,"image_max_edge":512`,
+		`,"enable_images":false,"image_max_edge":512`,
 		`,"enable_images":true,"image_max_edge":63`,
 		`,"enable_images":true,"image_max_edge":1025`,
 		`,"enable_images":"yes"`,
+		`,"enable_images":null`,
 	} {
 		if _, err := parse(t, extra); err == nil {
 			t.Errorf("accepted %s", extra)
@@ -186,7 +194,7 @@ func (p *imageProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // which applies the engine's segment checks to every answer.
 func imageHandler(t *testing.T, c configuration, configure func(*ingester)) http.Handler {
 	t.Helper()
-	raw, err := c.manifest([]string{"text-embed"})
+	raw, err := c.manifest([]string{"multimodal-embed"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -224,7 +232,7 @@ func invokeIngestion(t *testing.T, h http.Handler, c configuration, method strin
 
 func imageConfig(t *testing.T, url string) configuration {
 	t.Helper()
-	c, err := parseConfiguration([]byte(`{"format":"openai","base_url":"` + url + `","auth":"bearer","model":"test-model","dimensions":8,"enable_images":true,"image_max_edge":768}`))
+	c, err := parseConfiguration([]byte(`{"format":"openai","base_url":"` + url + `","auth":"bearer","model":"test-model","dimensions":8,"image_max_edge":768}`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -378,6 +386,29 @@ func TestImageSegmentsAndEmbeddings(t *testing.T) {
 	if storageReads.Load() != 0 {
 		t.Fatalf("ineligible Blob Parts were read %d times", storageReads.Load())
 	}
+
+	for _, modality := range []string{"text", "image"} {
+		t.Run(modality+"-only", func(t *testing.T) {
+			single := ingestRequest(c, "A standalone text passage.", true)
+			single.InvocationID = modality + "-only"
+			single.IdempotencyKey = single.InvocationID
+			single.Version.RecordID = single.InvocationID
+			single.Version.RecordVersionID = single.InvocationID
+			if modality == "image" {
+				single.Parts = []quivrplugin.IngestPart{}
+				single.BlobParts = []quivrplugin.IngestBlobPart{fileBlob(t, "single", "image/jpeg", []byte{0xff, 0xd8, 0xff})}
+			}
+			result := invokeIngestion(t, h, c, "segment_and_embed", single)
+			var answer ingestAnswer
+			if result.Code != 200 || json.Unmarshal(result.Body.Bytes(), &answer) != nil || len(answer.Segments) != 1 {
+				t.Fatalf("embedding %s Version: HTTP %d %s", modality, result.Code, result.Body)
+			}
+			segment := answer.Segments[0]
+			if segment.Modality != modality || len(segment.Vectors) != 1 || len(segment.Vectors[c.spaceID()]) != 8 {
+				t.Fatalf("%s Version did not embed into paired Version's space %s: %+v", modality, c.spaceID(), segment)
+			}
+		})
+	}
 }
 
 // An image query is read from its Blob and encoded by the configured
@@ -482,22 +513,13 @@ func makeSyntheticJPEG(t *testing.T, w, h int) []byte {
 	return buf.Bytes()
 }
 
-func TestJointAndCropConfigurationOptInAndSpaceIDParity(t *testing.T) {
+func TestJointAndCropConfigurationOptIn(t *testing.T) {
 	base := `"format":"openai","base_url":"http://127.0.0.1:9","auth":"bearer","model":"test-model","dimensions":8`
 	parse := func(extra string) (configuration, error) {
 		return parseConfiguration([]byte("{" + base + extra + "}"))
 	}
 
-	defText, err := parse("")
-	if err != nil {
-		t.Fatal(err)
-	}
-	const textSpace = "text.embed.test-model-8-d62de35f52480ea0"
-	if defText.spaceID() != textSpace {
-		t.Fatalf("default text space moved: got %s, want %s", defText.spaceID(), textSpace)
-	}
-
-	defImg, err := parse(`,"enable_images":true`)
+	defImg, err := parse("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +548,7 @@ func TestJointAndCropConfigurationOptInAndSpaceIDParity(t *testing.T) {
 	}
 
 	// Generated manifest exposes opt-in properties and passes SDK admission.
-	rawManifest, err := bothCfg.manifest([]string{"text-embed"})
+	rawManifest, err := bothCfg.manifest([]string{"multimodal-embed"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,9 +565,9 @@ func TestJointAndCropConfigurationOptInAndSpaceIDParity(t *testing.T) {
 
 	// Validation rejects invalid values or image options when enable_images is false.
 	for _, bad := range []string{
-		`,"emit_joint_image_vector":true`,
-		`,"image_crop_mode":"quads_70"`,
-		`,"image_crop_mode":"none"`,
+		`,"enable_images":false,"emit_joint_image_vector":true`,
+		`,"enable_images":false,"image_crop_mode":"quads_70"`,
+		`,"enable_images":false,"image_crop_mode":"none"`,
 		`,"enable_images":true,"image_crop_mode":"grid_3x3"`,
 	} {
 		if _, err := parse(bad); err == nil {
@@ -846,7 +868,7 @@ func TestQueryTemplateVisualKeys(t *testing.T) {
 	parse := func(extra string) (configuration, error) { return parseConfiguration([]byte(base + extra + "}")) }
 	pluginAPI := func(t *testing.T, c configuration) (string, map[string]any) {
 		t.Helper()
-		raw, err := c.manifest([]string{"text-embed"})
+		raw, err := c.manifest([]string{"multimodal-embed"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -871,7 +893,7 @@ func TestQueryTemplateVisualKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The released identity of this image configuration; it must never move.
-	if got := omitted.spaceID(); got != "text.embed.test-model-8-c5491520ea9d266f" {
+	if got := omitted.spaceID(); got != "multimodal.embed.test-model-8-c5491520ea9d266f" {
 		t.Fatalf("omitted query_template_visual moved the image space to %s", got)
 	}
 	if api, props := pluginAPI(t, omitted); api != ">=0.23.0 <0.24.0" || props["query_template_visual"] != nil {

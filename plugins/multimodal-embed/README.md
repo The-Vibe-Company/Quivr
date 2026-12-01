@@ -1,69 +1,20 @@
-# text.embed
+# multimodal.embed
 
-Reference for operators choosing a text embedding model. This optional Go
-plugin cuts text and embeds it through OpenAI-compatible or Cohere v2 HTTP
-APIs. It declares one configured vector space on Plugin API 0.18.0 (0.23.0
-with [images](#images)). The
-engine's evaluation, backfill, promotion and rollback operations use that
-space normally. Keep `core.ingest` pinned as the rollback target when
-installing this separate plugin.
+`multimodal.embed` packs text passages and embeds text and images with pinned
+`google/embeddinggemma-2`. A Version with both caption or metadata Parts and
+image Blob Parts uses the same 768-dimensional cosine space for all its
+segments. The plugin declares Plugin API 0.23 by default.
 
-## Configuration examples
+Start from [the EmbeddingGemma 2 configuration](examples/embeddinggemma-2.json).
+Set `base_url` to your model server's OpenAI-compatible `/v1` base and
+configure the matching tokenizer before generating the manifest. The plugin
+appends `/embeddings` and validates the size of every returned vector. It
+passes the engine's `X-Quivr-Priority` header to the server so interactive
+and bulk work stay in separate batches.
 
-These are illustrative provider configurations; replace the endpoint and
-model with the ones your server serves. Generating a manifest makes no HTTP
-request. The repository's checks use a shared fake and never call a paid API.
-
-Azure AI Foundry, Cohere v2 (`examples/foundry-cohere.json`):
-
-```json
-{"format":"cohere","base_url":"https://resource.example.org/providers/cohere/v2",
- "auth":"api-key","model":"Cohere-Embed-V5-Pro","dimensions":1024,
- "max_tokens_per_segment":2048,"max_batch_tokens":32768}
-```
-
-The plugin appends `/embed`. Cohere's own API uses
-`https://api.cohere.com/v2` with `auth: "bearer"`. Document requests use
-`input_type: "search_document"`; queries use `"search_query"`. It requests
-`embedding_types: ["float"]` and reads `embeddings.float`.
-
-Azure AI Foundry, OpenAI format (`examples/foundry-openai.json`):
-
-```json
-{"format":"openai","base_url":"https://resource.example.org/openai/v1",
- "auth":"api-key","model":"text-embedding-3-large","dimensions":3072}
-```
-
-OpenAI (`examples/openai.json`):
-
-```json
-{"format":"openai","base_url":"https://api.openai.com/v1",
- "auth":"bearer","model":"text-embedding-3-large","dimensions":3072}
-```
-
-Local TEI (`examples/tei.json`):
-
-```json
-{"format":"openai","base_url":"http://127.0.0.1:8080/v1","auth":"none",
- "model":"intfloat/multilingual-e5-small","dimensions":384,
- "send_dimensions":false,"query_prefix":"query: ","document_prefix":"passage: "}
-```
-
-The OpenAI format appends `/embeddings`, sends `model` and `input`, and reads
-`data` by its `index`. It names the scheduling lane in an `X-Quivr-Priority`
-header, never in the body: `live` for queries; for documents and images, the
-lane the engine names in the same header on `segment_and_embed` (`live` for an
-interactive upload, `bulk` for rebuild, backfill and connector work), or `bulk`
-when it names none. Live and bulk work of one Organization never share a
-request, and a live batch is never held past `batch_wait_ms`. `dimensions` is required to declare the space. Set
-`send_dimensions: false` for servers using their fixed output dimension;
-returned vectors must still match the declared size. Cohere normally receives
-`output_dimension` instead. For an instruction model, use a `query_prefix`
-such as `Instruct: Find relevant passages.\nQuery: ` and its document template.
-
-EmbeddingGemma 2 (`examples/embeddinggemma-2.json`) uses explicit document and
-query templates. Choose that file when generating its package; all examples
-can be replaced with your model, endpoint and matching tokenizer settings.
+Deploy the [inference endpoint](../../deploy/modal/README.md) before starting
+the plugin. To move existing Corpora from the retired text-only owner, follow
+[the Corpus rebuild procedure](../../deploy/railway/hosted-embeddings.md).
 
 ## Optional local CPU queries
 
@@ -97,14 +48,15 @@ cover the offline image, resource settings, parity CLI and rollback.
 
 ## Images
 
-With `"enable_images": true`, an OpenAI-format model that also embeds images,
-such as EmbeddingGemma 2 on the hosted service in `deploy/modal`, indexes
-images and image queries in the same space. Omitted, both image settings are
-off and the manifest, schema and space id stay exactly the text-only ones.
+The OpenAI-compatible configuration for `multimodal.embed` indexes image
+Blob Parts and supports image queries by default. For a custom `plugin_id`,
+set `"enable_images": true` to get the same capabilities. The private CPU-only deployment sets
+`"enable_images": false` because its document endpoint accepts only text.
+That setting declares a separate text-only space.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `enable_images` | `false` | Declare Plugin API 0.23.0 and `indexes`/`query_modalities` `["text", "image"]` in a new space |
+| `enable_images` | `true` | Declare Plugin API 0.23.0 and `indexes`/`query_modalities` `["text", "image"]` |
 | `image_max_edge` | `512` | Long edge, in pixels, the model resizes an image to, 64–1024; only with `enable_images`; another value is another space |
 | `query_template_visual` | absent | Prompt for a text query aimed only at image segments; only with `enable_images`; set, it is another space and the manifest declares Plugin API 0.24.0 |
 
@@ -144,11 +96,11 @@ its manifest; the manifest's `run.command` points to that executable. Choose
 an example and edit its JSON offline. Do not put a key in it.
 
 ```sh
-mkdir -p .scratch/text-embed/package
-(cd plugins/text-embed && go build -o ../../.scratch/text-embed/text-embed .)
-cp plugins/text-embed/examples/tei.json .scratch/text-embed/configuration.json
-.scratch/text-embed/text-embed configure .scratch/text-embed/configuration.json \
-  > .scratch/text-embed/package/quivr-plugin.yaml
+mkdir -p .scratch/multimodal-embed/package
+(cd plugins/multimodal-embed && go build -o ../../.scratch/multimodal-embed/multimodal-embed .)
+cp plugins/multimodal-embed/examples/embeddinggemma-2.json .scratch/multimodal-embed/configuration.json
+.scratch/multimodal-embed/multimodal-embed configure .scratch/multimodal-embed/configuration.json \
+  > .scratch/multimodal-embed/package/quivr-plugin.yaml
 ```
 
 For authenticated providers, inject `EMBED_API_KEY` from your secret
@@ -162,25 +114,25 @@ manifest, and `QUIVR_PLUGIN_HOST` / `QUIVR_PLUGIN_PORT` for its HTTP address.
 Illustrative engine pin, in each API, worker and migrate configuration:
 
 ```json
-{"ingestion":{"default":"text.embed"},
- "plugins":[{"manifest":"/opt/text-embed/quivr-plugin.yaml",
-             "endpoint":"http://text-embed:8081",
-             "configuration":{"format":"openai","base_url":"http://tei:80/v1",
-                              "auth":"none","model":"intfloat/multilingual-e5-small",
-                              "dimensions":384,"send_dimensions":false,
-                              "query_prefix":"query: ","document_prefix":"passage: "},
-             "spaces":{"<space id from the generated manifest>":"served"}}]}
+{"ingestion":{"default":"multimodal.embed"},
+ "plugins":[{"manifest":"/opt/multimodal-embed/quivr-plugin.yaml",
+             "endpoint":"http://multimodal-embed:8081",
+             "configuration":{"format":"openai","base_url":"https://embeddings.example.org/v1",
+                              "auth":"bearer","model":"google/embeddinggemma-2",
+                              "dimensions":768,"model_revision":"914f7f89142e33e7",
+                              "query_template":"task: search result | query: {query}",
+                              "document_template":"title: {title} | text: {text}"}}]}
 ```
 
-Generate that pin's manifest from **its exact configuration**, including the
-endpoint. The generated schema binds settings to the manifest, so an invocation
+The JSON shows the structure of a pin. Copy the complete configuration you
+used to generate its manifest, including the endpoint and tokenizer. The generated schema binds settings to the manifest, so an invocation
 cannot select a different model behind the same space. For an evaluation
 installation beside your existing ingestion plugin, keep this owner's single
-space role `served` and list `text.embed` under `ingestion.evaluation` for the
+space role `served` and list `multimodal.embed` under `ingestion.evaluation` for the
 source media types you want to measure. Leave your existing served routing in
 place. Evaluation is the additional owner's role; each owner still declares a
 primary served space. To run several configurations together, give each a distinct
-`plugin_id`, such as `text.embed.pro` and `text.embed.fast`, before generating
+`plugin_id`, such as `multimodal.embed.pro` and `multimodal.embed.fast`, before generating
 its manifest. Pin every package and list those IDs in `ingestion.evaluation`.
 The generated space belongs to that ID. See
 [ingestion routing](https://docs.quivr.thevibecompany.co/reference/configuration#ingestion-routing)
@@ -226,7 +178,7 @@ until its pinned work drains; Quivr cannot substitute a different output identit
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `plugin_id` | `text.embed` | Independent owner ID, lowercase plugin identifier, at most 40 characters |
+| `plugin_id` | `multimodal.embed` | Independent owner ID, lowercase plugin identifier, at most 40 characters |
 | `metric` | `cosine` | `cosine`, `dot`, or `l2` |
 | `model_revision` | `"1"` | Space version, 1–32 letters, numbers, dots, underscores or hyphens |
 | `query_prefix`, `document_prefix` | empty | Text prepended before embedding |
@@ -340,47 +292,44 @@ before pinning it. Preparation installs hash-pinned tokenizers 0.23.2 and
 downloads only the requested tokenizer, never weights or model code. It reuses
 checksum-valid files under `.scratch/tokenizer/`; no download occurs at startup.
 
-For the TEI E5 example:
+Prepare the pinned EmbeddingGemma 2 tokenizer:
 
 ```sh
-mkdir -p .scratch/text-embed
+mkdir -p .scratch/multimodal-embed
 python3 scripts/prepare_tokenizer.py --hosted \
-  --repository intfloat/multilingual-e5-small \
-  --revision 614241f622f53c4eeff9890bdc4f31cfecc418b3 \
-  --sha256 0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39 \
-  > .scratch/text-embed/tokenizer-settings.json
+  --repository google/embeddinggemma-2 \
+  --revision 914f7f89142e33e77833254d9c9b90c3cef7303b \
+  --sha256 4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4 \
+  > .scratch/multimodal-embed/tokenizer-settings.json
 ```
 
-The output is the `{python, model, sha256}` object to paste as the `tokenizer`
-value in your configuration **before** generating its manifest. Both paths
-must be accessible to the plugin process. `--output PATH` selects a different
-tokenizer file destination. Without arguments, preparation still emits the
-original core.ingest settings and prepares its pinned E5 tokenizer.
+Add the output object as `tokenizer` in your configuration before generating
+the manifest. Its paths must be readable by the plugin process.
 
 ### Run the tokenizer in the published image
 
-The `quivr-plugin-text.embed` image includes Python and tokenizers 0.23.2.
+The `quivr-plugin-multimodal.embed` image includes Python and tokenizers 0.23.2.
 Mount your prepared model file read-only, use `/opt/tokenizer/bin/python`,
 and set `tokenizer.model` to its path inside the container. The image contains
 no model tokenizer and does not install packages or download files at runtime.
 
 For example, after adding the prepared `tokenizer` object to
-`.scratch/text-embed/configuration.json`, set a `base_url` reachable from the
+`.scratch/multimodal-embed/configuration.json`, set a `base_url` reachable from the
 container, then generate the exact container configuration and manifest:
 
 ```sh
-HOSTED_IMAGE='ghcr.io/the-vibe-company/quivr-plugin-text.embed:<release-tag>'
-HOSTED_TOKENIZER_FILE=$(jq -r .model .scratch/text-embed/tokenizer-settings.json)
+HOSTED_IMAGE='ghcr.io/the-vibe-company/quivr-plugin-multimodal.embed:<release-tag>'
+HOSTED_TOKENIZER_FILE=$(jq -r .model .scratch/multimodal-embed/tokenizer-settings.json)
 jq '.tokenizer.python = "/opt/tokenizer/bin/python" |
     .tokenizer.model = "/tokenizer/tokenizer.json"' \
-  .scratch/text-embed/configuration.json > .scratch/text-embed/image-configuration.json
+  .scratch/multimodal-embed/configuration.json > .scratch/multimodal-embed/image-configuration.json
 docker run --rm --network none --read-only \
-  --mount "type=bind,src=$PWD/.scratch/text-embed,dst=/config,readonly" \
+  --mount "type=bind,src=$PWD/.scratch/multimodal-embed,dst=/config,readonly" \
   "$HOSTED_IMAGE" configure /config/image-configuration.json \
-  > .scratch/text-embed/quivr-plugin.yaml
+  > .scratch/multimodal-embed/quivr-plugin.yaml
 docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
   --mount "type=bind,src=$HOSTED_TOKENIZER_FILE,dst=/tokenizer/tokenizer.json,readonly" \
-  --mount "type=bind,src=$PWD/.scratch/text-embed,dst=/config,readonly" \
+  --mount "type=bind,src=$PWD/.scratch/multimodal-embed,dst=/config,readonly" \
   -e QUIVR_PLUGIN_MANIFEST=/config/quivr-plugin.yaml \
   -e QUIVR_PLUGIN_SIGNING_KEYS \
   -p 8081:8080 "$HOSTED_IMAGE"
@@ -400,20 +349,7 @@ For EmbeddingGemma 2, choose `examples/embeddinggemma-2.json`. It specifies
 `title: {title} | text: {text}` and `task: search result | query: {query}`,
 768 dimensions, a pinned revision, a 512-token body budget and a 2048-token full
 window. Replace its example endpoint with your OpenAI-compatible server and
-inject `EMBED_API_KEY` for its bearer authentication. Add `tokenizer` with the
-local `python`, `model` path and SHA-256 returned by
-this explicit preparation command:
-
-```sh
-python3 scripts/prepare_tokenizer.py --hosted \
-  --repository google/embeddinggemma-2 \
-  --revision 914f7f89142e33e77833254d9c9b90c3cef7303b \
-  --sha256 4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4
-```
-
-Run preparation before startup; it downloads tokenizer files, never model weights. The example omits machine-specific paths and makes
-no provider call during configuration. Set `usd_per_million_tokens` when you
-know the provider’s rate; the example leaves it unknown.
+inject `EMBED_API_KEY` for its bearer authentication. Add the tokenizer settings from the preparation step above.
 
 Every model needs its matching local tokenizer for exact token budgets. Without
 one, a UTF-8 byte counts as one conservative token, plus eight reserved special
@@ -467,8 +403,9 @@ provider rejected the request before processing. Cached document vectors
 produce no provider call or token charge. API 0.18 has no ingestion response
 usage field; this accounting interface is the plugin's structured log.
 
-`make check` verifies that the committed TEI manifest matches its generator,
+`make check` verifies that the committed EmbeddingGemma 2 manifest matches its generator,
 then certifies generated packages in both formats against the shared
-fake. Reports are written to `.scratch/plugin-sdk/text-embed/text-embed-*-contract-report.json`.
-`make verify part=plugins` pins both formats, ingests text and finds it by a
-sentence it contains. These checks make no live paid call.
+fake. Reports are written to `.scratch/plugin-sdk/multimodal-embed/multimodal-embed-*-contract-report.json`.
+`make verify part=plugins` verifies semantic search before and after rebuilding
+a Corpus from the legacy space into the multimodal space. These checks use
+local fake inference.

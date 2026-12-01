@@ -12,6 +12,7 @@ import io
 import json
 import os
 import pathlib
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -39,9 +40,17 @@ class NativeCampaign(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.repository = pathlib.Path(directory.name) / 'repository'
         subprocess.run(['git', 'clone', '--quiet', '--local', str(search_campaign.ROOT), str(cls.repository)], check=True)
+        # Exercise the legacy Cohere confirmation path against a historical
+        # deployment contract. Current deployments refuse Cohere promotion.
+        shutil.copyfile(search_campaign.ROOT / 'scripts/eval/testdata/legacy_core_entrypoint.py',
+                        cls.repository / campaign_promotion.TARGET)
+        subprocess.run(['git', 'add', campaign_promotion.TARGET], cwd=cls.repository, check=True)
+        subprocess.run(['git', '-c', 'user.name=Evaluation Test', '-c', 'user.email=evaluation@example.invalid',
+                        'commit', '--quiet', '-m', 'test: freeze legacy embedding deployment'],
+                       cwd=cls.repository, check=True)
         cls.sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=cls.repository, text=True).strip()
-        cls.binary = pathlib.Path(directory.name) / 'text-embed'
-        subprocess.run(['go', 'build', '-o', str(cls.binary), '.'], cwd=cls.repository / 'plugins/text-embed', check=True)
+        cls.binary = pathlib.Path(directory.name) / 'multimodal-embed'
+        subprocess.run(['go', 'build', '-o', str(cls.binary), '.'], cwd=cls.repository / 'plugins/multimodal-embed', check=True)
 
     def setUp(self):
         import psycopg
@@ -236,8 +245,11 @@ class NativeCampaign(unittest.TestCase):
         self.store = campaign_store.CampaignStore(self.dsn)
         self.store.release_owner(self.name, self.owner)
         # The default supervisor must recover configured finalists before its
-        # exhausted study stops admission. Fake only remote/provider transports.
-        with mock.patch('campaign_compute.ModalCompute', return_value=self.compute), \
+        # exhausted study stops admission. Point it at the historical checkout
+        # and fake only the remote/provider transports.
+        with mock.patch('search_campaign.advance_confirmations',
+                        functools.partial(search_campaign.advance_confirmations, repository=self.repository)), \
+             mock.patch('campaign_compute.ModalCompute', return_value=self.compute), \
              mock.patch('engine_confirmation.ModalAdapter', return_value=self.transport), \
              mock.patch('campaign_promotion.GitHub', return_value=self.github), \
              mock.patch('campaign_promotion.HostedManifestBuilder', return_value=self.builder), \

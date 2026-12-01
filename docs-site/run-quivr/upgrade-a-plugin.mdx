@@ -229,9 +229,9 @@ A saved rollback plan may name the replaced build, even as an evaluation member.
 
 ## Tune embedding throughput
 
-The hosted embedding plugin declares `max_concurrent_requests`, `batch_size`,
+The `multimodal.embed` plugin declares `max_concurrent_requests`, `batch_size`,
 `max_batch_tokens`, `request_timeout_ms`, `call_budget_ms`, `batch_wait_ms`,
-`max_retries` and `tokenizer_processes` as execution-only settings. Change them while keeping the plugin
+`max_retries`, `tokenizer_processes` and `encoding_format` as execution-only settings. Change them while keeping the plugin
 id and version, regenerate and certify its manifest, then register and activate
 it using the steps above. With identical semantic settings, vector-space
 declarations and enabled spaces, pinned ingestion, rebuilds and queries can use

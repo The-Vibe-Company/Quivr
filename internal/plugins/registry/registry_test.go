@@ -548,6 +548,50 @@ func TestConfigurationAppliesOnlyTheRolesItChanged(t *testing.T) {
 	}
 }
 
+func TestConfigurationRetainsHistoricalIngestionOwnerWithoutItsOperatorRoutes(t *testing.T) {
+	old := registered(t, manifest("example.old", "1.0.0", ingestion("example.old.space")))
+	upgraded := registered(t, manifest("example.old", "2.0.0", ingestion("example.old.other")))
+	next := registered(t, manifest("example.next", "1.0.0", ingestion("example.next.space")))
+	startup, _ := routedPlan(t, plugins.IngestionRouting{Default: next.PluginID}, old, next)
+	operator, members := routedPlan(t, plugins.IngestionRouting{
+		Default:    old.PluginID,
+		Routes:     map[string]string{"text/plain": old.PluginID, "image/jpeg": next.PluginID},
+		Evaluation: map[string][]string{"image/jpeg": {old.PluginID}},
+	}, upgraded, next)
+	members[old.ID] = old
+
+	oldPin, err := old.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	nextPin, err := next.Pin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pins, err := plugins.NewPinSet([]*plugins.Pin{oldPin, nextPin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pins.ConfigureIngestion(plugins.IngestionRouting{
+		Default: next.PluginID, Retained: []string{old.PluginID},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	configured := registry.FromPins(pins)
+	reconciled := registry.Reconcile(configured, (registry.Seed{Roles: startup.Roles}).Snapshot(), &operator, members)
+	active, _, err := registry.Resolve(reconciled.Roles, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reconciled.Changed || active.IngestionFor("text/plain").Manifest.ID != next.PluginID ||
+		active.IngestionRouting().Routes["image/jpeg"] != next.PluginID || len(active.EvaluationFor("image/jpeg")) != 0 {
+		t.Fatalf("reconciled plan routes new work incorrectly: %+v", reconciled)
+	}
+	if p := active.SpaceOwner("example.old.space@1"); p == nil || p.Registration != old.ID {
+		t.Fatalf("historical space lost its exact owner %s: %+v", old.ID, p)
+	}
+}
+
 // rule is the subscription Contribution of a test alert-rule manifest.
 const rule = "  subscription:\n    expression_schema: {type: object}\n    timeout_ms: 1000\n"
 

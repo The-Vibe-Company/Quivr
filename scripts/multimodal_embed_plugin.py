@@ -1,4 +1,4 @@
-"""Fake-only certification and local-stack pin/search of text.embed."""
+"""Fake-only certification and local-stack pin/search of multimodal.embed."""
 import plugin_environment
 import argparse
 import base64
@@ -17,7 +17,7 @@ import ingestion_plugin
 import ports
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-PLUGIN = ROOT / 'plugins' / 'text-embed'
+PLUGIN = ROOT / 'plugins' / 'multimodal-embed'
 
 
 @contextmanager
@@ -27,7 +27,7 @@ def signing():
     ring = {'active': 'local', 'keys': [{'id': 'local',
             'secret': base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip('=')}]}
     keys = json.loads(previous or '{}')
-    keys['text.embed'] = ring
+    keys.update({'multimodal.embed': ring, 'text.embed': ring})
     os.environ['QUIVR_ENGINE_PLUGIN_KEYS'] = json.dumps(keys)
     try:
         yield json.dumps(ring)
@@ -39,21 +39,21 @@ def signing():
 
 
 def build(directory):
-    cached = go_bin_cache.ensure('quivr-text-embed', PLUGIN, '.', go=os.environ.get('GO', 'go'), env=plugin_environment.inherited())
-    return go_bin_cache.materialize(cached, directory.resolve() / 'text-embed')
+    cached = go_bin_cache.ensure('quivr-multimodal-embed', PLUGIN, '.', go=os.environ.get('GO', 'go'), env=plugin_environment.inherited())
+    return go_bin_cache.materialize(cached, directory.resolve() / 'multimodal-embed')
 
 
 def check_committed_manifest(binary):
-    """Keep the shipped TEI declaration in step with the configure command."""
+    """Keep the shipped EmbeddingGemma 2 declaration in step with the configure command."""
     generated = json.loads(subprocess.check_output(
-        [str(binary), 'configure', str(PLUGIN / 'examples' / 'tei.json')]))
+        [str(binary), 'configure', str(PLUGIN / 'examples' / 'embeddinggemma-2.json')]))
     # configure embeds the absolute binary path; the checked-in package uses
     # its portable development launcher. All other declaration fields must match.
     generated['run']['command'] = ['go', 'run', '.']
     committed = json.loads((PLUGIN / 'quivr-plugin.yaml').read_text())
     if generated != committed:
-        raise RuntimeError('plugins/text-embed/quivr-plugin.yaml is stale; regenerate '
-                           'with configure examples/tei.json and set run.command to ["go", "run", "."]')
+        raise RuntimeError('plugins/multimodal-embed/quivr-plugin.yaml is stale; regenerate '
+                           'with configure examples/embeddinggemma-2.json and set run.command to ["go", "run", "."]')
 
 
 def package(binary, directory, endpoint, format):
@@ -71,6 +71,20 @@ def package(binary, directory, endpoint, format):
     return manifest, configuration, space
 
 
+def legacy_package(directory, endpoint):
+    """Use the released text.embed declaration with only its fake URL relocated."""
+    fixture = json.loads((ROOT / 'scripts/fixtures/legacy-text-embed.json').read_text())
+    configuration, declaration = fixture['configuration'], fixture['manifest']
+    url = endpoint + '/providers/cohere/v2'
+    configuration['base_url'] = url
+    declaration['configuration']['schema']['properties']['base_url']['const'] = url
+    directory.mkdir(parents=True, exist_ok=True)
+    manifest = directory / 'quivr-plugin.yaml'
+    manifest.write_text(json.dumps(declaration))
+    space = next(iter(declaration['contributions']['ingestion']['spaces']))
+    return manifest, configuration, space
+
+
 def certify(quivr, directory):
     started = time.monotonic()
     binary = build(directory)
@@ -82,66 +96,67 @@ def certify(quivr, directory):
             article['ingestion']['configuration'] = config
             fixture = manifest.parent / 'fixture.json'
             fixture.write_text(json.dumps(article))
-            report = directory / f'text-embed-{format}-contract-report.json'
-            log = directory / f'text-embed-{format}-contract.log'
+            report = directory / f'multimodal-embed-{format}-contract-report.json'
+            log = directory / f'multimodal-embed-{format}-contract.log'
             with log.open('w') as output:
                 result = subprocess.run([str(quivr), 'plugin', 'test', '--startup-timeout', '120s', '--report', str(report),
                                          '--fixture', str(fixture), str(manifest.parent)],
                                         env={**os.environ, 'EMBED_API_KEY': 'fake-key'}, stdout=output, stderr=subprocess.STDOUT)
             if result.returncode or '\nCERTIFIED' not in '\n' + log.read_text():
                 raise RuntimeError(f'{format} did not certify: {log.read_text()}')
-            print(f'Certified text.embed {format}: {report}', flush=True)
+            print(f'Certified multimodal.embed {format}: {report}', flush=True)
     print(f'Hosted embedding certification: {time.monotonic() - started:.1f}s', flush=True)
 
 
 def verify(stack):
-    """Use both provider formats as actual pins, restoring the stack afterwards."""
+    """Rebuild a legacy Corpus while its old space owner remains reachable."""
     started = time.monotonic()
-    directory = stack.directory / 'text-embed'
+    directory = stack.directory / 'multimodal-embed'
     binary = build(directory)
     configs = {name: (stack.directory / name).read_text() for name in ['config.json', 'worker.json']}
-    plugin = None
+    processes = []
+    pins = []
+    legacy_space = ''
     try:
         with signing() as signing_ring, Fake('embedding') as fake:
-            for format in ['openai', 'cohere']:
-                manifest, config, space = package(binary, directory / format, fake.url, format)
-                # Each configured manifest is an immutable registration. Distinct
-                # release versions also let this one stack switch format safely.
-                if format == 'cohere':
-                    config['plugin_version'] = '1.0.1'
-                    config_path = manifest.parent / 'configuration.json'
-                    config_path.write_text(json.dumps(config))
-                    with manifest.open('w') as output:
-                        subprocess.run([str(binary), 'configure', str(config_path)], stdout=output, check=True)
+            for owner in ('text.embed', 'multimodal.embed'):
+                if owner == 'text.embed':
+                    manifest, config, space = legacy_package(directory / owner, fake.url)
+                else:
+                    manifest, config, space = package(binary, directory / owner, fake.url, 'openai')
                 port = ports.allocate()
                 env = {**plugin_environment.inherited(), 'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(port),
                        'QUIVR_PLUGIN_MANIFEST': str(manifest), 'QUIVR_PLUGIN_SIGNING_KEYS': signing_ring, 'EMBED_API_KEY': 'fake-key'}
-                log = directory / f'{format}.log'
+                log = directory / f'{owner}.log'
                 with log.open('w') as output:
-                    plugin = subprocess.Popen([str(binary)], env=env, stdout=output, stderr=output, start_new_session=True)
-                ingestion_plugin.await_healthy(plugin, port, log)
+                    process = subprocess.Popen([str(binary)], env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+                processes.append(process)
+                ingestion_plugin.await_healthy(process, port, log)
+                pins.append({'manifest': str(manifest), 'endpoint': f'http://127.0.0.1:{port}',
+                             'configuration': config, 'spaces': {space: 'served'}})
+                stack.stop_processes()
                 for name, original in configs.items():
                     cfg = json.loads(original)
-                    cfg['ingestion'] = {'default': 'text.embed'}
-                    cfg['plugins'].append({'manifest': str(manifest), 'endpoint': f'http://127.0.0.1:{port}',
-                                           'configuration': config, 'spaces': {space: 'served'}})
+                    cfg['ingestion'] = {'default': owner}
+                    if legacy_space:
+                        cfg['ingestion']['retained'] = ['text.embed']
+                    cfg['plugins'].extend(pins)
                     path = stack.directory / name
                     path.write_text(json.dumps(cfg))
                     path.chmod(0o600)
-                stack.stop_processes()
                 stack.start_processes()
-                stack.tests('^TestTextEmbeddingPinFindsText$', {'QUIVR_TEST_HOSTED_SPACE': space})
-                stack.stop_processes()
-                ingestion_plugin.stop_plugin(plugin)
-                plugin = None
+                stack.tests('^TestEmbeddingSpaceRebuild$', {
+                    'QUIVR_TEST_HOSTED_SPACE': space, 'QUIVR_TEST_LEGACY_EMBED_SPACE': legacy_space,
+                })
+                legacy_space = space
     finally:
-        if plugin is not None:
-            ingestion_plugin.stop_plugin(plugin)
+        stack.stop_processes()
+        for process in reversed(processes):
+            ingestion_plugin.stop_plugin(process)
         for name, original in configs.items():
             (stack.directory / name).write_text(original)
-        stack.stop_processes()
         stack.start_processes()
-    (stack.directory / 'text-embed.json').write_text(json.dumps({'formats': ['openai', 'cohere'], 'seconds': round(time.monotonic() - started, 1)}))
+    (stack.directory / 'multimodal-embed.json').write_text(json.dumps({'seconds': round(time.monotonic() - started, 1)}))
 
 
 def verify_redeploy(stack):
@@ -164,7 +179,7 @@ def verify_redeploy(stack):
     retained_plugin = None
     try:
         with signing() as signing_ring, Fake('embedding') as fake:
-            manifest, config, space = package(binary, directory / 'old', fake.url, 'cohere')
+            manifest, config, space = package(binary, directory / 'old', fake.url, 'openai')
             port = ports.allocate()
 
             def start(executable, declaration, name):
@@ -183,7 +198,7 @@ def verify_redeploy(stack):
             def configure(declaration):
                 for name, original in configs.items():
                     cfg = json.loads(original)
-                    cfg['ingestion'] = {'default': 'core.ingest', 'evaluation': {'text/plain': ['text.embed']}}
+                    cfg['ingestion'] = {'default': 'core.ingest', 'evaluation': {'text/plain': ['multimodal.embed']}}
                     cfg['plugins'].append({'manifest': str(declaration), 'endpoint': f'http://127.0.0.1:{port}',
                                            'configuration': config, 'spaces': {space: 'served'}})
                     path = stack.directory / name
@@ -203,7 +218,7 @@ def verify_redeploy(stack):
             # Two builds with the same id/version/configuration/space. The
             # generated run command changes their exact manifest digests.
             next_binary = build(directory / 'new')
-            next_manifest, _, next_space = package(next_binary, directory / 'new', fake.url, 'cohere')
+            next_manifest, _, next_space = package(next_binary, directory / 'new', fake.url, 'openai')
             assert next_space == space and next_manifest.read_bytes() != manifest.read_bytes()
             plugin = start(next_binary, next_manifest, 'new')
             configure(next_manifest)

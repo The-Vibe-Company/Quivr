@@ -35,7 +35,7 @@ COPY plugins/newsroom-retrieve/go.mod plugins/newsroom-retrieve/go.sum ./plugins
 COPY plugins/object-storage-archive/go.mod plugins/object-storage-archive/go.sum ./plugins/object-storage-archive/
 COPY plugins/object-storage-prefix/go.mod plugins/object-storage-prefix/go.sum ./plugins/object-storage-prefix/
 COPY plugins/rss/go.mod plugins/rss/go.sum ./plugins/rss/
-COPY plugins/text-embed/go.mod plugins/text-embed/go.sum ./plugins/text-embed/
+COPY plugins/multimodal-embed/go.mod plugins/multimodal-embed/go.sum ./plugins/multimodal-embed/
 COPY plugins/x-list/go.mod plugins/x-list/go.sum ./plugins/x-list/
 RUN cd deploy/plugins && go mod download
 COPY sdks/go ./sdks/go

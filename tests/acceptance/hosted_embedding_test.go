@@ -1,19 +1,58 @@
 package acceptance
 
 import (
+	"encoding/json"
 	"os"
+	"path/filepath"
 	"testing"
 	"unicode/utf8"
 )
 
-// This owns the transport/lifecycle proof unit provider tests cannot see:
-// configured manifests really pin a space used by ingestion and query encoding.
-func TestTextEmbeddingPinFindsText(t *testing.T) {
+// The harness starts with the legacy owner, then restarts Quivr with both
+// owners pinned and only the multimodal owner routed.
+func TestEmbeddingSpaceRebuild(t *testing.T) {
 	space := os.Getenv("QUIVR_TEST_HOSTED_SPACE")
 	if space == "" {
 		t.Skip("hosted embedding stack step")
 	}
 	admin := os.Getenv("QUIVR_TEST_ADMIN")
+	legacy := os.Getenv("QUIVR_TEST_LEGACY_EMBED_SPACE")
+	stateFile := filepath.Join(os.Getenv("QUIVR_TEST_CAPTURES"), "embedding-rebuild-state.json")
+	var state struct{ Corpus, Version string }
+	if legacy == "" {
+		state.Corpus, state.Version = ingestEmbeddingRebuildVersion(t, admin)
+		assertEmbeddingRebuildSearch(t, admin, state.Corpus, state.Version, space)
+		data, err := json.Marshal(state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateFile, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+
+	data, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(data, &state); err != nil {
+		t.Fatal(err)
+	}
+	assertEmbeddingRebuildSearch(t, admin, state.Corpus, state.Version, legacy)
+	_, location := postRebuild(t, admin, state.Corpus, "multimodal-"+state.Version, 202)
+	if done := awaitOperation(t, location); done["state"] != "succeeded" {
+		t.Fatalf("rebuild into %s: %v", space, done)
+	}
+	assertEmbeddingRebuildSearch(t, admin, state.Corpus, state.Version, space)
+	spaces, _ := awaitVectorSpaces(t, state.Corpus)
+	if len(spaces) != 1 || spaces[space+"@1"]["role"] != "served" || coverage(spaces[space+"@1"]) != 1 {
+		t.Fatalf("rebuilt Corpus should serve its one segment in %s: %v", space, spaces)
+	}
+}
+
+func ingestEmbeddingRebuildVersion(t *testing.T, admin string) (string, string) {
+	t.Helper()
 	run := monitoringRun()
 	corpus := request(t, "POST", "/v0/corpora", admin, map[string]any{"name": "Hosted embeddings", "idempotency_key": "hosted-" + run}, 201)["corpus_id"].(string)
 	sentence := "The library opens downtown on Wednesday."
@@ -26,7 +65,13 @@ func TestTextEmbeddingPinFindsText(t *testing.T) {
 	accepted := request(t, "POST", "/v0/records", admin, command, 202)
 	receipt := awaitRetrievalReady(t, accepted["receipt_id"].(string))
 	awaitEnriched(t, admin, corpus, start, receipt["record_id"].(string))
-	ready := receipt["version_id"].(string)
+	return corpus, receipt["version_id"].(string)
+}
+
+func assertEmbeddingRebuildSearch(t *testing.T, admin, corpus, ready, space string) {
+	t.Helper()
+	sentence := "The library opens downtown on Wednesday."
+	second := "Une bibliothèque 🌌 ouvre ses portes."
 	// The configured owner packs both body Parts. Search must expose their
 	// complete canonical sources while the legacy excerpt stays the first slice.
 	for _, query := range []string{"Library", sentence, second} {

@@ -176,7 +176,7 @@ func TestEncodingFormatManifestAcceptsEverySpelling(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		body, err := c.manifest([]string{"text-embed"})
+		body, err := c.manifest([]string{"multimodal-embed"})
 		if err != nil {
 			t.Fatal(err)
 		}

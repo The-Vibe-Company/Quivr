@@ -22,6 +22,11 @@ class UnavailableConfirmation(unittest.TestCase):
 
 @unittest.skipUnless(importlib.util.find_spec('yaml'), 'requires PyYAML')
 class ConfigurationMapping(unittest.TestCase):
+    def test_current_deployment_refuses_cohere_promotion(self):
+        import campaign_promotion as promotion
+        with self.assertRaisesRegex(promotion.Refused, 'requires a historical Cohere deployment checkout'):
+            promotion.effective_settings(promotion.ROOT)
+
     def test_applies_settings_and_checks_manifest_preserving_runtime_references(self):
         import campaign_promotion as promotion
         baseline = {'model': 'Cohere-Embed-V5-Pro', 'revision': '2026-10-03', 'dimensions': 1024,
@@ -33,7 +38,7 @@ class ConfigurationMapping(unittest.TestCase):
             checkout = pathlib.Path(directory)
             target = checkout / 'deploy/railway/core-entrypoint.py'
             target.parent.mkdir(parents=True)
-            shutil.copyfile(promotion.ROOT / 'deploy/railway/core-entrypoint.py', target)
+            shutil.copyfile(promotion.ROOT / 'scripts/eval/testdata/legacy_core_entrypoint.py', target)
             retrieve_manifest = checkout / 'plugins/core-retrieve/quivr-plugin.yaml'
             retrieve_manifest.parent.mkdir(parents=True)
             shutil.copyfile(promotion.ROOT / 'plugins/core-retrieve/quivr-plugin.yaml', retrieve_manifest)
@@ -89,12 +94,12 @@ class TrustedPromotion(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.repository = pathlib.Path(self.directory.name) / 'repository'
         self.repository.mkdir()
-        for folder in ('scripts/eval', 'plugins/text-embed', 'plugins/core-retrieve', 'plugins/core-ingest'):
+        for folder in ('scripts/eval', 'plugins/multimodal-embed', 'plugins/core-retrieve', 'plugins/core-ingest'):
             shutil.copytree(promotion.ROOT / folder, self.repository / folder,
                             ignore=shutil.ignore_patterns('__pycache__', 'results'))
         target = self.repository / promotion.TARGET
         target.parent.mkdir(parents=True)
-        shutil.copyfile(promotion.ROOT / promotion.TARGET, target)
+        shutil.copyfile(promotion.ROOT / 'scripts/eval/testdata/legacy_core_entrypoint.py', target)
         self.git('init', '-b', 'main')
         self.git('config', 'user.name', 'Evaluation Test')
         self.git('config', 'user.email', 'evaluation@example.invalid')

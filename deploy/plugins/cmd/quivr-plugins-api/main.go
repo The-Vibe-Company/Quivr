@@ -15,7 +15,7 @@ func main() {
 		"core-ingest":       multicall.MainFunc(coreingest.Main),
 		"core-retrieve":     multicall.MainFunc(coreretrieve.Main),
 		"newsroom-retrieve": multicall.MainFunc(newsroomretrieve.Main),
-		"text-embed":        multicall.TextEmbed,
+		"multimodal-embed":  multicall.MultimodalEmbed,
 		"x-list":            multicall.MainFunc(xlist.Main),
 	})
 }

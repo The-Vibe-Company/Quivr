@@ -12,7 +12,7 @@ import (
 	"strings"
 )
 
-const pluginID = "text.embed"
+const pluginID = "multimodal.embed"
 
 var (
 	rePluginID     = regexp.MustCompile(`^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*$`)
@@ -66,8 +66,8 @@ type configuration struct {
 	MaxRetries            int      `json:"max_retries"`
 	InputPrice            *float64 `json:"usd_per_million_tokens,omitempty"`
 	// EnableImages also indexes image Blob Parts and encodes image queries in
-	// the same space (Plugin API 0.23). Off, both fields stay unset, so the
-	// manifest, its schema and the space id are exactly the text-only ones.
+	// the same space (Plugin API 0.23). The standard OpenAI-compatible
+	// installation enables it by default.
 	EnableImages bool `json:"enable_images,omitempty"`
 	// ImageMaxEdge is the long edge, in pixels, the model resizes an image
 	// to: 512 when images are enabled and it is omitted.
@@ -129,13 +129,25 @@ var imageMediaTypes = map[string]bool{"image/jpeg": true, "image/png": true, "im
 
 func parseConfiguration(raw []byte) (configuration, error) {
 	c := configuration{PluginID: pluginID, SendDimensions: true, Metric: "cosine", Revision: "1", PluginVersion: "1.2.0", MaxTokens: 512, BatchSize: 16, BatchWaitMS: 25, BatchTokens: 8192, RequestTimeoutMS: 4000, CallBudgetMS: 30000, MaxRetries: 2, MaxConcurrentRequests: 4, BodyTokens: 512, MaxChunks: 4, RebalanceTail: true, TailMinFraction: 0.25, TitleSource: "title", DocumentTemplate: "{prefix}{text}", QueryTemplate: "{prefix}{query}"}
+	input := struct {
+		*configuration
+		EnableImages json.RawMessage `json:"enable_images"`
+	}{configuration: &c}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&c); err != nil {
+	if err := dec.Decode(&input); err != nil {
 		return c, fmt.Errorf("configuration must contain only declared fields")
 	}
 	if dec.Decode(new(any)) != io.EOF {
 		return c, fmt.Errorf("configuration must be one JSON object")
+	}
+	c.EnableImages = c.PluginID == pluginID && c.Format == "openai"
+	if len(input.EnableImages) != 0 {
+		var enabled *bool
+		if err := json.Unmarshal(input.EnableImages, &enabled); err != nil || enabled == nil {
+			return c, fmt.Errorf("enable_images must be a boolean")
+		}
+		c.EnableImages = *enabled
 	}
 	if len(c.PluginID) > 40 || !rePluginID.MatchString(c.PluginID) {
 		return c, fmt.Errorf("plugin_id must be a plugin identifier of at most 40 characters")
@@ -342,6 +354,10 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	raw, _ := json.Marshal(c)
 	var fields map[string]any
 	_ = json.Unmarshal(raw, &fields)
+	if !c.EnableImages && c.PluginID == pluginID {
+		// Only the canonical owner defaults to images for the OpenAI protocol.
+		fields["enable_images"] = false
+	}
 	props := map[string]any{}
 	for k, v := range fields {
 		props[k] = map[string]any{"const": v}
@@ -391,7 +407,11 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	if c.InputPrice != nil {
 		space["input_price"] = map[string]any{"usd_per_million_tokens": *c.InputPrice}
 	}
-	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": "Text passages embedded with a configured hosted or OpenAI-compatible model.", "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
+	description := "Text passages embedded with a configured hosted or OpenAI-compatible model."
+	if c.EnableImages {
+		description = "Text passages and images embedded in a shared vector space."
+	}
+	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": description, "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
 	return json.MarshalIndent(m, "", "  ")
 }
 

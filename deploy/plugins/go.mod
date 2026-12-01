@@ -11,7 +11,7 @@ require (
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-archive v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-prefix v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/rss v0.0.0
-	github.com/The-Vibe-Company/quivr/plugins/text-embed v0.0.0
+	github.com/The-Vibe-Company/quivr/plugins/multimodal-embed v0.0.0
 	github.com/The-Vibe-Company/quivr/plugins/x-list v0.0.0
 )
 
@@ -55,7 +55,7 @@ replace (
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-archive => ../../plugins/object-storage-archive
 	github.com/The-Vibe-Company/quivr/plugins/object-storage-prefix => ../../plugins/object-storage-prefix
 	github.com/The-Vibe-Company/quivr/plugins/rss => ../../plugins/rss
-	github.com/The-Vibe-Company/quivr/plugins/text-embed => ../../plugins/text-embed
+	github.com/The-Vibe-Company/quivr/plugins/multimodal-embed => ../../plugins/multimodal-embed
 	github.com/The-Vibe-Company/quivr/plugins/x-list => ../../plugins/x-list
 	github.com/The-Vibe-Company/quivr/sdks/go => ../../sdks/go
 	github.com/The-Vibe-Company/quivr/tests/fakes => ../../tests/fakes

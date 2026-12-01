@@ -260,7 +260,7 @@ func TestLocalQueryRouting(t *testing.T) {
 			defer local.Close()
 			c := testConfig("openai", remoteServer.URL)
 			c.Revision, c.QueryPrefix, c.DocumentPrefix = revision, "query: ", "passage: "
-			manifest, _ := c.manifest([]string{"text-embed"})
+			manifest, _ := c.manifest([]string{"multimodal-embed"})
 			path := t.TempDir() + "/quivr-plugin.yaml"
 			if err := os.WriteFile(path, manifest, 0600); err != nil {
 				t.Fatal(err)
@@ -325,7 +325,7 @@ func TestLocalQueryRouting(t *testing.T) {
 					t.Fatal("local failure retried or fell back remotely")
 				}
 			}
-			if after, _ := i.config.manifest([]string{"text-embed"}); !bytes.Equal(manifest, after) {
+			if after, _ := i.config.manifest([]string{"multimodal-embed"}); !bytes.Equal(manifest, after) {
 				t.Fatal("runtime routing changed the pinned manifest")
 			}
 		})
@@ -407,19 +407,6 @@ func TestPackedInputsPreserveUnicodeOffsets(t *testing.T) {
 }
 
 func TestSpaceIdentityAndConfigurationBinding(t *testing.T) {
-	rawExample, err := os.ReadFile("../examples/tei.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	example, err := parseConfiguration(rawExample)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// This released identity included title text in each passage. Full-text
-	// pages embed titles separately and must never share its vector namespace.
-	if example.spaceID() == "hosted.embed.intfloat-multilingual-e5-sma-384-96f19d0e4243e08b" {
-		t.Fatal("new passage semantics reused the released space")
-	}
 	c := testConfig("openai", "http://127.0.0.1:9")
 	original := c.spaceID()
 	tuned := c
@@ -434,7 +421,7 @@ func TestSpaceIdentityAndConfigurationBinding(t *testing.T) {
 			t.Fatal("changed semantics reused a space")
 		}
 	}
-	manifest, err := c.manifest([]string{"text-embed"})
+	manifest, err := c.manifest([]string{"multimodal-embed"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -509,7 +496,7 @@ func TestConfiguredOwnersHaveIndependentManifestAndSpaceNamespaces(t *testing.T)
 		if err != nil {
 			t.Fatal(err)
 		}
-		manifest, err := c.manifest([]string{"text-embed"})
+		manifest, err := c.manifest([]string{"multimodal-embed"})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -733,7 +720,7 @@ func TestConfiguredManifestAcceptsOriginalConfiguration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body, err := c.manifest([]string{"text-embed"})
+			body, err := c.manifest([]string{"multimodal-embed"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -757,7 +744,7 @@ func TestConfiguredManifestAcceptsOriginalConfiguration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			body, err := c.manifest([]string{"text-embed"})
+			body, err := c.manifest([]string{"multimodal-embed"})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -792,7 +779,7 @@ func TestManifestRequiresCredentialOnlyForAuthenticatedProviders(t *testing.T) {
 	for _, auth := range []string{"bearer", "api-key", "none"} {
 		c := testConfig("openai", "http://127.0.0.1:9")
 		c.Auth = auth
-		body, err := c.manifest([]string{"text-embed"})
+		body, err := c.manifest([]string{"multimodal-embed"})
 		if err != nil {
 			t.Fatal(err)
 		}

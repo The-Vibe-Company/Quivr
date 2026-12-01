@@ -57,7 +57,10 @@ RUNTIME = {'AZURE_FOUNDRY_ENDPOINT': 'https://runtime.invalid', 'AZURE_FOUNDRY_K
 def effective_settings(checkout):
     """Evaluate the actual trusted checkout, using neutral runtime references."""
     module = runpy.run_path(str(pathlib.Path(checkout) / TARGET))
-    hosted = module['hosted_configuration'](RUNTIME)
+    legacy_configuration = module.get('hosted_configuration')
+    if legacy_configuration is None:
+        raise Refused('Cohere promotion requires a historical Cohere deployment checkout')
+    hosted = legacy_configuration(RUNTIME)
     retrieve = [c for c in module['CONNECTORS'] if c['id'] == 'core-retrieve']
     if len(retrieve) != 1 or callable(retrieve[0].get('configuration')):
         raise Refused('retrieval target must have one literal configuration')
@@ -159,8 +162,12 @@ class HostedManifestBuilder:
             directory = pathlib.Path(directory)
             binary = self.binary
             if binary is None:
-                binary = directory / 'text-embed'
-                _run(['go', 'build', '-o', str(binary), '.'], pathlib.Path(checkout) / 'plugins/text-embed')
+                plugins = pathlib.Path(checkout) / 'plugins'
+                package = plugins / 'multimodal-embed'
+                if not package.is_dir():
+                    package = plugins / 'text-embed'  # Historical campaign checkout.
+                binary = directory / package.name
+                _run(['go', 'build', '-o', str(binary), '.'], package)
             path = directory / 'configuration.json'
             path.write_text(json.dumps(configuration, allow_nan=False))
             return json.loads(_run([str(binary), 'configure', str(path)], checkout))

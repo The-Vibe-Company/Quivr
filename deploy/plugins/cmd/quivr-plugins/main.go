@@ -25,7 +25,7 @@ func main() {
 		"object-storage-archive": multicall.MainFunc(archive.Main),
 		"object-storage-prefix":  multicall.MainFunc(prefix.Main),
 		"rss":                    multicall.MainFunc(rss.Main),
-		"text-embed":             multicall.TextEmbed,
+		"multimodal-embed":       multicall.MultimodalEmbed,
 		"x-list":                 multicall.MainFunc(xlist.Main),
 	})
 }

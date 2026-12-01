@@ -361,6 +361,7 @@ type Plan struct {
 type Seed struct {
 	Registrations []Registration
 	Roles         []Assignment
+	Retained      []string
 }
 
 // Store persists the registry.
@@ -571,6 +572,7 @@ func FromPins(pins *plugins.PinSet) Seed {
 		seed.Registrations = append(seed.Registrations, r)
 	}
 	seed.Roles = planRoles(pins, byPin)
+	seed.Retained = pins.IngestionRouting().Retained
 	return seed
 }
 

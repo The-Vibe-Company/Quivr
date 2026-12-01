@@ -1,0 +1,205 @@
+{
+  "configuration": {
+    "format": "cohere",
+    "base_url": "http://127.0.0.1:1/providers/cohere/v2",
+    "auth": "api-key",
+    "model": "test-model",
+    "dimensions": 8,
+    "query_prefix": "query: ",
+    "document_prefix": "passage: ",
+    "title_context_parts": []
+  },
+  "manifest": {
+    "compatibility": {
+      "engine": ">=0.1.0 <0.3.0",
+      "plugin_api": ">=0.18.0 <0.19.0"
+    },
+    "configuration": {
+      "execution_keys": [
+        "tokenizer_processes",
+        "max_concurrent_requests",
+        "batch_size",
+        "max_batch_tokens",
+        "request_timeout_ms",
+        "call_budget_ms",
+        "batch_wait_ms",
+        "max_retries",
+        "encoding_format"
+      ],
+      "schema": {
+        "additionalProperties": false,
+        "properties": {
+          "auth": {
+            "const": "api-key"
+          },
+          "base_url": {
+            "const": "http://127.0.0.1:1/providers/cohere/v2"
+          },
+          "batch_size": {
+            "const": 16
+          },
+          "batch_wait_ms": {
+            "const": 25
+          },
+          "body_tokens": {
+            "const": 512
+          },
+          "call_budget_ms": {
+            "const": 30000
+          },
+          "contextual_anchor": {
+            "const": ""
+          },
+          "dimensions": {
+            "const": 8
+          },
+          "document_prefix": {
+            "const": "passage: "
+          },
+          "document_template": {
+            "const": "{prefix}{text}"
+          },
+          "dual_lead_segment": {
+            "const": false
+          },
+          "encoding_format": {
+            "enum": [
+              "float",
+              ""
+            ]
+          },
+          "format": {
+            "const": "cohere"
+          },
+          "include_title_in_lead": {
+            "const": false
+          },
+          "lead_max_tokens": {
+            "const": 0
+          },
+          "max_batch_tokens": {
+            "const": 8192
+          },
+          "max_chunks": {
+            "const": 4
+          },
+          "max_concurrent_requests": {
+            "const": 4
+          },
+          "max_retries": {
+            "const": 2
+          },
+          "max_tokens_per_segment": {
+            "const": 512
+          },
+          "metric": {
+            "const": "cosine"
+          },
+          "model": {
+            "const": "test-model"
+          },
+          "model_revision": {
+            "const": "1"
+          },
+          "normalize_wire_text": {
+            "const": false
+          },
+          "overlap_tokens": {
+            "const": 0
+          },
+          "plugin_id": {
+            "const": "text.embed"
+          },
+          "plugin_version": {
+            "const": "1.2.0"
+          },
+          "query_prefix": {
+            "const": "query: "
+          },
+          "query_template": {
+            "const": "{prefix}{query}"
+          },
+          "rebalance_tail": {
+            "const": true
+          },
+          "request_timeout_ms": {
+            "const": 4000
+          },
+          "send_dimensions": {
+            "const": true
+          },
+          "tail_min_fraction": {
+            "const": 0.25
+          },
+          "title_context_parts": {
+            "enum": [
+              null,
+              []
+            ]
+          },
+          "title_source": {
+            "const": "title"
+          },
+          "tokenizer": {
+            "const": null
+          },
+          "tokenizer_processes": {
+            "const": 0
+          },
+          "usd_per_million_tokens": {
+            "const": null
+          }
+        },
+        "required": [
+          "format",
+          "base_url",
+          "auth",
+          "model",
+          "dimensions"
+        ],
+        "type": "object"
+      }
+    },
+    "contributions": {
+      "ingestion": {
+        "limits": {
+          "max_segments": 256
+        },
+        "paging": true,
+        "query_timeout_ms": 10000,
+        "spaces": {
+          "text.embed.test-model-8-0d4a68c03cfff801": {
+            "dimensions": 8,
+            "indexes": [
+              "text"
+            ],
+            "metric": "cosine",
+            "model": "test-model",
+            "query_modalities": [
+              "text"
+            ],
+            "version": "1"
+          }
+        },
+        "timeout_ms": 120000
+      }
+    },
+    "description": "Text passages embedded with a configured hosted or OpenAI-compatible model.",
+    "id": "text.embed",
+    "run": {
+      "command": [
+        "go",
+        "run",
+        "."
+      ]
+    },
+    "secrets": [
+      {
+        "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration.",
+        "name": "EMBED_API_KEY",
+        "required": true
+      }
+    ],
+    "version": "1.2.0"
+  }
+}

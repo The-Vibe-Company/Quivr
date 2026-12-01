@@ -105,7 +105,7 @@ LABEL org.opencontainers.image.source="https://github.com/The-Vibe-Company/quivr
       org.opencontainers.image.revision="${REVISION}" \
       org.opencontainers.image.licenses="MIT"
 
-FROM python-runtime AS text-embed
+FROM python-runtime AS multimodal-embed
 COPY --from=hosted-tokenizer /opt/tokenizer /opt/tokenizer
 COPY --from=go-build /out/quivr-plugin.yaml /app/quivr-plugin.yaml
 COPY --from=go-build /out/plugin /usr/local/bin/plugin
