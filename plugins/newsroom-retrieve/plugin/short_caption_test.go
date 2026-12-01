@@ -734,12 +734,17 @@ func TestAllKnobsOnComposition(t *testing.T) {
 			cfgJSON := fmt.Sprintf(`{"rerank_endpoint":%q,"rerank_multimodal_endpoint":%q,"rerank_score_space":%q,
 				"rerank_top_k":20,"rerank_multimodal_top_k":20,"rerank_parallel_requests":1,"rerank_band_start":0,"rerank_band_end":0,
 				"dense_view_mode":"none","lexical_view_mode":"none",
+				"rerank_multimodal_instruction":"Judge the entire photo query.",
 				"rerank_multimodal_weak_caption":true,"rerank_multimodal_aspects":true,
 				"rerank_photo_constraint_verification":true,"entity_gate_skip_lowercase":true,
 				"rerank_multimodal_depth_policy":"disagreement","rerank_multimodal_rescue_floor":0.45,
 				"visual_reserve_k":6,"rerank_visual_protect_tau":1.0,"rerank_visual_protect":0.65,"rerank_visual_protect_source":"visual_only",
 				"rerank_photo_rich_runes":140,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":-30,"abstention_logit_floor":-2.0,
 				"rerank_query_snippets":true,"rerank_metadata_header":true,
+				"rerank_depth_policy":"joint_15_20","near_dup_jaccard":0.85,
+				"rerank_photo_weight":0.8,"rerank_confidence_gate_lo":-4,"rerank_confidence_gate_hi":-2,
+				"rerank_bimodal_div_lambda":0.2,"rerank_bimodal_gap_logits":3,"rerank_bimodal_floor_logits":-2,
+				"relevance_floor":-2,
 				"genre_prior_weight":0.6,"entity_gate_strength":1.0,"entity_gate_mode":"multi","entity_gate_proximity":0.35,
 				"split_visual_joint_buckets":true%s%s}`,
 				tei.srv.URL, mm.srv.URL, space, gap, championShortCaption)
@@ -808,6 +813,9 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				t.Fatalf("expected the full-query VLM and both checks on each search, got %d calls", mm.calls())
 			}
 			body := mm.bodies[0]
+			if body["instruction"] != "Judge the entire photo query." {
+				t.Fatalf("the full-query VLM instruction changed: %v", body)
+			}
 			if _, ok := body["aspects"]; !ok {
 				t.Fatalf("aspects must be sent: %v", body)
 			}
