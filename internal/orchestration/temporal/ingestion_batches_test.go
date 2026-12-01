@@ -246,24 +246,109 @@ const stageRunLatency = 10 * time.Millisecond
 // Stage-2 enrichment is a hundred times slower than Stage-1 processing.
 const stageEnrichLatency = 100 * stageRunLatency
 
-// Slow enrichment must not stall ingestion: with Enrich a hundred times slower
-// than Run, every receipt is retrieval_ready within the Stage-1 waves alone,
-// enrichment stays inside its own lane bound and every receipt is enriched
-// before its pin is released, with no goroutine left behind.
+// Stage 1 must keep admitting receipts while Stage 2 cannot finish.
 func TestStage1NotBlockedByStage2(t *testing.T) {
 	const receipts = 64
-	r := simulateStages(t, stageScenario{receipts: receipts})
-	if len(r.steps.enriched) != receipts || len(r.steps.released) != receipts {
-		t.Fatalf("enriched %d and released %d of %d receipts", len(r.steps.enriched), len(r.steps.released), receipts)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	var suite testsuite.WorkflowTestSuite
+	env := suite.NewTestWorkflowEnvironment()
+	env.SetTestTimeout(10 * time.Second)
+	env.SetWorkerOptions(worker.Options{BackgroundActivityContext: ctx})
+	enrichment := &heldEnrichment{
+		stageSteps: &stageSteps{enriched: map[string]bool{}, released: map[string]bool{}},
+		started:    make(chan struct{}),
+		release:    make(chan struct{}),
+		ready:      make(chan string, receipts),
 	}
-	waves := time.Duration((receipts + ingestionReceiptConcurrency - 1) / ingestionReceiptConcurrency)
-	if last := slices.Max(slices.Collect(maps.Values(r.steps.ready))); last > waves*stageRunLatency {
-		t.Fatalf("last receipt retrieval_ready after %v, want within %d Stage-1 waves (%v): enrichment held Stage-1 slots", last, waves, waves*stageRunLatency)
+	registerIngestionBatches(env, enrichment, enrichment)
+	batch := content.DispatchBatch{ID: "batch", WorkQueue: workqueue.Live}
+	for i := range receipts {
+		batch.Receipts = append(batch.Receipts, content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)})
 	}
-	if r.steps.peakEnrich > ingestionEnrichConcurrency {
-		t.Fatalf("peak concurrent enrichment %d exceeds its bound %d", r.steps.peakEnrich, ingestionEnrichConcurrency)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		env.ExecuteWorkflow(ingestionBatchWorkflow, batch)
+	}()
+	release := sync.OnceFunc(func() { close(enrichment.release) })
+	defer func() {
+		select {
+		case <-done:
+		default:
+			env.CancelWorkflow()
+			cancel()
+			release()
+			<-done
+		}
+	}()
+
+	seen := make(map[string]bool, receipts)
+	for range receipts {
+		select {
+		case id := <-enrichment.ready:
+			if seen[id] {
+				t.Fatalf("receipt %s ran twice", id)
+			}
+			seen[id] = true
+		case <-done:
+			t.Fatalf("batch finished before enrichment was released: %v", env.GetWorkflowError())
+		case <-ctx.Done():
+			t.Fatalf("only %d/%d receipts reached retrieval readiness while enrichment was held", len(seen), receipts)
+		}
 	}
-	t.Logf("stage1 p50=%v p95=%v end-to-end=%v peak enrich=%d", r.stage1P50, r.stage1P95, r.total, r.steps.peakEnrich)
+
+	release()
+	<-done
+	if err := env.GetWorkflowError(); err != nil {
+		t.Fatal(err)
+	}
+	if len(enrichment.enriched) != receipts || len(enrichment.released) != receipts || len(enrichment.violations) != 0 {
+		t.Fatalf("enriched %d, released %d, violations %v", len(enrichment.enriched), len(enrichment.released), enrichment.violations)
+	}
+	if enrichment.peakEnrich > ingestionEnrichConcurrency {
+		t.Fatalf("peak concurrent enrichment %d exceeds its bound %d", enrichment.peakEnrich, ingestionEnrichConcurrency)
+	}
+}
+
+type heldEnrichment struct {
+	*stageSteps
+	started chan struct{}
+	release chan struct{}
+	ready   chan string
+}
+
+func (s *heldEnrichment) Run(ctx context.Context, _, id string) error {
+	// Stage 2 has a receipt in flight before the other baselines can finish.
+	if id != "0" {
+		select {
+		case <-s.started:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	s.ready <- id
+	return nil
+}
+
+func (s *heldEnrichment) Enrich(ctx context.Context, _, id string) error {
+	s.mu.Lock()
+	s.enriching++
+	s.peakEnrich = max(s.peakEnrich, s.enriching)
+	s.mu.Unlock()
+	if id == "0" {
+		close(s.started)
+	}
+	select {
+	case <-s.release:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	s.enriching--
+	s.enriched[id] = true
+	s.mu.Unlock()
+	return nil
 }
 
 // A worker killed at any point of a receipt converges: the batch completes,
