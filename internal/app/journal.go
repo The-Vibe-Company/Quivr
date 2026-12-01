@@ -24,7 +24,7 @@ func runJournal(cfg Config, args []string, out io.Writer) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	pc, err := cfg.poolConfig()
+	pc, err := cfg.poolConfig("journal")
 	if err != nil {
 		return err
 	}

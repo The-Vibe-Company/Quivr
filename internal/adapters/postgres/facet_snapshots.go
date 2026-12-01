@@ -138,7 +138,9 @@ func (s RecordStore) snapshotDurationExceedsExactAttempt(ctx context.Context, or
 // without expanding memory on concurrent request-path fallback queries.
 func (s RecordStore) boundedFacetRows(ctx context.Context, org string, q content.FacetQuery, below string, limit time.Duration, workMem string) ([][]rawBucket, error) {
 	var out [][]rawBucket
-	err := s.bounded(ctx, limit, workMem, pgx.ReadCommitted, func(tx pgx.Tx) error {
+	// Readiness and the count must share a snapshot: a concurrent publication
+	// can commit a row left unindexed while the managed indexes were building.
+	err := s.bounded(ctx, limit, workMem, pgx.RepeatableRead, func(tx pgx.Tx) error {
 		sql, args, indexed, err := planFacetRows(ctx, tx, org, q, below)
 		if err != nil {
 			return err

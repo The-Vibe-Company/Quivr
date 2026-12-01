@@ -143,6 +143,26 @@ func observeQueueRecords(ctx context.Context, tx pgx.Tx, organizations, records 
 	return tx.SendBatch(ctx, batch).Close()
 }
 
+// observeQueueStateWrite keeps queue-only writes off the aggregate stripes in
+// parallel mode. The caller holds the shared journal mode lock from before its
+// canonical writes. Legacy mode still maintains its observations synchronously.
+func observeQueueStateWrite(ctx context.Context, tx pgx.Tx, organizations, records []string) error {
+	if len(records) == 0 {
+		return nil
+	}
+	var parallel bool
+	if err := tx.QueryRow(ctx, `SELECT `+parallelJournalSQL).Scan(&parallel); err != nil {
+		return err
+	}
+	if parallel {
+		_, err := tx.Exec(ctx, markParallelQueueRecordsSQL, organizations, records)
+		return err
+	}
+	batch := &pgx.Batch{}
+	queueRecordStateObservations(batch, organizations, records)
+	return tx.SendBatch(ctx, batch).Close()
+}
+
 // observeQueueStateRecords refreshes queue-only changes and maintenance reads.
 // These callers do not change projection eligibility or coverage and need not
 // hold the publication fence. They must not create rebuild dirty records.

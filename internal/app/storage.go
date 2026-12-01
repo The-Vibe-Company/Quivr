@@ -32,7 +32,7 @@ func runStorage(cfg Config, args []string, out io.Writer) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	poolConfig, err := cfg.poolConfig()
+	poolConfig, err := cfg.poolConfig("storage")
 	if err != nil {
 		return &storageError{code: "storage_invalid_database_settings"}
 	}

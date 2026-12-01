@@ -37,7 +37,7 @@ func TestPostgresPoolConfiguration(t *testing.T) {
 			continue
 		}
 		cfg.DatabaseURL = "host=localhost sslmode=disable " + tc.dsn
-		got, err := cfg.poolConfig()
+		got, err := cfg.poolConfig("api")
 		if err == nil && got.ConnConfig.RuntimeParams["transaction_timeout"] != tc.timeout {
 			t.Fatalf("transaction_timeout=%q, want %s ms", got.ConnConfig.RuntimeParams["transaction_timeout"], tc.timeout)
 		}
@@ -80,13 +80,35 @@ func TestPostgresPoolLifecycleDefaults(t *testing.T) {
 			if tc.env == "" {
 				os.Unsetenv("PGCONNECT_TIMEOUT") // t.Setenv restores the runner's value.
 			}
-			pool, err := Config{DatabaseURL: tc.dsn}.poolConfig()
+			pool, err := Config{DatabaseURL: tc.dsn}.poolConfig("api")
 			if err != nil {
 				t.Fatal(err)
 			}
 			got := lifecycle{pool.MaxConnLifetime, pool.MaxConnLifetimeJitter, pool.MaxConnIdleTime, pool.HealthCheckPeriod, pool.PingTimeout, pool.ConnConfig.ConnectTimeout}
 			if got != tc.want {
 				t.Fatalf("%s:\ngot  %+v\nwant %+v", tc.dsn, got, tc.want)
+			}
+		})
+	}
+}
+
+// Owns the name visible in pg_stat_activity, including deployment overrides.
+func TestPostgresPoolApplicationName(t *testing.T) {
+	t.Setenv("PGAPPNAME", "")
+	for _, tc := range []struct{ role, override, want string }{
+		{"worker-bulk", "", "quivr-worker-bulk"},
+		{"journal", "", "quivr-journal"},
+		{"storage", "", "quivr-storage"},
+		{"api", " application_name=operator", "operator"},
+	} {
+		t.Run(tc.role, func(t *testing.T) {
+			cfg := Config{DatabaseURL: "host=localhost sslmode=disable" + tc.override}
+			pool, err := cfg.poolConfig(tc.role)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := pool.ConnConfig.RuntimeParams["application_name"]; got != tc.want {
+				t.Fatalf("application_name=%q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -113,7 +135,7 @@ func TestWorkerSlotsFitThePostgresPool(t *testing.T) {
 			t.Fatal(err)
 		}
 		cfg.DatabaseURL = "host=localhost sslmode=disable " + tc.dsn
-		pool, err := cfg.poolConfig()
+		pool, err := cfg.poolConfig("api")
 		if err != nil {
 			t.Fatal(err)
 		}

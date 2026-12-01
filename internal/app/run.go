@@ -601,7 +601,11 @@ func Run(command string, args ...string) error {
 		graceExpired = deadline.Err() != nil
 	}()
 	dependencyMetrics := telemetry.NewDependencyMetrics()
-	poolConfig, err := cfg.poolConfig()
+	poolRole := command
+	if command == "worker" && len(workerSettings.Queues) == 1 {
+		poolRole += "-" + workerSettings.Queues[0]
+	}
+	poolConfig, err := cfg.poolConfig(poolRole)
 	if err != nil {
 		return err
 	}

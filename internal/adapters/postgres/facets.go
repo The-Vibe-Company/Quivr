@@ -17,15 +17,15 @@ var _ content.FacetReader = RecordStore{}
 // CountFacets aggregates current eligible Record Versions in one statement,
 // so every field sees the same snapshot. Arrays count documents, not members.
 func (s RecordStore) CountFacets(ctx context.Context, org string, q content.FacetQuery) ([]content.Facet, error) {
-	db := database(ctx, s.Pool)
-	sql, args, indexed, err := planFacetRows(ctx, db, org, q, "")
-	if err != nil {
-		return nil, err
+	if len(q.Records.FilterRoutes) == 0 || len(q.Fields) == 0 {
+		return decodeFacets(q.Fields, make([][]rawBucket, len(q.Fields)))
 	}
-	if pool, ok := db.(*pgxpool.Pool); ok {
+	db := database(ctx, s.Pool)
+	pool, ownTransaction := db.(*pgxpool.Pool)
+	if ownTransaction {
 		// A transaction of its own carries the planner settings; inside a
 		// caller's transaction they would outlive this read.
-		tx, err := pool.BeginTx(ctx, pgx.TxOptions{AccessMode: pgx.ReadOnly})
+		tx, err := pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 		if err != nil {
 			return nil, err
 		}
@@ -33,12 +33,16 @@ func (s RecordStore) CountFacets(ctx context.Context, org string, q content.Face
 		if err = customPlans(ctx, tx); err != nil {
 			return nil, err
 		}
-		if indexed {
-			if err = hashJoinsOnly(ctx, tx); err != nil {
-				return nil, err
-			}
-		}
 		db = tx
+	}
+	sql, args, indexed, err := planFacetRows(ctx, db, org, q, "")
+	if err != nil {
+		return nil, err
+	}
+	if indexed && ownTransaction {
+		if err = hashJoinsOnly(ctx, db); err != nil {
+			return nil, err
+		}
 	}
 	counted, err := scanFacetRows(ctx, db, len(q.Fields), sql, args)
 	if err != nil {
@@ -149,8 +153,8 @@ func scanFacetRows(ctx context.Context, db querier, fields int, sql string, args
 
 // canUseFilterValuesFacets reports whether a query can aggregate directly from
 // projection_metadata_filter_values instead of detoasting projection_metadata.data.
-// Only a single string, string_array or datetime field, without datetime range
-// predicates, uses the index-only path so timestamp parsing and microsecond
+// Only string, string_array and datetime fields without datetime range
+// predicates use the index-only path so timestamp parsing and microsecond
 // bounds keep exact parity. A datetime field is bucketed from the epoch
 // milliseconds stored at publication: projections keep it as a strict
 // millisecond RFC 3339 instant (corpus.FilterDate), which that column holds
@@ -158,12 +162,13 @@ func scanFacetRows(ctx context.Context, db querier, fields int, sql string, args
 // A stored value that is no such instant has no epoch: the index leaves it
 // out of the count, where reading the JSON would fail the whole count.
 func canUseFilterValuesFacets(q content.FacetQuery) bool {
-	if len(q.Fields) != 1 || len(q.Records.FilterRoutes) == 0 {
+	if len(q.Fields) == 0 || len(q.Records.FilterRoutes) == 0 {
 		return false
 	}
-	t := q.Fields[0].Type
-	if t != "string" && t != "string_array" && t != "datetime" {
-		return false
+	for _, f := range q.Fields {
+		if f.Type != "string" && f.Type != "string_array" && f.Type != "datetime" {
+			return false
+		}
 	}
 	for _, route := range q.Records.FilterRoutes {
 		for _, rf := range route.Filters {

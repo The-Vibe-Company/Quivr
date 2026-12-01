@@ -60,6 +60,43 @@ func TestParallelQueueProducersStayAvailableUntilBoundedDrain(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Seed a bulk evaluation on the unrelated Record. Its completion must not
+	// wait for aggregate stripes, and the drain must remove its contribution.
+	const evalID = "parallel-queue-eval"
+	for _, sql := range []string{
+		`INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length) VALUES($1,'blob','key','digest',1)`,
+		`INSERT INTO record_versions(organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready)
+		 SELECT $1,'eval-version',r.id,'eval-slot','digest',1,'','{}','blob','blob',true FROM records r WHERE r.organization=$1`,
+		`INSERT INTO pipeline_plans(id) SELECT $1`,
+		`INSERT INTO plugin_registrations(id,plugin_id,version,endpoint,manifest_digest,contributions,roles,state)
+		 SELECT $1,'plugin','1','http://example.test','digest','{}','{}','active'`,
+	} {
+		if _, err = pool.Exec(ctx, sql, org); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO ingestion_evaluations(organization,id,record_id,version_id,generation_id,plugin_id,registration_id,plan_id,spaces,work_queue)
+	 SELECT $1,$2,$3,'eval-version',id,'plugin',$1,$1,'{}','bulk' FROM projection_generations WHERE active`, org, evalID, unrelated.RecordID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = pool.Exec(ctx, `INSERT INTO parallel_queue_observations(organization,record_id,revision,changed_at,dirty_since)
+	 VALUES($1,$2,1,clock_timestamp(),clock_timestamp())`, org, unrelated.RecordID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = snapshots.ReconcileParallelQueue(ctx, 1000); err != nil {
+		t.Fatal(err)
+	}
+	assertEvaluationPending := func(want bool) {
+		t.Helper()
+		var pending bool
+		err := pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM queue_backlog_documents
+		 WHERE organization=$1 AND queue='bulk' AND document_id='eval-version')`, org).Scan(&pending)
+		if err != nil || pending != want {
+			t.Fatalf("evaluation contribution pending=%t, want %t (err %v)", pending, want, err)
+		}
+	}
+	assertEvaluationPending(true)
+
 	if _, err = pool.Exec(ctx, `UPDATE queue_backlog_snapshots SET observed_at='-infinity',published_at='-infinity'`); err != nil {
 		t.Fatal(err)
 	}
@@ -204,6 +241,13 @@ func TestParallelQueueProducersStayAvailableUntilBoundedDrain(t *testing.T) {
 	if correction.RecordID != dirty.RecordID || !correction.NewRevision || newReceipt.RecordID == dirty.RecordID {
 		t.Fatalf("acceptance identities new=%+v dirty=%+v", newReceipt, correction)
 	}
+	evalCtx, stopEval := context.WithTimeout(ctx, 2*time.Second)
+	err = (postgres.IngestionEvaluationStore{Pool: pool}).CompleteIngestionEvaluation(evalCtx, org, evalID, "succeeded", nil)
+	stopEval()
+	if err != nil {
+		t.Fatalf("ingestion evaluation completion behind held queue counters: %v", err)
+	}
+	assertEvaluationPending(true)
 	if !parallelQueueReconcilerStillWaiting(t, ctx, pool, reconcilerApplication, reconciled) {
 		t.Fatal("reconciler finished before aggregate rows were released")
 	}
@@ -211,8 +255,8 @@ func TestParallelQueueProducersStayAvailableUntilBoundedDrain(t *testing.T) {
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM parallel_queue_observations WHERE revision<>applied_revision`).Scan(&revision); err != nil {
 		t.Fatal(err)
 	}
-	if revision != 2 {
-		t.Fatalf("dirty Record count after two parallel accepts=%d, want target and new Record", revision)
+	if revision != 3 {
+		t.Fatalf("dirty Record count after accepts and evaluation completion=%d, want 3", revision)
 	}
 	if _, err = pool.Exec(ctx, `UPDATE queue_backlog_snapshots SET published_at='-infinity'`); err != nil {
 		t.Fatal(err)
@@ -265,6 +309,7 @@ func TestParallelQueueProducersStayAvailableUntilBoundedDrain(t *testing.T) {
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM parallel_queue_observations WHERE revision<>applied_revision`).Scan(&revision); err != nil {
 		t.Fatal(err)
 	}
+	assertEvaluationPending(false)
 	if revision != 0 {
 		t.Fatalf("dirty revisions remain after bounded drain: %d", revision)
 	}
