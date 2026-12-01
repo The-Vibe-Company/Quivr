@@ -37,7 +37,7 @@ curl -fsS "$QUIVR_API_URL/v0/connector-kinds" -H "Authorization: Bearer $QUIVR_A
 For example, a deployment with a 30-second minimum and credential deposits enabled prints this.
 
 ```json
-{"rss_available": true, "credential_deposits": true, "min_interval_seconds": 30}
+{"rss_available": true, "credential_deposits": "available", "min_interval_seconds": 30}
 ```
 
 Set `MIN_INTERVAL` to the number your deployment returns.

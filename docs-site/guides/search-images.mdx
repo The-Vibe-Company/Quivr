@@ -83,12 +83,30 @@ test -n "${BLOB_ID:-}" && curl -fsS -X POST "$QUIVR_API_URL/v0/records" \
 EOF
 ```
 
-Export the returned ID as `RECEIPT_ID`. Read the receipt until `availability.searchable` is true. If the receipt shows a failure, check its diagnostics and the configured media type route.
+Export the returned ID as `RECEIPT_ID` and poll until the receipt reports that the photo is searchable.
 
 ```bash
-curl -fsS "$QUIVR_API_URL/v0/ingestion-receipts/$RECEIPT_ID" \
-  -H "Authorization: Bearer $QUIVR_API_KEY" | jq '{processing, availability, diagnostics}'
+export RECEIPT_ID='<the receipt_id above>'
 ```
+
+```bash
+receipt='{}'
+for attempt in {1..30}; do
+  receipt=$(curl -fsS --max-time 10 "$QUIVR_API_URL/v0/ingestion-receipts/$RECEIPT_ID" \
+    -H "Authorization: Bearer $QUIVR_API_KEY") || break
+  if jq -e '.availability.searchable == true
+       or .outcome == "conflict"
+       or .availability.state == "quarantined"
+       or (.availability.state == "retrieval_ready" and .availability.is_current == false)
+       or .processing.state == "blocked"' <<< "$receipt" >/dev/null; then
+    break
+  fi
+  sleep 1
+done
+jq '{state, outcome, processing, availability, diagnostics}' <<< "$receipt"
+```
+
+Continue to search when `availability.searchable` is true. If the photo is still processing after the last poll, run the polling block again. If it shows a conflict, quarantine or blocked processing, check the diagnostics and the media type route. A ready Version with `is_current: false` is no longer the one search can return.
 
 </Step>
 <Step title="Describe the scene">
@@ -118,7 +136,7 @@ To match the embedded caption instead, use `"query": "ferry"` with `"mode": "lex
 
 Image metadata read the embedded text and prepared a thumbnail. EmbeddingGemma 2 encoded the picture for meaning search. [Core search](/plugins/core-retrieve) can rank photo matches from a text or image query when the deployment serves an image-capable space. With `include_media: true`, hits with thumbnails can return a signed `media.thumbnail_url` that works until `media.thumbnail_expires_at`, even if the photo is withdrawn in the meantime.
 
-If an image query returns `422 unsupported_search`, check that your collection serves an image-capable space and your retrieval plugin accepts image queries. If Quivr returns `422 unverified_blob`, upload and confirm the query file before searching. If it returns `422 invalid_query` for a verified non-image file, upload an image instead. Pass either `query` or `query_blob_id`.
+If an image query returns `422 unsupported_search`, check that your collection serves an image-capable space and your retrieval plugin accepts image queries. If Quivr returns `422 unverified_blob`, upload and confirm the query file before searching. If it returns `422 invalid_query` for a verified non-image file, upload an image instead. Pass either `query` or `query_blob_id`. If `422 modality_filter_unavailable` appears, ask the operator to rebuild the collection’s search index once to enable the image filter.
 
 To clean up, [withdraw the photo](/guides/add-content#withdraw-an-article) using `gallery` and `ferry` as its source label and key. This removes it from future search results. You can delete the local `upload.json` after confirming the upload.
 

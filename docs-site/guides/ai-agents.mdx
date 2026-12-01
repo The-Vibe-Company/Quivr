@@ -20,12 +20,23 @@ The agent searches with your API key and can cite an exact passage from the resu
 - [A running Quivr](/get-started/launch-quivr) with some searchable documents. To try the ferry example with an empty deployment, [add the article](/guides/add-content#send-an-article-with-a-title) with a setup key that has `corpora:write`, `content:write` and `content:read` with access to all collections. If you follow the file upload example instead, also grant `blobs:write` to the setup key.
 - A Quivr address and an API key with `corpora:read`, `content:read` and `search:query` for the collections you want the agent to reach. Grant `content:write` as well if you want it to add text. For the local stack, `eval "$(make -s env)"` sets `QUIVR_API_URL` and `QUIVR_API_KEY`.
 
+If you use a hosted or released deployment and need the CLI on your machine, check out the source tag for that release. With the Go version in `go.mod`, build it from the checkout root.
+
+```bash
+go install ./cmd/quivr
+```
+
+Use the executable in `go env GOBIN`, or in the `bin` directory under `go env GOPATH` if `GOBIN` is empty. Put that directory on your path or use the absolute executable path in your client.
+
 ## Ask for a cited answer
 
 <Steps>
 <Step title="Add Quivr to your client">
 
-Use the `read` profile to give the agent `list_corpora`, `search` and `read_record`. This example shows a client that reads an `mcpServers` configuration. Replace the two environment values and use the full path to `quivr` if the client cannot find it.
+Use the `read` profile to give the agent `list_corpora`, `search` and `read_record`. Add the `quivr` entry to your client's `mcpServers` configuration. Replace the two environment values and use the full path to `quivr` if the client cannot find it.
+
+- In Claude Desktop, go to **Settings**, then **Developer** and **Edit Config** to open `claude_desktop_config.json`. [Local MCP server setup](https://modelcontextprotocol.io/docs/develop/connect-local-servers)
+- In Cursor, use your personal `~/.cursor/mcp.json` for this configuration with an API key. [Cursor MCP configuration](https://cursor.com/docs/mcp#configuration-locations)
 
 ```json
 {
