@@ -1,0 +1,1 @@
+NewsML-G2 reads XML news items and messages so you can search their headlines and text.

@@ -1,5 +1,7 @@
 # Read NewsML-G2 text items
 
+[Operator guide](https://docs.quivr.thevibecompany.co/plugins/newsml-g2)
+
 `newsml-g2` turns IPTC NewsML-G2 XML news items and messages into searchable text and metadata.
 It accepts `application/vnd.iptc.g2.newsitem+xml` and
 `application/vnd.iptc.g2.newsmessage+xml`. A message contains one or more `newsItem`

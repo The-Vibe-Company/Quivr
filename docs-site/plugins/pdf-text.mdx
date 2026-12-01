@@ -9,44 +9,50 @@ import { plugin } from "/snippets/plugins/pdf-text.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+PDF text reads pages between file upload and search.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/pdf-text.png" alt="PDF text extracts selectable text from PDF pages so you can search for words on them." />
+  <img className="hidden dark:block" src="/images/diagrams/pdf-text-dark.png" alt="PDF text extracts selectable text from PDF pages so you can search for words on them." />
+</Frame>
 
 ## What it does
 
-Use it for PDFs with embedded text. Run OCR before ingestion if a PDF contains only scanned page images.
+A format plugin turns a file into searchable parts. PDF text reads selectable text from PDF pages, so you can find a report by words inside it.
 
 ## Before you start
 
-Check that you can select and copy text from the PDF.
+Open the PDF and try to select and copy a line. For image-only scans, run optical character recognition (OCR) to add a text layer before uploading.
 
 ## Enable it
 
-<Steps>
-  <Step title="Enable the PDF route">
-    If your installation does not already enable PDF text, [pin it](/operate/manage-plugins#pin-a-plugin) and route `application/pdf` to it.
-  </Step>
-</Steps>
+Single Machine and the standard `make dev` stack include the PDF route. On Railway, set `QUIVR_DEMO_PLUGINS=1` to enable the optional packaged plugins, including PDF text. For other deployments, [pin the plugin](/operate/manage-plugins#pin-a-plugin) with a required route for `application/pdf`.
 
 ## Use it
 
-### Search a PDF
+### Find a phrase on a PDF page
 
-Submit the file as `application/pdf` and search for a phrase from one of its pages.
+1. Follow [Upload a file](/guides/add-content#upload-a-file). Set `media_type` to `application/pdf` in both the upload and the document submission.
+2. When the receipt for your submission reports `availability.searchable: true`, use [keyword search](/guides/search#choose-a-mode) (`mode: lexical`) to look for a distinctive line from the PDF. For the [sample PDF](https://github.com/The-Vibe-Company/quivr/blob/main/plugins/pdf-text/fixtures/sample.pdf), search for “heliotrope aurora”.
+3. Check that the sample’s search result has `part_key: page-2`. The number is the original page number.
 
 ## Settings
 
 <PluginSettings plugin={plugin} />
 
-The plugin keeps up to 64 page text parts by default. Set `max_page_parts` from 1 to 64. `max_text_bytes` defaults to 131,072 and accepts 1,024 to 262,144 bytes. Set `include_source` to `false` to omit the source reference. It defaults to `true`.
+When you omit these settings, the plugin uses `max_page_parts: 64`, `max_text_bytes: 131072` and `include_source: true`. You can keep 1–64 page parts and 1,024–262,144 bytes of UTF-8 text across the PDF.
 
 ## What it produces
 
-Text is extracted page by page, with settings for how much text to keep and whether to retain a reference to the source PDF.
+The plugin keeps one searchable text part per page with extractable text, up to the configured cap. Pages beyond that cap join the last part. By default, it also adds a reference to the original PDF.
 
 ## Limits and troubleshooting
 
-If a page yields no text, check whether it needs OCR.
+- Blank or scanned pages are skipped with an `empty_pages` warning. If no text can be extracted from an otherwise readable PDF, Quivr keeps only the source reference with a `no_text` warning. With `include_source: false`, the same file fails.
+- A damaged page is skipped with an `unreadable_pages` warning. If every page is unreadable, the plugin refuses the PDF with `corrupt_pdf`.
+- Later text is dropped when the byte cap is reached. If the result points to the last retained part, that part may contain text from several pages.
+- If Quivr refuses a damaged or password-protected PDF, [upload a corrected PDF](/guides/add-content#upload-a-file) as a new version of the same document. Use [Reprocess quarantined versions](/operate/troubleshoot) to retry the original file after a plugin-side fix.
 
 ## Related plugins
 
-[Image metadata](/plugins/image-metadata) · [NewsML-G2](/plugins/newsml-g2)
+[NewsML-G2](/plugins/newsml-g2) reads news XML. [Image metadata](/plugins/image-metadata) reads captions already embedded in photos.

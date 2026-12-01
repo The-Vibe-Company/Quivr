@@ -1,0 +1,1 @@
+PDF text extracts selectable text from PDF pages so you can search for words on them.
