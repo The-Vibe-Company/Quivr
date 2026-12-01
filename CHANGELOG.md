@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.16.0](https://github.com/The-Vibe-Company/quivr/compare/v2.15.1...v2.16.0) (2026-12-01)
+
+
+### Features
+
+* **retrieval:** fill deep pages cut short by relevance cutoffs (opt-in) ([#4248](https://github.com/The-Vibe-Company/quivr/issues/4248)) ([f1bd2bb](https://github.com/The-Vibe-Company/quivr/commit/f1bd2bb9b3315b9601abc745dd7461fadd7951ae))
+
 ## [2.15.1](https://github.com/The-Vibe-Company/quivr/compare/v2.15.0...v2.15.1) (2026-12-01)
 
 
