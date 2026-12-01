@@ -107,7 +107,9 @@ func TestAnchoredPhotoRerankComposition(t *testing.T) {
 
 			cutoffReq := *req
 			cutoff := strings.TrimSuffix(string(req.Configuration), "}") +
-				`,"relevance_floor":5,"relevance_cutoff_conf":-30,"relevance_cutoff_min_keep":1,"abstention_logit_floor":-8,"abstention_carz_floor":20`
+				`,"relevance_floor":5,"relevance_cutoff_conf":-30,"relevance_cutoff_min_keep":1,"abstention_logit_floor":-8,"abstention_carz_floor":20,
+				"rerank_visual_protect_tau":1,"rerank_photo_weight":0.75,"rerank_photo_rich_runes":80,"entity_gate_proximity":0.35,
+				"rerank_bimodal_div_lambda":0.2,"genre_prior_weight":0.35,"rerank_multimodal_skip_4b_margin":10`
 			cutoffReq.Configuration = json.RawMessage(cutoff + "}")
 			prefix := rankIDs(run(cutoffReq))
 			if len(prefix) == 0 || len(prefix) >= count {
