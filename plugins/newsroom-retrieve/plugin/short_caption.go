@@ -43,7 +43,7 @@ func validateShortCaption(cfg *configuration) error {
 		for _, v := range cfg.VisualRegions {
 			label, ok := visualRegionLabels[v]
 			if !ok {
-				return quivrplugin.TerminalSearchError("invalid_configuration", fmt.Sprintf("visual_regions entries must be \"full\" or \"joint\" (got %q)", v))
+				return quivrplugin.TerminalSearchError("invalid_configuration", fmt.Sprintf("visual_regions entries must be \"full\", \"visual_full\" or \"joint\" (got %q)", v))
 			}
 			if !slices.Contains(labels, label) {
 				labels = append(labels, label)
