@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math/big"
 	"net/http/httptest"
@@ -187,9 +188,21 @@ func TestSidecarPairsADocumentWithItsMediaInEitherArrivalOrder(t *testing.T) {
 		cfg := sidecarConfigFor(srv.URL, nil)
 		cfg["checkpoint_mode"], cfg["batch_size"] = "key", 1
 		run := newSidecarRun(t, cfg, t0)
-		paired, later := run.fetch(t0), run.fetch(t0)
-		if shapes(paired)[0] != pairShape || shapes(later)[0] != aloneShape {
-			t.Fatalf("pages %v then %v", shapes(paired), shapes(later))
+		paired := run.fetch(t0)
+		resume := run.req.Checkpoint
+		// The checkpoint remembers the attached media file: it is not
+		// ingested again on its own.
+		if skipped := run.fetch(t0); shapes(paired)[0] != pairShape || len(skipped.Items) != 0 {
+			t.Fatalf("pages %v then %v", shapes(paired), shapes(skipped))
+		}
+		// Once forgotten (at most 64 are kept), the lone item still ranks below.
+		var cp map[string]any
+		_ = json.Unmarshal(resume, &cp)
+		delete(cp, "attached")
+		run.req.Checkpoint, _ = json.Marshal(cp)
+		later := run.fetch(t0)
+		if len(later.Items) != 1 || shapes(later)[0] != aloneShape {
+			t.Fatalf("after the pair: %v", shapes(later))
 		}
 		if position(t, later.Items[0]).Cmp(position(t, paired.Items[0])) >= 0 {
 			t.Fatalf("the lone media file read after its pair (position %s) would replace it (position %s)", later.Items[0].SourcePosition, paired.Items[0].SourcePosition)
@@ -251,6 +264,12 @@ func TestSidecarWithoutABucketReferenceAndRedelivery(t *testing.T) {
 			t.Fatalf("re-delivery changed revisions: %v then %v", revisions, run1)
 		}
 		revisions = run1
+	}
+	// Media files ingested only through a document leave the lone one out.
+	cfg["sidecars"].(map[string]any)["ingest_lone_media"] = false
+	page := newSidecarRun(t, cfg, t0).fetch(t0)
+	if got := shapes(page); strings.Join(got, "|") != pairShape+"|ext source/source=feed/2026/01/02/03/ext-1.xml" {
+		t.Fatalf("without lone media files: %v", got)
 	}
 }
 
@@ -319,5 +338,88 @@ func TestSidecarReferencesResolveOnlyToTheConfiguredBucket(t *testing.T) {
 		if _, err := decodeConfig(makeConfig(t, map[string]any{"bucket": "b", "prefix": "", "region": "r", "sidecars": sidecars})); err == nil {
 			t.Fatalf("invalid sidecars %v were accepted", sidecars)
 		}
+	}
+}
+
+// Waiting documents become ready together: the page keeps its item and byte
+// bounds and asks for the next page instead of a later poll, a media file a
+// waiting document names is left for it, and a document pairs with any
+// media file it names, not only the first.
+func TestSidecarPendingDocumentsRespectPageBounds(t *testing.T) {
+	t0 := time.Date(2026, 1, 2, 3, 0, 0, 0, time.UTC)
+	big := strings.Repeat("x", 21<<20)
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		body  string
+		want  []int
+	}{
+		{"batch size", map[string]any{"batch_size": 2}, "pixels", []int{2, 1}},
+		{"page bytes", map[string]any{"max_object_bytes": 22 << 20}, big, []int{1, 1, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s3 := newFakeS3()
+			srv := httptest.NewServer(s3)
+			defer srv.Close()
+			cfg := sidecarConfigFor(srv.URL, map[string]any{"wait_seconds": 600})
+			for k, v := range tc.extra {
+				cfg[k] = v
+			}
+			for _, id := range []string{"a", "b", "c"} {
+				key := "feed/2026/01/02/03/" + id + "-1.xml"
+				// The second reference is the one that arrives.
+				s3.objects[key] = fakeObj{Key: key, ETag: `"d-` + id + `"`, LastModified: t0, Body: sidecarDocument(srv.URL+"/photos/feed/binary/"+id+"_lr.jpg", srv.URL+"/photos/feed/binary/"+id+"_hr.jpg")}
+			}
+			run := newSidecarRun(t, cfg, t0)
+			if page := run.fetch(t0); len(page.Items) != 0 || page.Diagnostics["documents_waiting"] != 3 {
+				t.Fatalf("waiting: %v %v", shapes(page), page.Diagnostics)
+			}
+			for _, id := range []string{"a", "b", "c"} {
+				key := "feed/binary/" + id + "_hr.jpg"
+				s3.objects[key] = fakeObj{Key: key, ETag: `"m-` + id + `"`, LastModified: t0.Add(time.Minute), Body: []byte(tc.body)}
+			}
+			var got []int
+			paired := 0
+			for page := run.fetch(t0.Add(time.Minute)); ; page = run.fetch(t0.Add(time.Minute)) {
+				got = append(got, len(page.Items))
+				for _, item := range page.Items {
+					if len(item.Attachments) == 2 && strings.HasSuffix(shape(item), "_hr.jpg") {
+						paired++
+					}
+				}
+				if !page.More || len(got) > 5 {
+					break
+				}
+			}
+			if strings.Trim(strings.Join(strings.Fields(fmt.Sprint(got)), ","), "[]") != strings.Trim(strings.Join(strings.Fields(fmt.Sprint(tc.want)), ","), "[]") || paired != 3 {
+				t.Fatalf("pages of %v items with %d pairs, want %v and 3", got, paired, tc.want)
+			}
+		})
+	}
+}
+
+// The paired band starts above every position the connector gives a lone
+// object once sidecars are configured, within the protocol's 256 characters.
+func TestSidecarBandOutranksEveryLonePosition(t *testing.T) {
+	cfg := sidecarConfigFor("", map[string]any{})
+	delete(cfg, "endpoint")
+	delete(cfg, "record_key_pattern")
+	cfg["source_position_pattern"] = `-([0-9]+)\.`
+	c, err := decodeConfig(makeConfig(t, cfg))
+	if err != nil {
+		t.Fatal(err)
+	}
+	highest := strings.Repeat("9", maxLonePositionDigits)
+	if _, pos, err := c.identity("feed/binary/a-"+highest+".jpg", 1); err != nil || pos != highest {
+		t.Fatalf("the highest lone position was refused: %q %v", pos, err)
+	}
+	if _, _, err := c.identity("feed/binary/a-1"+highest+".jpg", 1); err == nil {
+		t.Fatal("a lone position above the band was accepted")
+	}
+	lowest, top := new(big.Int), new(big.Int)
+	lowest.SetString(pairedPosition("0"), 10)
+	top.SetString(highest, 10)
+	if lowest.Cmp(top) <= 0 || len(pairedPosition(highest)) > 256 {
+		t.Fatalf("band %s does not start above %d-digit lone positions within 256 characters", pairedPosition("0")[:8], maxLonePositionDigits)
 	}
 }

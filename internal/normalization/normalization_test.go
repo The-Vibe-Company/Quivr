@@ -590,6 +590,8 @@ func TestOptionalRouteFallsBackToTheBuiltinTextPath(t *testing.T) {
 	// The built-in path describes no Companion: it is published bare.
 	media := content.Part{Key: "media", Role: content.CompanionRole, Content: content.Text{Kind: "blob", BlobID: "blob_jpg", MediaType: "image/jpeg", BlobSHA256: content.Hash([]byte("pixels"))}}
 	f.repo.work.Command.Companions = []content.Part{media}
+	f.service.Content.BlobSource = blobsByID{"blob_md": f.service.Content.BlobSource.(blobSource).blob,
+		"blob_jpg": {ID: "blob_jpg", MediaType: "image/jpeg", Blob: content.Blob{Key: "org/jpg", SHA256: content.Hash([]byte("pixels")), Size: 6}}}
 	if err := f.service.Normalize(context.Background(), "org_a", "receipt_1"); err != nil {
 		t.Fatal(err)
 	}

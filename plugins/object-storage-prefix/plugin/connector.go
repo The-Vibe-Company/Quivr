@@ -30,6 +30,9 @@ type checkpoint struct {
 	PairsDone      int64         `json:"pairs_done,omitempty"`
 	DocumentsAlone int64         `json:"documents_alone,omitempty"`
 	Pending        []pendingPair `json:"pending,omitempty"`
+	// Attached are recently paired media files whose own listing may be
+	// ahead.
+	Attached []string `json:"attached,omitempty"`
 }
 
 type objectRef struct {
@@ -186,11 +189,15 @@ func decodeCheckpoint(req *quivrplugin.FetchRequest, c prefixConfig) (checkpoint
 	if cp.LastKey != "" && !strings.HasPrefix(cp.LastKey, c.Prefix) {
 		return cp, time.Time{}, quivrplugin.SourceError("invalid_checkpoint", "checkpoint last_key is outside the configured prefix")
 	}
-	if cp.PairsDone < 0 || cp.DocumentsAlone < 0 || len(cp.Pending) > maxPending {
+	if cp.PairsDone < 0 || cp.DocumentsAlone < 0 || len(cp.Pending) > maxPending || len(cp.Attached) > maxAttached {
 		return cp, time.Time{}, quivrplugin.SourceError("invalid_checkpoint", "prefix checkpoint is invalid")
 	}
 	for _, w := range cp.Pending {
-		if _, err := time.Parse(time.RFC3339Nano, w.Since); err != nil || w.ETag == "" || !c.isDocument(w.Document) || !c.acceptsKey(w.Document) || !c.isMedia(w.Media) {
+		valid := len(w.Media) > 0 && len(w.Media) <= maxPendingMedia
+		for _, key := range w.Media {
+			valid = valid && c.isMedia(key)
+		}
+		if _, err := time.Parse(time.RFC3339Nano, w.Since); err != nil || !valid || w.ETag == "" || !c.isDocument(w.Document) || !c.acceptsKey(w.Document) {
 			return cp, time.Time{}, quivrplugin.SourceError("invalid_checkpoint", "a pending sidecar of the checkpoint is invalid for this configuration")
 		}
 	}
@@ -299,8 +306,8 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 			processed = i + 1
 			continue
 		}
-		if pairs.paired[obj.Key] {
-			// Attached to a document of this page already.
+		if pairs.paired[obj.Key] || pairs.skipsLoneMedia(obj.Key) {
+			// Attached to a document of this page already, or left for one.
 			cp.ObjectsSkipped++
 			advanceCheckpoint(&cp, c.CheckpointMode, obj)
 			processed = i + 1
@@ -412,7 +419,7 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 	}
 
 	page.Checkpoint = cp
-	page.More = moreFromListing || processed < len(candidates)
+	page.More = moreFromListing || processed < len(candidates) || pairs.deferred
 	page.Reads = int64(len(page.Items))
 	page.Diagnostics = map[string]any{
 		"checkpoint_mode": c.CheckpointMode,

@@ -130,6 +130,11 @@ contributions:
                   default: 0
                   title: Wait for the media file (seconds)
                   description: How long a document whose media file is not in the bucket yet waits for it before it is ingested alone; 0 does not wait.
+                ingest_lone_media:
+                  type: boolean
+                  default: true
+                  title: Ingest media files without a document
+                  description: false ingests media files only through a document that names them, for sources where every media file has one, such as a backfill in key order.
         credential_schema:
           type: object
           additionalProperties: false
@@ -143,6 +148,9 @@ contributions:
     timeout_ms: 120000
     limits:
       max_items: 1000
+      # Sidecar pairing keeps waiting documents and recently attached media
+      # keys in the checkpoint.
+      max_checkpoint_bytes: 131072
       max_response_bytes: 16777216
     attachments:
       max_bytes: 26214400

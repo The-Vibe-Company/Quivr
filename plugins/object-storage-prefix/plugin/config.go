@@ -271,7 +271,11 @@ func (c prefixConfig) identityWith(key string, ordinal int64, posRe *regexp.Rege
 			*row.out = m[1]
 		}
 	}
-	if recordKey == "" || len(recordKey) > maxKeyBytes || len(pos) > 256 || !decimal.MatchString(pos) {
+	maxPos := 256
+	if c.Sidecars != nil {
+		maxPos = maxLonePositionDigits
+	}
+	if recordKey == "" || len(recordKey) > maxKeyBytes || len(pos) > maxPos || !decimal.MatchString(pos) {
 		return "", "", quivrplugin.SourceError("invalid_object_identity", "record key or numeric source position is invalid")
 	}
 	return recordKey, pos, nil

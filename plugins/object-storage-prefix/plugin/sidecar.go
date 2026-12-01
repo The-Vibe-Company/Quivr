@@ -31,12 +31,22 @@ const (
 	maxPending      = 64
 	maxPendingBytes = 32 << 10
 	maxWaitSeconds  = 7 * 24 * 3600
+	// maxPendingMedia bounds the media keys a waiting document keeps.
+	maxPendingMedia = 4
+	// maxAttached bounds the attached media keys remembered so that their
+	// own later listing is not ingested alone (oldest first out).
+	maxAttached = 64
+	// maxLonePositionDigits bounds the positions of objects with sidecars:
+	// the paired band starts above all of them and stays within the
+	// protocol's 256 characters.
+	maxLonePositionDigits = 255
 )
 
 // pairBand lifts the Source Position of an item carrying a metadata document
-// above any position a lone media file of the same Record gets, so the paired
-// Version stays current whatever order the two objects are read in.
-var pairBand = new(big.Int).Exp(big.NewInt(10), big.NewInt(30), nil)
+// above any position a lone media file of the same Record gets (at most
+// maxLonePositionDigits digits), so the paired Version stays current
+// whatever order the two objects are read in.
+var pairBand = new(big.Int).Exp(big.NewInt(10), big.NewInt(maxLonePositionDigits), nil)
 
 type sidecarConfig struct {
 	Patterns         []string `json:"patterns"`
@@ -44,6 +54,8 @@ type sidecarConfig struct {
 	MediaPatterns    []string `json:"media_patterns"`
 	ReferenceHosts   []string `json:"reference_hosts"`
 	WaitSeconds      int      `json:"wait_seconds"`
+	// IngestLoneMedia false ingests media files only through a document.
+	IngestLoneMedia *bool `json:"ingest_lone_media"`
 
 	documents []*regexp.Regexp
 	media     []*regexp.Regexp
@@ -96,6 +108,33 @@ func matchesAny(res []*regexp.Regexp, key string) bool {
 // isDocument reports whether key is a metadata document to pair.
 func (c prefixConfig) isDocument(key string) bool {
 	return c.Sidecars != nil && matchesAny(c.Sidecars.documents, key)
+}
+
+// skipsLoneMedia reports whether a media file read on its own is left to
+// its document: when a document attached it recently or waits for it, and
+// for every media file when ingest_lone_media is false. A lone item would
+// only be an older Version of the pair.
+func (p *pairing) skipsLoneMedia(key string) bool {
+	if !p.c.isMedia(key) {
+		return false
+	}
+	if l := p.c.Sidecars.IngestLoneMedia; l != nil && !*l {
+		return true
+	}
+	for i, m := range p.cp.Attached {
+		if m == key {
+			p.cp.Attached = append(p.cp.Attached[:i:i], p.cp.Attached[i+1:]...)
+			return true
+		}
+	}
+	for _, w := range p.cp.Pending {
+		for _, m := range w.Media {
+			if m == key {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // isMedia reports whether key is an object a document may attach: one the
@@ -227,8 +266,9 @@ func pairedPosition(pos string) string {
 type pendingPair struct {
 	Document string `json:"document"`
 	ETag     string `json:"etag"`
-	Media    string `json:"media"`
-	Since    string `json:"since"`
+	// Media are the media keys the document names, in document order.
+	Media []string `json:"media"`
+	Since string   `json:"since"`
 }
 
 // pairing emits the items of one page that carry a metadata document.
@@ -243,6 +283,8 @@ type pairing struct {
 	// paired are the media files attached on this page: a lone item for
 	// them would only be an older Version.
 	paired map[string]bool
+	// deferred is set when waiting documents were left for the next page.
+	deferred bool
 }
 
 // object is one read object an item attaches.
@@ -292,6 +334,10 @@ func (p *pairing) emit(doc object, mediaKey string, media *object) error {
 		identity += ":" + media.etag + ":" + mediaDigest
 		p.paired[mediaKey] = true
 		p.cp.PairsDone++
+		p.cp.Attached = append(p.cp.Attached, mediaKey)
+		if len(p.cp.Attached) > maxAttached {
+			p.cp.Attached = p.cp.Attached[len(p.cp.Attached)-maxAttached:]
+		}
 	} else {
 		p.cp.DocumentsAlone++
 	}
@@ -344,7 +390,7 @@ func (p *pairing) document(ctx context.Context, doc object) (bool, error) {
 		return true, p.emit(doc, key, media)
 	}
 	if p.c.Sidecars.WaitSeconds > 0 {
-		waiting := append(p.cp.Pending, pendingPair{Document: doc.key, ETag: doc.etag, Media: refs[0], Since: p.now.UTC().Format(time.RFC3339Nano)})
+		waiting := append(p.cp.Pending, pendingPair{Document: doc.key, ETag: doc.etag, Media: refs[:min(len(refs), maxPendingMedia)], Since: p.now.UTC().Format(time.RFC3339Nano)})
 		if b, _ := json.Marshal(waiting); len(waiting) <= maxPending && len(b) <= maxPendingBytes {
 			p.cp.Pending = waiting
 			return true, nil
@@ -354,17 +400,20 @@ func (p *pairing) document(ctx context.Context, doc object) (bool, error) {
 }
 
 // resolvePending emits the waiting documents whose media file is now
-// readable, or whose wait is over, within the page's batch size, and keeps
-// the others waiting. A document that changed or disappeared since is
-// dropped: a changed one is listed again in timestamp mode.
+// readable, or whose wait is over, within the page's batch size and byte
+// bound, and keeps the others waiting. A document that changed or
+// disappeared since is dropped: a changed one is listed again in timestamp
+// mode.
 func (p *pairing) resolvePending(ctx context.Context) error {
 	var keep []pendingPair
 	for i, w := range p.cp.Pending {
-		if len(p.page.Items) >= p.c.BatchSize {
+		// A pair may cache two objects of up to max_object_bytes each.
+		if len(p.page.Items) >= p.c.BatchSize || len(p.page.Items) > 0 && *p.cached+2*p.c.MaxObjectBytes > maxPageBytes {
 			keep = append(keep, p.cp.Pending[i:]...)
+			p.deferred = true
 			break
 		}
-		key, media, err := p.readMedia(ctx, []string{w.Media})
+		key, media, err := p.readMedia(ctx, w.Media)
 		if err != nil {
 			return err
 		}
@@ -383,7 +432,7 @@ func (p *pairing) resolvePending(ctx context.Context) error {
 		}
 		doc := object{key: w.Document, etag: w.ETag, mediaType: p.c.resolveMediaType(w.Document, contentType), data: data}
 		if media == nil {
-			key = w.Media
+			key = w.Media[0]
 		}
 		if err := p.emit(doc, key, media); err != nil {
 			return err

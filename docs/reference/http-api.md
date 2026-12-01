@@ -3001,7 +3001,7 @@ required: []
 
 Defined in `contracts/shared/v0/manifest.schema.json`, which other contracts share.
 
-Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob.
+Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob, followed by its Companion Blobs (ADR 0011).
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3024,7 +3024,7 @@ Further rules (conditional requirements or combinations) are in the full schema 
 ```yaml
 type: object
 additionalProperties: false
-description: Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob.
+description: Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob, followed by its Companion Blobs (ADR 0011).
 properties:
   plugin_id:
     type: string

@@ -797,6 +797,24 @@ func (s Service) verifyCompanions(ctx context.Context, org string, companions []
 	return out, nil
 }
 
+// StillVerifiedCompanions returns the companions that are still the verified
+// Blobs accepted with them, for a path that publishes them without a
+// normalizer. An outage is an error; an unverified companion is left out.
+func (s Service) StillVerifiedCompanions(ctx context.Context, org string, companions []Part) ([]Part, error) {
+	var out []Part
+	for _, p := range companions {
+		checksum, err := s.verifyPartBlob(ctx, org, p.Content)
+		if errors.Is(err, ErrUnverifiedBlob) || err == nil && checksum != p.Content.BlobSHA256 {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
 // verifyPartBlob preserves a verified same-Organization Blob reference without
 // reading or reinterpreting its bytes. It returns the verified checksum.
 func (s Service) verifyPartBlob(ctx context.Context, org string, ref Text) (string, error) {
@@ -1813,8 +1831,12 @@ func (s Service) routedManifest(ctx context.Context, work *Work) (Manifest, *Nor
 	if BuiltinRefusal(err) {
 		return ManifestFor(c), nil, &Diagnostic{Code: CodeNormalizerUnrouted, Message: fmt.Sprintf("No normalizer route handles %q any more and the built-in text path cannot read this Blob.", c.Content.MediaType)}, nil
 	}
+	if err != nil {
+		return m, nil, nil, err
+	}
 	// The built-in path describes no Companion: each is published bare.
-	m.Parts = append(m.Parts, c.Companions...)
+	companions, err := s.StillVerifiedCompanions(ctx, work.Organization, c.Companions)
+	m.Parts = append(m.Parts, companions...)
 	return m, nil, nil, err
 }
 

@@ -46,6 +46,7 @@ thumbnails of its own normalizer ([ADR 0011](../../docs/adr/0011-companion-blobs
 | `media_patterns` | Yes | Globs of the objects a document may attach. They must also be objects the connector ingests (`prefix`, `object_patterns`, `exclude_patterns`). |
 | `reference_hosts` | No | Host names that serve this bucket's keys at the URL path, such as a custom domain. |
 | `wait_seconds` | No | How long a document waits for a media file that is not in the bucket yet (default `0`, at most 7 days). |
+| `ingest_lone_media` | No | `false` ingests media files only through a document (default `true`). |
 
 - **Only this bucket.** A reference resolves to a key only when it is a
   relative path, `s3://<bucket>/<key>`, or an http(s) URL of the configured
@@ -58,11 +59,20 @@ thumbnails of its own normalizer ([ADR 0011](../../docs/adr/0011-companion-blobs
   A media file without a document is ingested alone, as before. A document
   that names no media file of the bucket is ingested as an ordinary object.
 - **Either arrival order.** A paired item's Source Position is its usual
-  position plus 10^30. A lone media file read before or after its document is
-  therefore never the current Version. A document whose media file is missing
-  waits in the checkpoint (at most 64 documents) until the file appears or
-  `wait_seconds` pass. When the wait ends, the document is ingested alone under
-  the media file's Record Key.
+  position plus 10^255, and with `sidecars` lone positions are bounded to 255
+  digits. A lone media file read before or after its document is therefore
+  never the current Version. The checkpoint also remembers the last 64
+  attached media files, so their own listing is skipped. Document-first
+  arrival needs `wait_seconds` to cover the delay between the uploads. A
+  document whose media file is missing then waits in the checkpoint until the
+  file appears or `wait_seconds` pass, and is then ingested alone under the
+  media file's Record Key. With `wait_seconds: 0`, or when 64 documents (32 KiB)
+  already wait, it is ingested alone at once. A media file that arrives later
+  is then ingested alone as an older Version and never paired.
+- **Backfills.** Set `ingest_lone_media: false` when every media file has a
+  document and the media files may be listed after their documents, as in key
+  order. Otherwise each such media file also becomes an older, superseded
+  Version.
 - Page diagnostics report `pairs_done`, `documents_alone` and
   `documents_waiting`.
 

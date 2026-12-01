@@ -753,10 +753,6 @@ func (p *Plugin) serveFetch(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
-// encodePage encodes a page and checks it the way the engine will: the
-// response schema, max_items, the response size and the checkpoint and
-// diagnostics bounds. It returns a problem description when the page is
-// invalid.
 // rawInputProblem judges attachment-only input: the source attachment first,
 // then at most MaxCompanions companion attachments with their own keys.
 func rawInputProblem(item Item) string {
@@ -776,6 +772,10 @@ func rawInputProblem(item Item) string {
 	return ""
 }
 
+// encodePage encodes a page and checks it the way the engine will: the
+// response schema, max_items, the response size and the checkpoint and
+// diagnostics bounds. It returns a problem description when the page is
+// invalid.
 func (p *Plugin) encodePage(page *Page) ([]byte, string) {
 	if page == nil {
 		return nil, "Fetch returned no page and no error"

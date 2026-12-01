@@ -575,8 +575,13 @@ func (s Service) fail(ctx context.Context, inv invocation, code, message string,
 		m, err := s.Content.BuiltinManifest(ctx, inv.org, inv.work.Command.Content)
 		switch {
 		case err == nil:
-			// The built-in path describes no companion: publish each bare.
-			m.Parts = append(m.Parts, inv.work.Command.Companions...)
+			// The built-in path describes no Companion: publish each one
+			// that is still verified bare.
+			companions, err := s.Content.StillVerifiedCompanions(ctx, inv.org, inv.work.Command.Companions)
+			if err != nil {
+				return s.retry(ctx, inv.org, inv.receiptID, "blob_verification_unavailable", err)
+			}
+			m.Parts = append(m.Parts, companions...)
 			raw, err := json.Marshal(m)
 			if err != nil {
 				return err

@@ -3,7 +3,6 @@ package normalization_test
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -190,14 +189,26 @@ func TestCompanionsArePublishedAsBlobPartsWithTheirMediaFacts(t *testing.T) {
 }
 
 // A companion Blob that is no longer the verified accepted input fails the
-// Version like its source Blob would.
+// Version like its source Blob would; an optional route's fallback leaves it
+// out.
 func TestUnverifiedCompanionFailsTheVersion(t *testing.T) {
+	unverified := content.Part{Key: "media", Role: content.CompanionRole, Content: content.Text{Kind: "blob", BlobID: "blob_md", MediaType: "image/jpeg", BlobSHA256: "other"}}
 	f := setup(t, func(int) (int, any) { return 200, textParts("Title") })
-	f.repo.work.Command.Companions = []content.Part{{Key: "media", Role: content.CompanionRole, Content: content.Text{Kind: "blob", BlobID: "blob_md", MediaType: "image/jpeg", BlobSHA256: "other"}}}
-	if err := f.service.Normalize(context.Background(), "org_a", "receipt_1"); err != nil && !errors.Is(err, content.ErrUnverifiedBlob) {
+	f.repo.work.Command.Companions = []content.Part{unverified}
+	if err := f.service.Normalize(context.Background(), "org_a", "receipt_1"); err != nil {
 		t.Fatal(err)
 	}
 	if stored := f.store.saved["version_1"]; stored.Failure == nil || stored.Failure.Code != normalization.CodeInputUnverified {
 		t.Fatalf("outcome %+v, want %s", stored, normalization.CodeInputUnverified)
+	}
+	g := optionalSetup(t, func(int) (int, any) { return 200, textParts("Title") })
+	g.repo.work.Command.Companions = []content.Part{unverified}
+	if err := g.service.Normalize(context.Background(), "org_a", "receipt_1"); err != nil {
+		t.Fatal(err)
+	}
+	fallback := g.store.saved["version_1"]
+	var m content.Manifest
+	if err := json.Unmarshal(g.blobs.objects[fallback.Manifest.Key], &m); err != nil || fallback.Outcome != content.OutcomeFallback || len(m.Parts) != 1 || m.Parts[0].Role != "body" {
+		t.Fatalf("fallback %+v publishes %+v (%v); want only the body", fallback, m.Parts, err)
 	}
 }

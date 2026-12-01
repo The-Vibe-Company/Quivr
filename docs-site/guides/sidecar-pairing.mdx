@@ -16,9 +16,10 @@ one Record. The current Version of that Record has:
 
 - the document's description: title, caption, subjects and
   `common_metadata.persons`, from the normalizer routed for the document;
-- the media file as the `media` Blob Part, with its dimensions, thumbnail and
-  preview from the normalizer routed for the image. Multimodal embeddings and
-  the visual reranker use it like any image.
+- the media file as the `media` Blob Part. Multimodal embeddings and the
+  visual reranker use it like any image. Its dimensions, thumbnail and preview
+  come from the normalizer routed for the image; if that normalizer refuses
+  the file, the Part is published without them.
 
 ## Before you start
 
@@ -26,8 +27,9 @@ You need an engine that serves Plugin API 0.26 and the
 `connector.object_storage_prefix` plugin 1.1 or later. Pin a normalizer for the
 document's media type, for example `newsml-g2`, and one for the image types,
 for example `image-metadata`. The storage credential needs `ListBucket` on the
-prefix and `GetObject` on its objects. Quivr never reads another bucket or
-host, and plugins never receive the credential.
+prefix and `GetObject` on its objects. Only the connector receives it, and it
+reads nothing but this bucket. Normalizers receive engine-signed references to
+the verified Blobs, never the credential.
 
 ## Configure the connector
 
@@ -66,21 +68,30 @@ them with your own:
   Record Key. The paired Record uses the media file's key. In the example,
   `feed/binary/abc_hr.jpg` and `feed/2026/01/02/03/abc-1.xml` both give `abc`.
 - `wait_seconds` is how long a document waits when its media file is not in
-  the bucket yet. Use it for live feeds where the document can land first.
+  the bucket yet. With the default `0`, a document that lands before its media
+  file is ingested alone at once, and that media file is never paired. Set it
+  to cover the delay between the two uploads for any feed where the document
+  can land first.
+- `ingest_lone_media: false` ingests media files only through a document. Use
+  it when every media file has a document, for example for a backfill in key
+  order. A media file read after its pair would otherwise become an older,
+  superseded Version.
 
 ## What happens in each order
 
 | Arrival | Result |
 | --- | --- |
 | Media file, then document | The media file is ingested alone, then the paired Version replaces it. |
-| Document, then media file | The document waits in the connector checkpoint. When the file appears, the pair is ingested once. |
-| Media file without a document | It is ingested alone, as without `sidecars`. |
+| Document, then media file, with `wait_seconds` set | The document waits in the connector checkpoint. When the file appears within the wait, the pair is ingested once. |
+| Document, then media file, with `wait_seconds: 0` | The document is ingested alone under the media file's Record Key; the media file is then ingested alone as an older Version and never paired. |
+| Media file without a document | It is ingested alone, as without `sidecars` (unless `ingest_lone_media` is false). |
 | Document whose media file never arrives | After `wait_seconds`, it is ingested alone under the media file's Record Key. |
 | Document that names no file of the bucket | It is ingested as an ordinary object, under its own key. |
 
-The paired item's Source Position is placed above any position of a lone media
-file, so re-reading the bucket never makes the image-only Version current
-again. Collecting the same objects again changes nothing. A changed document
+At most 64 documents wait at a time; beyond that, a document is ingested
+alone at once. The paired item's Source Position is placed above any position
+of a lone media file, so re-reading the bucket never makes the image-only
+Version current again. Collecting the same objects again changes nothing. A changed document
 or media file becomes a new Version. The instance's health diagnostics count
 `pairs_done`, `documents_alone` and `documents_waiting`.
 
@@ -99,7 +110,10 @@ create a new one:
 3. Point searches and alerts at the new Corpus. Then disable the old instance
    and withdraw or delete its Records.
 
-To keep the same Corpus and `source_namespace`, first withdraw the Records
-keyed by a document that names a media file of the bucket: paired items never
-reuse those keys, and a withdrawn key cannot be ingested again. The new
-instance then corrects each media file's Record into its paired Version.
+To keep the same Corpus and `source_namespace` instead, compare the old and
+new Record Keys. The new instance corrects each media file's Record into its
+paired Version when both configurations give that media file the same key.
+Records under keys the new configuration no longer produces, such as the old
+per-document Records, stay as they were: withdraw them. A withdrawn key can
+never be ingested again, so never withdraw a key the new configuration gives
+a media file or a document.

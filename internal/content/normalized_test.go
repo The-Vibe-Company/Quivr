@@ -359,7 +359,11 @@ func TestMaterializeWithoutAnOutcome(t *testing.T) {
 			}
 			source := markdownBlob()
 			source.MediaType = tc.mediaType
-			service := content.Service{Submissions: repo, Receipts: repo, RecordStore: repo, Versions: repo, Materialization: repo, Blobs: stubBlobs{data: markdownBytes}, BlobSource: stubSource{verified: source}, Routes: tc.routes, Normalizations: normalizations{}, Supersession: tc.supersession}
+			var blobs content.BlobSource = stubSource{verified: source}
+			if tc.companion {
+				blobs = blobsByID{source.ID: source, "blob_jpg": {ID: "blob_jpg", MediaType: "image/jpeg", Blob: content.Blob{Key: "org/jpg", SHA256: content.Hash([]byte("pixels")), Size: 6}}}
+			}
+			service := content.Service{Submissions: repo, Receipts: repo, RecordStore: repo, Versions: repo, Materialization: repo, Blobs: stubBlobs{data: markdownBytes}, BlobSource: blobs, Routes: tc.routes, Normalizations: normalizations{}, Supersession: tc.supersession}
 			if err := service.Materialize(context.Background(), "org_a", "receipt_1"); err != nil {
 				t.Fatal(err)
 			}

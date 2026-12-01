@@ -21,5 +21,5 @@ Since Plugin API 0.26.0, a connector's raw input item may carry up to four `comp
 
 ## Consequences
 
-- Arrival order is solved where the objects are listed. The first-party `object_storage_prefix` connector pairs a document with the media file it names. It places the paired item in a higher Source Position band than a lone media file, so either order converges on the paired Version.
+- Arrival order is solved where the objects are listed. The first-party `object_storage_prefix` connector pairs a document with the media file it names. It places the paired item in a higher Source Position band than a lone media file, so a lone media file never replaces its pair. A document that arrives first is paired only while it waits for its media file: the wait and the number of waiting documents are bounded, and beyond them the document is ingested alone.
 - Re-normalizing a paired Version with a newer plugin version remains a Backfill, not a new Version.
