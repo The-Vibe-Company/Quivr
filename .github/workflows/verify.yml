@@ -90,6 +90,7 @@ jobs:
     env:
       EVAL_CONTROL_TEST_DSN: ${{ startsWith(matrix.group, 'eval-') && 'postgresql://evaluation@localhost:55433/evaluation_tests' || '' }}
       OPENBLAS_NUM_THREADS: 1
+      AGE_SHA256: bdc69c09cbdd6cf8b1f333d372a1f58247b3a33146406333e30c0f26e8f51377
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
@@ -116,12 +117,33 @@ jobs:
         python3 scripts/ci_fetch.py -- pip install --require-hashes -r scripts/ci-requirements-eval.txt
         python3 scripts/ci_fetch.py -- pip install --no-deps -e sdks/python
         python3 scripts/ci_fetch.py -- pip install --no-deps -e plugins/jev-rerank
-    - if: startsWith(matrix.group, 'eval-')
+    - name: Restore age archive
+      if: startsWith(matrix.group, 'eval-')
+      id: age-cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/age.tar.gz
+        key: age-v1-${{ env.AGE_SHA256 }}
+    - name: Install age
+      if: startsWith(matrix.group, 'eval-')
+      env:
+        AGE_CACHE_HIT: ${{ steps.age-cache.outputs.cache-hit }}
       run: |
-        curl --fail --silent --show-error --location --retry 1 https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-linux-amd64.tar.gz -o "$RUNNER_TEMP/age.tar.gz"
-        echo 'bdc69c09cbdd6cf8b1f333d372a1f58247b3a33146406333e30c0f26e8f51377  '"$RUNNER_TEMP/age.tar.gz" | sha256sum --check
+        verify_age_archive() {
+          printf '%s  %s\n' "$AGE_SHA256" "$RUNNER_TEMP/age.tar.gz" | sha256sum --check
+        }
+        if [ "$AGE_CACHE_HIT" != true ] || ! verify_age_archive; then
+          curl --fail --silent --show-error --location --retry 1 https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-linux-amd64.tar.gz -o "$RUNNER_TEMP/age.tar.gz"
+          verify_age_archive
+        fi
         tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP"
         echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
+    - name: Cache verified age archive
+      if: startsWith(matrix.group, 'eval-') && steps.age-cache.outputs.cache-hit != 'true'
+      uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      with:
+        path: ${{ runner.temp }}/age.tar.gz
+        key: age-v1-${{ env.AGE_SHA256 }}
     - if: startsWith(matrix.group, 'eval-')
       run: docker exec -i "${{ job.services['evaluation-postgres'].id }}" psql -U evaluation -d evaluation_tests < deploy/mlflow/eval-control.sql
     - if: matrix.group == 'contracts'

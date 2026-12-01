@@ -25,6 +25,7 @@ import (
 	sdktemporal "go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/testsuite"
 	"go.temporal.io/sdk/worker"
+	"go.temporal.io/sdk/workflow"
 	"net/http"
 )
 
@@ -302,15 +303,82 @@ func TestIngestionBatchConvergesAfterWorkerKill(t *testing.T) {
 func TestIngestionBatchCancellationStopsWithinOneStep(t *testing.T) {
 	for _, queue := range []string{workqueue.Live, workqueue.Bulk} {
 		t.Run(queue, func(t *testing.T) {
-			r := simulateStages(t, stageScenario{receipts: 32, workQueue: queue, cancelAt: stageRunLatency / 2})
-			if r.steps.runCalls["0"] == 0 {
-				t.Fatal("no step was running when the batch was cancelled")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			slots := ingestionReceiptConcurrency
+			if queue == workqueue.Bulk {
+				slots = 8
+				ctx = workqueue.WithBulkLimiter(ctx, workqueue.NewBulkLimiter(workqueue.AIMDConfig{Min: 1, Initial: slots, Max: slots, RecoveryWindow: 4}))
 			}
-			if len(r.steps.enriched) != 0 {
-				t.Fatalf("receipts enriched after cancellation: %v", r.steps.enriched)
+			var suite testsuite.WorkflowTestSuite
+			env := suite.NewTestWorkflowEnvironment()
+			env.SetWorkerOptions(worker.Options{BackgroundActivityContext: ctx})
+			in := content.DispatchBatch{ID: "batch", WorkQueue: queue}
+			for i := range slots + 1 {
+				in.Receipts = append(in.Receipts, content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)})
+			}
+			started := make(chan string, len(in.Receipts))
+			release := make(chan struct{})
+			steps := &cancelBatchSteps{t: t, started: started, release: release}
+			registerIngestionBatches(env, steps, unpinned{})
+			done := make(chan error, 1)
+			go func() {
+				// Exercise a single activity attempt so workflow retries cannot
+				// obscure which steps started after cancellation.
+				env.ExecuteWorkflow(func(ctx workflow.Context) error {
+					ctx = workflow.WithActivityOptions(ctx, workflow.ActivityOptions{
+						StartToCloseTimeout: time.Minute,
+						RetryPolicy:         &sdktemporal.RetryPolicy{MaximumAttempts: 1},
+					})
+					return workflow.ExecuteActivity(ctx, ingestionBatchActivity, in).Get(ctx, nil)
+				})
+				done <- env.GetWorkflowError()
+			}()
+			// Occupy every slot before cancellation, with one receipt still
+			// waiting for admission. In-flight baseline writes can finish.
+			for i := range slots {
+				select {
+				case <-started:
+				case err := <-done:
+					close(release)
+					t.Fatalf("activity ended with only %d of %d steps running: %v", i, slots, err)
+				}
+			}
+			cancel()
+			close(release)
+			if err := <-done; err == nil {
+				t.Fatal("cancelled activity reported success")
+			}
+			if len(started) != 0 {
+				t.Errorf("another receipt started after filling the slots: %s", <-started)
 			}
 		})
 	}
+}
+
+type cancelBatchSteps struct {
+	t       *testing.T
+	started chan<- string
+	release <-chan struct{}
+}
+
+func (s *cancelBatchSteps) Run(ctx context.Context, _, id string) error {
+	s.started <- id
+	<-s.release
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		s.t.Errorf("receipt %s finished Run with context error %v, want cancellation", id, ctx.Err())
+	}
+	return nil
+}
+
+func (s *cancelBatchSteps) Normalize(_ context.Context, _, id string) error {
+	s.t.Errorf("receipt %s entered normalization after cancellation", id)
+	return nil
+}
+
+func (s *cancelBatchSteps) Enrich(_ context.Context, _, id string) error {
+	s.t.Errorf("receipt %s entered enrichment after cancellation", id)
+	return nil
 }
 
 func BenchmarkIngestionBatchStages(b *testing.B) {
@@ -328,10 +396,8 @@ func BenchmarkIngestionBatchStages(b *testing.B) {
 }
 
 type stageScenario struct {
-	receipts  int
-	workQueue string
-	kill      killPoint
-	cancelAt  time.Duration // cancels the activity context at this virtual time
+	receipts int
+	kill     killPoint
 }
 
 type stageResult struct {
@@ -355,15 +421,6 @@ func simulateStages(tb testing.TB, sc stageScenario) stageResult {
 	if sc.kill != noKill {
 		s.slowRun, s.fastEnrich = "1", "0"
 	}
-	if sc.cancelAt > 0 {
-		background, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		if sc.workQueue == workqueue.Bulk {
-			background = workqueue.WithBulkLimiter(background, workqueue.NewBulkLimiter(workqueue.AIMDConfig{Min: 1, Initial: 8, Max: 16, RecoveryWindow: 4}))
-		}
-		env.SetWorkerOptions(worker.Options{BackgroundActivityContext: background})
-		clock.At(sc.cancelAt, cancel)
-	}
 	registerIngestionBatches(env, s, s)
 	dc := converter.GetDefaultDataConverter()
 	size := func(v any) int {
@@ -380,9 +437,6 @@ func simulateStages(tb testing.TB, sc stageScenario) stageResult {
 		s.mu.Unlock()
 		if info.ActivityType.Name != ingestionBatchActivity {
 			return
-		}
-		if sc.cancelAt > 0 && info.Attempt > 1 {
-			env.CancelWorkflow()
 		}
 		var in content.DispatchBatch
 		if err := args.Get(&in); err != nil {
@@ -404,18 +458,14 @@ func simulateStages(tb testing.TB, sc stageScenario) stageResult {
 		payload += size(out)
 		s.mu.Unlock()
 	})
-	queue := sc.workQueue
-	if queue == "" {
-		queue = workqueue.Live
-	}
-	in := content.DispatchBatch{ID: "batch", WorkQueue: queue}
+	in := content.DispatchBatch{ID: "batch", WorkQueue: workqueue.Live}
 	for i := range sc.receipts {
 		in.Receipts = append(in.Receipts, content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)})
 	}
 	done := make(chan struct{})
 	go func() { defer close(done); env.ExecuteWorkflow(ingestionBatchWorkflow, in) }()
 	clock.Drive(tb, done)
-	if err := env.GetWorkflowError(); err != nil && sc.cancelAt == 0 {
+	if err := env.GetWorkflowError(); err != nil {
 		tb.Fatal(err)
 	}
 	for _, g := range otherGoroutines() {
@@ -584,14 +634,6 @@ func (c *virtualClock) Now() time.Duration {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
-}
-
-// At runs fire once the clock reaches at.
-func (c *virtualClock) At(at time.Duration, fire func()) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.seq++
-	c.events = append(c.events, virtualEvent{at: at, seq: c.seq, fire: fire})
 }
 
 // Sleep blocks for d of virtual time, or until ctx ends.
