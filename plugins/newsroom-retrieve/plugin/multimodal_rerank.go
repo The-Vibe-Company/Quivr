@@ -511,7 +511,9 @@ func vlmGateMargins(cfg configuration, head []*recordBundle, rawVLM map[*recordB
 // every such photo and would pin the VLM's verdicts to it (and keep the
 // confidence gate shut) on a head of uncaptioned photos. The anchor is the
 // readable VLM photos when there are at least two, else every readable
-// document of the scored set, else (nothing readable) all the VLM photos.
+// document of the scored set (a single one centres the photos on its score
+// and the caller keeps the VLM's own spread), else (nothing readable) all the
+// VLM photos.
 func textAnchor(scored []*recordBundle, scores []float64, idx []int) (float64, float64) {
 	pick := func(cands []int) []float64 {
 		var out []float64
@@ -529,7 +531,7 @@ func textAnchor(scored []*recordBundle, scores []float64, idx []int) (float64, f
 	for i := range all {
 		all[i] = i
 	}
-	if anchor := pick(all); len(anchor) >= 2 {
+	if anchor := pick(all); len(anchor) >= 1 {
 		return meanSD(anchor)
 	}
 	text := make([]float64, len(idx))

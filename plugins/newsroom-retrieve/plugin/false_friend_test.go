@@ -151,6 +151,20 @@ func TestApplyMultimodalMarginsAnchorOnReadableText(t *testing.T) {
 	if !(scores[1] > scores[4] && scores[4] > scores[3]) || scores[0] != -1 || scores[2] != -7 {
 		t.Fatalf("photos must follow the VLM order and articles keep their margins: %v", scores)
 	}
+
+	// A single readable document centres the photos on its score; the text
+	// side has no spread, so they keep the VLM's own.
+	scored = []*recordBundle{text[0], photos[0], photos[1], photos[2]}
+	scores = []float64{-1, -5.7, -5.7, -5.7}
+	vlm := []float64{2, -1, 0}
+	if n := applyMultimodalMargins(cfg, scored, scores, map[*recordBundle]float64{photos[0]: vlm[0], photos[1]: vlm[1], photos[2]: vlm[2]}); n != 3 {
+		t.Fatalf("replaced %d photos, want 3", n)
+	}
+	m, sd = meanSD(scores[1:])
+	_, vsd := meanSD(vlm)
+	if math.Abs(m-(-1)) > 1e-9 || math.Abs(sd-vsd) > 1e-9 {
+		t.Fatalf("photo mean/sd = %v/%v, want the one readable article's -1 and the VLM spread %v (scores %v)", m, sd, vsd, scores)
+	}
 }
 
 // lexical_coverage_power: on a French photo query over English captions, the
