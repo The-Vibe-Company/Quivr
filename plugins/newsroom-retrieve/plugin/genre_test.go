@@ -237,7 +237,7 @@ func TestGenrePriorEndToEndDeepRerank(t *testing.T) {
 	r := retriever{client: newRerankHTTPClient()}
 
 	cfgOff := mmConfig(t, tei.srv.URL, "", "")
-	outOff, _, err := r.applyDeepRerank(context.Background(), req, cfgOff, time.Now(), makePool(), cascadeTierFull)
+	outOff, _, _, err := r.applyDeepRerankWithState(context.Background(), req, cfgOff, time.Now(), makePool(), cascadeTierFull, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -246,11 +246,66 @@ func TestGenrePriorEndToEndDeepRerank(t *testing.T) {
 	}
 
 	cfgOn := mmConfig(t, tei.srv.URL, "", `,"genre_prior_weight":0.5`)
-	outOn, _, err := r.applyDeepRerank(context.Background(), req, cfgOn, time.Now(), makePool(), cascadeTierFull)
+	outOn, _, _, err := r.applyDeepRerankWithState(context.Background(), req, cfgOn, time.Now(), makePool(), cascadeTierFull, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if outOn[0].RecordID != "article" {
 		t.Fatalf("with genre_prior_weight expected article at #1, got %s", outOn[0].RecordID)
+	}
+}
+
+// The genre weight is in z units: under the zscore blend the penalty is
+// applied as is; under rrf / linear / rerank_only (whose final scores live on
+// other scales) it is scaled by the head's final-score standard deviation, so
+// the same weight demotes the digest by the same relative amount.
+func TestGenrePriorPenaltyScalesWithNonZScoreRankings(t *testing.T) {
+	query := "automated gantry cranes northern terminal"
+	digestBody := "08:30 Opening\n09:15 Harbour cranes mentioned briefly\n11:00 Budget\n14:00 Rail\n16:00 Weather"
+	articleBody := "Port engineers installed automated gantry cranes across the northern terminal to speed container unloading."
+	head := func(scale float64) []*recordBundle {
+		return []*recordBundle{
+			makeTextArticle("digest", "Harbour | Budget | Rail | Weather", digestBody, digestBody, 1.5*scale),
+			makeTextArticle("article", "Automated gantry cranes open at northern terminal", articleBody, articleBody, 1.3*scale),
+			makeTextArticle("other", "Rail freight volumes rise", "Freight volumes rose.", "Freight volumes rose.", 0.2*scale),
+		}
+	}
+	penalty := func(ranking string, scale float64) float64 {
+		cfg, err := readConfig(json.RawMessage(`{"genre_prior_weight":0.6,"rerank_ranking":"` + ranking + `"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := head(scale)
+		before := h[0].FinalScore
+		applyGenrePrior(query, h, cfg)
+		if h[1].FinalScore != 1.3*scale {
+			t.Fatalf("%s: the dedicated article must not move", ranking)
+		}
+		return before - h[0].FinalScore
+	}
+	z := penalty("zscore", 1)
+	if !(z > 0) {
+		t.Fatalf("zscore penalty = %v, want > 0", z)
+	}
+	if got := penalty("zscore", 0.01); got != z {
+		t.Fatalf("zscore penalty must not depend on the score scale: %v vs %v", got, z)
+	}
+	// A flat non-zscore head keeps the unit scale: the prior still demotes.
+	flatCfg, _ := readConfig(json.RawMessage(`{"genre_prior_weight":0.6,"rerank_ranking":"rerank_only"}`))
+	flat := head(1)
+	for _, b := range flat {
+		b.FinalScore = 2
+	}
+	applyGenrePrior(query, flat, flatCfg)
+	if math.Abs((2-flat[0].FinalScore)-z) > 1e-12 {
+		t.Fatalf("flat head penalty = %v, want the unit-scale %v", 2-flat[0].FinalScore, z)
+	}
+	_, sd := meanSD([]float64{1.5, 1.3, 0.2})
+	for _, ranking := range []string{"rrf", "linear", "rerank_only"} {
+		for _, scale := range []float64{1, 0.01} {
+			if got, want := penalty(ranking, scale), z*sd*scale; math.Abs(got-want) > 1e-12 {
+				t.Fatalf("%s at scale %v: penalty %v, want %v (z penalty x head stdev)", ranking, scale, got, want)
+			}
+		}
 	}
 }

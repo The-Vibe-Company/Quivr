@@ -147,6 +147,20 @@ type configuration struct {
 	RerankMultimodalAgreeMargin  float64 `json:"rerank_multimodal_agree_margin"`
 	RerankMultimodalRescueFloor  float64 `json:"rerank_multimodal_rescue_floor"`
 	RerankMultimodalSkip4BMargin float64 `json:"rerank_multimodal_skip_4b_margin"`
+	// Opt-in VLM request extensions (default false: the request body is
+	// byte-identical for endpoints that reject unknown keys).
+	RerankMultimodalWeakCaption bool `json:"rerank_multimodal_weak_caption"`
+	RerankMultimodalAspects     bool `json:"rerank_multimodal_aspects"`
+	// Short-caption image-only routing, image-only bridge, VLM/text blend and
+	// captionless VLM weight (opt-in; see short_caption.go).
+	RerankMultimodalShortCapIORunes      int      `json:"rerank_multimodal_short_cap_io_runes"`
+	RerankMultimodalShortCapTriggerRunes int      `json:"rerank_multimodal_short_cap_trigger_runes"`
+	RerankMultimodalShortCapTriggerVisZ  float64  `json:"rerank_multimodal_short_cap_trigger_vis_z"`
+	RerankMultimodalIOScale              float64  `json:"rerank_multimodal_io_scale"`
+	RerankMultimodalIOBias               float64  `json:"rerank_multimodal_io_bias"`
+	RerankMultimodalAlpha                float64  `json:"rerank_multimodal_alpha"`
+	RerankCaptionlessVLMWeight           float64  `json:"rerank_captionless_vlm_weight"`
+	VisualRegions                        []string `json:"visual_regions"`
 
 	// Stage-1 pure-visual recall reserve (opt-in: 0 disables it).
 	VisualReserveK int `json:"visual_reserve_k"`
@@ -322,6 +336,7 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 		RerankMultimodalTopKMin:       defaultRerankMultimodalTopKMin,
 		RerankMultimodalAgreeJaccard:  defaultRerankMultimodalAgreeJaccard,
 		RerankMultimodalAgreeMargin:   defaultRerankMultimodalAgreeMargin,
+		RerankMultimodalAlpha:         1,
 		AbstentionCARZFloor:           4.2,
 		BM25SoftAndMinAspects:         3,
 		CARZJointMu:                   0.53,
@@ -421,6 +436,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if !(cfg.RerankMultimodalRescueFloor >= 0 && cfg.RerankMultimodalRescueFloor <= 30) ||
 		!(cfg.RerankMultimodalSkip4BMargin >= 0 && cfg.RerankMultimodalSkip4BMargin <= 30) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_rescue_floor and rerank_multimodal_skip_4b_margin must be between 0 and 30")
+	}
+	if err := validateShortCaption(&cfg); err != nil {
+		return cfg, err
 	}
 	if cfg.VisualReserveK < 0 || cfg.VisualReserveK > maxCandidates {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_reserve_k must be between 0 and 400")
@@ -596,7 +614,13 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 					}
 					logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 				}
-				return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM), req.Limit), nil
+				pinned := make(map[*recordBundle]bool, pinnedCount)
+				for i, b := range bundles {
+					if isPinned[i] {
+						pinned[b] = true
+					}
+				}
+				return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned), req.Limit), nil
 			}
 		}
 
@@ -621,7 +645,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM), req.Limit), nil
+	return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil), req.Limit), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder
@@ -744,7 +768,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 						QueryText:  visQuery,
 						Space:      sp.ID,
 						K:          denseK,
-						Filter:     textToImageFilter(),
+						Filter:     cfg.textToImageVisualFilter(),
 						Thumbnails: cfg.thumbnailsFor(req),
 					},
 				})
@@ -858,7 +882,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 					QueryText:  visQuery,
 					Space:      sp.ID,
 					K:          visK,
-					Filter:     textToImageFilter(),
+					Filter:     cfg.textToImageVisualFilter(),
 					Thumbnails: cfg.thumbnailsFor(req),
 				},
 			})
@@ -1625,18 +1649,6 @@ func logDeepDecision(
 	req.Logger().InfoContext(ctx, "newsroom deep retrieval decision", attrs...)
 }
 
-func (r retriever) applyDeepRerank(
-	ctx context.Context,
-	req *quivrplugin.SearchRequest,
-	cfg configuration,
-	started time.Time,
-	bundles []*recordBundle,
-	tier cascadeTier,
-) ([]*recordBundle, rerankExecMeta, error) {
-	out, meta, _, err := r.applyDeepRerankWithState(ctx, req, cfg, started, bundles, tier, nil)
-	return out, meta, err
-}
-
 func (r retriever) applyDeepRerankWithState(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
@@ -1701,11 +1713,15 @@ func (r retriever) applyDeepRerankWithState(
 	// apply optional disagreement depth routing and visual recall reserve.
 	possibleScored := possibleScoredBundles(req, cfg, bundles[:topK], bundles, tier, reservedSet)
 	mmPhotos := selectMultimodalPhotos(req, cfg, bundles[:topK], possibleScored, pureVisual, reservedSet)
+	var mmAspects []multimodalAspect
+	if len(mmPhotos) > 0 {
+		mmAspects = cfg.multimodalRequestAspects(req.Query.Text, bundles[:topK])
+	}
 	deferVLM := cfg.RerankMultimodalSkip4BMargin > 0 && cfg.RerankScoreSpace == "logit" && len(mmPhotos) > 0
 	var neutral []int // indices into all of photos given a neutral score
 	var mmCh <-chan multimodalResult
 	if !deferVLM {
-		mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos)
+		mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects)
 	}
 	var mmRes *multimodalResult
 	opts := newSurrogateOpts(cfg, req.Query.Text)
@@ -1762,14 +1778,15 @@ func (r retriever) applyDeepRerankWithState(
 	}
 	mmTag := ""
 	if deferVLM {
-		if shouldSkipMultimodal(head, all[:len(head)], mmPhotos, reservedSet, promotedSet, pureVisual, cfg) {
+		if shouldSkipMultimodal(head, all[:len(head)], mmPhotos, reservedSet, promotedSet, pureVisual, cfg, req.Query.Text, mmAspects) {
 			meta.MultimodalSkipped = true
 			mmTag = "mm_skip"
 		} else {
-			mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos)
+			mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects)
 		}
 	}
 	var rawVLM map[*recordBundle]float64
+	var vlmScored, vlmImageOnly map[*recordBundle]bool
 	if mmCh != nil {
 		scored := make([]*recordBundle, 0, len(head)+bandN)
 		scored = append(scored, head...)
@@ -1795,10 +1812,15 @@ func (r retriever) applyDeepRerankWithState(
 					}
 				}
 			}
-			if n := applyMultimodalMargins(cfg, scored, all[:len(scored)], mmRes.margins); n > 0 {
+			if n := applyMultimodalResult(cfg, scored, all[:len(scored)], *mmRes); n > 0 {
 				meta.MultimodalDocs = n
 				meta.Requests++
 				mmTag = "mm"
+				vlmScored = make(map[*recordBundle]bool, len(mmRes.margins))
+				for b := range mmRes.margins {
+					vlmScored[b] = true
+				}
+				vlmImageOnly = mmRes.imageOnly
 			}
 		}
 	}
@@ -1858,6 +1880,7 @@ func (r retriever) applyDeepRerankWithState(
 			}
 		}
 		blended, protected := visualAwareBlend(scores, baseScores, info, cfg.blendParams(gateLo, gateHi))
+		applyCaptionlessVLMWeight(cfg.RerankCaptionlessVLMWeight, blended, protected, scores, baseScores, reranked, vlmScored, vlmImageOnly)
 		if pen := cfg.entityGate(req.Query.Text, reranked); pen != nil {
 			for i := range blended {
 				blended[i] -= pen[i]

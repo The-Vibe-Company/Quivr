@@ -40,6 +40,38 @@ func vlmPhotoWithScores(i int, visScore, lexScore, stage1Score float64, hasLex b
 	return b
 }
 
+// fusedPureVisual derives the Stage-1 pure-visual scores of hand-built photo
+// bundles the way production does: their visual candidates go through
+// fuseAndScoreWithVisualDetailed, whose pureVisual map (joint and crop
+// segments excluded) is mapped back onto bundles by RecordID.
+func fusedPureVisual(t *testing.T, bundles []*recordBundle) map[*recordBundle]float64 {
+	t.Helper()
+	var cands []quivrplugin.Candidate
+	byID := map[string]*recordBundle{}
+	for _, b := range bundles {
+		if !isPhotoBundle(b) {
+			continue
+		}
+		byID[b.RecordID] = b
+		for _, h := range b.DenseByModality {
+			cands = append(cands, h.BestSeg)
+		}
+	}
+	req := deepReq("visual", "image")
+	cfg, err := readConfig(json.RawMessage(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, fused := fuseAndScoreWithVisualDetailed(req, cfg, nil, cands, nil, nil)
+	out := make(map[*recordBundle]float64, len(fused))
+	for fb, s := range fused {
+		if b, ok := byID[fb.RecordID]; ok {
+			out[b] = s
+		}
+	}
+	return out
+}
+
 func makeMixedPool(layout string) []*recordBundle {
 	out := make([]*recordBundle, 0, len(layout))
 	nt, np := 0, 0
@@ -119,7 +151,7 @@ func TestWorkSheddingByteIdenticalAndCountsVLMDocs(t *testing.T) {
 
 						// Run current (work-shedding) implementation.
 						r := retriever{client: newRerankHTTPClient()}
-						gotBundles, gotMeta, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), makeMixedPool(spec.layout), cascadeTierFull)
+						gotBundles, gotMeta, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), makeMixedPool(spec.layout), cascadeTierFull, nil)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -166,7 +198,7 @@ func TestWorkSheddingByteIdenticalAndCountsVLMDocs(t *testing.T) {
 							}
 						}
 						// Also verify deterministic byte-identical SearchAnswer JSON across two identical runs.
-						gotBundles2, _, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), makeMixedPool(spec.layout), cascadeTierFull)
+						gotBundles2, _, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), makeMixedPool(spec.layout), cascadeTierFull, nil)
 						if err != nil {
 							t.Fatal(err)
 						}
@@ -214,7 +246,7 @@ func TestWorkSheddingGoldenIdenticalToPreChange(t *testing.T) {
 
 	r := retriever{client: newRerankHTTPClient()}
 	bundles := makeMixedPool(layout)
-	got, meta, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), bundles, cascadeTierFull)
+	got, meta, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), bundles, cascadeTierFull, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -309,7 +341,7 @@ func TestDisagreementVLMRoutingTable(t *testing.T) {
 			))
 			req := deepReq("harbour cranes")
 			r := retriever{client: newRerankHTTPClient()}
-			_, _, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), tc.photos, cascadeTierFull)
+			_, _, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), tc.photos, cascadeTierFull, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -364,7 +396,7 @@ func TestVisualReservePromotesPureVisualPhotosIntoWindowAndVLM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outOff, _, err := r.applyDeepRerank(context.Background(), req, cfgOff, time.Now(), append([]*recordBundle(nil), bundles...), cascadeTierFull)
+	outOff, _, _, err := r.applyDeepRerankWithState(context.Background(), req, cfgOff, time.Now(), append([]*recordBundle(nil), bundles...), cascadeTierFull, fusedPureVisual(t, bundles))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -389,7 +421,7 @@ func TestVisualReservePromotesPureVisualPhotosIntoWindowAndVLM(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	outOn, _, err := r.applyDeepRerank(context.Background(), req, cfgOn, time.Now(), bundles2, cascadeTierFull)
+	outOn, _, _, err := r.applyDeepRerankWithState(context.Background(), req, cfgOn, time.Now(), bundles2, cascadeTierFull, fusedPureVisual(t, bundles2))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -417,9 +449,9 @@ func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
 			vlmPhotoWithScores(0, 0.85, 9, 0.95, true, "Harbour cranes A"),
 			vlmPhotoWithScores(1, 0.82, 8, 0.90, true, "Harbour cranes B"),
 			vlmPhotoWithScores(2, 0.80, 7, 0.85, true, "Harbour cranes C"),
-			vlmPhotoWithScores(3, 0.50, 1, 0.50, true, "Other scene"),
+			vlmPhotoWithScores(3, 0.50, 1, 0.50, true, "Other harbour scene"),
 		}
-		out, meta, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), photos, cascadeTierFull)
+		out, meta, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), photos, cascadeTierFull, fusedPureVisual(t, photos))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -427,6 +459,53 @@ func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
 			t.Fatalf("expected VLM skip, got calls=%d skipped=%v exp=%q", mm.calls(), meta.MultimodalSkipped, out[0].Explanation)
 		}
 	})
+
+	// Case 1b: the same confident captions never skip the VLM when a candidate
+	// has a weak caption (the text reranker cannot judge it), when it has a
+	// short caption routed image-only, or when aspects are requested for an
+	// "<entity> <descriptor>" query (the caption-names-the-person trap).
+	for _, tc := range []struct {
+		name, query, extra, caption string
+	}{
+		{"weak_caption_candidate", "harbour cranes", "", "Other scene"},
+		{"captionless_candidate", "harbour cranes", "", ""},
+		{"short_caption_candidate", "harbour cranes", `,"rerank_multimodal_weak_caption":true,"rerank_multimodal_short_cap_io_runes":30`, "Other harbour scene"},
+		{"aspects_requested", "Lena Varga harbour", `,"rerank_multimodal_aspects":true`, "Other harbour scene by Lena Varga, for the city archive"},
+	} {
+		t.Run("never_skips_"+tc.name, func(t *testing.T) {
+			tei := newTEI(t, func(_ string, idx int) float64 {
+				if idx < 3 {
+					return 5.5 - 0.3*float64(idx)
+				}
+				return -1.0
+			})
+			mm := newMMServer(t, func(photo int) float64 { return float64(photo) })
+			cfg := mmConfig(t, tei.srv.URL, mm.srv.URL, `,"rerank_multimodal_skip_4b_margin":4.5,"visual_reserve_k":2`+tc.extra)
+			lv := ""
+			if tc.name == "aspects_requested" {
+				lv = " by Lena Varga, for the city archive and the harbour authority"
+			}
+			photos := []*recordBundle{
+				vlmPhotoWithScores(0, 0.85, 9, 0.95, true, "Harbour cranes A at the container terminal on a clear morning"+lv),
+				vlmPhotoWithScores(1, 0.82, 8, 0.90, true, "Harbour cranes B at the container terminal on a clear morning"+lv),
+				vlmPhotoWithScores(2, 0.80, 7, 0.85, true, "Harbour cranes C at the container terminal on a clear morning"+lv),
+				vlmPhotoWithScores(3, 0.50, 1, 0.50, true, tc.caption),
+			}
+			q := deepReq(tc.query, "image")
+			_, meta, _, err := r.applyDeepRerankWithState(context.Background(), q, cfg, time.Now(), photos, cascadeTierFull, fusedPureVisual(t, photos))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if mm.calls() != 1 || meta.MultimodalSkipped {
+				t.Fatalf("the VLM must run: calls=%d skipped=%v", mm.calls(), meta.MultimodalSkipped)
+			}
+			if tc.name == "aspects_requested" {
+				if _, ok := mm.bodies[0]["aspects"]; !ok {
+					t.Fatalf("aspects must be sent: %v", mm.bodies[0])
+				}
+			}
+		})
+	}
 
 	// Case 2: Low top-3 caption margin (< 4.5) -> VLM runs.
 	t.Run("runs_vlm_when_top3_below_margin", func(t *testing.T) {
@@ -444,7 +523,7 @@ func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
 			vlmPhotoWithScores(2, 0.80, 7, 0.85, true, "Harbour cranes C"),
 			vlmPhotoWithScores(3, 0.50, 1, 0.50, true, "Other scene"),
 		}
-		_, meta, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), photos, cascadeTierFull)
+		_, meta, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), photos, cascadeTierFull, fusedPureVisual(t, photos))
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -476,7 +555,7 @@ func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
 			vlmPhotoWithScores(3, 0.52, 6, 0.80, true, "Harbour cranes D"),
 			vlmPhotoWithScores(9, 0.95, 0, 0.40, false, "Generic scene"), // strong visual peak, low text score
 		}
-		out, meta, err := r.applyDeepRerank(context.Background(), req, cfg, time.Now(), photos, cascadeTierFull)
+		out, meta, _, err := r.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), photos, cascadeTierFull, fusedPureVisual(t, photos))
 		if err != nil {
 			t.Fatal(err)
 		}

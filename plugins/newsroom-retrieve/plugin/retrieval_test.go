@@ -328,7 +328,7 @@ func TestRecallBandStraddlesCutAndPreservesHeadAndMonotonicity(t *testing.T) {
 	}
 	req := &quivrplugin.SearchRequest{Profile: "deep", Round: 2, Limit: 6}
 	req.Query.Text = "q"
-	out, meta, err := ret.applyDeepRerank(context.Background(), req, cfg, time.Now(), bundles, cascadeTierFull)
+	out, meta, _, err := ret.applyDeepRerankWithState(context.Background(), req, cfg, time.Now(), bundles, cascadeTierFull, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

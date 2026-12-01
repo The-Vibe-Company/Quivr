@@ -448,23 +448,34 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 // gap cutoff. When the reranker is confident about the top document
 // (score >= relevance_cutoff_conf) it drops reranked documents beyond the first
 // relevance_cutoff_min_keep ranks that fall below relevance_floor or trail
-// top1Logit by more than tail_drop_gap (unless visually protected, neutral, or
+// rank1Score by more than tail_drop_gap (unless visually protected, neutral, or
 // rescued by a raw VLM margin >= rerank_multimodal_rescue_floor), and once
 // anything was dropped also drops the never-reranked Stage-1 tail. A broad
 // query whose documents clear the floor and gap is untouched, and the result is
 // emptied only when relevance_cutoff_min_keep is 0. Scores are in
-// rerank_score_space.
+// rerank_score_space, so tail_drop_gap is on that scale: with a probability
+// endpoint in "prob" space scores lie in [0, 1] and a gap of 1 or more never
+// fires, while "prob" also passes through endpoints returning raw logits in
+// score, where logit-scale gaps apply. The rescue floor reads raw VLM
+// margins, always logits.
 func applyRelevanceCutoff(bundles []*recordBundle, cfg configuration) []*recordBundle {
-	return applyRelevanceCutoffWithVLM(bundles, cfg, nil)
+	return applyRelevanceCutoffWithVLM(bundles, cfg, nil, nil)
 }
 
-func applyRelevanceCutoffWithVLM(bundles []*recordBundle, cfg configuration, rawVLM map[*recordBundle]float64) []*recordBundle {
+// applyRelevanceCutoffWithVLM is applyRelevanceCutoff with the raw VLM margins
+// of the rescue floor and the pinned Records of rerank_visual_mode
+// "preserve_rank": pure-visual photos held in their Stage-1 slots without a
+// reranker score, which are never dropped as unscored tail.
+func applyRelevanceCutoffWithVLM(bundles []*recordBundle, cfg configuration, rawVLM map[*recordBundle]float64, pinned map[*recordBundle]bool) []*recordBundle {
 	hasFloor := cfg.RelevanceFloor != nil
 	hasGap := cfg.TailDropGap > 0
 	if (!hasFloor && !hasGap) || len(bundles) == 0 || !bundles[0].HasRerankScore || bundles[0].RerankScore < cfg.RelevanceCutoffConf {
 		return bundles
 	}
-	top1Logit := bundles[0].RerankScore
+	// rank1Score is the reranker score of the Record ranked first by the
+	// blended final score, not the highest reranker score of the list: the gap
+	// is measured from what the user sees first.
+	rank1Score := bundles[0].RerankScore
 	minKeep := max(0, cfg.RelevanceCutoffMinKeep)
 	rescueFloor := cfg.RerankMultimodalRescueFloor
 	lastScored := -1
@@ -488,13 +499,13 @@ func applyRelevanceCutoffWithVLM(bundles []*recordBundle, cfg configuration, raw
 			}
 			if !b.VisualProtected && !b.RerankNeutral && !rescued {
 				belowFloor := hasFloor && b.RerankScore < *cfg.RelevanceFloor
-				beyondGap := hasGap && (top1Logit-b.RerankScore) > cfg.TailDropGap
+				beyondGap := hasGap && (rank1Score-b.RerankScore) > cfg.TailDropGap
 				if belowFloor || beyondGap {
 					dropped = true
 					continue
 				}
 			}
-		} else if i > lastScored && dropped {
+		} else if i > lastScored && dropped && !pinned[b] {
 			continue
 		}
 		out = append(out, b)
@@ -561,7 +572,8 @@ func shouldAbstainWithVLM(bundles []*recordBundle, cfg configuration, rawVLM map
 
 // finalizeDeepCutoffsWithVLM applies zero-relevance abstention (including the
 // optional raw VLM rescue floor) and then the calibrated relevance floor / tail
-// drop gap cutoff. When both new knobs are 0 it delegates directly to
+// drop gap cutoff, never dropping pinned (preserve_rank) Records as tail. When
+// both knobs are 0 and nothing is pinned it delegates directly to
 // finalizeDeepCutoffs.
 func finalizeDeepCutoffsWithVLM(
 	ctx context.Context,
@@ -569,8 +581,9 @@ func finalizeDeepCutoffsWithVLM(
 	cfg configuration,
 	bundles []*recordBundle,
 	rawVLM map[*recordBundle]float64,
+	pinned map[*recordBundle]bool,
 ) []*recordBundle {
-	if !(cfg.TailDropGap > 0) && !(cfg.RerankMultimodalRescueFloor > 0) {
+	if !(cfg.TailDropGap > 0) && !(cfg.RerankMultimodalRescueFloor > 0) && len(pinned) == 0 {
 		return finalizeDeepCutoffs(ctx, req, cfg, bundles)
 	}
 	if shouldAbstainWithVLM(bundles, cfg, rawVLM) {
@@ -584,5 +597,5 @@ func finalizeDeepCutoffsWithVLM(
 		}
 		return nil
 	}
-	return applyRelevanceCutoffWithVLM(bundles, cfg, rawVLM)
+	return applyRelevanceCutoffWithVLM(bundles, cfg, rawVLM, pinned)
 }
