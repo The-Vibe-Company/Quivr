@@ -606,7 +606,7 @@ configuration:
       rerank_progressive_skip_vl_text:
         type: boolean
         default: false
-        description: Omit text scoring for progressive extension photos whose scores are fully replaced by concurrent VL reranking. Keep text probes, blended and text-dependent routes, and retry the complete text extension on VL failure.
+        description: Omit a progressive extension text batch only when concurrent VL reranking fully replaces every score in that batch. Keep text probes and partially covered, blended or text-dependent batches. Score the original extension on VL failure.
       visual_reserve_k:
         type: integer
         minimum: 0

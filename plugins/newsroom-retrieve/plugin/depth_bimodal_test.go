@@ -93,29 +93,42 @@ func TestJoint1520SingleRequestFailureFallsBackToStage1(t *testing.T) {
 func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 	for _, space := range []string{"logit", "prob"} {
 		for _, tc := range []struct {
-			name, settings                  string
-			photoOnly, failure, expectEmpty bool
-			saved                           int
+			name, settings                                string
+			photoOnly, missingThumb, failure, expectEmpty bool
+			photoIntent                                   bool
+			saved                                         int
 		}{
-			{name: "mixed probe", saved: 4},
-			{name: "photo only", photoOnly: true, saved: 11},
+			{name: "mixed probe and partially covered extension"},
+			{name: "mixed probe and fully covered photo extension", photoIntent: true, saved: 7},
+			{name: "photo-only complete batch", photoOnly: true, saved: 12},
+			{name: "photo-only missing thumbnail", photoOnly: true, missingThumb: true},
 			{name: "blend uses text", settings: `,"rerank_multimodal_alpha":0.75`},
-			{name: "conditional VL needs text", settings: `,"rerank_multimodal_skip_4b_margin":3`},
-			{name: "VL failure recovers full extension", failure: true, saved: -6},
-			{name: "abstention", settings: `,"relevance_floor":20,"abstention_logit_floor":20,"abstention_carz_floor":20`, expectEmpty: true, saved: 4},
+			{name: "conditional VL needs text", photoOnly: true, settings: `,"rerank_multimodal_skip_4b_margin":3`},
+			{name: "VL failure recovers full extension", photoOnly: true, failure: true},
+			{name: "abstention", photoOnly: true, settings: `,"relevance_floor":20,"abstention_logit_floor":20,"abstention_carz_floor":20`, expectEmpty: true, saved: 12},
 		} {
-			if tc.expectEmpty && space != "logit" {
+			if (tc.expectEmpty || tc.photoIntent) && space != "logit" {
 				continue
 			}
 			t.Run(space+"/"+tc.name, func(t *testing.T) {
 				run := func(enabled bool) (*quivrplugin.SearchAnswer, [][]string, int) {
-					f := newTEI(t, func(doc string, _ int) float64 { return 2 - .1*float64(docIndex(doc)) })
+					f := newTEI(t, func(doc string, _ int) float64 {
+						margin := 2 - .1*float64(docIndex(doc))
+						if tc.photoIntent && isPhotoDoc(doc) {
+							return margin + 2
+						}
+						return margin
+					})
 					mm := newMMServer(t, func(photo int) float64 { return 1 - .15*float64(photo) })
 					if tc.failure {
 						mm.status = http.StatusServiceUnavailable
 					}
-					extra := fmt.Sprintf(`,"rerank_multimodal_endpoint":%q,"rerank_depth_policy":"joint_15_20",
-						"rerank_score_space":%q,"rerank_band_end":0,"rerank_multimodal_scale":2`, mm.srv.URL, space)
+					depthPolicy := depthPolicyJoint1520
+					if tc.photoIntent {
+						depthPolicy = depthPolicyMapFast
+					}
+					extra := fmt.Sprintf(`,"rerank_multimodal_endpoint":%q,"rerank_depth_policy":%q,
+						"rerank_score_space":%q,"rerank_band_end":0,"rerank_multimodal_scale":2`, mm.srv.URL, depthPolicy, space)
 					if enabled {
 						extra += `,"rerank_progressive_skip_vl_text":true`
 					}
@@ -127,7 +140,7 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 					photos := req.Served[len(req.Served)-1].Candidates
 					for i := range photos {
 						// This extension photo requires 4B because it lacks pixels.
-						if i != 6 {
+						if !tc.missingThumb || i != 6 {
 							photos[i].Thumbnail = photoBundle(i, true, 0).Thumbnail
 						}
 					}
@@ -151,7 +164,7 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 				got, headBatches, headDocs := run(true)
 				saved := tc.saved
 				if space == "prob" && tc.name == "conditional VL needs text" {
-					saved = 4 // the conditional VL gate only operates in logit space
+					saved = 12 // the conditional VL gate only operates in logit space
 				}
 				if parentDocs-headDocs != saved || !reflect.DeepEqual(got.Ranking, want.Ranking) {
 					t.Fatalf("want identical ranking and %d fewer 4B docs, parent=%v head=%v, parent ranking=%v head ranking=%v",
@@ -160,11 +173,11 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 				if !tc.photoOnly && !slices.Equal(headBatches[0], parentBatches[0]) {
 					t.Fatalf("probe changed: parent=%v head=%v", parentBatches[0], headBatches[0])
 				}
+				if saved == 0 && !reflect.DeepEqual(headBatches, parentBatches) {
+					t.Fatalf("expected identical 4B batches, parent=%v head=%v", parentBatches, headBatches)
+				}
 				if tc.expectEmpty && len(got.Ranking) != 0 {
 					t.Fatalf("expected abstention, got %v", rankIDs(got))
-				}
-				if tc.failure && !slices.Equal(headBatches[len(headBatches)-1], parentBatches[len(parentBatches)-1]) {
-					t.Fatalf("fallback must restore the original full extension: parent=%v head=%v", parentBatches, headBatches)
 				}
 			})
 		}
