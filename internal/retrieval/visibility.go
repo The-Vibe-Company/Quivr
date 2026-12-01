@@ -30,7 +30,7 @@ func (sv *server) recheckServed(ctx context.Context, q Request, served []plugins
 		for _, candidate := range batch.Candidates {
 			if !seen[candidate.SegmentID] {
 				seen[candidate.SegmentID] = true
-				candidates = append(candidates, visibilityCandidate(sv.hydrated[candidate.SegmentID], q))
+				candidates = append(candidates, visibilityCandidate(sv.hydrated[candidate.SegmentID].Hydrated, q))
 			}
 		}
 	}

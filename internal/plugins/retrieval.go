@@ -262,14 +262,14 @@ func (c CandidateRequest) EffectiveFusion() string {
 const commonMetadataPersons = "persons"
 
 // CandidateCommonMetadata returns the stored common metadata object a retrieval
-// plugin may receive on a candidate. A plugin whose range admits a Plugin API
-// before 0.25 validates common metadata with additionalProperties false, so
-// persons is removed for it; an object left empty is omitted. Metadata that is
-// not a JSON object passes through unchanged for the candidate encoder to judge.
-func CandidateCommonMetadata(m *Manifest, raw json.RawMessage) json.RawMessage {
+// plugin may receive on a candidate. The receiver must come from
+// Manifest.StrictAPI so a range admitting versions before 0.25 strips persons
+// even when the negotiated version supports them. An object left empty is
+// omitted. Metadata that is not a JSON object passes through unchanged.
+func (a API) CandidateCommonMetadata(raw json.RawMessage) json.RawMessage {
 	// Without "persons" or an escape sequence the object cannot hold that key.
 	if len(raw) == 0 || (!bytes.Contains(raw, []byte(commonMetadataPersons)) && bytes.IndexByte(raw, '\\') < 0) ||
-		m.SupportsDepictedPersons() {
+		a.Speaks(FeatureDepictedPersons) {
 		return raw
 	}
 	var fields map[string]json.RawMessage

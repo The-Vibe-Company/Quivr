@@ -48,7 +48,7 @@ func (b *richBaseline) Hydrate(_ context.Context, _ corpus.Scope, cs []content.C
 				},
 				Blob: content.Blob{Key: "blob-lead"},
 			}
-		case "seg-deep":
+		case "seg-deep", "seg-deep-next":
 			out[i] = content.Located{
 				Hydrated: content.Hydrated{
 					GenerationID:   c.GenerationID,
@@ -60,7 +60,7 @@ func (b *richBaseline) Hydrate(_ context.Context, _ corpus.Scope, cs []content.C
 					TotalPassages:  4,
 					TextSHA256:     content.Hash([]byte(richDeepText)),
 					Segment: content.Segment{
-						ID:         "seg-deep",
+						ID:         c.SegmentID,
 						PartKey:    "body",
 						Start:      200,
 						End:        200 + len([]rune(richDeepText)),

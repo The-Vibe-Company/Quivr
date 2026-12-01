@@ -2,12 +2,14 @@ package retrieval_test
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
 // inlineLeadBaseline is a content.LeadHydrator: Hydrate attaches the lead of
@@ -118,4 +120,76 @@ func TestInlineLeadPassagesNeedNoSecondLookup(t *testing.T) {
 			t.Fatalf("composed lead passage %q, want %q", got, richLeadText)
 		}
 	})
+}
+
+type leadReplayProjection struct {
+	spaceProjection
+}
+
+func (p leadReplayProjection) Search(_ context.Context, _ []retrieval.Route, _ corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
+	return p.bySpace[q.Query], nil
+}
+
+type leadReplayRanker struct {
+	*richRanker
+}
+
+func (r leadReplayRanker) Round(ctx context.Context, q plugins.SearchRequest) ([]byte, error) {
+	switch q.Round {
+	case 1:
+		return []byte(`{"requests":[{"primitive":"bm25","query_text":"harbour","k":1},{"primitive":"bm25","query_text":"port","k":1,"include_lead":true}]}`), nil
+	case 2:
+		return []byte(`{"requests":[{"primitive":"bm25","query_text":"harbour","k":1,"include_lead":true}]}`), nil
+	default:
+		r.served = q.Served
+		return []byte(`{"ranking":{"hits":[{"segment_id":"seg-deep","score":1}]}}`), nil
+	}
+}
+
+// Separate passages of one segmentation share an already resolved inline
+// lead. Delegated hydration must still ask the repository under live ACLs.
+func TestInlineLeadReuseAcrossRounds(t *testing.T) {
+	const generationID = "gen-rich"
+	for _, tc := range []struct {
+		name             string
+		delegated        bool
+		wantLeadRequests int
+	}{
+		{name: "unrestricted", wantLeadRequests: 1},
+		{name: "delegated", delegated: true, wantLeadRequests: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.delegated {
+				ctx = visibility.WithPrincipals(ctx, []string{"user:reader"})
+			}
+			base := &inlineLeadBaseline{richBaseline: &richBaseline{}}
+			ranker := leadReplayRanker{&richRanker{id: "example.rich", apiRange: ">=0.21.0 <0.22.0"}}
+			proj := leadReplayProjection{spaceProjection{bySpace: map[string][]content.Candidate{
+				"harbour": {{SegmentID: "seg-deep", GenerationID: generationID, Score: 0.9}},
+				"port":    {{SegmentID: "seg-deep-next", GenerationID: generationID, Score: 0.5}},
+			}}}
+			svc := retrieval.Service{
+				Routing:    spaceRouting{"corpus": {ID: generationID, Collection: "Shared", ProfileVersion: retrieval.ProfileVersion, SpaceID: "space"}},
+				Projection: &proj, Ranker: ranker, Content: content.Service{Baseline: base, Blobs: richBlobs{}},
+			}
+			result, err := svc.Search(ctx, searchScope, retrieval.Request{Query: "harbour", CorpusIDs: []string{"corpus"}, Profile: "default", Mode: "lexical", Limit: 2})
+			if err != nil || len(result.Hits) != 1 || result.Hits[0].Segment.ID != "seg-deep" {
+				t.Fatalf("Search hits %v, error %v", result.Hits, err)
+			}
+			var leads []string
+			for _, request := range ranker.served {
+				for _, candidate := range request.Candidates {
+					leads = append(leads, candidate.LeadPassage)
+				}
+			}
+			if !slices.Equal(leads, []string{"", richLeadText, richLeadText}) {
+				t.Fatalf("transcript leads %q, want a lead only on the two opt-in legs", leads)
+			}
+			// This counts full hydration requests and their fallback rechecks.
+			if got := base.leadAsked; got != 2*tc.wantLeadRequests || base.leadCalls != 0 {
+				t.Fatalf("inline lead requests %d, locator calls %d, want %d and 0", got, base.leadCalls, 2*tc.wantLeadRequests)
+			}
+		})
+	}
 }
