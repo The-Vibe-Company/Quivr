@@ -1,0 +1,11 @@
+{
+  "name": "quivr-diagrams",
+  "private": true,
+  "dependencies": {
+    "@excalidraw/excalidraw": "0.18.1",
+    "esbuild": "0.25.12",
+    "playwright": "1.58.2",
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  }
+}

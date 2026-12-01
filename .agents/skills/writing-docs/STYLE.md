@@ -67,14 +67,21 @@ The site has two kinds of readers: developers with a task and little time, and p
 
 ## Diagrams
 
-Add a diagram where it carries understanding that prose alone does not: three or more actors, a flow that branches, a life cycle with states. There is no quota; a page without one is fine. Load the `mermaid-diagrams` skill for the syntax.
+Use one diagram for one claim. Put a sentence with the takeaway just before it. Ground the labels in the page and keep plugin names in smaller grey text.
 
-- Mermaid `flowchart`, `sequenceDiagram` or `stateDiagram-v2` only, with no `%%{init}%%` theme and no `style` or `classDef` colours: Mintlify styles Mermaid for light and dark mode.
-- At most nine boxes (nodes or participants). Labels are plain words the page has grounded; endpoints and field names go in the text around the diagram.
-- The sentence just before it is its one-line takeaway: what the reader should remember from the picture.
-- A text alternative follows it: a short numbered list or paragraph that says the same thing in words, for screen readers, search and anyone who skips the picture.
-- Flowcharts run top to bottom (`flowchart TD`). Mintlify shrinks a diagram to the page width, so a left-to-right row of four boxes is already too small to read on a phone; keep `LR` for three boxes or fewer.
-- SVG only when Mermaid cannot carry the idea, such as an annotated screenshot or a spatial layout. Put it in `docs-site/images/`, and make it work in light and dark mode: colours that read on both, or a light and a dark file shown with `className="block dark:hidden"` and `className="hidden dark:block"`. The design-phase pictures in `docs/assets/` describe old designs; do not reuse them.
+- Use the vendored [design-excalidraw-tools skill](../design-excalidraw-tools/SKILL.md) for Overview, Get started, Guides and Plugins. Use its `signature` style in the `lavender` mood across the site. Set `Palette.ACCENT` to the primary site violet (`#5b3fd6`). Use the lavender hero fill and highlighter for the focal point and grey for supporting steps.
+- Use `wide` or `slide` for page heroes and `square` for smaller plugin diagrams that show where a plugin sits. Keep the text readable at the size it appears on the page.
+- Keep each Python generator, its `.excalidraw` scene and its `.alt.txt` together in `docs/diagrams/`. Generate the scene and both PNGs with `make diagrams`. Check the generated files with `make diagrams-check` and open both PNGs to inspect layout, text and contrast.
+- Embed the two PNGs together in a `<Frame>`. Use the first line of the generated `.alt.txt` as the alt text on both images. Put the longer description in the surrounding prose when readers need details beyond the alt text.
+
+  ```mdx
+  <Frame>
+    <img className="block dark:hidden" src="/images/diagrams/example.png" alt="Alt text from the generator" />
+    <img className="hidden dark:block" src="/images/diagrams/example-dark.png" alt="Alt text from the generator" />
+  </Frame>
+  ```
+
+- Build a plugin and Reference may also use Mermaid for small sequence or state diagrams. Use `sequenceDiagram` or `stateDiagram-v2`, with up to nine participants or states. Mintlify supplies the light and dark themes. Follow the diagram with a short text alternative.
 
 ## Readable on a phone
 
@@ -110,6 +117,6 @@ Read the page once for each line below and fix what you find:
 4. Every term is grounded before a block leans on it, with words that suit the page type.
 5. Every code block was run since its last edit, or is introduced as an example; prerequisites, permissions and placeholders are explicit.
 6. Every guarantee carries its condition, and nothing describes behaviour that has not shipped.
-7. Every diagram has a takeaway before it and a text alternative after it, and renders in light mode, dark mode and at phone width.
+7. Every diagram has a takeaway before it and a text alternative, and renders in light mode, dark mode and at phone width.
 8. The page links to its neighbours: the prerequisite before it, the next step after it.
 9. The swaps in the Words table are applied; run the `humanizer` skill if it is available.

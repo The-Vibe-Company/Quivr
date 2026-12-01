@@ -88,8 +88,14 @@ contracts:
 # Fails on an undeclared or missing doc page, a broken link or a missing path, a page over its line budget,
 # a malformed glossary term, a stale start page or documentation site, or an edited dated doc or accepted ADR
 # (compared with where the branch forked from origin/main); see docs/inventory.toml and docs/agents/documentation.md.
-docs:
+docs: diagrams-check
 	python3 scripts/docs.py
+# Diagram rendering needs the pinned Node dependencies and Chromium installed once.
+.PHONY: diagrams diagrams-check
+diagrams:
+	python3 tools/diagrams/build.py
+diagrams-check:
+	python3 tools/diagrams/build.py --check
 # Regenerates the per-reader start pages (docs/start/) from docs/inventory.toml, then checks.
 start-pages:
 	python3 scripts/docs.py --write-start-pages
