@@ -416,6 +416,70 @@ func TestDeepCutoffFill(t *testing.T) {
 	}
 }
 
+func TestDeepRelevanceGate(t *testing.T) {
+	for _, scope := range []string{"text", "image"} {
+		layout, prefix := "TTTT", "T"
+		if scope == "image" {
+			layout, prefix = "PPPP", "P"
+		}
+		for _, space := range []string{"logit", "prob"} {
+			t.Run(scope+"/"+space, func(t *testing.T) {
+				winner := prefix + "002"
+				tei := newSigmoidTEI(t, func(doc string) float64 {
+					if strings.Contains(doc, winner) {
+						return 6
+					}
+					return -8
+				})
+				const limit = 3
+				const fill = `,"relevance_cutoff_fill":true`
+				config := fmt.Sprintf(`,"rerank_score_space":%q,"rerank_ranking":"rerank_only","rerank_band_start":1,"rerank_band_end":4,"relevance_floor":0.5,"relevance_cutoff_conf":0.6,"relevance_cutoff_min_keep":0,"abstention_logit_floor":0.5,"abstention_carz_floor":20,"fallback_on_error":false`, space)
+				r := retriever{client: newRerankHTTPClient()}
+				run := func(endpoint, profile, options string) *quivrplugin.SearchAnswer {
+					t.Helper()
+					req := poolRequest(endpoint, config+options, layout, []string{scope}, limit)
+					req.Profile = profile
+					answer, err := r.Search(t.Context(), req)
+					if err != nil {
+						t.Fatal(err)
+					}
+					return answer
+				}
+				gate := fmt.Sprintf(`,"rerank_gate_top_k":{%q:3}`, scope)
+				fast := run(tei.srv.URL, "default", gate)
+				if got := rankIDs(run(tei.srv.URL, "deep", gate)); !slices.Equal(got, []string{winner}) {
+					t.Fatalf("cutoff survivors = %v, want [%s]", got, winner)
+				}
+				if got := tei.sent(); got != 3 {
+					t.Fatalf("gate must score only the first three fused candidates, scored %d", got)
+				}
+				filled := run(tei.srv.URL, "deep", gate+fill)
+				if !slices.Equal(rankIDs(filled), rankIDs(fast)) {
+					t.Fatalf("filled hits must return in fused order, got %v, want %v", rankIDs(filled), rankIDs(fast))
+				}
+				for i, hit := range filled.Ranking {
+					if hit.Score != fast.Ranking[i].Score {
+						t.Fatalf("hit %s lost its fused score: %v vs %v", hit.SegmentID, hit.Score, fast.Ranking[i].Score)
+					}
+				}
+				deep := run(tei.srv.URL, "deep", fill)
+				otherScope := "text"
+				if scope == "text" {
+					otherScope = "image"
+				}
+				otherGate := fmt.Sprintf(`,"rerank_gate_top_k":{%q:3}`, otherScope)
+				if deep.Ranking[0].SegmentID != winner || !slices.Equal(deep.Ranking, run(tei.srv.URL, "deep", fill+otherGate).Ranking) {
+					t.Fatalf("gate on another scope must preserve deep ranking %v with %s first", rankIDs(deep), winner)
+				}
+				rejectAll := newSigmoidTEI(t, func(string) float64 { return -8 })
+				if got := run(rejectAll.srv.URL, "deep", gate+fill); len(got.Ranking) != 0 {
+					t.Fatalf("all rejected must abstain with fill enabled, got %v", rankIDs(got))
+				}
+			})
+		}
+	}
+}
+
 func assertSoftAbstentionPage(t *testing.T, fast, soft *quivrplugin.SearchAnswer, limit int) {
 	t.Helper()
 	const marker = " [newsroom:low_confidence=abstained]"

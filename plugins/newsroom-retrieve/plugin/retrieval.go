@@ -99,6 +99,8 @@ type configuration struct {
 	ModalityCalibration           string  `json:"modality_calibration"`
 	RerankVisualMode              string  `json:"rerank_visual_mode"`
 
+	RerankGateTopK map[string]int `json:"rerank_gate_top_k"`
+
 	AsinhScale            float64 `json:"asinh_scale"`
 	AsinhScoreWeight      float64 `json:"asinh_score_weight"`
 	PhotoAsinhScoreWeight float64 `json:"photo_asinh_score_weight"`
@@ -267,6 +269,13 @@ func (c configuration) rerankParams(tier cascadeTier) (topK, maxDocChars int) {
 	return c.RerankTopK, c.RerankMaxDocChars
 }
 
+func (c configuration) gateDepth(modalities []string) int {
+	if len(modalities) == 1 {
+		return c.RerankGateTopK[modalities[0]]
+	}
+	return c.RerankGateTopK["mixed"]
+}
+
 // readConfig returns the high-performance Grand Champion defaults out of the
 // box; callers override individual fields to opt out for lighter cost/latency.
 func readConfig(raw json.RawMessage) (configuration, error) {
@@ -400,6 +409,11 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	}
 	if cfg.RerankVisualMode != "preserve_rank" && cfg.RerankVisualMode != "rerank_all" && cfg.RerankVisualMode != "skip_rerank" {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_mode must be \"preserve_rank\", \"rerank_all\", or \"skip_rerank\"")
+	}
+	for scope, depth := range cfg.RerankGateTopK {
+		if (scope != "text" && scope != "image" && scope != "mixed") || depth < 0 || depth > maxCandidates {
+			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_gate_top_k accepts text, image, and mixed scopes with depths between 0 and 400")
+		}
 	}
 	if cfg.RerankPhotoMaxChars < 200 || cfg.RerankPhotoMaxChars > 4000 {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_photo_max_chars must be between 200 and 4000")
@@ -585,7 +599,20 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	var rawVLM map[*recordBundle]float64
 	var fastPage []*recordBundle
 	var softPage *quivrplugin.SearchAnswer
+	var gateOrder []gateCandidate
 	if deepRerankActive(req, cfg) {
+		if depth := cfg.gateDepth(req.Scope.Modalities); depth > 0 {
+			gateOrder = make([]gateCandidate, len(bundles))
+			for i, b := range bundles {
+				gateOrder[i] = gateCandidate{bundle: b, score: b.FinalScore}
+			}
+			cfg.RerankTopK = min(cfg.RerankTopK, depth)
+			// Keep the gate inside the fused head. The existing rerankers,
+			// score mapping and cutoffs still decide which hits survive.
+			cfg.RerankBandEnd = 0
+			cfg.VisualReserveK = 0
+			cfg.NearDupJaccard = 0
+		}
 		if cfg.RelevanceCutoffFill && req.Limit > 0 {
 			// Fast has no reranker scores for abstention or the relevance floor.
 			// Snapshot the same fused page fast returns before deep reorders it.
@@ -641,7 +668,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 						pinned[b] = true
 					}
 				}
-				return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, pinned, fastPage, softPage), nil
+				return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, pinned, fastPage, softPage, gateOrder), nil
 			}
 		}
 
@@ -666,7 +693,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage), nil
+	return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage, gateOrder), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder

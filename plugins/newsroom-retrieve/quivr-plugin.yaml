@@ -187,6 +187,14 @@ configuration:
         maximum: 400
         default: 50
         description: Number of top Stage-1 candidates scored with full inverted-pyramid surrogates (lower to 30 for faster latency, up to 400).
+      rerank_gate_top_k:
+        type: object
+        additionalProperties: false
+        properties:
+          text: {type: integer, minimum: 0, maximum: 400}
+          image: {type: integer, minimum: 0, maximum: 400}
+          mixed: {type: integer, minimum: 0, maximum: 400}
+        description: Optional per-scope limits on deep relevance gating. Positive values cap the rerank window, disable the Recall Band, visual reserve and near-duplicate folding, and keep the fused order and scores of surviving hits. Absent and zero entries use ordinary deep ranking. Mixed covers multi-modality and unscoped searches.
       rerank_score_space:
         type: string
         enum: [logit, prob]

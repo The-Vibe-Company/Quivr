@@ -581,6 +581,11 @@ func shouldAbstainWithVLM(bundles []*recordBundle, cfg configuration, rawVLM map
 // softAbstentionMarker is a stable suffix on every hit of a soft-abstained page.
 const softAbstentionMarker = " [newsroom:low_confidence=abstained]"
 
+type gateCandidate struct {
+	bundle *recordBundle
+	score  float64
+}
+
 func finalizeDeepResults(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
@@ -590,6 +595,7 @@ func finalizeDeepResults(
 	pinned map[*recordBundle]bool,
 	fastPage []*recordBundle,
 	softPage *quivrplugin.SearchAnswer,
+	gateOrder []gateCandidate,
 ) *quivrplugin.SearchAnswer {
 	if shouldAbstainWithVLM(bundles, cfg, rawVLM) {
 		if req.Logger() != nil {
@@ -615,7 +621,25 @@ func finalizeDeepResults(
 	} else {
 		eligible = applyRelevanceCutoff(bundles, cfg)
 	}
-	return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix), req.Limit)
+	eligible = fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix)
+	if len(gateOrder) > 0 {
+		// The cutoff and fill determine membership. Apply the limit after
+		// restoring the original order and scores, including any filled hits.
+		selected := make(map[*recordBundle]bool, len(eligible))
+		for _, b := range eligible {
+			selected[b] = true
+		}
+		ordered := make([]*recordBundle, 0, len(eligible))
+		for _, entry := range gateOrder {
+			if b := entry.bundle; selected[b] {
+				b.FinalScore = entry.score
+				appendExplanationTag(b, "fused_order")
+				ordered = append(ordered, b)
+			}
+		}
+		eligible = ordered
+	}
+	return rankTopBundles(eligible, req.Limit)
 }
 
 // fillShortDeepResults keeps the eligible deep prefix and fills from the

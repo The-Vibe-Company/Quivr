@@ -186,6 +186,28 @@ func TestAllKnobsOnComposition(t *testing.T) {
 					"rerank_multimodal_rescue_floor": 2, "abstention_carz_floor": 20}
 				assertSoftAbstentionPage(t, run("default", 4, options), run("deep", 4, options), 4)
 			})
+
+			t.Run("gate", func(t *testing.T) {
+				const depth = 8
+				textBefore, vlBefore := tei.sent(), mm.calls()
+				gated := run("deep", limit, map[string]any{
+					"rerank_gate_top_k":     map[string]int{"text": 2, "image": 4, "mixed": depth},
+					"relevance_cutoff_fill": true, "relevance_fill_min_prefix": 1, "soft_abstention": true,
+				})
+				if tei.sent()-textBefore != depth || mm.calls()-vlBefore != 1 {
+					t.Fatalf("mixed gate must score %d text surrogates with one VLM call, got %d and %d", depth, tei.sent()-textBefore, mm.calls()-vlBefore)
+				}
+				got := rankIDs(gated)
+				want := slices.DeleteFunc(rankIDs(fast), func(id string) bool { return !slices.Contains(got, id) })
+				if len(got) < 2 || !slices.Equal(got, want) {
+					t.Fatalf("mixed gate order = %v, want %v", got, want)
+				}
+				for _, hit := range gated.Ranking {
+					if hit.Score != compositionHit(t, fast, hit.SegmentID).Score || !strings.Contains(hit.Explanation, "fused_order") {
+						t.Fatalf("mixed gate must emit the fused score for %s, got %+v", hit.SegmentID, hit)
+					}
+				}
+			})
 		})
 	}
 }
