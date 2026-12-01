@@ -1,178 +1,30 @@
 ---
-title: "Set up alerts"
-description: "How a saved search and an alert turn each new document into a match, a webhook and follow-up notices."
-keywords: ["alerts", "saved query", "subscription", "match", "webhook", "alert rule"]
+title: "Get alerts"
+description: "Save a query, try it on existing content, and receive notices about new matches."
 ---
 
-An alert watches your collections for new documents that fit a search you saved. For each new document, a plugin decides whether it fits; Quivr stores each fit as a match with its reason. Your application reads matches through the API and can also receive signed webhooks when you configure a destination.
+Set up an alert to find out when a new article matches a query you saved.
 
-Two terms in the picture: meaning vectors are what Quivr computes for meaning search after a document becomes searchable, and the change feed is the API's ordered list of events, which your application can follow.
+The alert checks new articles and lets you read the evidence for each match.
 
-An alert is two objects and one decision per new document, with the reason attached:
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/guide-alerts.png" alt="Flow diagram showing how a saved alert finds a match after a new article is ready." />
+  <img className="hidden dark:block" src="/images/diagrams/guide-alerts-dark.png" alt="Flow diagram showing how a saved alert finds a match after a new article is ready." />
+</Frame>
 
-```mermaid
-flowchart TD
-    alert["Saved search<br/>and alert"] --> rule["Alert rule<br/>decides"]
-    doc["New<br/>document"] --> rule
-    rule -->|not ready| wait["Wait for<br/>vectors"]
-    wait --> rule
-    rule -->|match| match["Match<br/>stored"]
-    match --> notice["Change feed and<br/>optional webhook"]
-```
+## Prerequisites
 
-In words:
-
-1. A saved search says what to look for and in which collections. An alert switches it on and names the rule that judges, an optional destination for webhooks and, optionally, which of your users it belongs to.
-2. Each document that becomes searchable in a watched collection goes to the alert rule, a plugin. It answers match, no match or not ready.
-3. Not ready means the rule needs the document's meaning vectors. Quivr waits and asks it again once they arrive.
-4. A match is stored with its reason and an event in the change feed. With a destination, Quivr also sends a webhook to your receiver, which can arrive more than once.
-5. A first no-match decision sends nothing. What happens when a matched document later changes is [below](#corrections-and-withdrawals).
-
-## The parts of an alert
-
-The API keeps the parts of an alert as separate objects, so you can change one without the others. Each name below is the one the API reference uses; the Subscription names its alert rule in its `evaluator` field:
-
-| Object | What it is, and who sets it |
-| --- | --- |
-| Saved Query | The search to repeat: an expression and the collections (Corpora) it watches. Your application creates it. |
-| Expression | The condition, as JSON, inside the Saved Query. Its `kind` picks the check, such as `keywords` or `meaning`. |
-| Subscription | The alert. It switches a Saved Query on and names its rule, optional destination and `owner`. Your application creates it. |
-| Alert rule | The plugin version that judges each document, such as `alerts` `0.4.0`. The operator installs it. |
-| Destination | A webhook receiver's URL and signing secret. The operator sets it in Quivr's configuration. |
-| Match | A stored decision that a document version fits a Subscription, with its evidence. Quivr creates it. |
-| Delivery | One notice about one Match, sent to the destination. Its attempts are the HTTP requests. |
-
-Changing a Saved Query's expression or a Subscription's settings creates a new Version instead of editing the old one. A Subscription keeps the Saved Query Version it names until you point it at a new one, and documents that arrive afterwards are judged by its new Version. Earlier Matches keep the Version that decided them. Several Subscriptions can share one Saved Query, for example one per user, each with its own `owner`.
-
-An alert judges only documents that become searchable after it is switched on. To see what a query would have caught in the past, preview it with `POST /v0/subscription-previews` before saving it.
-
-## Choose a check
-
-The first-party `alerts` plugin offers three checks. Pick the one that fits how your users describe a topic:
-
-| Check | What it catches, and at what cost |
-| --- | --- |
-| Keywords (`keywords`) | The words you list, with `AND`, `OR`, `NOT` and metadata filters. Decides at once, but misses other wordings and languages. |
-| Local meaning (`meaning`) | A subject you describe, which can be found in other wording or languages. Never calls Jev; waits for vectors. |
-| External meaning (`described`) | A subject you describe, judged by TypeSafe's Jev classifier. Sends text to TypeSafe and needs the operator's key. |
-
-`keywords_or_meaning` and `keywords_and_meaning` combine a keyword tree with one meaning check.
-
-Local checks require a threshold calibrated for their vector space. The operator sets `vectors.thresholds[<vector-space-id>]` on the plugin, or you set `threshold` in the Subscription's evaluator configuration. The Subscription setting takes precedence. There is no implicit default. Scores measure closeness, not a probability; tune the threshold on your own examples ([Meaning alerts](#use-the-local-meaning-check)).
-
-The local check never calls Jev, but it is not private by itself: document and description text go to whatever embedding provider the operator configured. To keep that text inside your installation, the operator must use a local embedding provider, such as the default `core-ingest` plugin, which calls an embedding server the operator runs (the local stack starts one). [Meaning alerts](#use-the-local-meaning-check) has the details.
-
-## Not ready
-
-A rule answers not ready when it needs information Quivr is still computing, usually the document's meaning vectors (enrichment). Meaning checks wait for them by default; keyword checks do not. A Subscription can change this with `wait_for_enrichment` in its `evaluator.configuration`.
-
-When the vectors arrive, Quivr asks again only the alerts that have not decided yet. An alert that already matched or did not match that version keeps its decision, so the second question never creates a duplicate Match. If the vectors never arrive, or the rule still answers not ready, the alert does not judge that version.
-
-## Corrections and withdrawals
-
-A correction is a new version of a document. When the earlier version matched an alert, the correction goes back to the alert rule, and the alert sends a follow-up notice once the rule decides. A withdrawal sends one without asking the rule:
-
-```mermaid
-flowchart TD
-    changed["Matched<br/>document<br/>changes"] -->|corrected| rule["Alert rule<br/>judges again"]
-    changed -->|withdrawn| withdrawn["Notice:<br/>withdrawn"]
-    rule -->|matches| corrected["New Match<br/>notice:<br/>corrected"]
-    rule -->|no match| gone["Notice:<br/>no longer<br/>matches"]
-```
-
-In words: a correction that still matches stores a new Match and sends `match.corrected`. A correction that no longer matches sends `match.no_longer_matches`, and a withdrawal sends `match.withdrawn`; neither stores a Match. Each notice is a change feed event, with a webhook when its Subscription Version has a destination:
-
-- `match.created`: a new document fits. Quivr stores a Match.
-- `match.corrected`: a correction still fits. Quivr stores a new Match, linked to the earlier one by `previous_match_id`.
-- `match.no_longer_matches`: a correction no longer fits. The notice points to the earlier Match; no Match is stored.
-- `match.withdrawn`: the matched document is withdrawn. The notice points to the earlier Match; no Match is stored.
-
-A Match never changes after it is stored, so the history of what your users were told stays readable.
-
-## Delivery
-
-Omit `destination_id` when creating a Subscription to read alerts through the API alone. Quivr stores Matches and follow-up events without creating Deliveries or sending webhooks. List the Matches with `GET /v0/matches?subscription_id=…`; follow the change feed for negative corrections and withdrawals, which store no new Match. These events omit `delivery_id`.
-
-A new Subscription Version can add or remove a destination. Omitting `destination_id` on the new Version removes delivery for future Matches; it does not inherit the old destination. Earlier Matches keep their pinned Version, including its destination for negative corrections and withdrawals.
-
-With a destination, each notice creates a delivery and an entry in the change feed. Quivr holds a delivery while its Subscription is paused, but its retry window keeps running: a delivery whose window ends during the pause is never sent. It never sends the webhook of a notice that became obsolete: the Subscription was deleted, the document was withdrawn, or a later correction replaced it. The change feed still has the event. Delivery is at least once:
-
-- Quivr retries a timeout, a connection failure or a `408`, `429` or `5xx` answer, with growing delays, for up to 24 hours by default. The window normally starts when Quivr creates the delivery; a withdrawal recorded while the Subscription was paused starts its window when you resume it. The operator can change the window's length.
-- Every retry sends the same event id (`webhook-id`) and the same body, so your receiver deduplicates on it.
-- Retries stop at the end of the window or on any other answer. A receiver that stays down misses those webhooks. Your application can still list Matches with `GET /v0/matches`, which covers first matches and corrections that still match. The other follow-ups store no Match: an application that already follows the [change feed](https://docs.quivr.thevibecompany.co/api-reference/changes/poll-changes) from a saved position finds them there, for as long as the operator keeps events, 7 days by default.
-
-Each webhook is signed with the destination's secret, so your receiver can prove it comes from Quivr. [Keyword alerts](#receive-the-webhook) shows the body, which names the event type and the Match, and how to check the signature.
-
-## Who does what
-
-Your application, through the API:
-
-1. Creates a Saved Query and a Subscription.
-2. Reads Matches and follows the change feed, or receives each webhook and verifies its signature.
-3. Deduplicates webhook notices on `webhook-id` and reads the Match's evidence.
-4. Changes, pauses or deletes alerts.
-
-The operator who runs Quivr:
-
-1. Installs the `alerts` plugin and chooses the checks it offers ([First-party plugins](/plugins/index)).
-2. Configures destinations when applications need webhooks ([Configuration](/reference/configuration#webhook-destinations)).
-3. Maps your metadata fields for keyword filters ([Configure alert fields](/operate/manage-plugins#configure-alert-fields)).
-4. Moves existing alerts to a new rule version ([Upgrade an alert rule](/operate/manage-plugins#upgrade-an-alert-rule)), or abandons evaluations whose old rule is gone ([Retire alert evaluations](/operate/manage-plugins#retire-alert-evaluations)).
+- [A running Quivr](/get-started/launch-quivr) with the [Alerts plugin](/plugins/alerts) pinned. The example uses version `0.4.0`, the pin in the local verification stack.
+- `QUIVR_API_URL` and `QUIVR_API_KEY`, with `monitoring:read`, `monitoring:write` and `content:read` on the collection. The example also needs `corpora:write` and `content:write` with access to all collections.
+- `QUIVR_DESTINATION`, the ID of a [webhook destination](/reference/configuration#webhook-destinations) configured by the operator. For the local stack, run `eval "$(make -s env)"` to set all three variables.
+- Bash, `curl` and `jq`. Run `command -v curl jq` to check the tools.
 
 ## Keyword alerts
 
-A keyword alert fires when a new article matches a query such as `"harbour strike" AND (ferry OR port) NOT football`. Quivr records each catch as a Match with the words that matched, and sends it to your webhook. The first-party `alerts` plugin decides the matches. [The parts of an alert](#the-parts-of-an-alert) explains the objects this example creates.
+<Steps>
+<Step title="Save what to watch">
 
-### Keyword alert prerequisites
-
-- The `alerts` plugin pinned. The local stack pins it; elsewhere see [Pin a plugin](/operate/manage-plugins#pin-a-plugin).
-- `QUIVR_API_URL` and a `QUIVR_API_KEY` with `monitoring:read` and `monitoring:write`, plus `content:write` to add the test article below. The first request creates a Corpus, which needs `corpora:write` and a key not limited to some Corpora; with another key, use an existing Corpus id instead. The local stack's `make env` key has all of these.
-- `QUIVR_DESTINATION`: the id of a webhook destination the operator configured for your Organization. Destinations live in Quivr's configuration, never in API requests. The local stack's `make env` sets one that delivers nowhere.
-
-### Write the query
-
-| You want | Write |
-| --- | --- |
-| A word | `strike` |
-| An exact phrase | `"harbour strike"` |
-| All of several words, anywhere | `harbour strike` or `harbour AND strike` |
-| Any of several words | `strike OR walkout` |
-| Not this word | `strike NOT football` |
-| Grouping | `(harbour OR port) AND (strike OR walkout)` |
-| Articles from one source | `source:wire` |
-
-- Operators are written in capitals; `and`, `or` and `not` in lower case are ordinary words. `NOT` binds tighter than `AND`, which binds tighter than `OR`.
-- Case, accents and punctuation are ignored: `greve` finds "Grève".
-- Words match whole, and there is no stemming: `strike` does not find "strikes". List the forms you need, `strike OR strikes`.
-- Terms search the `title` and `body` Parts.
-- `source:`, `origin:` (`client` or `connector`), `producer:`, `connector:` and `connector_kind:` filter on metadata Quivr always has. Other names, such as `author:`, work once the operator maps them ([below](#filter-on-your-own-metadata)).
-
-### Turn it into an expression
-
-Quivr stores a query as a JSON tree, which it validates when you save the alert, so a malformed query is refused at once. An unmapped metadata field is still valid syntax but never matches (see [Filter on your own metadata](#filter-on-your-own-metadata)). The plugin ships the parser. From a `quivr` checkout:
-
-```bash
-cd plugins/alerts && python3 -m alerts.notation '"harbour strike" AND (ferry OR port) NOT football'
-```
-
-```json
-{
-  "kind": "keywords",
-  "match": {
-    "all": [
-      {"term": "harbour strike"},
-      {"any": [{"term": "ferry"}, {"term": "port"}]},
-      {"not": {"term": "football"}}
-    ]
-  }
-}
-```
-
-An application can also build the tree from a form: `all`, `any` and `not` map to "all of these words", "any of these words" and "none of these words".
-
-### Save the alert
-
-These requests use a Corpus of their own:
+Create the Port news collection and export its ID.
 
 {/* runnable */}
 ```bash
@@ -186,10 +38,10 @@ curl -s -X POST "$QUIVR_API_URL/v0/corpora" -H "Authorization: Bearer $QUIVR_API
 ```
 
 ```bash
-export CORPUS_ID=<the corpus_id above>
+export CORPUS_ID='<the corpus_id above>'
 ```
 
-The Saved Query holds the expression and the Corpora it watches:
+A Saved Query holds the collection and the rule. This rule requires the phrase “harbour strike” and either “ferry” or “port”, and excludes “football”. Export both IDs from the response.
 
 {/* runnable */}
 ```bash
@@ -212,10 +64,13 @@ EOF
 ```
 
 ```bash
-export SAVED_QUERY_ID=<the saved_query_id above> SAVED_QUERY_VERSION_ID=<the version_id above>
+export SAVED_QUERY_ID='<the saved_query_id above>' SAVED_QUERY_VERSION_ID='<the version_id above>'
 ```
 
-The Subscription turns it on, with the `alerts` plugin as evaluator. Give it an `owner` when the alert belongs to one of your application's users: Quivr echoes it on every Match and webhook, so you can route each alert, and `GET /v0/subscriptions?owner=user-123` lists that user's alerts.
+</Step>
+<Step title="Turn on the alert">
+
+A Subscription runs a Saved Query Version using an evaluator, here the Alerts plugin. It also points to the delivery destination. An optional `owner` lets your application route alerts to the right user. Export the Subscription ID.
 
 {/* runnable */}
 ```bash
@@ -237,14 +92,13 @@ EOF
 ```
 
 ```bash
-export SUBSCRIPTION_ID=<the subscription_id above>
+export SUBSCRIPTION_ID='<the subscription_id above>'
 ```
 
-The alert judges articles that become searchable from now on. Earlier articles are never judged; to see what a query would have caught before saving it, use `POST /v0/subscription-previews`.
+</Step>
+<Step title="Read what matched">
 
-### Read what matched
-
-Add an article that matches:
+Add a matching article after the alert starts.
 
 {/* runnable */}
 ```bash
@@ -266,7 +120,7 @@ EOF
 {"receipt_id": "..."}
 ```
 
-Within seconds a Match appears, with its evidence:
+Read the Matches for the Subscription. Repeat until the Match appears. Its evidence names the terms and the article's Parts, here the title and body.
 
 {/* runnable retry */}
 ```bash
@@ -279,27 +133,46 @@ curl -s "$QUIVR_API_URL/v0/matches?subscription_id=$SUBSCRIPTION_ID" -H "Authori
 {"items": [{"owner": "user-123", "explanation": "Matched \"harbour strike\" in title, body; \"ferry\" in title, body.", "part_keys": ["title", "body"]}]}
 ```
 
-The explanation lists the terms that made the article match and the Parts where each was found. Terms under `NOT` are never listed. `evidence.details` has the same facts as JSON.
+</Step>
+<Step title="Preview the rule on existing articles">
 
-### Receive the webhook
+Try the same rule against the article you just added. A preview judges recent Versions and returns evidence. It creates no Match and sends no webhook. Use it before creating a Subscription when you already have sample articles.
 
-For each Match, Quivr sends a `POST` to the destination's URL. The body only references what happened; fetch the Match with `GET /v0/matches/{match_id}` to read its evidence:
-
-```json
-{"event_id": "…", "type": "match.created", "schema_version": "1", "occurred_at": "2026-10-03T09:12:44Z",
- "references": {"match_id": "…", "subscription_id": "…", "subscription_version_id": "…",
-                "record_id": "…", "record_version_id": "…", "delivery_id": "…", "owner": "user-123"}}
+{/* runnable */}
+```bash
+curl -fsS -X POST "$QUIVR_API_URL/v0/subscription-previews" \
+  -H "Authorization: Bearer $QUIVR_API_KEY" -H "Content-Type: application/json" \
+  -d @- <<EOF | jq '{matched, complete, not_ready, evidence: [.matches[].evidence.part_keys]}'
+{
+  "saved_query_id": "$SAVED_QUERY_ID",
+  "saved_query_version_id": "$SAVED_QUERY_VERSION_ID",
+  "evaluator": {"plugin_id": "alerts", "version": "0.4.0", "configuration": {}},
+  "limit": 10
+}
+EOF
 ```
 
-Answer with a 2xx status within 10 seconds to acknowledge it. Timeouts, connection failures, `408`, `429` and `5xx` answers are retried with growing delays, from 1 second up to 5 minutes, for 24 hours; any other answer stops the retries. These are defaults the operator can change, and a `Retry-After` header on a `429` or `503` sets the next delay. `GET /v0/deliveries/{delivery_id}` shows a delivery's state and its attempts.
+{/* output */}
+```json
+{"matched": 1, "complete": true, "not_ready": 0, "evidence": [["title", "body"]]}
+```
 
-When an article that matched is corrected or withdrawn, the same receiver gets a follow-up: `match.corrected`, `match.no_longer_matches` or `match.withdrawn`. [Corrections and withdrawals](/guides/alerts#corrections-and-withdrawals) says which ones store a new Match.
+If `complete` is false, the preview ran out of time. Reduce the limit or narrow the time window. If `not_ready` is positive, some Versions lack data the evaluator needs.
 
-### Verify the signature
+</Step>
+</Steps>
 
-Check the signature on the raw body before you parse it. Requests follow [Standard Webhooks](https://www.standardwebhooks.com/): the `webhook-signature` header holds `v1,` and a base64 HMAC-SHA256 of `webhook-id`, `webhook-timestamp` and the raw body, joined by dots. The key is the destination's secret, `whsec_` followed by base64. The operator sets it in [Quivr's configuration](/reference/configuration#webhook-destinations) and gives it to you. The header can hold several signatures separated by spaces; accept the request when one of them matches.
+## What happened
 
-This Python function takes the headers as a dictionary with lower-case names. It accepts only `v1` signatures, skips malformed ones, and refuses a request whose timestamp is more than five minutes old; every retry carries a fresh timestamp. It was run by hand against Quivr's [public test vector](https://github.com/The-Vibe-Company/quivr/blob/main/contracts/http/v0/webhook-vector.json) and against altered copies of it.
+Quivr evaluated the article once it was ready. The Subscription's `from_activation` rule covers articles that become ready after activation. A Match records why the article qualified. A `match.created` webhook carries a reference to that Match. Fetch `GET /v0/matches/{match_id}` for the evidence.
+
+## Receive the webhook
+
+<span id="delivery" />
+
+Verify the signature on the raw request body before parsing JSON. The `webhook-signature` header carries one or more space-separated signatures. Each `v1` signature is base64 HMAC-SHA256 over the webhook ID, timestamp and raw body joined by dots. Use the destination's `whsec_` secret. The sample accepts timestamps within five minutes of your receiver's clock.
+
+For example, this verifier uses Python's standard library.
 
 ```python
 import base64, binascii, hashlib, hmac, time
@@ -313,7 +186,10 @@ def verify(secret: str, headers: dict, body: bytes, tolerance: int = 300) -> boo
     ts = headers.get("webhook-timestamp", "")
     if not msg_id or not (ts.isascii() and ts.isdigit()):
         return False
-    if abs(time.time() - int(ts)) > tolerance:
+    try:
+        if abs(time.time() - int(ts)) > tolerance:
+            return False
+    except (ValueError, OverflowError):
         return False
     signed = f"{msg_id}.{ts}.".encode() + body
     expected = hmac.new(key, signed, hashlib.sha256).digest()
@@ -330,15 +206,11 @@ def verify(secret: str, headers: dict, body: bytes, tolerance: int = 300) -> boo
     return False
 ```
 
-Answer `401` when it returns `False`. That answer is permanent, so Quivr stops retrying that webhook. With a wrong secret, every webhook is refused this way; the Matches stay listable through the API.
+<Accordion title="Run a local receiver">
 
-### Deduplicate
+Save the verifier and this example in `receiver.py` with the verifier first. Set `QUIVR_WEBHOOK_SECRET` to the destination secret, then run `python3 receiver.py` with Python 3.9 or newer. The server listens on loopback. To receive Quivr traffic, expose it through the destination your operator configured. Deployments reject loopback and private destinations by default.
 
-Delivery is at least once: a webhook can arrive twice, for example when your answer is lost on the way back. A retry sends the same `webhook-id`, which is the body's `event_id`, and the same body. Each event, follow-ups included, has its own id. Store the ids you have handled for at least the retry window, 24 hours by default, and answer 2xx without acting again when one comes back. Record an id only after you have acted on the event, so a crash before then gets the webhook again.
-
-<Accordion title="A local receiver example in Python">
-
-This receiver uses only the standard library. It verifies each webhook with the `verify` function above, ignores repeats during the same process, and acknowledges with `204`. The in-memory set resets when this example restarts. It was run by hand with signed test requests: a valid one, a repeat and a forged one. Quivr refuses loopback and private addresses by default, so put the receiver behind the public URL of the destination the operator configured. Keep the handled ids in your database rather than in memory, so they survive a restart, and give them a unique constraint if two copies can arrive at the same time.
+The receiver caps the request body at 1 MiB and deduplicates in memory for this demonstration.
 
 ```python
 import json, os
@@ -352,7 +224,18 @@ handled = set()
 
 class Receiver(BaseHTTPRequestHandler):
     def do_POST(self):
-        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        length = self.headers.get("Content-Length", "")
+        try:
+            if not (length.isascii() and length.isdigit()):
+                raise ValueError("invalid Content-Length")
+            size = int(length)
+        except ValueError:
+            self.send_error(400)
+            return
+        if size > 1_048_576:
+            self.send_error(413)
+            return
+        body = self.rfile.read(size)
         headers = {name.lower(): value for name, value in self.headers.items()}
         if not verify(SECRET, headers, body):
             self.send_response(401)
@@ -372,68 +255,21 @@ HTTPServer(("127.0.0.1", 8787), Receiver).serve_forever()
 
 </Accordion>
 
-A receiver that stays down past the retry window misses those webhooks. List Matches with `GET /v0/matches?subscription_id=…` to recover first matches and corrections that still matched. Corrections that no longer match and withdrawals create notices without new Matches: an application that already follows the [change feed](https://docs.quivr.thevibecompany.co/api-reference/changes/poll-changes) from a saved position, with a key that has `changes:read`, finds them there for as long as the operator keeps events, 7 days by default.
+Answer with a 2xx status to acknowledge delivery. Quivr retries connection failures, timeouts, `408`, `429` and `5xx` responses within its retry window, 24 hours by default. Deduplicate by `webhook-id` in durable storage. If a response disappears in transit, Quivr can send the same event again.
 
-### Change or stop an alert
+## Corrections and withdrawals
 
-| To | Send, with an `idempotency_key` in the body | Effect |
-| --- | --- | --- |
-| Change the query | `POST /v0/saved-queries/{id}/versions`, then `POST /v0/subscriptions/{id}/versions` pointing at the new Version | The new query judges articles that arrive afterwards |
-| Rename | `POST /v0/subscriptions/{id}/rename` | No new Version |
-| Pause, resume | `POST /v0/subscriptions/{id}/disable`, `…/enable` | Articles that arrive during the pause are not judged |
-| Delete | `POST /v0/subscriptions/{id}/delete` | Permanent; earlier Matches stay readable |
+A correction that still matches can produce a new Match and a `match.corrected` notice. A correction that stops matching or a withdrawal produces a notice whose `match_id` refers to the earlier Match. If you miss deliveries, list Matches to recover first matches and matching corrections. [Follow changes](/guides/follow-changes) from a saved cursor to recover notices still in retention.
 
-### Filter on your own metadata
+## Change or stop an alert
 
-Ask your operator to [map the metadata fields](/operate/manage-plugins#configure-alert-fields) your alerts use, such as `author` or `category`. A list field matches when one of its values does. A name the operator has not mapped never matches.
-
-### Timing
-
-A keyword alert is decided as soon as the article becomes searchable, before its vectors are computed. Set `{"wait_for_enrichment": true}` in the Subscription's `evaluator.configuration` to wait for them.
-
-### For operators
-
-<span id="upgrade-the-alert-rule-without-losing-alerts" />
-<span id="retire-evaluations-you-cannot-finish" />
-
-Moving existing alerts to a new version of the alert rule, and abandoning evaluations whose old rule cannot be restored, are operator tasks: see [Upgrade an alert rule](/operate/manage-plugins#upgrade-an-alert-rule) and [Retire alert evaluations](/operate/manage-plugins#retire-alert-evaluations).
-
-### Keyword alert next
-
-- [Meaning alerts](#meaning-alerts): match articles by subject rather than by words.
-- [How alerts work](/guides/alerts): what happens between a new article and your webhook.
+To change the rule, add a Saved Query Version and point a new Subscription Version at it. Pause or resume with the Subscription's `disable` or `enable` action. To clean up, send `POST /v0/subscriptions/{subscription_id}/delete` with an `idempotency_key`. Deletion is permanent and earlier Matches stay readable. Replaying the original create requests with the same keys returns their original results.
 
 ## Meaning alerts
 
-A meaning alert fires when a new article is about a subject you describe in plain words, such as "Labour strikes at ports and harbours". It can find related articles that use different wording or languages; results depend on the model and the threshold. The first-party `alerts` plugin checks it in one of two ways: by comparing the article's stored vectors with your description, or with TypeSafe's Jev classifier, an external service.
-
-[Choose a check](/guides/alerts#choose-a-check) compares them with keyword alerts. You create the alert the same way as a [keyword alert](#save-the-alert): a Saved Query holds the expression, and a Subscription names the `alerts` rule, version `0.4.0`, and your destination. Only the expression and the rule configuration change.
-
-### Meaning alert prerequisites
-
-- Everything the [keyword alerts](#keyword-alert-prerequisites) guide needs: an API key with `monitoring:read` and `monitoring:write`, and a webhook destination.
-- The check enabled by the operator. The local stack offers the local check by default. The external check needs a TypeSafe key, which the operator sets up ([First-party plugins](/plugins/index)).
-
-### Write a description
-
-Describe the subject of the articles you want in one or two plain sentences, 3 to 1000 characters.
-
-| Good | Why |
-| --- | --- |
-| `Labour strikes at ports and harbours` | One subject, stated directly |
-| `New rules on electric scooters in cities` | Specific enough to leave out other transport news |
-
-Write one alert per subject, and say what fits rather than what does not.
-
 ### Use the local meaning check
 
-<span id="keep-the-meaning-check-inside-the-installation" />
-
-The local check compares the article's vectors with a vector of your description. A vector is a list of numbers that summarises meaning; Quivr computes the article's vectors after it becomes searchable, with the same embedding provider as meaning search. The description's vector is computed once, when you save the Saved Query Version. The check needs no TypeSafe key and never calls Jev.
-
-The comparison itself runs in the `alerts` plugin, but the article and description text go to whatever embedding provider the operator configured. To keep that text inside your installation, the operator must use a local embedding provider, such as the default `core-ingest` plugin, which calls an embedding server the operator runs (the local stack starts one).
-
-Use this expression in your Saved Query. For example, not run:
+With the `alerts` plugin, a Saved Query expression like this compares your description with the article's [EmbeddingGemma 2](/plugins/multimodal-embed) vectors. For example:
 
 ```json
 {
@@ -443,87 +279,13 @@ Use this expression in your Saved Query. For example, not run:
 }
 ```
 
-To combine it with a keyword tree, use `keywords_or_meaning` or `keywords_and_meaning`, and always state `meaning_check`: `vectors` compares vectors, while `jev` calls the external classifier. For example, not run:
-
-```json
-{
-  "kind": "keywords_and_meaning",
-  "meaning_check": "vectors",
-  "description": "Labour strikes at ports and harbours",
-  "match": {"term": "port"}
-}
-```
-
-The plugin compares your description with each passage of the article and keeps the highest similarity score. The Match's evidence names that passage (its Part and segment), the vector space, the score and the threshold. The article matches when the similarity reaches its configured threshold, between 0.2 and 0.95. Set `threshold` in the Subscription's `evaluator.configuration`, or use the operator's `vectors.thresholds[<vector-space-id>]` setting. The Subscription setting takes precedence. There is no implicit default; a ready comparison without either setting fails with `vector_threshold_required`.
-
-The similarity is closeness, not a probability. On 156 neutral French/English pairs with 768-dimensional EmbeddingGemma 2, 0.65 retained all 16 related pairs and matched 6 unrelated pairs; 0.80 missed 12 related pairs. These measurements apply to the tested revision and templates. Tune the threshold on your own examples. The [calibration notes](https://github.com/The-Vibe-Company/quivr/tree/main/plugins/alerts/calibration) list every pair, model revision and reproduction command.
-
-The check needs the article's vectors. Until they are attached, the rule answers not ready, and Quivr asks again when they arrive ([Not ready](/guides/alerts#not-ready)); this happens even with `wait_for_enrichment: false`.
-
-The description's vector stays fixed with its Saved Query Version. When the operator switches a collection to another vector model, vectors from the two models cannot be compared: create a new Saved Query Version, then point each Subscription at it, as in [Change or stop an alert](#change-or-stop-an-alert).
+Set a similarity threshold between 0.2 and 0.95 in `evaluator.configuration.threshold` or ask your operator to set one for the collection's vector space. Tune it with previews. If you're waiting for the article's vectors, the rule returns not ready and Quivr checks again when they arrive.
 
 ### Use the external classifier
 
-<Note>
-Experimental: the external Jev check may still change in a minor 2.x release. See [Versions and compatibility](/reference/compatibility#stable-and-experimental-features).
-</Note>
+The Alerts plugin can use Jev when your operator configures a TypeSafe API key. For example, use `{"kind": "described", "description": "Labour strikes at ports and harbours"}` for the Saved Query expression. This sends article text and mapped metadata to TypeSafe. See [Alerts](/plugins/alerts) for the provider settings.
 
-The `described` expression sends each new article to TypeSafe's Jev classifier, which scores how well it fits your description. English descriptions work best, and they can also find articles in other languages. Jev reads negations literally, which is one more reason to say what fits.
+## Next
 
-<Warning>
-To judge an article, the plugin sends its title, its text (up to about 48 KB), its Source Namespace and any mapped metadata to TypeSafe's API. Without a TypeSafe key, the external check is off and nothing is sent.
-</Warning>
-
-Use this expression in your Saved Query. `sources` is optional: it limits the alert to some Source Namespaces, and articles from other sources are never sent to the classifier. For example, not run:
-
-```json
-{
-  "kind": "described",
-  "description": "Labour strikes at ports and harbours",
-  "sources": ["wire"]
-}
-```
-
-The classifier returns a score from 0 to 1, the probability that the article fits. The article matches when its score reaches the threshold: 0.5 by default, between 0.2 and 0.95. Set it in the Subscription's `evaluator`, and raise it for fewer, surer alerts. For example, not run:
-
-```json Subscription (excerpt)
-{
-  "evaluator": {
-    "plugin_id": "alerts",
-    "version": "0.4.0",
-    "configuration": {"threshold": 0.6}
-  }
-}
-```
-
-The Match's evidence names the classifier, its model, the score and the Parts it read. For example:
-
-```json
-{
-  "explanation": "Jev (jev-1.13.0) judged that the article fits the description: score 0.97, threshold 0.60.",
-  "part_keys": ["title", "body"],
-  "details": {
-    "kind": "described",
-    "classifier": "Jev",
-    "model": "jev-1.13.0",
-    "score": 0.97,
-    "threshold": 0.6,
-    "truncated": false
-  }
-}
-```
-
-`truncated: true` means the article was longer than what is sent, so the classifier saw only its beginning.
-
-#### Timing and cost
-
-The external check waits until the article's vectors are attached, a few seconds after it is searchable. Set `{"wait_for_enrichment": false}` in the Subscription's configuration to decide at once, and on a deployment that never computes vectors.
-
-Quivr sends an article's alerts to the plugin in batches. For each batch, the plugin sends one TypeSafe request that carries the article once and each distinct description once, so alerts with the same description share a question. The number of requests per article therefore grows with the number of alerts, much more slowly than one per alert; a request that would exceed TypeSafe's size limit is split, and retries add requests. When a keyword part already settles a combined expression, the plugin does not call Jev for it.
-
-When TypeSafe is down or rate-limited, the checks stay pending and are retried; keyword alerts on the same article wait too. When the key is refused, only the external checks wait, and the plugin log says why. Classifier failures are never recorded as no match.
-
-### Meaning alert next
-
-- [How alerts work](/guides/alerts): what happens between a new article and your webhook.
-- [Keyword alerts](#receive-the-webhook): receive, verify and deduplicate the webhooks.
+- [Follow changes](/guides/follow-changes) to consume alert notices alongside document changes.
+- [Look up the alert API](/reference/api) for preview, Subscription, Match and delivery fields.

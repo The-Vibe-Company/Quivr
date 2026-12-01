@@ -1,52 +1,29 @@
 ---
 title: "Follow changes"
-description: "Keep your application in step with a collection: read the change feed, update your copy, save your place, and rebuild when a cursor expires."
-keywords: ["change feed", "changes", "cursor", "SSE", "stream", "resync", "Last-Event-ID", "event_id"]
+description: "Read or stream change notices and keep a local copy of your collection up to date."
 ---
 
-Read a collection's change feed to learn which documents or alerts changed. Handle each notice by reading the changed document again, then save your place so you can resume after a disconnect.
+Keep a copy of a Quivr collection up to date as documents are added, corrected or withdrawn.
 
-## How it works
+Save the cursor after you update your copy so you can resume from that point.
 
-You keep documents (Records, in the API) in a collection (a Corpus). Each accepted text of a document is a Version, which never changes; the document points to its current one. The change feed lists, in order, a short notice (a change event) for each change: what happened and to which resource, but not the new content.
-
-Each read of the feed returns a cursor, a string marking your place in one collection. You send it on the next read. Quivr keeps notices for a retention window, 7 days by default. If the changes after your cursor are older than that, Quivr refuses the cursor, and you rebuild your copy from the list of all documents in the collection, the catalog.
-
-Your application reads changes after its cursor, updates its copy, then saves the new cursor:
-
-```mermaid
-sequenceDiagram
-    participant App as Your app
-    participant Feed as Change feed
-    App->>Feed: Start now
-    Feed-->>App: Cursor A
-    App->>Feed: After A?
-    Feed-->>App: Notices, cursor B
-    Note over App: Reread, save B
-    Note over App,Feed: Disconnect
-    App->>Feed: After B?
-    alt B within window
-        Feed-->>App: Notices, cursor C
-    else B too old
-        Feed-->>App: Expired
-        Note over App: Rebuild
-    end
-```
-
-In words:
-
-1. Your app asks to start now and gets cursor A, with no past notices.
-2. It reads the changes after A, gets notices and cursor B, reads the changed documents again, then saves B.
-3. After a disconnect, it reads the changes after B. If B is within the retention window, it gets notices, some possibly seen before, and cursor C.
-4. If B is too old, Quivr answers that it expired, and the app rebuilds its copy from the catalog.
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/guide-follow-changes.png" alt="Flow diagram showing how to read changes, update your copy and save a cursor to resume later." />
+  <img className="hidden dark:block" src="/images/diagrams/guide-follow-changes-dark.png" alt="Flow diagram showing how to read changes, update your copy and save a cursor to resume later." />
+</Frame>
 
 ## Prerequisites
 
-- A running Quivr, and `QUIVR_API_URL` and `QUIVR_API_KEY` in your shell. With the local stack, `eval "$(make -s env)"` sets them ([Launch Quivr](/get-started/launch-quivr)).
-- To follow an existing collection, a key with `changes:read`, `content:read` and access to that collection. Running this page also needs `corpora:write`, `content:write` and access to all collections, to create a collection and an article.
-- `curl`, `jq` and `sed`: `command -v curl jq sed` prints a path for each.
+- [A running Quivr](/get-started/launch-quivr) and `QUIVR_API_URL` and `QUIVR_API_KEY` in your shell. For the local stack, run `eval "$(make -s env)"`.
+- A key with `changes:read` and `content:read` on the collection. The example also needs `corpora:write` and `content:write` with access to all collections.
+- Bash, `curl`, `jq` and `sed`. Run `command -v curl jq sed` to check the tools.
 
-The requests below use idempotency keys: a request sent again with the same key returns its first result and adds no notice. To run the page again, give each run its own label, which the keys include:
+## Follow a collection
+
+<Steps>
+<Step title="Save your starting position">
+
+Give this run a fresh label for its request keys, create a collection, and export its ID.
 
 {/* runnable */}
 ```bash
@@ -59,12 +36,8 @@ date +%s | jq -R '{run: .}'
 ```
 
 ```bash
-export RUN=<the run above>
+export RUN='<the run above>'
 ```
-
-## Start following a collection
-
-Create a collection for this page:
 
 {/* runnable */}
 ```bash
@@ -79,10 +52,10 @@ curl -s -X POST "$QUIVR_API_URL/v0/corpora" -H "Authorization: Bearer $QUIVR_API
 ```
 
 ```bash
-export CORPUS_ID=<the corpus_id above>
+export CORPUS_ID='<the corpus_id above>'
 ```
 
-Read the feed without a cursor. Quivr returns no past notices and a cursor at the current end of the feed:
+Read its changes without a cursor. Save the returned `next_cursor` as `START_CURSOR`. It marks the current end of the feed. For a collection that already has documents, [build your copy](#build-or-rebuild-your-copy) after saving that cursor.
 
 {/* runnable */}
 ```bash
@@ -96,16 +69,13 @@ curl -s "$QUIVR_API_URL/v0/changes?corpus_id=$CORPUS_ID" \
 ```
 
 ```bash
-export START_CURSOR=<the next_cursor above>
+export START_CURSOR='<the next_cursor above>'
 ```
 
-Save this cursor before anything else. It excludes changes already committed when you started, even when publication is lagging, and keeps writes that were still in flight. Starting now skips the documents already in the collection: to follow an existing collection, take this cursor first, build your initial copy from the catalog as in [Build or rebuild your copy](#build-or-rebuild-your-copy), then follow changes from this cursor. A cursor belongs to one collection, so an app that follows several keeps one cursor for each.
+</Step>
+<Step title="Add an article and read the new notices">
 
-Parallel imports publish a complete safe prefix. On a healthy database, publication takes at most the longest configured database transaction limit (30 seconds by default) plus two 100 ms publisher polls. Outside long-running or prepared transactions, or database unavailability, can delay it. A reader waits at its cursor until publication is safe; it never skips a late lower position. Operators can inspect [publication status](/operate/upgrade#enable-parallel-imports).
-
-## Read what changed
-
-Add an article to the collection:
+Send a timetable. Poll again with the saved cursor until you see `record.retrieval_ready`. Save the document ID and the last cursor for the next steps.
 
 {/* runnable */}
 ```bash
@@ -124,13 +94,11 @@ EOF
 {"receipt_id": "..."}
 ```
 
-Then read the changes after your cursor. Quivr processes the article in the background, so its notices arrive over a few seconds; read again until you see `record.enrichment_available`:
-
 {/* runnable retry */}
 ```bash
 curl -s "$QUIVR_API_URL/v0/changes?corpus_id=$CORPUS_ID&cursor=$START_CURSOR" \
   -H "Authorization: Bearer $QUIVR_API_KEY" \
-  | jq '{types: [.items[].type],
+  | jq '{types: [.items[].type | select(. != "record.enrichment_available")],
          reread: [.items[] | select(.resource.kind == "record") | .resource.id] | unique,
          has_more, next_cursor}'
 ```
@@ -139,7 +107,7 @@ curl -s "$QUIVR_API_URL/v0/changes?corpus_id=$CORPUS_ID&cursor=$START_CURSOR" \
 ```json
 {
   "types": ["receipt.pending", "record.accepted", "record.materialized", "receipt.resolved",
-            "record.retrieval_ready", "record.enrichment_available"],
+            "record.retrieval_ready"],
   "reread": ["{{RECORD_ID}}"],
   "has_more": false,
   "next_cursor": "{{CURSOR}}"
@@ -147,41 +115,13 @@ curl -s "$QUIVR_API_URL/v0/changes?corpus_id=$CORPUS_ID&cursor=$START_CURSOR" \
 ```
 
 ```bash
-export RECORD_ID=<the record id in reread above> CURSOR=<the next_cursor above>
+export RECORD_ID='<the record id in reread above>' CURSOR='<the next_cursor above>'
 ```
 
-Each item is a full change event; the `jq` filter above prints only its type and the documents to read again. One item looks like this:
+</Step>
+<Step title="Read the article">
 
-```json
-{
-  "event_id": "event_e8d4…",
-  "type": "record.accepted",
-  "schema_version": "1",
-  "occurred_at": "2026-10-03T16:59:41Z",
-  "resource": {"kind": "record", "id": "record_25eb…", "corpus_id": "corpus_774c…"},
-  "cursor": "eyJ2Ijox…"
-}
-```
-
-- Save `next_cursor` once you have handled the whole page, and send it as `cursor` on the next read. It can move forward even when a read returns no items, and stays the same when nothing new was committed.
-- `has_more: true` means more changes are waiting: read again at once. When it is `false`, you are caught up; wait as long as suits your app before the next read.
-- `limit` sets the page size, from 1 to 100 (the default).
-- Each item also carries its own `cursor`, to resume right after that item.
-
-Each read looks up this collection's notices directly. Changes in other collections do not add extra pages to read.
-
-The [poll reference](https://docs.quivr.thevibecompany.co/api-reference/changes/poll-changes) lists every parameter.
-
-## Update your copy
-
-A notice tells you that a document changed, not how. For each document in a page of notices, read it once, however many notices name it, and act on what you read:
-
-1. If the read answers `404`, your key can no longer reach the document: remove it from your copy.
-2. If `withdrawn` is `true`, remove its content from your copy, keeping only a marker if your app shows withdrawals. Withdrawn documents stay readable, so they do not answer `404`.
-3. If `current_version_id` is absent, the document has no searchable text yet: keep what you have and wait for a later notice.
-4. Otherwise, read that Version and store its text.
-
-Then save the page's `next_cursor`, once these updates have succeeded. Read the article now:
+Get the Record and export its current Version ID. Then read the text from that Version.
 
 {/* runnable */}
 ```bash
@@ -195,10 +135,8 @@ curl -s "$QUIVR_API_URL/v0/records/$RECORD_ID" -H "Authorization: Bearer $QUIVR_
 ```
 
 ```bash
-export VERSION_ID=<the current_version_id above>
+export VERSION_ID='<the current_version_id above>'
 ```
-
-The text is in the Version's Parts, its named pieces such as a title or a body:
 
 {/* runnable */}
 ```bash
@@ -212,7 +150,10 @@ curl -s "$QUIVR_API_URL/v0/records/$RECORD_ID/versions/$VERSION_ID" \
 {"parts": [{"key": "body", "text": "Ferries to the island leave every 40 minutes from Monday."}]}
 ```
 
-A correction is new text for the same document: the same collection, `namespace` and `record_key`. Send one:
+</Step>
+<Step title="See a correction">
+
+Send corrected text with the same collection, source label and record key. Read from `CURSOR` until the corrected text appears. Export the new cursor as `CURSOR_2`.
 
 {/* runnable */}
 ```bash
@@ -231,8 +172,6 @@ EOF
 {"receipt_id": "..."}
 ```
 
-It produces the same notices as the first text, for the same document. Once `record.retrieval_ready` arrives, the document points to the corrected Version; read until `record.enrichment_available` to see them all:
-
 {/* runnable retry */}
 ```bash
 curl -s "$QUIVR_API_URL/v0/changes?corpus_id=$CORPUS_ID&cursor=$CURSOR" \
@@ -242,7 +181,7 @@ version=$(curl -s "$QUIVR_API_URL/v0/records/$RECORD_ID" \
 curl -s "$QUIVR_API_URL/v0/records/$RECORD_ID/versions/$version" \
   -H "Authorization: Bearer $QUIVR_API_KEY" \
   | jq --slurpfile page page.json \
-       '{types: [$page[0].items[].type], text: .manifest.parts[0].content.text,
+       '{types: [$page[0].items[].type | select(. != "record.enrichment_available")], text: .manifest.parts[0].content.text,
          next_cursor: $page[0].next_cursor}'
 ```
 
@@ -250,57 +189,47 @@ curl -s "$QUIVR_API_URL/v0/records/$RECORD_ID/versions/$version" \
 ```json
 {
   "types": ["receipt.pending", "record.accepted", "record.materialized", "receipt.resolved",
-            "record.retrieval_ready", "record.enrichment_available"],
+            "record.retrieval_ready"],
   "text": "Ferries to the island leave every 30 minutes from Monday.",
   "next_cursor": "{{CURSOR_2}}"
 }
 ```
 
 ```bash
-export CURSOR_2=<the next_cursor above>
+export CURSOR_2='<the next_cursor above>'
 ```
 
-While a correction is still processing, or on hold (quarantined), the earlier Version stays current, so a read in between returns the earlier text. The [Version reference](https://docs.quivr.thevibecompany.co/api-reference/records/get-version) lists every field.
+</Step>
+</Steps>
 
-## Save your place and handle repeats
+## What happened
 
-Each journal notice has one durable `event_id` and appears exactly once while moving forward through cursors within retention. Its order stays stable, and notices for the same document keep their order. Concurrent writes to different documents can appear in a different order from their commits. Reconnecting from an older cursor can deliver a notice again. To lose nothing:
+Each notice identifies what changed. When several notices in a page name the same document, read it once. If the Record is withdrawn or the read returns `404`, remove it from your copy. If the Record has no current Version yet, keep your copy until a later notice. Otherwise read and store the current Version.
 
-1. Read a page of notices.
-2. Update your copy.
-3. Save the updates, the `event_id` of each notice you handled, and `next_cursor` in one transaction.
-4. After a crash or a disconnect, read again from the saved cursor.
-
-A crash before step 3 means you read that page again; reading documents again is harmless. Keep the handled `event_id`s for at least one retention window, and skip a notice you have already handled. Some notices, such as `record.enrichment_available`, can come back with the same `event_id` even later, after their first copy was deleted.
-
-An action outside your store, such as sending an email, cannot be made exactly-once by a stored `event_id` alone. If you crash after sending and before saving, the email goes twice; if you save first and crash before sending, it is lost. Instead, add the action to a durable queue in the same transaction as the cursor, and have the sender pass the `event_id` as an idempotency key to a service that accepts one. With a service that accepts none, a crash right after a send can still repeat it; recording each send as soon as it succeeds keeps that window small.
-
-A cursor stays valid while the first change after it is within the retention window: 7 days by default, set by the operator with `change_retention` ([configuration](/reference/configuration)); ask them if yours differs. An app that reads until `has_more` is `false` at least once per window keeps a valid cursor. An operator can also delete notices sooner (`change_prune`), which expires the cursors behind them.
+Commit the local updates and `next_cursor` together. If the process stops before that commit, replay the page from the last saved cursor. Deduplicate side effects using `event_id`, and use an idempotency key on the downstream service if it supports one. When `has_more` is true, read again immediately. Save a returned cursor even if the page is empty.
 
 ## Build or rebuild your copy
 
-You build a copy from the catalog when you start following an existing collection, and rebuild it when Quivr refuses your cursor rather than skip changes silently:
+Get a fresh change cursor by calling `GET /v0/changes` for the collection without a cursor parameter. Then list the collection's Records. The catalog has its own page cursor. Read the current Version of each live Record, then apply changes from the saved change cursor so you also see updates made during the listing.
 
-| Answer | Why |
-| --- | --- |
-| `410 cursor_expired` | The first change after the cursor is older than the retention window, or was deleted |
-| `409 cursor_scope_changed` | The cursor was issued for another collection, or to a key with other permissions or collections |
+First capture the cursor at the current end of the feed. Export it from the response.
 
-Neither is retryable, and both carry `resync_url`, where to start rebuilding. On the stream, both arrive as an HTTP error before the response starts; `cursor_expired` can also arrive as a `stream_error` frame once it has started. For any other error, check its `retryable` field: when it is `true`, as for `503 changes_unavailable`, read again later from the same cursor; when it is `false`, fix the request (the key, the collection or the cursor) before you retry. This answer was captured by hand on a local stack whose `change_retention` was set to 1 second:
-
-```json
-{"code": "cursor_expired", "message": "cursor expired; resynchronize", "retryable": false,
- "resync_url": "/v0/records?corpus_id=corpus_774c…"}
+{/* runnable */}
+```bash
+curl -fsS "$QUIVR_API_URL/v0/changes?corpus_id=$CORPUS_ID" \
+  -H "Authorization: Bearer $QUIVR_API_KEY" | jq '{next_cursor}'
 ```
 
-`resync_url` is relative to your API address; it is the catalog of the collection, `/v0/records?corpus_id=…`. To build or rebuild your copy:
+{/* output */}
+```json
+{"next_cursor": "{{REBUILD_CURSOR}}"}
+```
 
-1. Start now: read `GET /v0/changes?corpus_id=…` without a cursor and keep its `next_cursor`. Take it before listing, so changes made during the listing reach you through the feed.
-2. List the catalog into a fresh copy, page by page: send each page's `next_page_cursor` as `page_cursor` until it is absent. Replace your old copy only when the listing is complete.
-3. Read the changes after the cursor from step 1, and update your copy from them.
-4. Carry on as before. If a cursor fails again during these steps, start over at step 1.
+```bash
+export REBUILD_CURSOR='<the next_cursor above>'
+```
 
-The catalog lists every document of the collection your key can read, withdrawn ones included, up to 100 per page. This loop reads every page:
+List the sample collection after the correction.
 
 {/* runnable */}
 ```bash
@@ -320,117 +249,50 @@ jq -s '{documents: [.[] | {record_id, withdrawn}]}' catalog.jsonl
 {"documents": [{"record_id": "{{RECORD_ID}}", "withdrawn": false}]}
 ```
 
-Then read the current Version of each document, as in [Update your copy](#update-your-copy). A catalog page cursor is not a change cursor: each is refused where the other is expected. The listing is not a snapshot taken at one instant; step 3 brings the copy up to date.
+Read each live document’s current Version to fill a fresh copy. This example prints the text instead of writing it to a local store.
 
-A rebuild restores the current state of your documents, not the notices you missed. For alerts, `GET /v0/matches?subscription_id=…` lists first matches and corrections that still match ([keyword alerts](/guides/alerts#read-what-matched)); `match.no_longer_matches` and `match.withdrawn` store no Match, so those missed notices are gone. The [catalog reference](https://docs.quivr.thevibecompany.co/api-reference/records/list-records) lists every parameter.
+{/* runnable */}
+```bash
+jq -r 'select(.withdrawn == false and .current_version_id != null)
+       | [.record_id, .current_version_id] | @tsv' catalog.jsonl |
+while IFS=$'\t' read -r record version; do
+  curl -fsS "$QUIVR_API_URL/v0/records/$record/versions/$version" \
+    -H "Authorization: Bearer $QUIVR_API_KEY" | jq -c '.manifest.parts[].content.text'
+done | jq -s .
+```
 
-### List by acceptance time
+{/* output */}
+```json
+["Ferries to the island leave every 30 minutes from Monday."]
+```
 
-For a date-based feed, use `GET /v0/records` with `order=accepted_at_desc`.
-It lists Records by the time Quivr accepted their current Version, newest first;
-a correction moves a Record when the replacement Version becomes current.
-Set `accepted_after` for an inclusive start and `accepted_before` for an exclusive end.
-Both take RFC 3339 timestamps with an offset and at most 9 fractional-second digits.
-Convert days in your own time zone
-into these bounds; Quivr applies no time-zone rules. Use local midnight at the
-start of the day and local midnight at the start of the next day, computing each
-offset separately if daylight-saving time changes.
+Poll from the saved cursor to pick up anything that changed during the listing. The sample makes no further writes during the rebuild, so it returns an empty page. For a live collection, apply each page of notices to your fresh copy until `has_more` is false before replacing your old copy.
 
-Repeat the order and bounds when following `next_page_cursor`. Changing them
-returns `409 cursor_scope_changed`. Newer arrivals do not shift later pages;
-pages remain independent reads, so reconcile concurrent corrections and readiness
-changes through the change feed. Reread the current Version on an invalidation
-and reapply your bounds. Withdrawn Records remain included and marked.
-Records without a current Version appear last in an unbounded date listing;
-either time bound excludes them.
+{/* runnable */}
+```bash
+curl -fsS "$QUIVR_API_URL/v0/changes?corpus_id=$CORPUS_ID&cursor=$REBUILD_CURSOR" \
+  -H "Authorization: Bearer $QUIVR_API_KEY" \
+  | jq '{items: [.items[] | select(.type != "record.enrichment_available")], has_more, next_cursor}'
+```
 
-Use [Count records](https://docs.quivr.thevibecompany.co/api-reference/records/count-records), `GET /v0/records/count`,
-with the same Corpus and at least one time bound to get an exact `count` without listing pages.
-It uses the listing's inclusion rules for withdrawn and undated Records, and
-needs the same `content:read` permission and Corpus scope. The count is an
-independent read, so it can change between listing requests. Exact queries have a
-two-second budget; `422 record_count_too_broad` is nonretryable: narrow the time window.
-An unbounded count of more than 10,000 Records returns the stored catalog total
-with `approximate: true`, without scanning the corpus. Unbounded counts up to 10,000 are exact.
-Responses include `observed_at` and `complete`; `complete: false` means historical
-initialization has not finished, so a stored total is partial.
+{/* output */}
+```json
+{"items": [], "has_more": false}
+```
 
-The [CLI](/reference/cli#quivr-records) exposes these reads as `quivr records`:
-`--corpus` selects the Corpus, `--order accepted_at_desc` selects newest first,
-`--accepted-after` and `--accepted-before` set the bounds, and `--page-cursor`
-continues one page at a time. It prints the API JSON; list pages include the next cursor when another page exists.
-Use `--limit` to select 1 to 100 Records per page. Use `--count` with the Corpus
-and optional bounds to count; omit `--order`, `--page-cursor` and `--limit`.
-Count responses contain `count`, `observed_at`, `approximate` and `complete`, without a continuation cursor.
-ID order remains the default for the rebuild procedure above.
-
+A stale cursor can return `410 cursor_expired`. A cursor with a different collection or key scope can return `409 cursor_scope_changed`. Use the returned `resync_url` to rebuild. Change retention is seven days by default. A rebuilt copy reflects current documents. Notices that fell out of retention are gone.
 
 ### Read document totals
 
-`GET /v0/corpora/{corpus_id}/stats` returns running `total` and `catalog_total`
-with an `observed_at` snapshot time, under the same `content:read` permission and Corpus grant.
-`total` counts current Versions whose baseline is ready for word search, excluding quarantined,
-withdrawn Records and Records with a permanent withdrawal fence (a tombstone). `catalog_total` counts Record identities,
-including pending and withdrawn Records, matching the catalog listing. An archived
-Corpus is refused. `undated_total` and `catalog_undated_total` account for Records
-without a current acceptance time; they do not appear in the histogram.
-
-Add `include=histogram,sources` for both breakdowns, or choose either.
-Histogram entries use `start`, `count` and `catalog_count`; source entries also
-name `namespace` and `connector_id`. The [statistics reference](https://docs.quivr.thevibecompany.co/api-reference/corpora/get-corpus-stats) defines the full response. Histograms
-use current-Version acceptance time: a correction moves the document to its new
-bucket when it becomes current. `resolution=day` (default) groups UTC days;
-`resolution=hour` returns UTC hours. For local days, request hours and sum between
-local midnights converted to UTC. **Only whole-hour timezone offsets are supported**;
-half-hour and quarter-hour offsets cannot be reconstructed exactly. Compute each
-midnight separately when daylight-saving time changes. Bounds must fall on UTC
-hour boundaries; `accepted_after` is inclusive and `accepted_before` exclusive.
-
-History defaults to the full occupied date range, including documents older than
-a year. Each page covers at most 10,000 intervals. Missing buckets within the
-returned `from`/`to` interval mean zero as of that response; they say nothing about
-other intervals. Source pages list lifetime totals by Source Namespace and connector
-instance, including an explicit `unknown` connector for historical documents or
-public submissions without trusted connector attribution. `source_limit` defaults
-to 100, maximum 1,000. Bounds affect history only, not totals or sources.
-
-Follow `histogram.next_page_cursor` using `histogram_cursor`, or
-`sources.next_page_cursor` using `sources_cursor`, repeating all original options. A series omits its cursor on
-the last page. Changing scope, Corpus or
-options returns `409 cursor_scope_changed`; malformed cursors return
-`422 invalid_cursor`. Each response is internally consistent, but pages have
-independent `observed_at` times and can change under writes. Check `complete`
-before treating missing history as final: `complete: false` and `approximate: true`
-mark partial historical initialization. Operators enable it after upgrading all
-writers, following [Initialize document totals](/operate/upgrade#initialize-document-totals).
+Use `GET /v0/corpora/{corpus_id}/stats` for the collection's `total` of current documents ready for word search. Its `catalog_total` also includes pending and withdrawn documents. With `include=histogram`, Quivr groups documents by the acceptance time of their current Version, so a correction can move a document to a different bucket. Buckets use UTC days by default. With `resolution=hour`, you can add hourly buckets between local midnights converted to UTC for time zones with whole-hour offsets. Check `complete` and `approximate` before using the totals or interpreting missing buckets as zero. A response with `complete: false` and `approximate: true` can be partial while initialization runs.
 
 ## What the notices mean
 
-The `type` says what happened, and `resource.kind` and `resource.id` say to what. Every change to a document produces at least one notice with `resource.kind` `record` and that document's ID.
-
-| `type` | What happened |
-| --- | --- |
-| `record.accepted` | Quivr accepted a submission: a first text, a correction, or a resend under a new key |
-| `record.materialized` | A new Version is stored and readable |
-| `record.retrieval_ready` | Word search is ready for that Version |
-| `record.enrichment_available` | Meaning search is ready for that Version |
-| `record.quarantined` | That Version is on hold; the earlier text stays current ([why](/guides/add-content#if-you-cant-find-it)) |
-| `record.withdrawn` | Out of search and new matches for good; earlier matches can get a `match.withdrawn` notice |
-| `receipt.pending`, `receipt.resolved` | A submission's Receipt (its acknowledgement) was created, then got its outcome |
-| `match.*` | An alert caught the document, or a follow-up on an earlier catch |
-| `delivery.updated` | A webhook delivery changed state; it never sends a webhook itself |
-
-A resend of the current text under a new `idempotency_key` produces `record.accepted` but no new Version.
-
-Alert notices are `match.created`, `match.corrected`, `match.no_longer_matches` and `match.withdrawn` ([how alerts work](/guides/alerts#corrections-and-withdrawals)). They carry a `monitoring` object with the references of the catch: `match_id`, `record_id`, the alert's `subscription_id`, the `owner` your app gave the alert, and `delivery_id`. Their `event_id` is the same as the `event_id` in the body of the webhook Quivr sends for that catch, which is also its `webhook-id` header. An app can follow alerts in the feed instead of, or as well as, through webhooks, and skip one copy by its `event_id`.
-
-Other notices concern alerts and collectors: `saved_query.*`, `subscription.*`, `connector.*`, `operation.updated`. A Saved Query (an alert's search) or a Subscription (the alert that uses it) that watches several collections gets a notice in each of them. Skip types your app does not use, including types added later.
+`record.accepted` means Quivr accepted a document. `record.retrieval_ready` signals readiness for word search and the optional `record.enrichment_available` signals meaning search enrichment. `record.withdrawn` signals removal from search. Let your client ignore unfamiliar event types and extra fields. [Core ingestion](/plugins/core-ingest) and [Core search](/plugins/core-retrieve) explain how ready documents become searchable.
 
 ## Stream changes live
 
-`GET /v0/changes/stream` sends the same notices as they happen, over one long HTTP response in the [Server-Sent Events](https://html.spec.whatwg.org/multipage/server-sent-events.html) format. It replaces polling, not the rest of this page. To see a notice arrive, withdraw the article:
-
-The stream waits between reads with no notices for your collection, even while other collections change. The default wait is 250 ms, set by the operator with `change_stream_poll` ([configuration](/reference/configuration)). Pages with more notices for your collection are sent without that wait.
+The stream sends the same notices over an open HTTP connection using Server-Sent Events. Withdraw the ferry article and then connect from `CURSOR_2` to see its withdrawal. The sample exits after three seconds. Run it again from the same cursor if the notice is still processing.
 
 {/* runnable */}
 ```bash
@@ -449,14 +311,12 @@ EOF
 {"receipt_id": "..."}
 ```
 
-Then open the stream from your saved cursor. The stream stays open, so this command stops after 3 seconds; curl reports that stop as exit code 28. Run it again if the notice is not there yet:
-
 {/* runnable retry */}
 ```bash
 curl -sN --max-time 3 "$QUIVR_API_URL/v0/changes/stream?corpus_id=$CORPUS_ID" \
   -H "Authorization: Bearer $QUIVR_API_KEY" -H "Last-Event-ID: $CURSOR_2" > stream.txt \
   || [ $? -eq 28 ]
-sed -n 's/^data: //p' stream.txt | jq -s '[.[] | select(.type) | {type, record: .resource.id}]'
+sed -n 's/^data: //p' stream.txt | jq -s '[.[] | select(.type == "record.withdrawn") | {type, record: .resource.id}]'
 ```
 
 {/* output */}
@@ -464,36 +324,11 @@ sed -n 's/^data: //p' stream.txt | jq -s '[.[] | select(.type) | {type, record: 
 [{"type": "record.withdrawn", "record": "{{RECORD_ID}}"}]
 ```
 
-The raw stream in `stream.txt` holds one frame per notice, trimmed here:
+Use a server-side client that can send the Authorization header. Save the `id` from each handled `change` or `checkpoint` frame. Reconnect with it in `Last-Event-ID`, which takes precedence over a cursor in the URL. Keepalive comments and `stream_error` frames leave the saved cursor alone.
 
-```text
-: resumed
-
-id: eyJ2Ijox…
-event: change
-data: {"event_id":"event_…","type":"record.withdrawn",…,"cursor":"eyJ2Ijox…"}
-```
-
-| Frame | What to do |
-| --- | --- |
-| `event: change` | Handle the notice in `data`, the same JSON as a polled item |
-| `event: checkpoint` | Nothing to handle; its `id` is a new cursor |
-| `event: stream_error` | `data` is the error and the stream closes; act on its `code` and `retryable` as for a polled error |
-| A line starting with `:` | A comment, such as a keepalive after 15 seconds of silence; ignore it |
-
-Only `change` and `checkpoint` frames carry an `id`, the cursor after them. Save the last one you handled; comments and errors leave it unchanged. When the connection drops, or after a `stream_error` whose `retryable` is `true`, reconnect with that cursor in the `Last-Event-ID` header; it wins over a `cursor` query parameter. Without either, the stream starts now with a `checkpoint` frame. The [stream reference](https://docs.quivr.thevibecompany.co/api-reference/changes/stream-changes) has the details.
-
-Open the stream from your server. A browser's `EventSource` cannot send the `Authorization` header, and an API key must never go in a URL.
-
-Following the feed creates nothing in Quivr. The collection and the withdrawn article of this page can stay; each run of the page adds one of each.
+Following the feed creates no additional data in Quivr. The example collection and its withdrawn article can stay.
 
 ## Next
 
-<CardGroup cols={2}>
-<Card title="Keyword alerts" icon="bell" href="/guides/alerts#keyword-alerts">
-Get notified when a new article matches a query, by webhook or through the feed.
-</Card>
-<Card title="How Quivr works" icon="book-open" href="/overview/how-quivr-works">
-What the stages behind each notice mean: acceptance, word search, meaning search.
-</Card>
-</CardGroup>
+- [Get alerts](/guides/alerts) for new matches.
+- [Look up the stream API](/reference/api) for frame and error details.

@@ -1,0 +1,51 @@
+"""Search finds a source.
+
+Claim · Search finds a source.
+Hero · Read the passage, the reader's result.
+Device · A pair of stacked steps leads to the result.
+Voice · A hand-lettered claim and a short prompt in each step.
+Format and plan · Wide, with two stacked steps on the left and the result at the right.
+Depths · Read the claim, follow the arrows, then read the details under each step.
+Colour · Lavender highlights the result. Grey marks the supporting steps.
+"""
+
+import argparse
+from pathlib import Path
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+SKILL = ROOT / ".agents/skills/design-excalidraw-tools"
+sys.path[:0] = [str(SKILL / directory) for directory in ("scripts", "assets")]
+
+import signature as design
+from excalikit import Palette, set_palette
+
+
+def draw(output):
+    scene, frame, _ = design.setup("wide", style="signature", mood="lavender")
+    set_palette({"accent": "#5b3fd6"})
+    design.claim_title(scene, frame, "Search finds a source", mark="a source", size=108)
+
+    design.station(scene, 64, 218, 610, 154, "Ask a question", "Words or meaning", size=52)
+    design.station(scene, 64, 520, 610, 154, "Focus the search", "Apply filters", size=52)
+    design.hero(
+        scene, 932, 242, 604, 434, "Read the passage",
+        kicker="the result", word_size=64,
+    )
+    scene.text(974, 465, "Cite its source", 38, Palette.INK)
+    scene.arrow(369, 386, 369, 506, Palette.MID, 4)
+    scene.arrow(688, 597, 918, 597, Palette.ACCENT, 4)
+
+    design.finish(
+        scene,
+        frame,
+        str(output),
+        alt="Flow diagram showing how to search, filter the results and find a passage you can cite.",
+        long="Ask a question. Focus the search. Cite its source.",
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--out", type=Path, default=Path(__file__).with_suffix(".excalidraw"))
+    draw(parser.parse_args().out)
