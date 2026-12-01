@@ -16,7 +16,7 @@ Start with the error code and the step that failed. If Quivr held a document aft
 | Import stalls while the source is healthy | Check [queue age and downstream capacity](/operate/scale#find-the-bottleneck). |
 | Plugin activation or rollback fails | Read the background task's `errors` and check the exact manifest and endpoint for the build Quivr expects. |
 
-For an individual document revision, use `GET /v0/admin/documents/{version_id}/timeline` with `observability:read` and the Corpus grant. The timeline shows where processing stopped. A [Corpus](/overview/glossary#content) is a collection of documents.
+For an individual document revision, use `GET /v0/admin/documents/{version_id}/timeline` with `observability:read` and the Corpus grant. The timeline shows where processing stopped. A [Corpus](/overview/glossary) is a collection of documents.
 
 ## Reprocess quarantined documents
 

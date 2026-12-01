@@ -23,7 +23,7 @@ For the OpenAI-compatible provider protocol, `encoding_format` selects how the s
 
 ## Fill a vector space
 
-A [backfill](/overview/glossary#plugins-and-operation) adds vectors for documents you already have. Select an enabled space from an active ingestion plugin. A space marked `evaluation` can collect vectors while the `served` space answers searches.
+A [backfill](/overview/glossary) adds vectors for documents you already have. Select an enabled space from an active ingestion plugin. A space marked `evaluation` can collect vectors while the `served` space answers searches.
 
 A backfill fills the existing index. A rebuild prepares a replacement before switching search to it.
 
@@ -47,11 +47,25 @@ Repeat the same scope and key with `dry_run: false`. Add `confirm_cost: true` if
 Inspect `versions_done` and `versions_skipped` in the operation's counters. A document can be skipped if its passages would be cut differently, since changing existing cuts needs a rebuild. Read `GET /v0/corpora/{corpus_id}/vector-spaces` with the `corpora:read` key. Wait for a known, refreshed snapshot and check that the covered segments match the total for the target space.
 </Step>
 <Step title="Switch search">
-For a new space of the same plugin, send `POST /v0/admin/spaces/{vector_space_id}/promote` with an empty JSON object. Follow `Location` with the `plugins:admin` key. Promotion checks coverage across the deployment. Fill any affected Corpus that still has gaps, then retry. You can promote the previous space again while it remains enabled and covered.
+For a new space of the same plugin, send `POST /v0/admin/spaces/{vector_space_id}/promote` with an empty JSON object. Follow `Location` with the `plugins:admin` key. Promotion checks coverage across the deployment. Fill any affected Corpus that still has gaps, then retry. To switch back, see [Go back to the previous space](#go-back-to-the-previous-space).
 
-For a different ingestion plugin, [activate its registration after checking coverage](/operate/manage-plugins#promote-an-evaluation-plugin). After the switch, check that semantic hits report the intended `vector_space_id`.
+To switch to another ingestion plugin, follow [Fill and promote another plugin](#fill-and-promote-another-plugin).
 </Step>
 </Steps>
+
+### Backfill check it worked
+
+After switching search, list the spaces for every affected Corpus. The intended space should have `role: "served"` and a current coverage snapshot with every segment covered. Run your saved meaning searches with `mode: "semantic"` and check that the expected hits report the intended `vector_space_id`.
+
+## Fill and promote another plugin
+
+Enable the incoming ingestion plugin for evaluation so it can prepare data while the current plugin serves search. [Backfill](#fill-a-vector-space) each affected Corpus using the incoming `registration_id` and its primary space in `spaces`. Once coverage is complete, [activate the incoming registration](/operate/manage-plugins#promote-an-evaluation-plugin).
+
+If backfill returns `rebuild_required`, [rebuild the collection](#rebuild-a-collection) to update an index that predates named vector spaces. After the switch, [check the space and search results](#backfill-check-it-worked) before retiring the old plugin.
+
+## Go back to the previous space
+
+For spaces owned by the same plugin, promote the previous space again while it remains enabled and has complete coverage. If you switched ingestion plugins, [restore the saved plan](/operate/manage-plugins#roll-back). Check meaning search again and [move meaning alerts](#move-meaning-alerts) after the switch.
 
 ## Rebuild a collection
 

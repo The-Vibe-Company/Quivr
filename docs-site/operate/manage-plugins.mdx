@@ -5,7 +5,7 @@ description: "Enable, upgrade, disable and roll back plugins in a running Quivr 
 
 Run a plugin at an address Quivr can reach, then tell Quivr which jobs to send it. For an upgrade, start the new version beside the old one so you can switch back if needed.
 
-A [pin](/overview/glossary#plugins-and-operation) is an entry in the startup configuration. A registration is Quivr's saved record of a plugin build, including its address and settings. The active plan lists the registrations Quivr uses for each job.
+A [pin](/overview/glossary) is an entry in the startup configuration. A registration is Quivr's saved record of a plugin build, including its address and settings. The active plan lists the registrations Quivr uses for each job.
 
 ## Pin a plugin
 
@@ -26,7 +26,7 @@ A pin can also include `configuration` for plugin settings, `routes` for file fo
 
 ## Steps
 
-Use a key with `plugins:admin`. When `admin_listen` is set, use the private listener and a key from `admin_keys` for `/v0/admin/*`. Read `/v0/operations/{operation_id}` on the regular API with a separate `plugins:admin` key from `keys` for activation, rollback or space promotion. Registry changes affect the whole deployment. To inspect plugin statistics, use an `observability:read` key that grants every Corpus in its Organization. A [Corpus](/overview/glossary#content) is a collection of documents.
+Use a key with `plugins:admin`. When `admin_listen` is set, use the private listener and a key from `admin_keys` for `/v0/admin/*`. Read `/v0/operations/{operation_id}` on the regular API with a separate `plugins:admin` key from `keys` for activation, rollback or space promotion. Registry changes affect the whole deployment. To inspect plugin statistics, use an `observability:read` key that grants every Corpus in its Organization. A [Corpus](/overview/glossary) is a collection of documents.
 
 Record the current plan before activating, and keep its plugins reachable so you can restore it.
 
