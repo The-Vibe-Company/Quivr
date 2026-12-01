@@ -41,13 +41,16 @@ Field semantics:
     every server/plugin knob that changes the reranker score distribution the
     floors are fitted on -- ``reranker_quant`` (RERANKER_QUANT),
     ``reranker_compile`` (RERANKER_COMPILE), ``reranker_funnel``
-    (RERANKER_FUNNEL), ``mm_aspect_verify`` (MM_ASPECT_VERIFY x the per-request
-    ``aspect_verify`` opt-in), ``mm_weak_caption_image_only``
-    (MM_WEAK_CAPTION_IMAGE_ONLY x the per-request opt-in), ``mm_image_max_edge``
-    (MM_IMAGE_MAX_EDGE), ``modality_calibration`` (modality centering),
-    ``rerank_multimodal_scale`` / ``rerank_multimodal_bias`` (the VLM bridge)
-    and ``rerank_score_space``. Values are JSON scalars; ``null`` states that a
-    knob does not apply (e.g. no VLM). The CLI refuses a calibration whose
+    (RERANKER_FUNNEL), the VLM (``mm_reranker``, ``mm_instruction_sha``,
+    ``mm_image_max_edge``), ``mm_weak_caption_image_only``
+    (MM_WEAK_CAPTION_IMAGE_ONLY x the per-request opt-in), aspect verification
+    (``mm_aspect_verify``: MM_ASPECT_VERIFY x the per-request ``aspect_verify``
+    opt-in, plus ``mm_aspect_top_k``, ``mm_aspect_image_edge``,
+    ``mm_aspect_lambda``, ``mm_aspect_theta``, ``mm_aspect_instruction_sha``),
+    ``modality_calibration`` (modality centering), ``rerank_multimodal_scale`` /
+    ``rerank_multimodal_bias`` (the VLM bridge) and ``rerank_score_space``.
+    Values are JSON scalars; ``null`` states that a knob does not apply (e.g.
+    no VLM). The CLI refuses a calibration whose
     records do not state all of them (``unpinned_score_scale``), so a
     calibration fitted before a knob existed cannot be reused silently; pass
     ``--allow-unpinned-score-scale`` only for legacy research inputs (the
@@ -91,16 +94,23 @@ REQUIRED_PIPELINE_KEYS = ('reranker', 'instruction_sha', 'top_k', 'embedder')
 # PipelineSpec.extra, so they are part of pipeline_hash, and a calibration that does not state them is
 # refused by the CLI (and by calibrate(require_score_scale=True)).
 SCORE_SCALE_PIPELINE_KEYS = (
-    'reranker_quant',
-    'reranker_compile',
-    'reranker_funnel',
-    'mm_aspect_verify',
-    'mm_weak_caption_image_only',
-    'mm_image_max_edge',
-    'modality_calibration',
-    'rerank_multimodal_scale',
+    'reranker_quant',               # RERANKER_QUANT
+    'reranker_compile',             # RERANKER_COMPILE
+    'reranker_funnel',              # RERANKER_FUNNEL
+    'mm_reranker',                  # MM_RERANKER_MODEL (+ revision): the VLM itself
+    'mm_instruction_sha',           # rerank_multimodal_instruction sent to the VLM
+    'mm_image_max_edge',            # MM_IMAGE_MAX_EDGE / max_image_edge
+    'mm_weak_caption_image_only',   # MM_WEAK_CAPTION_IMAGE_ONLY ceiling x per-request opt-in
+    'mm_aspect_verify',             # MM_ASPECT_VERIFY ceiling x per-request aspect_verify
+    'mm_aspect_top_k',              # MM_ASPECT_TOP_K
+    'mm_aspect_image_edge',         # MM_ASPECT_IMAGE_EDGE
+    'mm_aspect_lambda',             # MM_ASPECT_LAMBDA
+    'mm_aspect_theta',              # MM_ASPECT_THETA
+    'mm_aspect_instruction_sha',    # MM_ASPECT_INSTRUCTION
+    'modality_calibration',         # per-modality centering of dense scores
+    'rerank_multimodal_scale',      # VLM -> text affine bridge
     'rerank_multimodal_bias',
-    'rerank_score_space',
+    'rerank_score_space',           # logit | probability
 )
 CAL_SPLITS = frozenset({'cal', 'calibration', 'train', 'dev', 'working'})
 EVAL_SPLITS = frozenset({'eval', 'heldout', 'held_out', 'test', 'val', 'validation'})
@@ -128,9 +138,10 @@ def _is_finite_number(value: Any) -> bool:
 
 
 def _is_score_scale_value(value: Any) -> bool:
-    if value is None or type(value) in (str, bool):
+    # Any JSON int is exact (and hashes exactly); math.isfinite would overflow on a huge one.
+    if value is None or type(value) in (str, bool, int):
         return True
-    return _is_finite_number(value)
+    return type(value) is float and math.isfinite(value)
 
 
 def _validate_alpha(alpha: float) -> Fraction:
@@ -445,7 +456,10 @@ def _infer_pipeline_from_eval_run(
     if isinstance(system_entry.get('pipeline'), dict):
         merged.update(system_entry['pipeline'])
     if pipeline_override:
-        merged.update({k: v for k, v in pipeline_override.items() if v is not None})
+        # A null override means "keep the artifact's value", except for a score-scale knob, where
+        # null is the explicit "does not apply" fingerprint value.
+        merged.update({k: v for k, v in pipeline_override.items()
+                       if v is not None or k in SCORE_SCALE_PIPELINE_KEYS})
 
     missing = [k for k in REQUIRED_PIPELINE_KEYS if k not in merged]
     if missing:

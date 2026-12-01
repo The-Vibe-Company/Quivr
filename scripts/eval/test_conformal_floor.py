@@ -28,7 +28,14 @@ SCORE_SCALE = {
     'reranker_quant': 'bf16',
     'reranker_compile': False,
     'reranker_funnel': None,
+    'mm_reranker': 'Qwen/Qwen3-VL-Reranker-2B@rev-a',
+    'mm_instruction_sha': '0f8c3d7b2a9e',
     'mm_aspect_verify': False,
+    'mm_aspect_top_k': 8,
+    'mm_aspect_image_edge': 640,
+    'mm_aspect_lambda': 1.0,
+    'mm_aspect_theta': 0.0,
+    'mm_aspect_instruction_sha': '9a8b7c6d5e4f',
     'mm_weak_caption_image_only': False,
     'mm_image_max_edge': 512,
     'modality_calibration': 'minmax',
@@ -41,7 +48,14 @@ SCORE_SCALE_CHANGED = {
     'reranker_quant': 'fp8',
     'reranker_compile': True,
     'reranker_funnel': 'Qwen/Qwen3-Reranker-0.6B:30:5',
+    'mm_reranker': None,
+    'mm_instruction_sha': '111111111111',
     'mm_aspect_verify': True,
+    'mm_aspect_top_k': 16,
+    'mm_aspect_image_edge': 768,
+    'mm_aspect_lambda': 3.0,
+    'mm_aspect_theta': 0.5,
+    'mm_aspect_instruction_sha': '222222222222',
     'mm_weak_caption_image_only': True,
     'mm_image_max_edge': 640,
     'modality_calibration': 'carz_moor_gap',
@@ -296,7 +310,8 @@ class ScoreScaleFingerprintTest(unittest.TestCase):
         self.assertEqual(set(SCORE_SCALE_CHANGED), set(cf.SCORE_SCALE_PIPELINE_KEYS))
         for key in ('reranker_quant', 'reranker_compile', 'reranker_funnel', 'mm_aspect_verify',
                     'mm_weak_caption_image_only', 'mm_image_max_edge', 'modality_calibration',
-                    'rerank_multimodal_scale', 'rerank_multimodal_bias'):
+                    'rerank_multimodal_scale', 'rerank_multimodal_bias', 'mm_reranker', 'mm_aspect_top_k',
+                    'mm_aspect_image_edge', 'mm_aspect_lambda', 'mm_aspect_theta', 'mm_aspect_instruction_sha'):
             self.assertIn(key, cf.SCORE_SCALE_PIPELINE_KEYS)
         self.assertEqual(PINNED_PIPELINE.missing_score_scale_keys(), [])
         PINNED_PIPELINE.require_score_scale()
@@ -347,9 +362,13 @@ class ScoreScaleFingerprintTest(unittest.TestCase):
         for bad in ({'x': 1}, [1], float('nan'), float('inf')):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 cf.PipelineSpec.from_dict({**PINNED_PIPELINE.to_canonical_dict(), 'reranker_quant': bad})
-        for good in (None, 'fp8', True, 0, -1.5):
+        for good in (None, 'fp8', True, 0, -1.5, 10 ** 400):
             with self.subTest(good=good):
                 cf.PipelineSpec.from_dict({**PINNED_PIPELINE.to_canonical_dict(), 'rerank_multimodal_bias': good})
+        # A huge JSON integer is a valid (exact) value, never an OverflowError from the CLI.
+        huge = json.loads('{"x": 1' + '0' * 400 + '}')['x']
+        spec = cf.PipelineSpec.from_dict({**PINNED_PIPELINE.to_canonical_dict(), 'mm_aspect_top_k': huge})
+        self.assertEqual(len(spec.pipeline_hash()), 64)
         # Unrelated extra keys keep their existing free-form behaviour.
         cf.PipelineSpec.from_dict({**PINNED_PIPELINE.to_canonical_dict(), 'notes': {'free': ['form']}})
 
@@ -398,6 +417,35 @@ class EvalRunReaderAndCLITest(unittest.TestCase):
             self.assertAlmostEqual(by_id['q2'].top1_carz, 2.1)
             self.assertEqual(by_id['q1'].pipeline.embedder, 'google/embeddinggemma-2')
             self.assertEqual(by_id['q1'].pipeline_hash, by_id['q2'].pipeline_hash)
+            self.assertEqual(by_id['q1'].pipeline.missing_score_scale_keys(), list(cf.SCORE_SCALE_PIPELINE_KEYS))
+
+            # --pipeline pins the score-scale knobs; an explicit null ("does not apply") survives the
+            # override, while a null core field still means "keep the artifact's value".
+            override = {**SCORE_SCALE, 'reranker_funnel': None, 'mm_reranker': None, 'embedder': None}
+            pinned = cf.load_eval_run_records(run_dir, pipeline_override=override)
+            spec = pinned[0].pipeline
+            self.assertEqual(spec.missing_score_scale_keys(), [])
+            self.assertIsNone(spec.extra['reranker_funnel'])
+            self.assertIsNone(spec.extra['mm_reranker'])
+            self.assertEqual(spec.embedder, 'google/embeddinggemma-2')
+            spec.require_score_scale()
+            # Through the CLI: pinned, the run passes the fingerprint gate (and two queries are then too
+            # few to calibrate); unpinned, it is refused before any fit.
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = cf.main(['--input', str(run_dir), '--pipeline', json.dumps(override),
+                                '--json-out', str(run_dir / 'cal.json')])
+            self.assertEqual(code, 2)
+            cal = json.loads((run_dir / 'cal.json').read_text(encoding='utf-8'))
+            self.assertEqual((cal['refusal_code'], cal['score_scale_pinned']), ('insufficient_samples', True))
+            self.assertEqual({k: cal['pipeline'][k] for k in SCORE_SCALE},
+                             {**SCORE_SCALE, 'reranker_funnel': None, 'mm_reranker': None})
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code = cf.main(['--input', str(run_dir), '--json-out', str(run_dir / 'unpinned.json')])
+            self.assertEqual(code, 2)
+            self.assertIn('unpinned_score_scale', err.getvalue())
+            self.assertFalse((run_dir / 'unpinned.json').exists())
 
     def test_cli_smoke_on_example_fixture_and_refusal_exit_code(self):
         legacy_path = EXAMPLE_DIR / 'calibration_sample.jsonl'
