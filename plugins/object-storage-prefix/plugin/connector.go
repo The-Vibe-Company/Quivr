@@ -32,7 +32,7 @@ type checkpoint struct {
 	Pending        []pendingPair `json:"pending,omitempty"`
 	// Attached are recently paired media files whose own listing may be
 	// ahead.
-	Attached []string `json:"attached,omitempty"`
+	Attached []attachedPair `json:"attached,omitempty"`
 }
 
 type objectRef struct {
@@ -192,6 +192,11 @@ func decodeCheckpoint(req *quivrplugin.FetchRequest, c prefixConfig) (checkpoint
 	if cp.PairsDone < 0 || cp.DocumentsAlone < 0 || len(cp.Pending) > maxPending || len(cp.Attached) > maxAttached {
 		return cp, time.Time{}, quivrplugin.SourceError("invalid_checkpoint", "prefix checkpoint is invalid")
 	}
+	for _, a := range cp.Attached {
+		if a.ETag == "" || a.DocumentETag == "" || !c.isMedia(a.Media) || !c.isDocument(a.Document) || !c.acceptsKey(a.Document) {
+			return cp, time.Time{}, quivrplugin.SourceError("invalid_checkpoint", "an attached sidecar pair of the checkpoint is invalid for this configuration")
+		}
+	}
 	for _, w := range cp.Pending {
 		valid := len(w.Media) > 0 && len(w.Media) <= maxPendingMedia
 		for _, key := range w.Media {
@@ -306,7 +311,8 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 			processed = i + 1
 			continue
 		}
-		if pairs.paired[obj.Key] || pairs.skipsLoneMedia(obj.Key) {
+		skip, repair := pairs.loneMedia(obj.Key, obj.ETag)
+		if pairs.paired[obj.Key] || skip {
 			// Attached to a document of this page already, or left for one.
 			cp.ObjectsSkipped++
 			advanceCheckpoint(&cp, c.CheckpointMode, obj)
@@ -371,6 +377,22 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 			advanceCheckpoint(&cp, c.CheckpointMode, obj)
 			processed = i + 1
 			continue
+		}
+		if repair != nil {
+			// New bytes of a paired media file pair again with their
+			// document; if it changed since, the file is a lone media file.
+			handled, err := pairs.repair(ctx, *repair, object{key: obj.Key, etag: obj.ETag, mediaType: mt, data: data})
+			if err != nil {
+				return nil, err
+			}
+			if handled || pairs.skipsAllLoneMedia() {
+				if !handled {
+					cp.ObjectsSkipped++
+				}
+				advanceCheckpoint(&cp, c.CheckpointMode, obj)
+				processed = i + 1
+				continue
+			}
 		}
 		if c.isDocument(obj.Key) {
 			handled, err := pairs.document(ctx, object{key: obj.Key, etag: obj.ETag, mediaType: mt, data: data})

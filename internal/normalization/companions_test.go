@@ -208,7 +208,7 @@ func TestUnverifiedCompanionFailsTheVersion(t *testing.T) {
 	}
 	fallback := g.store.saved["version_1"]
 	var m content.Manifest
-	if err := json.Unmarshal(g.blobs.objects[fallback.Manifest.Key], &m); err != nil || fallback.Outcome != content.OutcomeFallback || len(m.Parts) != 1 || m.Parts[0].Role != "body" {
+	if err := json.Unmarshal(g.blobs.objects[fallback.Manifest.Key], &m); err != nil || fallback.Outcome != content.OutcomeFallback || fallback.Failure == nil || fallback.Failure.Code != normalization.CodeInputUnverified || len(m.Parts) != 1 || m.Parts[0].Role != "body" {
 		t.Fatalf("fallback %+v publishes %+v (%v); want only the body", fallback, m.Parts, err)
 	}
 }

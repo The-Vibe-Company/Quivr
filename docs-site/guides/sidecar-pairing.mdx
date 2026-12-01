@@ -83,13 +83,13 @@ them with your own:
 | --- | --- |
 | Media file, then document | The media file is ingested alone, then the paired Version replaces it. |
 | Document, then media file, with `wait_seconds` set | The document waits in the connector checkpoint. When the file appears within the wait, the pair is ingested once. |
-| Document, then media file, with `wait_seconds: 0` | The document is ingested alone under the media file's Record Key; the media file is then ingested alone as an older Version and never paired. |
+| Document, then media file, with `wait_seconds: 0` | The document is ingested alone under the media file's Record Key, and the media file is never paired: it is ingested alone as an older Version, or skipped when `ingest_lone_media` is false. |
 | Media file without a document | It is ingested alone, as without `sidecars` (unless `ingest_lone_media` is false). |
 | Document whose media file never arrives | After `wait_seconds`, it is ingested alone under the media file's Record Key. |
 | Document that names no file of the bucket | It is ingested as an ordinary object, under its own key. |
 
-At most 64 documents wait at a time; beyond that, a document is ingested
-alone at once. The paired item's Source Position is placed above any position
+At most 64 documents, and 32 KiB of waiting state in the checkpoint, wait at
+a time; beyond either limit, a document is ingested alone at once. The paired item's Source Position is placed above any position
 of a lone media file, so re-reading the bucket never makes the image-only
 Version current again. Collecting the same objects again changes nothing. A changed document
 or media file becomes a new Version. The instance's health diagnostics count

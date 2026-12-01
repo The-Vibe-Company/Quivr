@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -110,31 +111,61 @@ func (c prefixConfig) isDocument(key string) bool {
 	return c.Sidecars != nil && matchesAny(c.Sidecars.documents, key)
 }
 
-// skipsLoneMedia reports whether a media file read on its own is left to
-// its document: when a document attached it recently or waits for it, and
-// for every media file when ingest_lone_media is false. A lone item would
-// only be an older Version of the pair.
-func (p *pairing) skipsLoneMedia(key string) bool {
+// attachedPair is a recently paired media file, with the document it was
+// paired with, kept so that its own later listing is not ingested alone.
+type attachedPair struct {
+	Media        string `json:"media"`
+	ETag         string `json:"etag"`
+	Document     string `json:"document"`
+	DocumentETag string `json:"document_etag"`
+}
+
+// loneMedia decides a media file read on its own. It is skipped when it is
+// the bytes a document attached recently, when a waiting document names it,
+// or for every media file when ingest_lone_media is false: a lone item would
+// only be an older Version of the pair. When a document attached other
+// bytes under that key, repair is that pair, to pair the new bytes again.
+func (p *pairing) loneMedia(key, etag string) (skip bool, repair *attachedPair) {
 	if !p.c.isMedia(key) {
-		return false
+		return false, nil
 	}
-	if l := p.c.Sidecars.IngestLoneMedia; l != nil && !*l {
-		return true
-	}
-	for i, m := range p.cp.Attached {
-		if m == key {
+	for i, a := range p.cp.Attached {
+		if a.Media == key {
 			p.cp.Attached = append(p.cp.Attached[:i:i], p.cp.Attached[i+1:]...)
-			return true
+			if a.ETag == etag {
+				return true, nil
+			}
+			return false, &a
 		}
+	}
+	if p.skipsAllLoneMedia() {
+		return true, nil
 	}
 	for _, w := range p.cp.Pending {
-		for _, m := range w.Media {
-			if m == key {
-				return true
-			}
+		if slices.Contains(w.Media, key) {
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
+}
+
+func (p *pairing) skipsAllLoneMedia() bool {
+	l := p.c.Sidecars.IngestLoneMedia
+	return l != nil && !*l
+}
+
+// repair pairs the new bytes of a media file with the document it was
+// paired with; false when that document changed or disappeared since.
+func (p *pairing) repair(ctx context.Context, a attachedPair, media object) (bool, error) {
+	data, contentType, err := p.store.get(ctx, a.Document, a.DocumentETag, p.c.MaxObjectBytes)
+	if errors.Is(err, errObjectMissing) || errors.Is(err, errObjectChanged) || errors.Is(err, errObjectTooLarge) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	doc := object{key: a.Document, etag: a.DocumentETag, mediaType: p.c.resolveMediaType(a.Document, contentType), data: data}
+	return true, p.emit(doc, media.key, &media)
 }
 
 // isMedia reports whether key is an object a document may attach: one the
@@ -334,7 +365,7 @@ func (p *pairing) emit(doc object, mediaKey string, media *object) error {
 		identity += ":" + media.etag + ":" + mediaDigest
 		p.paired[mediaKey] = true
 		p.cp.PairsDone++
-		p.cp.Attached = append(p.cp.Attached, mediaKey)
+		p.cp.Attached = append(p.cp.Attached, attachedPair{Media: mediaKey, ETag: media.etag, Document: doc.key, DocumentETag: doc.etag})
 		if len(p.cp.Attached) > maxAttached {
 			p.cp.Attached = p.cp.Attached[len(p.cp.Attached)-maxAttached:]
 		}

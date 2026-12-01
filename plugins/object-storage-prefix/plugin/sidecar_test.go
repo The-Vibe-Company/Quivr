@@ -208,6 +208,26 @@ func TestSidecarPairsADocumentWithItsMediaInEitherArrivalOrder(t *testing.T) {
 			t.Fatalf("the lone media file read after its pair (position %s) would replace it (position %s)", later.Items[0].SourcePosition, paired.Items[0].SourcePosition)
 		}
 	})
+
+	t.Run("media file overwritten after its pair", func(t *testing.T) {
+		s3 := newFakeS3()
+		srv := httptest.NewServer(s3)
+		defer srv.Close()
+		media.LastModified = t0
+		s3.objects[media.Key], s3.objects[documentKey] = media, document(srv.URL, t0)
+		cfg := sidecarConfigFor(srv.URL, nil)
+		cfg["checkpoint_mode"], cfg["batch_size"] = "key", 1
+		run := newSidecarRun(t, cfg, t0)
+		first := run.fetch(t0)
+		s3.objects[media.Key] = fakeObj{Key: media.Key, ETag: `"m2"`, LastModified: t0, ContentType: "image/jpeg", Body: []byte("retouched pixels")}
+		again := run.fetch(t0)
+		if shapes(first)[0] != pairShape || len(again.Items) != 1 || shapes(again)[0] != pairShape || run.open(again.Items[0].Attachments[1]) != "retouched pixels" {
+			t.Fatalf("an overwritten media file was not paired again: %v then %v", shapes(first), shapes(again))
+		}
+		if position(t, again.Items[0]).Cmp(position(t, first.Items[0])) <= 0 || again.Items[0].Revision == first.Items[0].Revision {
+			t.Fatalf("the new pair does not replace the first: positions %s then %s", first.Items[0].SourcePosition, again.Items[0].SourcePosition)
+		}
+	})
 }
 
 // A document whose media file never arrives is ingested alone, under the

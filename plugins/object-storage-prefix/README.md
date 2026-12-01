@@ -62,13 +62,15 @@ thumbnails of its own normalizer ([ADR 0011](../../docs/adr/0011-companion-blobs
   position plus 10^255, and with `sidecars` lone positions are bounded to 255
   digits. A lone media file read before or after its document is therefore
   never the current Version. The checkpoint also remembers the last 64
-  attached media files, so their own listing is skipped. Document-first
+  attached media files with their documents: their own listing is skipped,
+  and a media file overwritten since is paired again with its document. Document-first
   arrival needs `wait_seconds` to cover the delay between the uploads. A
   document whose media file is missing then waits in the checkpoint until the
   file appears or `wait_seconds` pass, and is then ingested alone under the
   media file's Record Key. With `wait_seconds: 0`, or when 64 documents (32 KiB)
   already wait, it is ingested alone at once. A media file that arrives later
-  is then ingested alone as an older Version and never paired.
+  is then never paired: it is ingested alone as an older Version, or skipped
+  when `ingest_lone_media` is false.
 - **Backfills.** Set `ingest_lone_media: false` when every media file has a
   document and the media files may be listed after their documents, as in key
   order. Otherwise each such media file also becomes an older, superseded
