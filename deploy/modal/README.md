@@ -154,7 +154,7 @@ INFERENCE_MIN_CONTAINERS=1 INFERENCE_MAX_CONTAINERS=1 RERANKER_MODEL=Qwen/Qwen3-
   MM_RERANKER_MODEL=Qwen/Qwen3-VL-Reranker-2B MM_PREFIX_CACHE=0 MM_IMAGE_MAX_EDGE=320 modal deploy deploy/modal/inference_h100.py
 ```
 
-Use 320 px for speed or 512 px for maximum captionless detail. On one H100 80 GB with torch 2.8 and
-torchao 0.13, compiled 4B BF16 ran at 70.6 ms at K=20 (0 NaNs, Spearman 0.9998). EmbeddingGemma 2,
-4B and VL-2B together used 13.0 GB. Keep EmbeddingGemma 2 and VL-2B in BF16. For FP8 on the text
-reranker use torchao `PerTensor` W8A8. `PerRow` produces NaNs. [Optional settings](inference_h100.py).
+Use 320 px for speed or the 512 px default for more captionless detail. The supported range is 256–1024 px.
+On one H100 80 GB (torch 2.8, torchao 0.13), compiled 4B BF16 took 70.6 ms at K=20 (0 NaNs, Spearman 0.9998).
+The bakeoff recorded 13.0 GB with all three models loaded. Budget about 16–19 GB for the full runtime.
+Keep EmbeddingGemma 2 and VL-2B in BF16. Text reranker FP8 uses `PerTensor` W8A8. `PerRow` produces NaNs.
