@@ -578,38 +578,48 @@ func shouldAbstainWithVLM(bundles []*recordBundle, cfg configuration, rawVLM map
 	return true
 }
 
-// finalizeDeepCutoffsWithVLM applies zero-relevance abstention (including the
-// optional raw VLM rescue floor) and then the calibrated relevance floor / tail
-// drop gap cutoff, never dropping pinned (preserve_rank) Records as tail. When
-// both knobs are 0 and nothing is pinned it delegates directly to
-// finalizeDeepCutoffs.
-func finalizeDeepCutoffsWithVLM(
+// softAbstentionMarker is a stable suffix on every hit of a soft-abstained page.
+const softAbstentionMarker = " [newsroom:low_confidence=abstained]"
+
+func finalizeDeepResults(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
 	cfg configuration,
 	bundles []*recordBundle,
 	rawVLM map[*recordBundle]float64,
 	pinned map[*recordBundle]bool,
-) []*recordBundle {
-	if !(cfg.TailDropGap > 0) && !(cfg.RerankMultimodalRescueFloor > 0) && len(pinned) == 0 {
-		return finalizeDeepCutoffs(ctx, req, cfg, bundles)
-	}
+	fastPage []*recordBundle,
+	softPage *quivrplugin.SearchAnswer,
+) *quivrplugin.SearchAnswer {
 	if shouldAbstainWithVLM(bundles, cfg, rawVLM) {
-		if req != nil && req.Logger() != nil {
+		if req.Logger() != nil {
 			req.Logger().InfoContext(ctx, "newsroom zero-relevance abstention",
 				"component", "newsroom.retrieve",
 				"candidates", len(bundles),
 				"abstention_logit_floor", *cfg.AbstentionLogitFloor,
 				"abstention_carz_floor", cfg.AbstentionCARZFloor,
-				"rerank_multimodal_rescue_floor", cfg.RerankMultimodalRescueFloor)
+				"rerank_multimodal_rescue_floor", cfg.RerankMultimodalRescueFloor,
+				"soft_abstention", softPage != nil)
 		}
-		return nil
+		if softPage != nil {
+			for i := range softPage.Ranking {
+				softPage.Ranking[i].Explanation += softAbstentionMarker
+			}
+			return softPage
+		}
+		return quivrplugin.Rank()
 	}
-	return applyRelevanceCutoffWithVLM(bundles, cfg, rawVLM, pinned)
+	var eligible []*recordBundle
+	if cfg.TailDropGap > 0 || cfg.RerankMultimodalRescueFloor > 0 || len(pinned) > 0 {
+		eligible = applyRelevanceCutoffWithVLM(bundles, cfg, rawVLM, pinned)
+	} else {
+		eligible = applyRelevanceCutoff(bundles, cfg)
+	}
+	return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix), req.Limit)
 }
 
 // fillShortDeepResults keeps the eligible deep prefix and fills from the
-// returned fast page. An empty ranking is the cutoff's abstention decision.
+// returned fast page. Cutoff fill needs at least one surviving deep hit.
 func fillShortDeepResults(eligible, fastPage []*recordBundle, limit, minPrefix int) []*recordBundle {
 	if len(eligible) < max(1, minPrefix) || len(eligible) >= limit || len(fastPage) == 0 {
 		return eligible

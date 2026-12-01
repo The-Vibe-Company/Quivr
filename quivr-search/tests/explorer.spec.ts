@@ -694,7 +694,14 @@ test("l’Explorer affiche les miniatures, les faits EXIF/IPTC, le filtre de mod
   await expect(modality.getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
   await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveText([/Harbor at dawn/]);
   await expect(rows(page)).toHaveCount(0);
-  await page.reload();
+  const closestNotice = page.getByRole("heading", { name: "Aucune correspondance exacte" });
+  await expect(closestNotice).toBeHidden();
+  engine.explorer.lowConfidence = true;
+  await page.goto("/?view=explorer&corpora=wires&modality=image&q=quay");
+  await expect(closestNotice).toBeVisible();
+  await expect(page.getByText("Voici les images les plus proches.")).toBeVisible();
+  await expect(page.getByRole("region", { name: "Images trouvées" }).locator(".photo-card")).toHaveText([/Harbor at dawn/]);
+  engine.explorer.lowConfidence = false;
   await expect(modality.getByRole("button", { name: "Images" })).toHaveAttribute("aria-pressed", "true");
 
   // Textes: the reading room again, texts alone.

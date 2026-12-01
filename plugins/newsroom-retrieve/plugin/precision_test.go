@@ -355,6 +355,7 @@ func TestRelevanceCutoffMinKeepZeroCanEmpty(t *testing.T) {
 func TestDeepCutoffFill(t *testing.T) {
 	const limit = 3
 	const fill = `,"relevance_cutoff_fill":true`
+	const soft = `,"soft_abstention":true`
 	for _, tc := range []struct {
 		name, layout, winner string
 		scope                []string
@@ -372,35 +373,60 @@ func TestDeepCutoffFill(t *testing.T) {
 				})
 				config := fmt.Sprintf(`,"rerank_score_space":%q,"rerank_ranking":"rerank_only","relevance_floor":0.5,"relevance_cutoff_conf":0.6,"relevance_cutoff_min_keep":0,"abstention_logit_floor":0.5,"abstention_carz_floor":20`, space)
 				ranker := retriever{client: newRerankHTTPClient()}
-				run := func(req *quivrplugin.SearchRequest) []string {
+				run := func(req *quivrplugin.SearchRequest) *quivrplugin.SearchAnswer {
 					t.Helper()
 					answer, err := ranker.Search(t.Context(), req)
 					if err != nil {
 						t.Fatal(err)
 					}
-					return rankIDs(answer)
+					return answer
 				}
 
 				fast := poolRequest(tei.srv.URL, config+fill, tc.layout, tc.scope, limit)
 				fast.Profile = "default"
-				fastIDs := run(fast)
+				fastPage := run(fast)
+				fastIDs := rankIDs(fastPage)
 				remaining := slices.DeleteFunc(fastIDs, func(id string) bool { return id == tc.winner })
 				if len(remaining) < limit-1 {
 					t.Fatalf("fixture needs two distinct fast candidates besides %s, got %v", tc.winner, remaining)
 				}
 				want := append([]string{tc.winner}, remaining[:limit-1]...)
-				if got := run(poolRequest(tei.srv.URL, config, tc.layout, tc.scope, limit)); !slices.Equal(got, want[:1]) {
+				if got := rankIDs(run(poolRequest(tei.srv.URL, config, tc.layout, tc.scope, limit))); !slices.Equal(got, want[:1]) {
 					t.Fatalf("omitted fill option must return only the candidate above the cutoff, got %v", got)
 				}
-				if got := run(poolRequest(tei.srv.URL, config+fill, tc.layout, tc.scope, limit)); !slices.Equal(got, want) {
+				if got := rankIDs(run(poolRequest(tei.srv.URL, config+fill, tc.layout, tc.scope, limit))); !slices.Equal(got, want) {
 					t.Fatalf("deep hit followed by remaining fast candidates: got %v, want %v", got, want)
 				}
 
 				rejectAll := newSigmoidTEI(t, func(string) float64 { return -8 })
-				if got := run(poolRequest(rejectAll.srv.URL, config+fill, tc.layout, tc.scope, limit)); len(got) != 0 {
-					t.Fatalf("rejected query must still abstain with fill enabled, got %v", got)
+				if got := run(poolRequest(rejectAll.srv.URL, config+fill, tc.layout, tc.scope, limit)); len(got.Ranking) != 0 {
+					t.Fatalf("rejected query must still abstain with fill enabled, got %v", rankIDs(got))
+				}
+				got := run(poolRequest(rejectAll.srv.URL, config+fill+soft, tc.layout, tc.scope, limit))
+				assertSoftAbstentionPage(t, fastPage, got, limit)
+
+				// Every verdict clears abstention but falls below the relevance floor.
+				score := newSigmoidTEI(t, func(string) float64 { return 2 })
+				cutoffOnly := fmt.Sprintf(`,"rerank_score_space":%q,"relevance_floor":10,"relevance_cutoff_conf":0.6,"relevance_cutoff_min_keep":0,"abstention_logit_floor":0.5`, space)
+				if got := run(poolRequest(score.srv.URL, cutoffOnly+fill+soft, tc.layout, tc.scope, limit)); len(got.Ranking) != 0 {
+					t.Fatalf("a relevance cutoff without abstention must stay empty, got %v", rankIDs(got))
 				}
 			})
+		}
+	}
+}
+
+func assertSoftAbstentionPage(t *testing.T, fast, soft *quivrplugin.SearchAnswer, limit int) {
+	t.Helper()
+	const marker = " [newsroom:low_confidence=abstained]"
+	if len(fast.Ranking) != limit || len(soft.Ranking) != limit {
+		t.Fatalf("expected %d fast hits and %d marked hits, got %v and %v", limit, limit, rankIDs(fast), rankIDs(soft))
+	}
+	for i, got := range soft.Ranking {
+		want := fast.Ranking[i]
+		want.Explanation += marker
+		if got != want {
+			t.Fatalf("hit %d must preserve the fast hit and append the marker: got %+v, want %+v", i, got, want)
 		}
 	}
 }
@@ -902,7 +928,7 @@ func TestPrecisionConfigDefaultsAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.AbstentionLogitFloor != nil || cfg.AbstentionCARZFloor != 4.2 || cfg.RerankMultimodalScale != 0 || cfg.RerankMultimodalBias != 0 ||
+	if cfg.SoftAbstention || cfg.AbstentionLogitFloor != nil || cfg.AbstentionCARZFloor != 4.2 || cfg.RerankMultimodalScale != 0 || cfg.RerankMultimodalBias != 0 ||
 		cfg.RerankQuerySnippets || cfg.RerankMetadataHeader || cfg.BM25SoftAndRatio != 0 || cfg.BM25SoftAndMinAspects != 3 ||
 		cfg.SplitVisualJointBuckets || cfg.CARZJointMu != 0.53 || cfg.CARZJointSigma != 0.032 ||
 		cfg.EntityGateMode != "single" || cfg.EntityGateProximity != 0 || cfg.NearDupJaccard != 0 || cfg.RelevanceCutoffMinKeep != 3 {
@@ -915,18 +941,19 @@ func TestPrecisionConfigDefaultsAndBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	for name, raw := range map[string]string{
-		"scale":       `{"rerank_multimodal_scale":-1}`,
-		"scale_hi":    `{"rerank_multimodal_scale":11}`,
-		"bias":        `{"rerank_multimodal_bias":31}`,
-		"abst":        `{"abstention_logit_floor":31}`,
-		"carz":        `{"abstention_carz_floor":-1}`,
-		"ratio":       `{"bm25_soft_and_ratio":1.5}`,
-		"min_aspects": `{"bm25_soft_and_min_aspects":1}`,
-		"joint_sigma": `{"carz_joint_sigma":0}`,
-		"joint_mu":    `{"carz_joint_mu":2}`,
-		"gate_mode":   `{"entity_gate_mode":"pairs"}`,
-		"proximity":   `{"entity_gate_proximity":3}`,
-		"near_dup":    `{"near_dup_jaccard":1.1}`,
+		"scale":                    `{"rerank_multimodal_scale":-1}`,
+		"scale_hi":                 `{"rerank_multimodal_scale":11}`,
+		"bias":                     `{"rerank_multimodal_bias":31}`,
+		"abst":                     `{"abstention_logit_floor":31}`,
+		"carz":                     `{"abstention_carz_floor":-1}`,
+		"soft_abstention_no_floor": `{"soft_abstention":true}`,
+		"ratio":                    `{"bm25_soft_and_ratio":1.5}`,
+		"min_aspects":              `{"bm25_soft_and_min_aspects":1}`,
+		"joint_sigma":              `{"carz_joint_sigma":0}`,
+		"joint_mu":                 `{"carz_joint_mu":2}`,
+		"gate_mode":                `{"entity_gate_mode":"pairs"}`,
+		"proximity":                `{"entity_gate_proximity":3}`,
+		"near_dup":                 `{"near_dup_jaccard":1.1}`,
 	} {
 		if _, err := readConfig(json.RawMessage(raw)); err == nil {
 			t.Fatalf("%s: expected invalid_configuration for %s", name, raw)

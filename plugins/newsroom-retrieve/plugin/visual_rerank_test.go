@@ -501,14 +501,14 @@ func TestRelevanceCutoffKeepsPinnedPreserveRankPhotos(t *testing.T) {
 			if name == "gap+prob" {
 				pool[0].RerankScore, pool[1].RerankScore = 0.95, 0.1
 			}
-			if got := recordIDs(finalizeDeepCutoffsWithVLM(context.Background(), nil, cfg, pool, nil, pinned)); got != "a,pinned" {
+			if got := recordIDs(applyRelevanceCutoffWithVLM(pool, cfg, nil, pinned)); got != "a,pinned" {
 				t.Fatalf("kept %s, want a,pinned", got)
 			}
 			pool, _ = build()
 			if name == "gap+prob" {
 				pool[0].RerankScore, pool[1].RerankScore = 0.95, 0.1
 			}
-			if got := recordIDs(finalizeDeepCutoffsWithVLM(context.Background(), nil, cfg, pool, nil, nil)); got != "a" {
+			if got := recordIDs(applyRelevanceCutoffWithVLM(pool, cfg, nil, nil)); got != "a" {
 				t.Fatalf("without pinning kept %s, want a", got)
 			}
 		})

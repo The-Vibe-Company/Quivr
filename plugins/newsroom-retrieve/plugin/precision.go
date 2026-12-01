@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"context"
 	"math"
 	"strings"
 	"unicode"
@@ -52,6 +51,9 @@ func validatePrecision(cfg *configuration) error {
 	if (cfg.AbstentionLogitFloor != nil && !(*cfg.AbstentionLogitFloor >= -30 && *cfg.AbstentionLogitFloor <= 30)) ||
 		!(cfg.AbstentionCARZFloor >= 0 && cfg.AbstentionCARZFloor <= 20) {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "abstention_logit_floor must be between -30 and 30 and abstention_carz_floor between 0 and 20")
+	}
+	if cfg.SoftAbstention && cfg.AbstentionLogitFloor == nil {
+		return quivrplugin.TerminalSearchError("invalid_configuration", "soft_abstention requires abstention_logit_floor")
 	}
 	if !(cfg.BM25SoftAndRatio >= 0 && cfg.BM25SoftAndRatio <= 1) || cfg.BM25SoftAndMinAspects < 2 || cfg.BM25SoftAndMinAspects > 32 {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "bm25_soft_and_ratio must be between 0 and 1 and bm25_soft_and_min_aspects between 2 and 32")
@@ -232,20 +234,4 @@ func shouldAbstain(bundles []*recordBundle, cfg configuration) bool {
 		}
 	}
 	return true
-}
-
-// finalizeDeepCutoffs applies the zero-relevance abstention and then the
-// calibrated relevance floor to the final ranking.
-func finalizeDeepCutoffs(ctx context.Context, req *quivrplugin.SearchRequest, cfg configuration, bundles []*recordBundle) []*recordBundle {
-	if shouldAbstain(bundles, cfg) {
-		if req != nil && req.Logger() != nil {
-			req.Logger().InfoContext(ctx, "newsroom zero-relevance abstention",
-				"component", "newsroom.retrieve",
-				"candidates", len(bundles),
-				"abstention_logit_floor", *cfg.AbstentionLogitFloor,
-				"abstention_carz_floor", cfg.AbstentionCARZFloor)
-		}
-		return nil
-	}
-	return applyRelevanceCutoff(bundles, cfg)
 }

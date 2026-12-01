@@ -881,6 +881,9 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
                 rank: 1,
                 score: 0.91,
                 modality: "image",
+                explanation: body.query === "harbor"
+                  ? "newsroom(asinh_rrf,legs=1) [newsroom:low_confidence=abstained]"
+                  : "newsroom(asinh_rrf,legs=1,tier=full)",
                 media: { part_key: "image", media_type: "image/jpeg", blob_id: "blob_rec_photo", width: 1600, height: 1200 },
               },
             ],
@@ -909,6 +912,7 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
   assert.equal(first.items[0].record_id, "rec_photo");
   assert.equal(first.items[0].media.blob_id, "blob_rec_photo");
   assert.equal(first.items[0].score, 0.91);
+  assert.equal(first.low_confidence, true);
   assert.deepEqual(first.excluded_corpora, [
     { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
   ]);
@@ -923,6 +927,7 @@ test("Explorer modality=image search isolates mixed corpora, caches rejections f
   assert.deepEqual(calls.at(-1).corpus_ids, ["photos"]);
   assert.deepEqual(calls.at(-1).filter, { modalities: ["image"] });
   assert.equal(second.items.length, 1);
+  assert.equal(second.low_confidence, undefined);
   assert.deepEqual(second.excluded_corpora, [
     { corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" },
   ]);
@@ -1531,7 +1536,15 @@ test("Explorer coalesced reads isolate caller aborts and avoid retrying failed o
   const missingSourceExplorer = createExplorer({
     upstream: async (path, _method, _body, _timeout, signal) => {
       if (path === "/v0/search") {
-        return { status: 200, data: { items: [{ record_id: "rec_gone", version_id: "ver_gone", rank: 1 }] } };
+        return {
+          status: 200,
+          data: {
+            items: [{
+              record_id: "rec_gone", version_id: "ver_gone", rank: 1,
+              explanation: "newsroom(asinh_rrf,legs=1) [newsroom:low_confidence=abstained]",
+            }],
+          },
+        };
       }
       if (path === "/v0/records/rec_gone") return { status: 404, data: { code: "not_found" } };
       if (path === "/v0/records/rec_gone/versions/ver_gone") {
@@ -1550,6 +1563,7 @@ test("Explorer coalesced reads isolate caller aborts and avoid retrying failed o
   });
   const emptyPage = await missingSourceExplorer.page(new URLSearchParams({ q: "gone" }));
   assert.deepEqual(emptyPage.items, []);
+  assert.equal(emptyPage.low_confidence, undefined);
   assert.equal(orphanedVersionAborted, true, "missing source must abort orphaned version prefetch instead of waiting");
 });
 
