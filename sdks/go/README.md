@@ -174,7 +174,7 @@ the final checkpoint, checks credentials, error classes and invalid requests,
 and fails when a credential value appears in an answer or in your plugin's
 output. CI certifies the sample and publishes its report as the
 `go-connector-contract-report` artifact. To run it in Quivr, pin it as in
-[Run a connector plugin](https://docs.quivr.thevibecompany.co/plugins/pin).
+[Run a connector plugin](https://docs.quivr.thevibecompany.co/operate/manage-plugins#pin-a-plugin).
 
 ## Normalizers and alert rules
 

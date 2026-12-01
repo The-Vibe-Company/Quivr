@@ -1,0 +1,601 @@
+---
+title: "Manage plugins"
+description: "Replace a plugin while Quivr runs, check the new one before it serves, and roll back if needed."
+keywords: ["plugin registry", "activate", "rollback", "pipeline plan", "plugins:admin", "upgrade", "zero downtime"]
+---
+
+Run the new plugin beside the old one, let Quivr check it, then activate it without restarting Quivr. Keep the old process running until its work drains; if needed, roll back after Quivr checks the returning plugins.
+
+For a first installation through configuration, use [Pin a plugin](#pin-a-plugin). The examples here use the plugin from [Write an ingestion plugin](/plugins/write-an-ingestion-plugin); replace its manifest, address and settings with yours.
+
+**On this page**
+
+- [Steps](#steps): register the new version, let Quivr check it, activate it, and stop the old one once it drains. [Roll back](#roll-back) if it misbehaves.
+- [Plugin lifecycle](#plugin-lifecycle) and [work pinned to a version](#work-finishes-on-the-version-it-started-with): when an old version may stop.
+- Other cases: [change a chunking or embedding recipe](#change-a-chunking-or-embedding-recipe), [redeploy a configured build](#redeploy-a-configured-build), [promote an evaluation plugin](#promote-an-evaluation-plugin), [alert rules](#upgrade-an-alert-rule) and [vector spaces](#fill-a-new-vector-space).
+- Background: [restarts](#restarts-during-an-upgrade), [the configuration and the plan](#the-configuration-and-the-plan), and [limits](#limits).
+
+## Prerequisites
+
+- A running Quivr API, with its address in `QUIVR_API_URL`, and `curl` and `jq` installed (`curl --version`, `jq --version`).
+- An operator API key in `QUIVR_OPERATOR_KEY` with `plugins:admin` for registration, activation, rollback, starting backfills and reprocessing. Reserve that action for operators; an application's Organization key should carry only its content and search permissions. Both keys belong to one Organization and carry grants for collections of documents (Corpora; [API key configuration](/reference/configuration#api-keys)). With the local stack, `eval "$(make -s env)"` sets an operator key.
+- For plugin statistics, `observability:read` and grants for every Corpus of the key's Organization. To follow a backfill or reprocess Operation, `operations:read`; to pause, resume or cancel it, `operations:write`.
+- Registering, activating and rolling back affect the whole deployment. Stats, quarantine lists, backfills and Subscription migrations cover the key's Organization and Corpus grants; inspect each Organization with its own key.
+- The new plugin certified by `quivr plugin test`, and reachable from the API and worker processes. Keep the old plugin running at its own address.
+
+A plugin that reads or uploads files must also reach Quivr’s file storage, because files travel through short-lived links.
+
+The requests and outputs below are examples, not run here. Set the variables from your deployment; the address `http://127.0.0.1:9960` works only when Quivr can reach that loopback process.
+
+## Plugin lifecycle
+
+A registration records one plugin build and address. Its state says where it is in its life; its role says what it does in the Pipeline Plan, the map of plugins Quivr uses. An ingestion plugin can be `active` while it only computes results for comparison (evaluation), and another plugin serves searches. An alert (a Subscription) pins a specific alert-rule version. Work pinned to a version keeps calling it after the plan changes.
+
+A replaced version keeps running its started work and its alerts until nothing pins it; only then can you stop it.
+
+```mermaid
+flowchart TD
+    registered["Registered"] -->|"check passes"| validated["Validated"]
+    registered -->|"check fails"| rejected["Rejected"]
+    validated -->|"activate"| active["Active in the plan:<br/>serving or evaluating"]
+    active -->|"leaves the plan<br/>with pinned work or alerts"| draining["Draining"]
+    active -->|"leaves the plan<br/>with nothing pinned"| inactive["Inactive"]
+    draining -->|"no pinned work<br/>or Subscriptions remain"| inactive
+    draining -->|"activate or roll back<br/>if checks pass"| active
+    inactive -->|"activate or roll back<br/>if checks pass"| active
+```
+
+In words:
+
+1. Registration queues a check. Passing gives `validated`; failing gives `rejected`. Register a fixed build with a new key.
+2. Activation puts the registration in the plan as `active`. Serving and evaluation are roles, separate from this state. Promoting an evaluation owner checks complete coverage first.
+3. A version removed from the plan is `draining` while work or Subscriptions still pin it. Old alert rules keep producing evaluations for those Subscriptions. With neither left, it reads `inactive`; it can skip draining when there is nothing to finish.
+4. A draining or inactive registration can be activated again, or restored by rollback. Rollback requires the registrations it brings back to be reachable with the expected build. Activation of another ingestion owner needs complete primary-vector coverage for every current document revision. Rollback accepts coverage gaps and starts recovery while retaining the outgoing searchable data.
+
+Each API and worker process polls for plan changes using `plugin_plan_poll`, 2 seconds by default. That is a polling interval, not a guarantee that a switch finishes in 2 seconds. Check the active plan and watch work after switching.
+
+## Steps
+
+<Steps>
+<Step title="Record the plan, then run the new version">
+
+Read `GET /v0/admin/plugins/plan` and save its `plan_id`. A rollback without an explicit target returns to the immediately previous plan; send the saved `plan_id` to return to this exact one.
+
+```bash
+curl -s "$QUIVR_API_URL/v0/admin/plugins/plan" \
+  -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" | jq '{plan_id, roles}'
+```
+
+Run the new version at its own address, next to the version in service. Here, from the folder that holds `my-embedder`:
+
+```bash
+quivr plugin dev --port 9960 my-embedder
+```
+
+</Step>
+<Step title="Register it">
+
+Send the exact text of the `quivr-plugin.yaml` the plugin was built from, its address, the settings you would give it in a [pin](#pin-a-plugin) (`configuration`, `routes`, `kinds` or `spaces`), and the files of its `fixtures/` folder. Quivr checks the plugin with them, as `quivr plugin test` does. A connector, or a normalizer for a media type other than `text/markdown`, needs its own fixtures to pass. Each file goes in `fixtures`, base64-encoded, under its path inside the folder:
+
+```bash
+FIXTURES=$(cd my-embedder/fixtures && find . -type f | sed 's|^\./||' | sort | while IFS= read -r f; do
+  jq -n --arg path "$f" --arg content "$(base64 < "$f" | tr -d '\n')" '{($path): $content}'
+done | jq -s 'add // {}')
+
+jq -n --rawfile manifest my-embedder/quivr-plugin.yaml --argjson fixtures "$FIXTURES" '{
+  idempotency_key: "acme-embedder-0.1.0", endpoint: "http://127.0.0.1:9960",
+  manifest: $manifest, spaces: {"acme.embedder.base": "served"}, fixtures: $fixtures
+}' | curl -s -X POST "$QUIVR_API_URL/v0/admin/plugins" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  -H "Content-Type: application/json" -d @- | jq '{registration_id, plugin_id, version, state}'
+```
+
+```json
+{"registration_id": "plugin_registration_…", "plugin_id": "acme.embedder", "version": "0.1.0", "state": "registered"}
+```
+
+```bash
+export REGISTRATION_ID=<the registration_id above>
+```
+
+For another embedding model in the same plugin, preserve its stored segment boundaries. Keep the current space `served` and add the new one as `evaluation`:
+
+```json
+{"spaces": {"acme.embedder.base": "served", "acme.embedder.large": "evaluation"}}
+```
+
+[Backfill and promote the new space](/operate/vector-model#fill-a-vector-space) for every existing Corpus, without `accepted_before`. The backfill fills past documents and enables live ingestion to fill the space for new ones.
+
+Quivr refuses at once, with `422 invalid_plugin`, anything it would refuse at startup, such as a configuration that fails the plugin's schema, and a fixture path that leaves the folder. The fixtures are at most 100 files and 4 MiB in total. The same `idempotency_key` returns the same registration.
+
+</Step>
+<Step title="Wait for the check">
+
+Quivr runs the Contract Runner, the checks of `quivr plugin test`, against the plugin's address. Read the registration until its `state` is `validated`:
+
+```bash
+curl -s "$QUIVR_API_URL/v0/admin/plugins/$REGISTRATION_ID" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  | jq '{state, certified: .check.certified}'
+```
+
+```json
+{"state": "validated", "certified": true}
+```
+
+A `rejected` registration lists every check and its issues in `check.checks`; a check that ran one of your fixtures names it in `fixture`. The plugin must report the digest of the manifest you sent, so one built from another manifest is rejected. To check a fixed build or fixed fixtures, register it again with a new `idempotency_key`.
+
+</Step>
+<Step title="Activate it">
+
+Capture the UTC time immediately before activation, so the quarantine check below covers the switch:
+
+```bash
+export SWITCHED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+curl -s -X POST "$QUIVR_API_URL/v0/admin/plugins/$REGISTRATION_ID/activate" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  | jq '{operation_id, state, admin}'
+```
+
+The API returns `202 Accepted` with an Operation, the record of the background task, and a `Location` header. Imports continue while Quivr checks coverage. Read that location with the same operator key (these admin Operations require `plugins:admin`, without `operations:read`) until `state` is `succeeded` or `failed`:
+
+```bash
+export OPERATION_ID=<the operation_id above>
+curl -s "$QUIVR_API_URL/v0/operations/$OPERATION_ID" \
+  -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" | jq '{state, counters, errors, admin}'
+```
+
+A failed Operation lists its reason in `errors`; the plan stays unchanged. On success, `admin.plan_id` names the resulting plan. Read `GET /v0/admin/plugins/plans/{plan_id}` to inspect every role in the deployment and the plugin that fills it. Your registration holds the roles selected by its manifest and settings; ingestion source routes decide which plugin serves each source format and which plugins evaluate it. The previous version of the same plugin leaves the plan, and so does a plugin whose roles it takes over entirely, here `core.ingest`.
+
+</Step>
+<Step title="Watch the old version drain">
+
+Work that started before the switch finishes on the old version (see [below](#work-finishes-on-the-version-it-started-with)). The old registration reads `draining` while work or alerts pin it. Its `pinned_work` counts outstanding work; `subscriptions` counts alerts still using its rule version:
+
+```bash
+curl -s "$QUIVR_API_URL/v0/admin/plugins" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  | jq '[.items[] | {plugin_id, version, state, pinned_work, subscriptions}]'
+```
+
+Also inspect `subscriptions` for alert-rule plugins. Those alerts keep creating evaluations on the old rule until you [migrate them](#upgrade-an-alert-rule).
+
+Watch calls, errors and documents quarantined since the `SWITCHED_AT` captured before activation:
+
+```bash
+curl -s "$QUIVR_API_URL/v0/admin/stats/plugins?window=1h" \
+  -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  | jq '[.items[] | {plugin_id, plugin_version, operation, summary}]'
+curl -s "$QUIVR_API_URL/v0/admin/quarantine?quarantined_after=$SWITCHED_AT" \
+  -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  | jq '[.items[] | {version_id, code: .reason.code, plugin: .reason.plugin}]'
+```
+
+If errors rise or documents are quarantined, inspect the reason and [roll back](#roll-back) when needed.
+
+</Step>
+<Step title="Stop the old version once it is inactive">
+
+Stop its process once its `state` is `inactive`. To keep rollback available, retain the build and its address so you can start it again. Earlier plans stay readable at `GET /v0/admin/plugins/plans/{plan_id}`.
+
+</Step>
+</Steps>
+
+## Check it worked
+
+```bash
+curl -s "$QUIVR_API_URL/v0/admin/plugins/plan" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  | jq '[.roles[] | select(.plugin_id == "acme.embedder") | .role]'
+```
+
+The active plan names your plugin for its roles. Each process swaps in the new plan whole after its next successful poll ([configuration](/reference/configuration)). Work and searches started after that process follows the switch use the new plan. Check each Organization for unexpected quarantine entries and plugin errors before ending the upgrade. After promoting a new vector space, semantic search hits name it in `vector_space_id`.
+
+## Roll back
+
+If the new version misbehaves, request a return to the previous plan. Choose what happens to its pinned work:
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/admin/plugins/plan/rollback" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  -H "Content-Type: application/json" -d '{"idempotency_key": "rollback-acme-embedder-0.1.0", "pinned_work": "stop"}' \
+  | jq '{operation_id, state, admin}'
+```
+
+```json
+{"operation_id": "operation_…", "state": "queued", "admin": {"target": ""}}
+```
+
+The answer is `202 Accepted` and an Operation. Follow its `Location` as above. Once it succeeds, `admin.plan_id` names a new plan with the returning roles, and `admin.previous_plan_id` names the plan you left. To return to the plan you saved before the upgrade, add its `plan_id` to the request. A second rollback without a target can return to the bad plan you just left. Retry with the same `idempotency_key` and body to replay the original rollback; a new request needs an explicit target if you want to stay on the saved plan.
+
+The API and worker follow a rollback as they follow an activation. Canonical Parts, the normalized pieces of each document, are retained. For a change of ingestion owner, the plugin serving a source format, rollback checks the returning plugin before switching. Missing vectors do not prevent rollback. Each affected Version (stored document revision) keeps its exact outgoing segments, vector space and query encoder while background work builds the returning projection. Complete returning coverage replaces that fallback; partial coverage leaves it readable. Keep the outgoing build reachable during recovery. If its encoder is unavailable, lexical search remains available and hybrid search uses its degraded result; semantic search reports the encoder failure.
+
+`pinned_work` decides what happens to work pinned to the version you left. For an ingestion owner switch, `stop` also stops outgoing receipts for the affected source formats when their owner remains an evaluation member:
+
+| Value | What happens |
+| --- | --- |
+| `drain` (default) | Use when output is sound, for example it is slower. Work finishes on the version you are leaving; keep that process running until `inactive`. |
+| `stop` | Use for bad output or hangs. The next call fails after each process follows the rollback; work does not move to another version. |
+
+With `stop`, a Version waiting for text is quarantined with `pinned_plan_stopped`; an already searchable Version retains its text, and enrichment stops. A rebuild fails with that code. A connector run fails, and its next run uses the restored plan.
+
+After `stop`, [reprocess quarantined Versions](/operate/troubleshoot) through the restored plan. Stop the bad plugin process only once it reads `inactive`; alerts keep their rule pins and need [migration](#upgrade-an-alert-rule) separately.
+
+Quivr first checks that every plugin the rollback brings back still answers at its address. If one does not, or a different build answers, the Operation fails with `plugin_unreachable`, and the plan stays as it was. Start the plugin again, then retry. A rollback that would break one of the rules under [Limits](#limits) is refused like an activation.
+
+`GET /v0/admin/plugins/plans` lists the latest plans, newest first. Each plan shows what recorded it (`source`: `configuration`, `activation` or `rollback`) and the plan it replaced.
+
+## Redeploy a configured build
+
+A plugin in startup configuration can keep an operator activation when its build changes. Redeploy api and worker with identical pins. Quivr creates a new registration and plan, keeping the operator's serving and evaluation routes, when the plugin id, version, endpoint, installed settings and contribution contracts stay the same. Those contracts include the complete vector-space declarations, requirements, extensions and secrets. The new manifest may change its run command, description or configuration schema if the installed settings still validate. Other changes follow normal configuration reconciliation; inspect the active plan after deployment.
+
+The earlier registration and plans stay exact. Work already started stays on its earlier build; keep that build reachable until its `pinned_work` reaches zero. Use the separate-address upgrade steps above when work must drain during deployment.
+
+A saved rollback plan may name the replaced build, even as an evaluation member. The rollback Operation fails with `plugin_unreachable` until the exact build runs again at its recorded endpoint. To restore the previous ingestion owner while keeping the new build installed, activate that owner's current evaluation registration from `GET /v0/admin/plugins`: select its `plugin_id` with `state: active`, then use its `registration_id` in the activation call above. Its evaluated source formats become served again, subject to [complete coverage](/operate/vector-model#fill-a-vector-space). For example, activating the current `core.ingest` registration reverses a promotion to another embedding owner. The newer owner remains available for evaluation.
+
+## Tune embedding throughput
+
+The `multimodal.embed` plugin declares `max_concurrent_requests`, `batch_size`,
+`max_batch_tokens`, `request_timeout_ms`, `call_budget_ms`, `batch_wait_ms`,
+`max_retries`, `tokenizer_processes` and `encoding_format` as execution-only settings. Change them while keeping the plugin
+id and version, regenerate and certify its manifest, then register and activate
+it using the steps above. With identical semantic settings, vector-space
+declarations and enabled spaces, pinned ingestion, rebuilds and queries can use
+the active equivalent registration at the same address. Discovery checks that
+registration's exact manifest, and requests use its installed execution settings.
+The original work plan, recipe, provenance and invocation keys stay unchanged;
+cancelling the original Operation or applying an explicit rollback stop still stops
+its requests through the replacement.
+
+Quivr keeps the active ingestion recipe and its derivation provenance, even on
+the first upgrade from a manifest without execution declarations and when a
+later manifest adds a new execution key. An added declaration cannot reclassify
+an existing semantic setting for serving replacement. For added keys, a historical
+schema with composition (`allOf`, `anyOf` or `oneOf`), references, wildcard constraints or other unsupported
+keywords cannot prove equivalence; keep its original build reachable. Adopting an
+explicitly configured legacy setting in the first declaration preserves the stored
+recipe, but does not qualify for automatic serving replacement. Keep that exact
+old process reachable until its pinned work drains. Existing vectors stay served
+and imports do not settle with `rebuild_required` for tuning changes. After activation, inspect `GET /v0/admin/documents/{version_id}/timeline`
+for existing and newly imported documents: their enrichment should settle
+without `rebuild_required`. Repeat a semantic search against existing documents
+to confirm their vectors still serve; check `GET /v0/admin/plugins` for the
+previous registration’s state before stopping a separately hosted process.
+Model, templates, packing, tokenizer, tokens per chunk and plugin version
+changes still need the recipe-change procedure below.
+
+Plan rollback on the upgraded engine preserves the active recipe through tuning
+changes. A binary downgrade also requires legacy-compatible manifests and
+recipes that match that binary's computation; an old binary cannot read the new
+manifest declaration or honor plan anchors.
+
+## Change a chunking or embedding recipe
+
+An engine upgrade that changes packing also changes the paged ingestion recipe. Bounded items with several text Parts pack consecutive body Parts together; large items and size refusals retain full-text paging. Rebuild affected Corpora to replace existing per-Part passages. Single-text-Part segmentation stays the same.
+
+When settings that affect chunking or vectors change for the same ingestion plugin, [rebuild each affected Corpus](/plugins/write-an-ingestion-plugin) to switch its search data. Imports continue before and during the rebuild: new Versions remain searchable by text through the search index currently serving that Corpus. If the new plugin cannot produce vectors for the current model, enrichment stops once with `rebuild_required`; it does not retry the recipe mismatch. The rebuild catches up new Versions before switching the route, and the diagnostic disappears when the vectors in that serving index are complete.
+
+Receipts already pinned to the previous recipe keep that pin. If their results arrive after the route switches, Quivr automatically starts separate work pinned to the current plan to finish their serving segments and vectors. Keep the old build reachable until its pinned work drains. Versions quarantined by an operator remain quarantined; after the rebuild activates, [reprocess them](/operate/troubleshoot) through the active plan, using their existing quarantine code.
+
+## Troubleshooting
+
+| Symptom | Cause and action |
+| --- | --- |
+| Documents are quarantined after the switch | Inspect their reasons, roll back if the new plugin caused them, then reprocess through the restored plan. |
+| Old version stays `draining` | Work or Subscriptions still pin it. Keep it running; migrate alerts if appropriate. Never terminate pinned work by hand in Temporal. |
+| Operation error `registration_not_validated` | Read `check.checks`, fix the build or fixtures, and register with a new key. |
+| Operation error `plugin_unreachable` | Restore the exact registered build, or activate the current registration of the owner you want. |
+| Operation error `coverage_incomplete` or `plugin_conflict` | For activation, backfill missing coverage. Correct conflicting routes or settings before retrying. Rollback accepts coverage gaps. |
+
+## Promote an evaluation plugin
+
+For a plugin already active in `ingestion.evaluation`, follow [Try and switch a vector model](/operate/vector-model). It covers filling every Corpus across the deployment, comparing search results, activating the evaluation registration, migrating meaning alerts and rolling back. Activation moves the previous owner into evaluation, so keep it running to fill new documents while rollback remains necessary.
+
+Pending Versions retain their original work pins. A separate job, pinned to the new plan, produces the new owner's projection before publishing the Version. Until then, the previous current Version remains searchable. Late results and refusals from the old owner cannot advance currentness or quarantine the new served path.
+
+## Upgrade an alert rule
+
+[Move Subscriptions to the new rule](#upgrade-an-alert-rule) after activating it. The old rule keeps evaluating its pinned Subscriptions; stopping it early leaves evaluations retrying.
+
+## Fill a new vector space
+
+For another space of the same ingestion owner, [Fill a new vector space](/operate/vector-model#fill-a-vector-space) owns the dry run, backfill and space promotion. For another ingestion owner, [Try and switch a vector model](/operate/vector-model) owns the complete comparison and switch procedure.
+
+## Work finishes on the version it started with
+
+<Accordion title="Work finishes on the version it started with">
+The processing of a receipt, a connector run and a rebuild each record the plan that was active when they started. Their retries, their later steps and a worker restart keep calling that plan's plugins, so a document is never processed half by one version and half by the other. Keep the old version running until it is `inactive`.
+
+If the old version cannot be reached while it drains, imports, normalization and Operations keep retrying with backoff on their original pin, even after `pinned_plugin_attempts` attempts. A manifest digest mismatch is also unavailability. An execution-equivalent ingestion registration can serve that work; otherwise restore the exact registered build at its address so it can finish and release its pins. Quivr never substitutes different semantic settings, spaces or plugin versions. An explicit rollback with `pinned_work: stop` still stops the work.
+
+Incompatible ingestion owners and reached ingestion invocation deadlines retain the `pinned_plugin_attempts` budget (10 by default). Interrupted bounded ingestion pages keep completed pages committed and still spend `pinned_plugin_attempts` after their owner leaves the active plan. Exhausting a deterministic incompatibility or deadline budget records `pinned_plugin_unavailable`, naming the plan and plugin. A Version waiting for text is quarantined, a searchable Version keeps its text while enrichment stops, and rebuild processing holds the affected Version. Discovery and transport outages never spend that budget. A rebuild shares enrichment's budget of three reached embedding deadlines per Version; outages do not consume it. Backfill keeps its skip-on-deadline policy. Do not terminate pinned work by hand in Temporal, since its count would never be released.
+</Accordion>
+
+## Restarts during an upgrade
+
+<Accordion title="Restarts during an upgrade">
+Every step survives a restart of the api or the worker:
+
+- an activation or a rollback is kept in the database, and the configuration applies at startup only what changed in it;
+- pinned work keeps its plan across worker restarts. A step that a killed worker was running is retried within about 10 seconds, and the old version stays `draining` until that retry finishes;
+- a backfill resumes after its checkpoint.
+
+A single api process does not answer while it restarts. Run two or more behind a load balancer if you restart the api during an upgrade.
+</Accordion>
+
+## The configuration and the plan
+
+<Accordion title="The configuration and the plan">
+The plugins pinned in `QUIVR_CONFIG` are registered at every start. The configuration normally applies, role by role, only what changed since it last applied. Changed roles follow the configuration; unchanged roles keep the active plan, so activation survives restarts. If there is no previous configuration snapshot, the merged plan violates a startup rule, or a plugin would retain only some of its roles, the configured plan replaces the active one as a whole.
+</Accordion>
+
+## Limits
+
+<Accordion title="Limits">
+- A normalizer's check gives each fixture's input file by its path on the api's machine, a `file://` URL, as `quivr plugin test` does. The normalizer must run where it can read the api's temporary folder, for example on the same machine; elsewhere it is rejected, so pin it in the configuration instead.
+- An activation replaces only the retrieval provider with the same plugin id; other retrieval providers keep serving. Configured profile aliases must still resolve in the resulting plan.
+- An activation that would break a startup rule is refused with `409 plugin_conflict`: one normalizer per media type, one provider per connector kind, valid ingestion source routes and retrieval providers per plugin id, extension namespaces, and vector spaces whose model changes without a new space version.
+</Accordion>
+
+## Next
+
+- [Fill a new vector space](/operate/vector-model#fill-a-vector-space) before using a new model for search.
+- [Upgrade an alert rule](#upgrade-an-alert-rule) to move existing alerts.
+- [Reprocess quarantined documents](/operate/troubleshoot) after fixing or rolling back a plugin.
+
+## Pin a plugin
+
+You run the plugin yourself, then add it to the `plugins` list of Quivr's configuration file so Quivr calls it.
+
+### Pinning prerequisites
+
+- The plugin runs at an address Quivr's processes can reach, and `quivr plugin test` certifies it.
+- You can edit the JSON configuration file that `QUIVR_CONFIG` names, and restart Quivr. In the local stack, `make dev` writes that file for you; see [Build your first plugin](/plugins/first-plugin) for the local shortcut.
+
+A plugin that reads or uploads files must also reach Quivr’s file storage, because files travel through short-lived links.
+
+### Pinning steps
+
+<Steps>
+<Step title="Copy the manifest next to Quivr">
+
+Quivr reads the plugin's `quivr-plugin.yaml` at startup, so it needs the exact file the plugin was built from. Copy it where every Quivr process can read it, for example `/etc/quivr/plugins/acme-markdown/quivr-plugin.yaml`.
+
+</Step>
+<Step title="Add the pin">
+
+Add one object per plugin to `plugins` in the configuration of every `api`, `worker` and `migrate` process:
+
+```json QUIVR_CONFIG
+{
+  "plugins": [
+    {
+      "manifest": "/etc/quivr/plugins/acme-markdown/quivr-plugin.yaml",
+      "endpoint": "http://127.0.0.1:9900",
+      "configuration": {"max_sections": 32},
+      "routes": [{"media_type": "text/markdown", "mode": "required"}]
+    }
+  ]
+}
+```
+
+`manifest` and `endpoint` are always required. `configuration` is validated against the schema the manifest declares under `configuration.schema`. The other fields depend on the plugin's type:
+
+| Type | Add | Rule |
+| --- | --- | --- |
+| Normalizer | `routes`: the media types Quivr sends to it | Each is one the manifest declares, and a media type goes to one plugin only. `mode` is `required` (the default) or `optional`, which lets a `text/*` file fall back to plain text when the plugin fails. |
+| Connector | nothing | Every kind the manifest declares becomes available. A kind has one provider. The endpoint must use `https://` unless it is on loopback, because requests carry credentials. |
+| Ingestion | `spaces`: `{"<space id>": "served"}`, plus any `"evaluation"` spaces | Each plugin serves exactly one space. Several ingestion plugins can run together; [source media routes](/reference/configuration#ingestion-routing) choose one per Version. |
+| Retrieval | nothing | Several plugins can serve searches; [Search profiles](/reference/configuration#search-profiles) maps short names to full `plugin/profile` names. |
+| Alert rule | optionally `kinds`: the alert kinds this deployment accepts | Subscriptions name the plugin by `plugin_id` and `version`. |
+
+The [configuration reference](/reference/configuration) lists every field of a pin.
+
+</Step>
+<Step title="Restart Quivr">
+
+Restart the `api` and `worker` processes. Each validates every pin before it serves: the manifest, the compatibility ranges, the configuration, routes and conflicts between pins. An invalid pin stops startup and lists every problem with its path, for example `/plugins/0/configuration`. Quivr does not contact the plugin at startup, so a plugin that is down does not stop Quivr.
+
+</Step>
+</Steps>
+
+### Pinning check it worked
+
+An operator key with the `plugins:admin` action reads what the deployment registered:
+
+```bash
+curl -s "$QUIVR_API_URL/v0/admin/plugins" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY"
+```
+
+Each registration shows the plugin's id, version, endpoint, manifest digest, the roles it serves and its state. `GET /v0/admin/plugins/plan` shows the active Pipeline Plan: which plugin serves each media type, alert rule, connector kind, ingestion and retrieval. Then exercise the plugin: ingest a file of a routed type, create an instance of a new connector kind, or run a search. To change plugins later without a restart, see [Upgrade or switch a plugin](/operate/manage-plugins).
+
+### Pinning troubleshooting
+
+| Symptom | Cause | Fix |
+| --- | --- | --- |
+| Work waits with `plugin_unavailable` | Quivr cannot reach the plugin, or the plugin serves a different manifest than the pinned one | Start the plugin at `endpoint`. After editing `quivr-plugin.yaml`, restart the plugin and Quivr so both use the same file. |
+| Startup fails with `incompatible_plugin_api` | The manifest's `plugin_api` range does not admit the version its Contributions need | Widen the range, for example `>=0.3.0 <0.4.0` for a connector |
+| Startup fails with `kind_conflict` or `space_owner_conflict` | Two pins provide the same connector kind or vector space | Keep one provider per kind or space |
+| A Subscription is refused with `422 unsupported_evaluator` | No pinned alert rule has that `plugin_id` and `version` | Pin it, or fix the Subscription's `evaluator` |
+
+## Configure alert fields
+
+Map names such as `author` to where that value lives in a document's metadata. Your API clients can then filter their keyword alerts using those names.
+
+### Alert field prerequisites
+
+- Operator access to edit and apply the `alerts` plugin configuration, as in [Pin a plugin](#pin-a-plugin).
+- The JSON Pointer to each value, often inside a Version extension, the structured metadata attached to that document version. Allowed roots are `/source`, `/provenance`, `/extensions` and `/accepted_at`.
+- To check a preview: an API key with `monitoring:write` and grants for the collection (Corpus) containing the test document.
+
+### Alert field steps
+
+1. Map each field name to its JSON Pointer in the `alerts` pin's `configuration`. Replace `<plugin endpoint reachable by Quivr>` with the running plugin's address. For example, not run:
+
+   ```json QUIVR_CONFIG
+   {
+     "plugins": [{
+       "manifest": "plugins/alerts/quivr-plugin.yaml",
+       "endpoint": "<plugin endpoint reachable by Quivr>",
+       "configuration": {"fields": {
+         "author": "/extensions/example.news/data/author",
+         "category": "/extensions/example.news/data/categories"
+       }}
+     }]
+   }
+   ```
+
+2. Apply the configuration using [Pin a plugin](#pinning-steps), or [register and activate the plugin](#steps) with the updated settings.
+
+A list field matches when one of its values does. An unmapped name never matches, and the plugin logs a warning.
+
+### Alert field check it worked
+
+Send `POST /v0/subscription-previews` with a keyword query using your mapped field and a document carrying that value. Use `monitoring:write` and the relevant Corpus grants. [Create a keyword alert](/guides/alerts#keyword-alerts) explains the query syntax and preview; inspect the returned matches before saving an alert.
+
+### Alert field next
+
+- [Create a keyword alert](/guides/alerts#keyword-alerts) using the mapped names.
+
+## Upgrade an alert rule
+
+Activate the new rule for future alerts, then migrate existing Subscriptions when you are ready. Keep the exact old implementation running until its Subscriptions and pending work reach zero.
+
+A Subscription is an alert. Its Version fixes the saved query and alert-rule version that judges each document. Migration affects future changes only; queued evaluations keep their original Version and plugin pin.
+
+### Alert rule prerequisites
+
+- Both builds run concurrently at separate addresses reachable by Quivr. Retain the old code; do not serve the new build under the old identity.
+- An operator key with `plugins:admin` and grants for the Organization and all Corpora of each Subscription you migrate. A Corpus is a collection of documents.
+- `curl` and `jq` installed (`curl --version`, `jq --version`), `QUIVR_API_URL` set to your API address and `QUIVR_OPERATOR_KEY` set to that key.
+
+The request below is an example, not run here. Replace the plugin id and old version with the rule you are migrating.
+
+### Alert rule steps
+
+<Steps>
+<Step title="Activate the new rule">
+
+[Register, check and activate it](#steps). New Subscriptions use the served version. An edit must name `evaluator.version`: choose the new served version to move it, or keep the exact version its current Subscription Version pins while that version is still installed. Omitting the version is invalid.
+
+Existing Subscriptions stay on the old rule until migrated. Their evaluations continue there, even while the old registration reads `draining`.
+
+</Step>
+<Step title="Dry-run the migration">
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/admin/subscriptions/evaluator-migrations" \
+  -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" -H "Content-Type: application/json" \
+  -d '{"plugin_id": "alerts", "from_version": "0.2.0", "dry_run": true}' \
+  | jq '{to_version, moved: (.moved | length), refused, next_after}'
+```
+
+`refused` lists saved searches that the new schema rejects, with the first issue. Those Subscriptions keep the old rule until you edit their saved searches. Subscriptions whose Corpora the key does not fully grant are skipped silently; they do not appear in `refused`.
+
+</Step>
+<Step title="Run it for real, then page through the rest">
+
+Send the same request with `"dry_run": false`. A call examines 100 Subscriptions by default. Pass `next_after` as `after` in the next request; continue until no cursor remains.
+
+A moved Subscription gets a new Version, as an edit would. It judges changes from then on; old documents are not evaluated again, and earlier Matches keep the version that decided them.
+
+</Step>
+<Step title="Repeat for each Organization">
+
+Use that Organization's operator key with grants for all affected Corpora. A completed page sequence covers only the Subscriptions visible to its key.
+
+</Step>
+<Step title="Watch the old rule drain">
+
+Read `GET /v0/admin/plugins` and inspect the old version's `subscriptions`, `pinned_work` and `state`. These registry counts cover every Organization, so they can stay nonzero after one Organization's migration is complete.
+
+`subscriptions` counts alerts still pinning the rule. `pinned_work` includes pending evaluations and older document changes that Quivr has not yet turned into evaluations. Counting current Subscriptions alone does not prove the rule drained.
+
+</Step>
+<Step title="Stop the old build">
+
+Stop it only when both counts are zero and its state is `inactive`. Retain its code and address if you may need to restore it.
+
+</Step>
+</Steps>
+
+### Alert rule check it worked
+
+The old registration reads `inactive`, with zero `subscriptions` and `pinned_work`, after migration across all affected Organizations and completion of old evaluations.
+
+After rollback, the returning rule serves new Subscriptions again. Subscriptions on the version you left retain that pin; use the same migration procedure to move them back.
+
+### Alert rule troubleshooting
+
+| Symptom | Cause and action |
+| --- | --- |
+| Subscriptions appear in `refused` | Edit their saved searches to fit the new schema, then retry. They keep the old rule meanwhile. |
+| Counts remain after migration | Check other Organizations and silently skipped Subscriptions outside the key's Corpus grants; pending old evaluations also count. |
+| `evaluator_unavailable` after stopping the old build | Restore the exact old build. Queued evaluations keep their original pin and retry indefinitely. |
+
+### Alert rule next
+
+- [Roll back the plugin plan](#roll-back) if the new rule misbehaves.
+- [Retire unavailable evaluations](#retire-alert-evaluations) only when you accept losing their potential Matches.
+
+## Retire alert evaluations
+
+Retirement closes unavailable alert evaluations as `evaluator_retired` without judging the documents. Use it only when you cannot restore their pinned rule and accept losing potential Matches.
+
+A Match records a document meeting an alert; a Delivery sends that Match to the alert's destination.
+
+### Retirement prerequisites
+
+- An operator key with `plugins:admin` and grants for the Organization and Corpora you inspect or retire. A Corpus is a collection of documents; those grants bound the work and receipts you can see.
+- The exact plugin id and version from [the plugin registry](#steps), and a reason for abandoning its evaluations.
+- `curl` and `jq` installed (`curl --version`, `jq --version`), your API address in `QUIVR_API_URL`, and that key in `QUIVR_OPERATOR_KEY`.
+
+The requests below are examples, not run here. Replace the plugin version and reason with your operational decision.
+
+<Warning>
+Retirement creates no Match or Delivery. Restore the exact old implementation when possible to preserve potential Matches. Earlier Matches and Delivery history stay unchanged.
+</Warning>
+
+### Retirement steps
+
+1. Inspect the backlog:
+
+   ```bash
+   curl -s "$QUIVR_API_URL/v0/admin/subscriptions/evaluation-backlog" \
+     -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" | jq '{items, next_after}'
+   ```
+
+   Each item names `plugin_id`, `version`, `pending`, `erroring`, `unavailable` and `retired`. Request `limit` up to 500; pass `next_after` as `after` for the next page. This cursor is the last `plugin_id@version` returned. Counts describe recorded work, not current endpoint health: a restored endpoint can have recorded errors until evaluation runs again.
+
+2. Dry-run a bounded retirement:
+
+   ```bash
+   curl -s -X POST "$QUIVR_API_URL/v0/admin/subscriptions/evaluation-retirements" \
+     -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" -H "Content-Type: application/json" \
+     -d @- <<'JSON' | jq
+   {"key": "retire-alerts-batch-1", "plugin_id": "alerts", "version": "0.2.0",
+    "reason": "The old implementation cannot be restored; accept losing potential matches",
+    "dry_run": true, "limit": 100}
+   JSON
+   ```
+
+3. Inspect the selected `items` and `leased` count. Only pending evaluations whose latest error is `evaluator_unavailable` and whose leases have expired can close. A lease is Quivr's temporary reservation for a worker: live leases, other errors and work not yet dispatched are excluded.
+4. Send the same request with `dry_run: false` when you accept the loss. A dry run changes nothing, stores no receipt and reserves no key, so its key may be reused. The batch limit defaults to 100 and cannot exceed 500.
+5. Read `GET /v0/admin/subscriptions/evaluation-retirements/{retirement_id}` and preserve the receipt. It requires grants covering the original request's Corpus scope, even for an empty batch; a missing or hidden receipt returns `404`.
+6. Let Quivr turn older document changes into evaluations for the Subscriptions they affect, and let live leases expire. Repeat preview/real batches with new keys until `pending` and `unavailable` are zero. Resolve other errors separately, and check the registry's `subscriptions` and `pinned_work` before removing the old build. Retirement is a batch, not a permanent policy against that version.
+
+### Retirement check it worked
+
+Read the receipt and inspect the backlog again. Selected items have `evaluator_retired`; unrelated work retains its history. A new arrival needs a new batch and key.
+
+| Receipt or count | Meaning |
+| --- | --- |
+| Request fields | `key`, `plugin_id`, `version`, `reason`, `dry_run` and the normalized `limit`. |
+| `retirement_id`, `outcome` | The receipt identifier and `evaluator_retired` outcome. |
+| `items` | Original identifiers for each selected evaluation: Subscription, Subscription Version, sequence, Corpus, Record and Record Version. |
+| `remaining` | Unavailable evaluations left after this batch, including live leases counted by `leased`; a preview reports the hypothetical remainder. |
+| `leased` | Unavailable evaluations with a live worker lease, excluded from retirement. |
+| `created_at`, item `event_id` | Present for real retirements only. Dry runs have neither. |
+
+Each item retains `subscription_id`, `subscription_version_id`, `sequence`, `corpus_id`, `record_id` and `record_version_id`. A real item's event is `evaluation.retired`, with `resource.kind=evaluation_retirement` and `resource.id=retirement_id`.
+
+Within an Organization, replaying a real key with the same normalized request and Corpus scope returns the original receipt and counts. Changing the request or scope returns `409 idempotency_conflict`. Even an empty real batch reserves its key; later arrivals need a new key.
+
+### Retirement next
+
+- [Upgrade an alert rule](#upgrade-an-alert-rule) to move Subscriptions still pinning the old version.
+- [Check the drain](#work-finishes-on-the-version-it-started-with) before stopping the old process.

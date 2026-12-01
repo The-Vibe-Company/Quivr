@@ -34,130 +34,44 @@
   "navigation": {
     "tabs": [
       {
-        "tab": "Documentation",
+        "tab": "Overview",
+        "groups": [
+          {
+            "group": "Explore Quivr",
+            "pages": [
+              "index",
+              "overview/how-quivr-works",
+              "overview/plugin-system",
+              "overview/glossary"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Get started",
         "groups": [
           {
             "group": "Get started",
             "pages": [
-              "index",
-              "quickstart",
-              "concepts",
-              "how-quivr-works",
-              "glossary"
+              "get-started/launch-quivr",
+              "get-started/first-search"
             ]
-          },
+          }
+        ]
+      },
+      {
+        "tab": "Guides",
+        "groups": [
           {
             "group": "Use Quivr",
             "pages": [
               "guides/add-content",
               "guides/search",
-              {
-                "group": "Alerts",
-                "pages": [
-                  "guides/alerts",
-                  "guides/keyword-alerts",
-                  "guides/described-alerts"
-                ]
-              },
+              "guides/connect-a-source",
+              "guides/alerts",
               "guides/follow-changes",
-              {
-                "group": "Collect from sources",
-                "pages": [
-                  "guides/connectors",
-                  "guides/rss",
-                  "guides/archive-import",
-                  "guides/sidecar-pairing",
-                  "guides/microsoft-365",
-                  "guides/x"
-                ]
-              },
+              "guides/search-images",
               "guides/ai-agents"
-            ]
-          },
-          {
-            "group": "Run Quivr",
-            "pages": [
-              "run-quivr/overview",
-              {
-                "group": "Install and upgrade",
-                "pages": [
-                  "run-quivr/single-machine",
-                  "run-quivr/deploy",
-                  "run-quivr/tls",
-                  "run-quivr/security",
-                  "run-quivr/upgrade-quivr",
-                  "run-quivr/reset-and-reload"
-                ]
-              },
-              {
-                "group": "Plugins",
-                "pages": [
-                  "run-quivr/catalog",
-                  "run-quivr/pin",
-                  "run-quivr/upgrade-a-plugin",
-                  "run-quivr/reprocess-quarantined-versions"
-                ]
-              },
-              {
-                "group": "Sources",
-                "pages": [
-                  "run-quivr/receive-pushes"
-                ]
-              },
-              {
-                "group": "Search",
-                "pages": [
-                  "run-quivr/search-profiles",
-                  "run-quivr/choose-an-embedding-model",
-                  "run-quivr/switch-a-vector-model",
-                  "run-quivr/backfill-a-vector-space",
-                  "run-quivr/rerank-with-jev"
-                ]
-              },
-              {
-                "group": "Alerts",
-                "pages": [
-                  "run-quivr/configure-alert-fields",
-                  "run-quivr/upgrade-an-alert-rule",
-                  "run-quivr/move-meaning-alerts",
-                  "run-quivr/retire-alert-evaluations"
-                ]
-              },
-              {
-                "group": "Scale",
-                "pages": [
-                  "run-quivr/scale-quivr",
-                  "run-quivr/run-a-large-import",
-                  "run-quivr/dedicated-vector-host"
-                ]
-              },
-              {
-                "group": "Measure search (advanced)",
-                "pages": [
-                  "run-quivr/record-search-measurements",
-                  "run-quivr/run-local-load-tests",
-                  "run-quivr/run-search-campaign"
-                ]
-              }
-            ]
-          },
-          {
-            "group": "Extend Quivr",
-            "pages": [
-              "plugins/overview",
-              "plugins/types",
-              "plugins/first-plugin",
-              {
-                "group": "Write a plugin",
-                "pages": [
-                  "plugins/write-a-connector",
-                  "plugins/push-source",
-                  "plugins/write-an-ingestion-plugin",
-                  "plugins/write-a-retrieval-plugin",
-                  "plugins/optimize-newsroom-search",
-                  "plugins/write-an-alert-rule"
-                ]
-              }
             ]
           }
         ]
@@ -216,201 +130,62 @@
         ]
       },
       {
+        "tab": "Operate",
+        "groups": [
+          {
+            "group": "Run Quivr",
+            "pages": [
+              "operate/install",
+              "operate/deploy",
+              "operate/security",
+              "operate/upgrade",
+              "operate/manage-plugins",
+              "operate/search-profiles",
+              "operate/vector-model",
+              "operate/scale",
+              "operate/measure-search",
+              "operate/troubleshoot",
+              "operate/receive-pushes"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Build a plugin",
+        "groups": [
+          {
+            "group": "Extend Quivr",
+            "pages": [
+              "build/overview",
+              "build/first-plugin",
+              "build/contributions",
+              "build/test-and-publish"
+            ]
+          }
+        ]
+      },
+      {
         "tab": "Reference",
         "groups": [
           {
-            "group": "Quivr 2",
+            "group": "Reference",
             "pages": [
+              "reference/configuration",
+              "reference/cli",
+              "reference/mcp",
+              "reference/plugin-manifest",
+              "reference/plugin-protocol",
+              "reference/api",
               "reference/compatibility",
               "reference/known-limits"
             ]
           },
           {
-            "group": "HTTP API",
-            "pages": [
-              "api-reference/overview"
-            ]
-          },
-          {
             "group": "Endpoints",
             "openapi": "openapi.yaml"
-          },
-          {
-            "group": "Command line",
-            "pages": [
-              "reference/cli",
-              "reference/mcp"
-            ]
-          },
-          {
-            "group": "Plugins",
-            "pages": [
-              "reference/plugin-manifest",
-              "reference/plugin-protocol"
-            ]
-          },
-          {
-            "group": "Deployment",
-            "pages": [
-              "reference/configuration"
-            ]
           }
         ]
       }
     ]
-  },
-  "redirects": [
-    {
-      "source": "/first-search",
-      "destination": "/quickstart"
-    },
-    {
-      "source": "/what-quivr-can-do",
-      "destination": "/"
-    },
-    {
-      "source": "/api-walkthrough",
-      "destination": "/guides/add-content"
-    },
-    {
-      "source": "/connect-an-ai-agent",
-      "destination": "/guides/ai-agents"
-    },
-    {
-      "source": "/keyword-alerts",
-      "destination": "/guides/keyword-alerts"
-    },
-    {
-      "source": "/described-alerts",
-      "destination": "/guides/described-alerts"
-    },
-    {
-      "source": "/connectors",
-      "destination": "/guides/connectors"
-    },
-    {
-      "source": "/connectors/rss",
-      "destination": "/guides/rss"
-    },
-    {
-      "source": "/connectors/microsoft-365",
-      "destination": "/guides/microsoft-365"
-    },
-    {
-      "source": "/connectors/x",
-      "destination": "/guides/x"
-    },
-    {
-      "source": "/connectors/x-webhooks",
-      "destination": "/guides/x"
-    },
-    {
-      "source": "/plugins/write-a-normalizer",
-      "destination": "/plugins/first-plugin"
-    },
-    {
-      "source": "/plugins/run-a-connector-plugin",
-      "destination": "/run-quivr/pin"
-    },
-    {
-      "source": "/sdks/go",
-      "destination": "/plugins/write-a-connector"
-    },
-    {
-      "source": "/sdks/python",
-      "destination": "/plugins/first-plugin"
-    },
-    {
-      "source": "/contracts/plugins/v0",
-      "destination": "/reference/plugin-protocol"
-    },
-    {
-      "source": "/contracts/http/v0",
-      "destination": "/api-reference/overview"
-    },
-    {
-      "source": "/reference/http-api",
-      "destination": "/api-reference/overview"
-    },
-    {
-      "source": "/start/:slug*",
-      "destination": "/"
-    },
-    {
-      "source": "/agents/:slug*",
-      "destination": "/"
-    },
-    {
-      "source": "/agents",
-      "destination": "/"
-    },
-    {
-      "source": "/context",
-      "destination": "/concepts"
-    },
-    {
-      "source": "/dated",
-      "destination": "/"
-    },
-    {
-      "source": "/deploy/railway",
-      "destination": "/"
-    },
-    {
-      "source": "/quivr-search",
-      "destination": "/"
-    },
-    {
-      "source": "/quivr-v2-local-harness",
-      "destination": "/"
-    },
-    {
-      "source": "/quivr-v2-remaining-limits",
-      "destination": "/"
-    },
-    {
-      "source": "/runnable-guides",
-      "destination": "/"
-    },
-    {
-      "source": "/tests/acceptance",
-      "destination": "/"
-    },
-    {
-      "source": "/third_party",
-      "destination": "/"
-    },
-    {
-      "source": "/plugins/pin",
-      "destination": "/run-quivr/pin"
-    },
-    {
-      "source": "/plugins/upgrade-a-plugin",
-      "destination": "/run-quivr/upgrade-a-plugin"
-    },
-    {
-      "source": "/plugins/backfill-a-vector-space",
-      "destination": "/run-quivr/backfill-a-vector-space"
-    },
-    {
-      "source": "/plugins/reprocess-quarantined-versions",
-      "destination": "/run-quivr/reprocess-quarantined-versions"
-    },
-    {
-      "source": "/plugins/catalog",
-      "destination": "/run-quivr/catalog"
-    },
-    {
-      "source": "/plugins/switch-plugins-without-restarting",
-      "destination": "/run-quivr/upgrade-a-plugin"
-    },
-    {
-      "source": "/guides/rerank-with-jev",
-      "destination": "/run-quivr/rerank-with-jev"
-    },
-    {
-      "source": "/run-quivr",
-      "destination": "/run-quivr/overview"
-    }
-  ]
+  }
 }

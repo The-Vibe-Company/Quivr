@@ -35,7 +35,7 @@ Set these keys in the plugin pin's `configuration`; both core profiles use them.
 
 Weight and fusion affect hybrid mode only; ranking remains capped by the search limit.
 Omitting settings preserves default request bytes. See
-[Search profiles](https://docs.quivr.thevibecompany.co/run-quivr/search-profiles#core-retrieval-settings)
+[Search profiles](https://docs.quivr.thevibecompany.co/operate/search-profiles#core-retrieval-settings)
 for a deployment example, trial mapping and Jev shortlist settings.
 
 ## Profiles

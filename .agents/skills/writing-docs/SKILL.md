@@ -27,15 +27,17 @@ The docs site is the first thing a developer sees of Quivr, and what people use 
 
 The navigation lives in `docs-site/docs.json`. This table mirrors it; a pull request that changes the navigation updates the table too.
 
-| Tab › group | Holds | Reader |
+| Tab | Holds | Reader |
 | --- | --- | --- |
-| Documentation › **Get started** | Introduction, Quickstart, Core concepts | Someone deciding whether Quivr fits, then trying it |
-| Documentation › **Plugins** | How plugins work, Plugin types, Build your first plugin, and _Write a plugin_ with one how-to per type (push sources included) | Plugin authors |
-| Documentation › **Run Quivr** | Overview, Deploy and configure, Run a large import, Scale Quivr, then one sub-group per task area: _Plugins_ (first-party plugins, pin, upgrade or switch, reprocess quarantine), _Sources_ (receive and secure pushes), _Search_ (search profiles, re-rank with Jev, choose an embedding model, try and switch vector models, fill a vector space), _Alerts_ (alert fields, upgrade a rule, move meaning alerts, retire evaluations), _Measure search_ (measurements, campaigns) | Operators |
-| Documentation › **Guides** | One task per page: add content, search, _Alerts_ (how alerts work, keyword and meaning alerts), follow changes, _Collect from sources_ (connectors, RSS, Microsoft 365, X), connect an AI agent | Integrators calling the API |
-| **Reference** tab | HTTP API overview and endpoints, CLI, MCP tools, plugin manifest and protocol, configuration | Anyone looking up an exact fact |
+| Overview | Product tour, how Quivr works, plugin system, glossary | Evaluators learning what Quivr does |
+| Get started | Launch Quivr and run your first search | New users trying a local installation |
+| Guides | Add content, search, connect a source, set up alerts, follow changes, search images, connect an AI agent | Integrators working with a running engine |
+| Plugins | First-party plugins and the jobs they do | Readers choosing a plugin for their deployment |
+| Operate | Install, deploy, secure and upgrade Quivr, manage plugins, configure search profiles and the vector model, scale, measure search, troubleshoot and receive pushes | Operators running a deployment |
+| Build a plugin | Overview, first plugin, contributions, testing and publishing | Plugin authors |
+| Reference | Configuration, CLI, MCP, plugin manifest and protocol, HTTP API and endpoints, compatibility and known limits | Anyone looking up an exact fact |
 
-Name a page's reader from step 1. Plugin-author tasks go in Plugins; operator tasks go in Run Quivr next to the related procedure.
+Name the page's reader from step 1. Put plugin author tasks under Build a plugin and deployment tasks under Operate.
 
 Reference pages generated from contracts (`openapi.yaml`, `reference/cli.mdx`, `reference/mcp.mdx`, `reference/plugin-*.mdx`) are edited at their source, never in the generated output. A guide joins the site once every step that needs no external credentials has been run end to end. A step that needs a third-party console, a provider account or a paid key may stay: the page lists those credentials in its prerequisites and says which steps were run and which are examples ([STYLE.md](STYLE.md#claims)).
 

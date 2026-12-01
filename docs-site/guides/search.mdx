@@ -4,11 +4,11 @@ description: "Find articles by keyword or by meaning, narrow results to some sou
 keywords: ["search", "lexical", "semantic", "hybrid", "profile", "excerpt", "quivr search"]
 ---
 
-`POST /v0/search` returns each matching document once with its best passage through the default retrieval plugin, across up to 16 Corpora, with the exact excerpt of each. This page covers the options you will use; the [API reference](/api-reference/overview) lists every endpoint and field.
+`POST /v0/search` returns each matching document once with its best passage through the default retrieval plugin, across up to 16 Corpora, with the exact excerpt of each. This page covers the options you will use; the [API reference](/reference/api) lists every endpoint and field.
 
 ## Prerequisites
 
-- `QUIVR_API_URL` and a `QUIVR_API_KEY` with `content:read` and `search:query` on the Corpora you search ([Quickstart](/quickstart)). The setup below also creates a Corpus and articles, which needs `corpora:write` and `content:write` on every Corpus, as the key `eval "$(make -s env)"` exports does.
+- `QUIVR_API_URL` and a `QUIVR_API_KEY` with `content:read` and `search:query` on the Corpora you search ([Launch Quivr](/get-started/launch-quivr)). The setup below also creates a Corpus and articles, which needs `corpora:write` and `content:write` on every Corpus, as the key `eval "$(make -s env)"` exports does.
 - Some articles. These examples use a Corpus with two, from two sources:
 
 {/* runnable */}
@@ -118,7 +118,7 @@ can limit passage selection.
 Custom retrieval plugins can request individual passages.
 
 New Corpora index keyword fields once per document. Existing Corpora keep their
-keyword index until you [rebuild them](/run-quivr/switch-a-vector-model).
+keyword index until you [rebuild them](/operate/vector-model).
 Configure field weights through [configureRetrieval](https://docs.quivr.thevibecompany.co/api-reference/corpora/configure-retrieval),
 which builds a replacement index and activates it when ready; a separate rebuild
 is unnecessary. Call `PUT /v0/corpora/{corpus_id}/retrieval` with `corpora:write`
@@ -311,7 +311,7 @@ Each hit carries what a citation needs:
 
 ## Choose a profile
 
-A profile names how results are found and ranked. Each installed retrieval plugin declares profiles. The deployment maps short names such as `default` and `deep` to full names such as `core.retrieve/default`; [Search profiles](/run-quivr/search-profiles) explains the names and how one profile can re-rank another's results. With one plugin and no map, its existing short names keep working. List them:
+A profile names how results are found and ranked. Each installed retrieval plugin declares profiles. The deployment maps short names such as `default` and `deep` to full names such as `core.retrieve/default`; [Search profiles](/operate/search-profiles) explains the names and how one profile can re-rank another's results. With one plugin and no map, its existing short names keep working. List them:
 
 {/* runnable */}
 ```bash
@@ -361,7 +361,7 @@ These outputs come from the `make dev` stack, where `deep` maps to `core.retriev
 
 ## Retry a busy search
 
-Each API process bounds active searches across callers with an adaptive concurrency limiter (starting at 64, adjusting automatically under latency or overload) and a short bounded wait queue. When admission is saturated, it returns `503 search_unavailable` with `retryable: true` and a `Retry-After` header. Wait at least that many seconds before retrying, and limit concurrent searches in your client. A dependency outage can return the same code without the header; use bounded backoff for those failures. The [API overview](/api-reference/overview) describes the error envelope.
+Each API process bounds active searches across callers with an adaptive concurrency limiter (starting at 64, adjusting automatically under latency or overload) and a short bounded wait queue. When admission is saturated, it returns `503 search_unavailable` with `retryable: true` and a `Retry-After` header. Wait at least that many seconds before retrying, and limit concurrent searches in your client. A dependency outage can return the same code without the header; use bounded backoff for those failures. The [API overview](/reference/api) describes the error envelope.
 
 If Quivr cannot encode the query because its model is unavailable or times out, it returns retryable `503 model_unavailable`. Retry with increasing delays and stop at your client's retry deadline, or try `lexical` if the profile supports it. Query length limits still return `422 query_too_long`.
 

@@ -3,8 +3,8 @@
 A page of the documentation site can mark its shell commands as runnable.
 `make verify` then replays them against the real local stack, so a change in the
 API breaks the page in CI instead of leaving it silently wrong. The
-[Quickstart](https://docs.quivr.thevibecompany.co/quickstart)
-(`docs-site/quickstart.mdx`) is the reference example.
+[Run your first search](https://docs.quivr.thevibecompany.co/get-started/first-search)
+(`docs-site/get-started/first-search.mdx`) is the reference example.
 
 ## Mark a block
 
@@ -70,7 +70,7 @@ failing block because later blocks depend on it. Results are written to `guides.
 in the verification folder. A failure names the page, the block and the difference:
 
 ```text
-docs-site/quickstart.mdx:119: block 4: $.items[0].excerpt: expected "…Tuesday…", got "…Monday…"; output "{…}" (after 61 attempts)
+docs-site/get-started/first-search.mdx:119: block 4: $.items[0].excerpt: expected "…Tuesday…", got "…Monday…"; output "{…}" (after 61 attempts)
 ```
 
 Against a stack you started with `make dev`: idempotency keys are fixed, so a second
@@ -79,5 +79,5 @@ matches (`make reset` starts over):
 
 ```sh
 python3 scripts/guides.py --list
-eval "$(make -s env)" && python3 scripts/guides.py docs-site/quickstart.mdx
+eval "$(make -s env)" && python3 scripts/guides.py docs-site/get-started/first-search.mdx
 ```

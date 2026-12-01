@@ -8,7 +8,7 @@ This page lists what Quivr 2.0 does not do, and the limits you are most likely t
 
 ## What Quivr does not do
 
-- **Text only.** Quivr searches text. It does not search images, audio or video, and it does not read text inside images, so a scanned PDF is stored but not searchable (there is no OCR). Microsoft 365 attachments are stored as files, but their text is not extracted.
+- **Media support.** Image search requires an image-capable deployment. See [Search images](/guides/search-images). Audio and video search and optical character recognition (OCR) are outside this workflow.
 - **Files it can read.** Text files (`text/*`) are read directly. Other file types need a reader plugin; Quivr ships one for PDF. Anything else is refused.
 - **No user accounts, quotas or billing.** Quivr is an engine: an API key belongs to an organization, not to a person. Your application manages its users, their limits and what they pay.
 - **No emails or push notifications to people.** Quivr records matches and can send webhooks to your system; telling people is your application's job.
@@ -48,7 +48,7 @@ To keep storage bounded, Quivr reclaims old detail, at the earliest after 30 day
 
 ## Scale
 
-Quivr has run about one million news articles on one installation. Ten million documents per collection is not yet measured. [Scale Quivr](/run-quivr/scale-quivr) gives capacity budgets and what to watch as you grow.
+Quivr has run about one million news articles on one installation. Ten million documents per collection is not yet measured. [Scale Quivr](/operate/scale) gives capacity budgets and what to watch as you grow.
 
 ## Operations
 

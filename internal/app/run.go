@@ -341,7 +341,7 @@ func Run(command string, args ...string) error {
 		return runStorage(cfg, args, os.Stdout)
 	}
 	if len(cfg.M365) > 0 && string(cfg.M365) != "null" {
-		return badConfig(configInvalid, "m365", "m365 moved to the connector.m365_mail plugin's configuration; pin plugins/m365-mail with login_endpoint and graph_endpoint (https://docs.quivr.thevibecompany.co/guides/microsoft-365)")
+		return badConfig(configInvalid, "m365", "m365 moved to the connector.m365_mail plugin's configuration; pin plugins/m365-mail with login_endpoint and graph_endpoint (https://docs.quivr.thevibecompany.co/guides/connect-a-source#microsoft-365-mail)")
 	}
 	grace, err := cfg.configureProcess(command)
 	if err != nil {

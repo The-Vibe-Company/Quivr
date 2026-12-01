@@ -550,7 +550,7 @@ A source collector (since Plugin API 0.3). The core keeps everything durable:
 Connector Instances, schedules and leases, Acquisition Checkpoints, Deposited
 Credentials and Connector Health. The plugin only fetches, and is stateless
 between invocations. Pinned connector plugins provide Connector Instance kinds
-([Run a connector plugin](https://docs.quivr.thevibecompany.co/plugins/pin)).
+([Run a connector plugin](https://docs.quivr.thevibecompany.co/operate/manage-plugins#pin-a-plugin)).
 
 **`fetch`** (`connector-fetch-request.schema.json`) carries `invocation_id`,
 `organization_id`, the installer `configuration`, the Connector Instance
@@ -1248,7 +1248,7 @@ after rotation. A revoked or already-rotated token cannot rotate again. Revocati
 refuses authentications after its commit without a validity cache; already admitted
 deliveries may finish. Revoke each token ID that should lose access, including a
 replacement. Lost issuance responses require revoking the lost token and creating
-another. The [operator guide](../../../docs-site/guides/connectors.mdx#give-a-third-party-a-push-token)
+another. The [operator guide](../../../docs-site/guides/connect-a-source.mdx#give-a-third-party-a-push-token)
 walks through this lifecycle.
 
 The generalized `connector/receive` request adds `route` (the declared name),

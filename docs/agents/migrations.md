@@ -75,4 +75,4 @@ never re-tag or rewrite them. The inventory and every merged migration are froze
 by the lint. New migrations cannot use this exception list.
 
 Operator steps and the rollback window are in the public
-[upgrade guide](https://docs.quivr.thevibecompany.co/run-quivr/upgrade-quivr).
+[upgrade guide](https://docs.quivr.thevibecompany.co/operate/upgrade).

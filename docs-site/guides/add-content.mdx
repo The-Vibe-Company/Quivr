@@ -8,7 +8,7 @@ Every way of adding content goes through the same path: you submit a command, Qu
 
 ## Prerequisites
 
-- A running Quivr and, in your shell, `QUIVR_API_URL` and a `QUIVR_API_KEY` with `corpora:write`, `content:write`, `content:read`, `blobs:write` and `search:query`. With the local stack, `eval "$(make -s env)"` sets them ([Quickstart](/quickstart)).
+- A running Quivr and, in your shell, `QUIVR_API_URL` and a `QUIVR_API_KEY` with `corpora:write`, `content:write`, `content:read`, `blobs:write` and `search:query`. With the local stack, `eval "$(make -s env)"` sets them ([Launch Quivr](/get-started/launch-quivr)).
 - A Corpus to write to:
 
 {/* runnable */}
@@ -270,7 +270,7 @@ First check that the search covers the right collection and that your API key ca
 | In `availability`: `searchable: false` | Word search is not ready for this Version yet, or it is no longer the current one. Check `processing` and `diagnostics`. |
 | In `processing`: `state: retrying` | A step is retrying. The diagnostics tell an outage from a file reader's bounded retries. |
 | In `processing`: `phase: enrichment`, with `state` `queued`, `running`, `retrying` or `blocked` | Meaning search is pending or stopped. Word search stays available. |
-| In `availability`: `state: quarantined`, with a diagnostic | On hold. An operator fixes the cause and [reprocesses it](/run-quivr/reprocess-quarantined-versions). |
+| In `availability`: `state: quarantined`, with a diagnostic | On hold. An operator fixes the cause and [reprocesses it](/operate/troubleshoot). |
 | Search returns the old text | The correction is still processing or quarantined; the earlier Version stays current until it is ready. |
 | HTTP `409` on a write | The `idempotency_key` was reused for a different request, or the article was withdrawn. |
 
@@ -282,7 +282,7 @@ Sending a quarantined article again with the same key returns its Receipt; it do
 <Card title="Search" icon="search" href="/guides/search">
 Find what you added, by keyword or by meaning.
 </Card>
-<Card title="Collect from a source" icon="rss" href="/guides/connectors">
+<Card title="Collect from a source" icon="rss" href="/guides/connect-a-source">
 Let Quivr pull articles from feeds and mailboxes on a schedule.
 </Card>
 </CardGroup>

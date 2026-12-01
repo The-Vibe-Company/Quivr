@@ -146,7 +146,7 @@ The core entrypoint keeps credentials in the process environment and writes the 
 `QUIVR_OPERATOR_KEY` on api adds a second key with `projections:rebuild`, `plugins:admin`, `operations:write` and
 `observability:read` and `queues:read`; the web app never gets administration or queue grants. Use it from inside the deployment
 (`railway ssh --service api`, port 8080) to rebuild a Corpus projection, to follow documents through
-their steps (`GET /v0/admin/documents`), or to register and activate plugins ([Switch plugins without restarting](https://docs.quivr.thevibecompany.co/plugins/switch-plugins-without-restarting)); a redeploy that changes the plugin pins applies them, even over an earlier activation of the same role. `QUIVR_DEMO_CORE_INGEST=0` on api, worker and worker-bulk drops the E5 `core.ingest` plugin: set it only after every Corpus has been rebuilt onto the hosted space and `core.ingest` pinned work has drained to zero, since generations still serving E5 need it for semantic queries. `QUIVR_REBUILD_CONCURRENCY` on worker sets how many Versions a rebuild step covers in parallel (1–256, default 16); raise it when a large Corpus rebuild is slow while PostgreSQL and Weaviate stay idle.
+their steps (`GET /v0/admin/documents`), or to register and activate plugins ([Switch plugins without restarting](https://docs.quivr.thevibecompany.co/operate/manage-plugins)); a redeploy that changes the plugin pins applies them, even over an earlier activation of the same role. `QUIVR_DEMO_CORE_INGEST=0` on api, worker and worker-bulk drops the E5 `core.ingest` plugin: set it only after every Corpus has been rebuilt onto the hosted space and `core.ingest` pinned work has drained to zero, since generations still serving E5 need it for semantic queries. `QUIVR_REBUILD_CONCURRENCY` on worker sets how many Versions a rebuild step covers in parallel (1–256, default 16); raise it when a large Corpus rebuild is slow while PostgreSQL and Weaviate stay idle.
 `QUIVR_CONNECTOR_MIN_INTERVAL` sets the connector polling floor (positive Go duration, default `30s`); set the same value, for example `10s`, on api and every worker (including worker-bulk). Invalid values fail startup.
 `QUIVR_QUEUE_KEY` adds a distinct, read-only queue key for the [autoscaler](autoscaler/README.md). `QUIVR_DEMO_ADMIN=1` on api gives the web app's key `observability:read`, which turns on the web app's read-only **Admin** tab (live flow of documents, timelines, throughput).
 
@@ -263,7 +263,7 @@ tokens using core.ingest's pinned E5 tokenizer, and caches up to 4096 pairs.
 An uncached deep search is estimated at about **0.06 cent**, with a **1-cent
 maximum** including retries; actual cost depends on provider input tokens.
 Provider failures return hybrid order with an explicit unavailable explanation.
-See [Re-rank with Jev](https://docs.quivr.thevibecompany.co/run-quivr/rerank-with-jev)
+See [Re-rank with Jev](https://docs.quivr.thevibecompany.co/operate/search-profiles#re-rank-with-jev)
 for usage reporting, caching and fallback behavior.
 
 To turn it off, unset `QUIVR_DEMO_JEV_RERANK` or set it to `0` on api and worker, then redeploy both.
@@ -286,7 +286,7 @@ Optional web variables for the Sources view (see `quivr-search/README.md`):
 volume. Without a volume, removed sources come back as paused after a web restart.
 Set the real feed list in the Railway variables, never in this repository.
 
-X lists in webhook mode ([guide](https://docs.quivr.thevibecompany.co/guides/x#real-time-mode)) need the API's public
+X lists in webhook mode ([guide](https://docs.quivr.thevibecompany.co/guides/connect-a-source#real-time-mode)) need the API's public
 address: set `QUIVR_PUBLIC_URL` (for example `https://<api domain>`) on api and
 worker. The API service then runs the x-list plugin beside itself to relay X's
 deliveries; without the variable, X lists only poll.
@@ -297,7 +297,7 @@ The core image bakes in [`alerts`](../../plugins/alerts/README.md), which the **
 Set `QUIVR_DEMO_PLUGINS=1` on api and worker, then redeploy them. `core-entrypoint.py`:
 
 - pins pdf-text on `127.0.0.1:9900` (`application/pdf`) and alerts on `127.0.0.1:9910`; worker runs both, api also runs alerts for previews. A sidecar exit stops its container for Railway to restart;
-- enables external [described alerts](https://docs.quivr.thevibecompany.co/guides/described-alerts) when `TYPESAFE_API_KEY` is the same on api and worker; alerts receives it, as does the API's Jev sidecar when enabled. Set `DEMO_DESCRIBED_ALERTS=true` on web to offer them. Setting `ALERTS_CLASSIFY_URL` (an open `/v1/classify` server) on api and worker enables them too, and alerts also receives `ALERTS_CLASSIFY_API_KEY`, `_MODEL`, `_ROLE_ORDER`, `_CAL_A`, `_CAL_B`, `_INSTRUCTION`, `_ARTICLE_PROBES`, `_PROBE_INSTRUCTION` and `_PROBE_WEIGHTS` when set (see the [alerts README](../../plugins/alerts/README.md));
+- enables external [described alerts](https://docs.quivr.thevibecompany.co/guides/alerts#meaning-alerts) when `TYPESAFE_API_KEY` is the same on api and worker; alerts receives it, as does the API's Jev sidecar when enabled. Set `DEMO_DESCRIBED_ALERTS=true` on web to offer them. Setting `ALERTS_CLASSIFY_URL` (an open `/v1/classify` server) on api and worker enables them too, and alerts also receives `ALERTS_CLASSIFY_API_KEY`, `_MODEL`, `_ROLE_ORDER`, `_CAL_A`, `_CAL_B`, `_INSTRUCTION`, `_ARTICLE_PROBES`, `_PROBE_INSTRUCTION` and `_PROBE_WEIGHTS` when set (see the [alerts README](../../plugins/alerts/README.md));
 - grants the demo key `monitoring:read` and `monitoring:write`.
 
 The web app creates alerts without a delivery destination and reads Matches through the API. No webhook receiver or signing secret is needed.
@@ -309,11 +309,11 @@ The worker logs its actual versions in `plugins pinned`. Without a web `DEMO_STA
 Use an operator key with `plugins:admin` and the relevant Corpus grants. Call the admin API from inside the deployment; `web` never gets this permission.
 
 1. Keep the exact old implementation A running at a reachable endpoint while starting B at another endpoint. A new image that only contains B cannot serve A: retain and run A's old code separately. Never relabel B as A.
-2. [Register, certify and activate B](https://docs.quivr.thevibecompany.co/plugins/switch-plugins-without-restarting#upgrade-an-alert-rule). Dry-run `POST /v0/admin/subscriptions/evaluator-migrations`, inspect refusals, then migrate in pages. New Subscription Versions apply only to future changes; queued pins stay on A.
+2. [Register, certify and activate B](https://docs.quivr.thevibecompany.co/operate/manage-plugins#upgrade-an-alert-rule). Dry-run `POST /v0/admin/subscriptions/evaluator-migrations`, inspect refusals, then migrate in pages. New Subscription Versions apply only to future changes; queued pins stay on A.
 3. Keep A reachable until its registry `subscriptions` and `pinned_work` are both zero, including undispatched old triggers. Only then remove A's endpoint or image.
 
 If A has already disappeared, its missing-evaluator retries continue unchanged. Restore A for zero-loss recovery, or intentionally abandon potential Matches with `POST /v0/admin/subscriptions/evaluation-retirements`.
-Follow the [bounded retirement procedure](https://docs.quivr.thevibecompany.co/run-quivr/retire-alert-evaluations): inspect `GET /v0/admin/subscriptions/evaluation-backlog`, dry-run first, wait for leases and dispatch, then repeat real batches with new keys. Retirement records `evaluator_retired`, never `no_match`, and creates no Match or Delivery.
+Follow the [bounded retirement procedure](https://docs.quivr.thevibecompany.co/operate/manage-plugins#retire-alert-evaluations): inspect `GET /v0/admin/subscriptions/evaluation-backlog`, dry-run first, wait for leases and dispatch, then repeat real batches with new keys. Retirement records `evaluator_retired`, never `no_match`, and creates no Match or Delivery.
 
 ## Provision and deploy
 

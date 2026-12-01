@@ -3,7 +3,7 @@
 `connector.object_storage_archive` provides the `object_storage_archive` pull
 kind. It streams `.tar.gz` and `.zip` members under an S3-compatible prefix,
 then transfers their exact bytes through the engine's Upload Session grants.
-The [operator guide](https://docs.quivr.thevibecompany.co/guides/archive-import)
+The [operator guide](https://docs.quivr.thevibecompany.co/guides/connect-a-source#import-archives)
 covers configuration, revision identity, progress and restart behavior.
 
 The source prefix is an append-only sequence of immutable archives in

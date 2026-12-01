@@ -1,0 +1,129 @@
+---
+title: "Install Quivr"
+description: "Start a complete CPU evaluation installation from published images with Docker Compose."
+keywords: ["self-host", "Docker Compose", "CPU embeddings", "offline"]
+---
+
+Run the API, background worker, first-party plugins and their dependencies on one Linux machine. A release bundle supplies one Compose file; `--profile demo` adds the web interface.
+
+## Prerequisites
+
+Use Linux amd64, Docker Engine with Compose 2.24 or newer, Python 3.12, and a local SSD. Start with 16 GiB RAM and four vCPUs. This is a single-machine evaluation installation: Temporal persists durably in PostgreSQL, without high availability. Keep the API and demo on their default loopback addresses; use an SSH tunnel or your own TLS proxy for remote access.
+
+Download `quivr-compose-VERSION.tar.gz` from a [release](https://github.com/The-Vibe-Company/quivr/releases) that contains that asset. Earlier releases without it cannot run this recipe. The bundle contains the deployment settings, installer and exact image digests from that release; no checkout, compiler, GPU or cloud account is needed. [Verify the image signatures](./security.mdx) before pulling them. All first-party images carry the same source revision; dependency digests are fixed by that release's infrastructure declaration.
+
+## Install and start
+
+Extract the bundle into an installation directory. Run these commands there:
+
+```sh
+python3 setup.py init
+python3 setup.py prepare
+docker compose pull
+docker compose up -d
+```
+
+`init` generates `.env` with mode `0600`, reuses existing secrets, and renders `compose.yaml` with literal digests. `prepare` downloads and checksum-verifies the locked model into a named cache. Startup waits for healthy dependencies and a successful one-shot migration; API and workers retain their schema readiness checks. Automatic migrations only expand the schema.
+
+Configuration lives in `.env`; its documented keys are in `.env.example`. Never commit or print it. To supply an existing secret, use `python3 setup.py init --secret-file QUIVR_API_KEY=/protected/api-key` before initialization. Each input must be a mode-0600 regular file containing 64 hexadecimal characters. Generate one with `openssl rand -hex 32 > /protected/api-key` under `umask 077`. Keep application and operator keys separate; the demo only receives the application key.
+
+The default model is EmbeddingGemma 2 on CPU, with the same locked tokenizer, prompt and 768-dimensional vectors for ingestion and queries. The ingestion batch is one passage and each provider process admits one request at a time.
+
+The model, its locked revision and the project name are fixed for populated installations. Setup refuses to switch them: old documents and pending work retain their original provider. Use a fresh installation and resend the original documents through the [add-content API](../guides/add-content.mdx) when changing models. Keep `COMPOSE_PROJECT_NAME` stable when moving or upgrading the bundle; it names the persistent volumes independently of the directory.
+
+## Check it worked
+
+```sh
+docker compose ps -a
+docker compose --profile demo up -d
+```
+
+The migrator exits with code zero; API, worker and dependencies stay running. The API listens on `http://127.0.0.1:8080` (functional routes only), the internal admin listener on `http://127.0.0.1:8082` (`/v0/admin/*` with `QUIVR_ADMIN_KEY`), and the demo on `http://127.0.0.1:3000`. Read `DEMO_PASSWORD` privately from `.env` to sign in. Create a collection, add text, and search it by keyword and meaning. The [ingestion guide](../guides/add-content.mdx) describes the public API; the [search guide](../guides/search.mdx) covers lexical, semantic and hybrid modes. CPU ingestion can take time: wait for documents to become searchable and receive vectors before checking meaning searches.
+
+If migration fails, inspect that container privately, correct the configuration, remove the exited migrator with `docker compose rm -f migrate`, and run `docker compose up -d` again. Do not delete volumes to retry startup.
+
+## Size the machine
+
+These are conservative starting budgets, not measured capacity guarantees. Assume three passages per document, one retained version, one vector space, 768 dimensions, and compressed vectors. Long documents, history and rebuilds increase storage and memory; sample your content before a large import.
+
+| Documents | RAM | vCPUs | Local SSD | Index RAM reserved |
+| --- | --- | --- | --- | --- |
+| Up to 10,000 | 16 GiB | 4 | 64 GiB | 2 GiB |
+| Up to 100,000 | 16 GiB | 8 | 200 GiB | 2 GiB |
+| Around 1 million | 32 GiB | 16 | 1 TiB | 12 GiB |
+
+The small infrastructure profile reserves 1 GiB for PostgreSQL, 1 GiB for Temporal and 2 GiB for the index; embeddings reserve 4 GiB and four CPU cores. Leave RAM for API/worker plugins, object storage, filesystem cache and the OS. For the last row, set `QUIVR_POSTGRES_MEMORY_MB=4096` and `QUIVR_WEAVIATE_MEMORY_MB=12288` in `.env`, then rerun `python3 setup.py init` before startup. The installer uses the shared PostgreSQL profile and derives the index's soft Go memory budget from its limit. The `large` profile is intended for much larger machines; inspect its declaration before selecting it.
+
+A local CPU sample measured **0.55 passages/second** for 1,533-token inputs at batch one, using four threads restricted to four cores of a 2.90 GHz Xeon VM. Eight warmed requests took 14.65 seconds. This longer input differs from the default 512-token body budget; it is evidence for CPU scheduling, not an import-rate guarantee. [The measurement record](https://github.com/The-Vibe-Company/quivr/blob/main/docs/dated/2026-10-13/cpu-embedding-throughput.md) gives the model/runtime identity and method. At three passages per document, use `documents × 3 / measured passages per second` as encoding time, then allow time for acquisition, retries and indexing. Remeasure on your hardware. See [capacity planning](./scale.mdx) for index, history and rebuild headroom.
+
+## Network and offline installation
+
+At installation, allow HTTPS to GitHub release assets and the image registries used by the bundle: GHCR, Docker Hub and the Weaviate registry. Model preparation uses Hugging Face and its redirected asset hosts. An internal mirror can replace Hugging Face: `python3 setup.py prepare --mirror https://mirror.example.org/models`. It must preserve `<model>/resolve/<revision>/<file>` paths and exact checksums. Inline credentials and query strings are refused.
+
+For a local model snapshot, use `python3 setup.py prepare --source /path/to/snapshot`; provide regular files at the locked model paths (materialize Hugging Face cache symlinks first). The installer copies and checksum-verifies them into the cache. Before disconnecting **the target machine**, run preparation and `docker compose --profile demo pull`. Preparation needs the release's `cpu-embeddings` image; pre-pull that reference from `release.json` if preparing the local snapshot later. Keep those pulled images in the target's Docker store: a `docker save`/`load` transfer alone does not preserve the registry digest references required by this recipe. Air-gap transfers need a registry that preserves the original manifests and digests. Set `QUIVR_OFFLINE=1` in `.env` and rerun `python3 setup.py init` after preparation to isolate the dependency/worker/embedding network. API and demo also join a bridge for their loopback ports; host firewall policy controls their outbound access. Serving uses read-only verified model files and offline flags; a missing or corrupt cache prevents readiness.
+
+No outbound connection is required for local ingestion/search after installation. Optional connectors, webhooks or external alert providers need their configured destinations; keep them disabled when offline. Dependency and embedding ports remain private. Image pulls and upgrades are Docker-daemon installation flows, separate from the internal container network.
+
+## Back up and upgrade
+
+The four named volumes hold PostgreSQL (including Temporal persistence), SeaweedFS, Weaviate and the model cache. For a consistent evaluation backup, stop the entire stack with `docker compose --profile demo stop`, snapshot all four volumes on the host, and securely copy `.env`, `compose.yaml` and `release.json`. Encrypt secret backups and retain their permissions. Resume with `docker compose --profile demo up -d`. Restore those snapshots under the same project/volume names before starting; keep PostgreSQL state (including Temporal databases) and original objects from the same backup. Test restoration before relying on it. [Dedicated index guidance](./scale.mdx#run-the-vector-index-on-a-dedicated-host) explains index storage and rebuilds.
+
+Read the new release's upgrade notes and acquire its bundle and image digests before downtime. Copy the existing protected `.env` when moving directories; preserve its project and model. When upgrading from an earlier SQLite-backed Temporal release, drain active work first: PostgreSQL-backed Temporal initializes fresh workflow databases and no longer mounts the legacy volume. After verifying the upgrade, copy the `COMPOSE_PROJECT_NAME` value from `.env` and remove that exact volume explicitly with `docker volume rm <COMPOSE_PROJECT_NAME>-temporal-data`. Run the **new bundle's** `setup.py upgrade --directory /path/to/installation --release /path/to/new-bundle/release.json`. It validates and renders the new pins, then stops API/worker/demo and explicitly recreates the migrator before starting. Start the demo profile again if wanted. Keep the old images and a coordinated backup: expand migrations are automatic, but rolling back code after database changes is not guaranteed. Restore the coordinated backup when the release's rollback instructions require it.
+
+## Next
+
+- [Choose an embedding model](./vector-model.mdx).
+- [Upgrade Quivr](./upgrade.mdx).
+
+## Run Quivr behind TLS
+
+Put a load balancer, ingress or service mesh in front of Quivr to serve HTTPS. Configure outgoing TLS separately for each dependency in your engine configuration.
+
+### TLS prerequisites
+
+You need operator access to your platform and the [engine configuration](./deploy.mdx), plus TLS endpoints for your dependencies. For a private certificate authority (CA), mount its PEM certificate bundle where the API, worker and `quivr migrate` process can read it. For Temporal, Weaviate, PostgreSQL or S3 client authentication, also mount a matching PEM certificate and private key for those processes.
+
+### TLS steps
+
+1. Configure your platform to terminate HTTPS and forward traffic to Quivr's `listen` address over HTTP. Restrict that address to the platform's network. Keep both API and worker `probe_listen` addresses private: their readiness and metrics endpoints have no authentication. Quivr serves plain HTTP on these addresses.
+2. Set `public_url` to the public HTTPS address if your connector plugins receive source webhooks. If your platform forwards source addresses, configure only its trusted network ranges in `connector_push.trusted_proxy_cidrs`.
+3. Set `https://` URLs for Weaviate, S3 and plugins. Set `tls.temporal.enabled` to `true`; Temporal uses a `host:port` address. Set `tls.postgres.enabled` to `true`, or use `sslmode=verify-full` in `database_url`. See [Outbound TLS](../reference/configuration.mdx#outbound-tls) for defaults and all fields.
+4. Add `ca_file` for a private CA. Omit it to use system roots. Add `server_name` only when the certificate names a different host from the connection address. Configure `cert_file` and `key_file` together when the dependency requires a client certificate; plugin client certificates are not supported.
+5. Apply the same settings to the API and worker, then restart both. Rerun `quivr migrate` with those settings when preparing a deployment.
+
+For example, this unrun configuration excerpt enables Temporal client authentication with mounted certificates. Replace the paths and name with those issued for your deployment:
+
+```json
+{
+  "tls": {
+    "temporal": {
+      "enabled": true,
+      "ca_file": "/run/certs/ca.pem",
+      "cert_file": "/run/certs/client.pem",
+      "key_file": "/run/certs/client-key.pem",
+      "server_name": "temporal.example.com"
+    }
+  }
+}
+```
+
+The files must exist inside each engine container, at the configured paths. Changing certificate files requires restarting the processes to load them again. Clients using S3 upload or download URLs also need to trust the S3 endpoint and supply client certificates if it requires them.
+
+### TLS check it worked
+
+Check that your public API address presents your platform's certificate and forwards API requests. Check `GET /readyz` on the API and on the private worker probe address; `204` means ready and `503` means unavailable: the API checks its database schema and search warm-up, and the worker also checks Temporal, S3 and Weaviate. A plugin's availability is checked when Quivr calls it; an unavailable plugin does not prevent startup.
+
+### TLS troubleshooting
+
+| Symptom | Cause and fix |
+| --- | --- |
+| Startup names a dependency and `ca_file` | Mount a readable PEM CA bundle at that path. |
+| Startup names `cert_file` or `key_file` | Supply both files, with a matching certificate and key. |
+| Startup says the switch conflicts with the URL | Use `https://` with enabled TLS and `http://` with disabled TLS. Connectors permit HTTP only on loopback hosts, such as `localhost`, `127.0.0.1` or `::1`. Other connector endpoints require HTTPS even when `tls.plugins.enabled` is `false`; keep their HTTPS URL and set the switch to `true` or omit it. |
+| PostgreSQL refuses SSL fallback | Use `sslmode=verify-full` or explicit `tls.postgres` settings. `sslmode=disable` selects plaintext. |
+| A dependency stays unready with TLS enabled | Check its certificate chain, expiry and name, and whether it requires client authentication. There is no setting to skip certificate verification. |
+
+### TLS next
+
+- [Configuration reference](../reference/configuration.mdx#outbound-tls) for the exact TLS settings.
+- [Operate a Quivr deployment](./install.mdx) for other operator tasks.

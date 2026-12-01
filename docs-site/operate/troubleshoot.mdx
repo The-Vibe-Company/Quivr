@@ -1,0 +1,243 @@
+---
+title: "Troubleshoot Quivr"
+description: "Make documents a plugin refused or failed on searchable again, once the plugin is fixed or rolled back."
+keywords: ["quarantine", "reprocess", "retry", "failed documents", "plugin fix"]
+---
+
+A plugin that refuses a document, or stops while processing it, leaves its Version quarantined: Quivr keeps the document and its reason but withholds it from search. Once a fixed plugin version is active, or a rollback restored a working one, a reprocess runs those documents again and makes the ones that succeed searchable. It follows a rollback in [Upgrade or switch a plugin](/operate/manage-plugins).
+
+## Prerequisites
+
+- The plan that should process the documents is active: the fixed plugin version is activated (see [Upgrade or switch a plugin](/operate/manage-plugins)), or the plan was rolled back.
+- A key of the Organization that owns the Corpus with the actions `plugins:admin`, `operations:read` (to follow the reprocess) and `operations:write` (to pause, resume or cancel it), in `QUIVR_OPERATOR_KEY`.
+
+## Steps
+
+<Steps>
+<Step title="List the stuck documents">
+
+```bash
+curl -s "$QUIVR_API_URL/v0/admin/quarantine" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  | jq '.items[] | {corpus_id, version_id, stage, code: .reason.code, plugin: .reason.plugin, quarantined_at}'
+```
+
+```json
+{"corpus_id": "corpus_…", "version_id": "version_…", "stage": "ingestion", "code": "ingestion_refused", "plugin": "core.ingest", "quarantined_at": "2026-09-30T08:12:03Z"}
+```
+
+`stage` is the step that failed: `normalization` (the normalizer failed, so the document was kept as submitted) or `ingestion` (segmenting or embedding it was refused or stopped). Filter with `corpus_id`, `plugin`, `code`, `quarantined_after` and `quarantined_before`; `page_cursor` returns the next page. A document quarantined before Quivr recorded structured reasons has only its code and no `plugin`. A document whose Record got a newer revision, or was withdrawn, is not listed: it can never become current.
+
+Keep the Corpus id and the code you want to reprocess:
+
+```bash
+export CORPUS_ID=<the corpus_id above>
+```
+
+</Step>
+<Step title="Count them">
+
+A dry run is required. It counts the documents the reprocess would take, by the stage that failed and by code:
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/admin/quarantine/reprocess" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  -H "Content-Type: application/json" -d @- <<EOF | jq
+{"idempotency_key": "reprocess-2026-09-30", "corpus_id": "$CORPUS_ID", "code": "ingestion_refused", "dry_run": true}
+EOF
+```
+
+```json
+{"versions": 11, "stages": {"normalization": 0, "ingestion": 11}, "codes": {"ingestion_refused": 11}}
+```
+
+Leave out `code` to take every stuck document of the Corpus, or narrow with `plugin`, `quarantined_after` and `quarantined_before`.
+
+By default, reprocessing starts at the step that failed. If a fixed normalizer must replace output that ingestion refused, add `"from_stage": "normalization"` to both the dry run and the start request. Quivr reads the stored source Blob, normalizes it with the accepted plan, publishes its new Manifest, then runs ingestion. The Version keeps its identity. The dry run still groups documents by their original failed stage.
+
+Only source Blobs whose Manifest has not yet been divided into search segments can be published again. Other inputs stay quarantined and count as `skipped_not_republishable`. Use a fresh idempotency key when changing the restart stage.
+
+</Step>
+<Step title="Start it">
+
+Send the same body with `dry_run` set to `false`:
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/admin/quarantine/reprocess" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  -H "Content-Type: application/json" -d @- <<EOF | jq '{operation_id, state}'
+{"idempotency_key": "reprocess-2026-09-30", "corpus_id": "$CORPUS_ID", "code": "ingestion_refused", "dry_run": false}
+EOF
+```
+
+```json
+{"operation_id": "operation_…", "state": "queued"}
+```
+
+The answer is an Operation, Quivr's record of a long-running administrative task. It takes the documents in scope at this moment and runs them with the plan active now. The same key, filters and restart stage return the same Operation. Keep its id:
+
+```bash
+export OPERATION_ID=<the operation_id above>
+```
+
+</Step>
+<Step title="Follow it">
+
+```bash
+curl -s "$QUIVR_API_URL/v0/operations/$OPERATION_ID" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" | jq '{state, counters}'
+```
+
+```json
+{"state": "succeeded", "counters": {"versions_in_scope": 11, "versions_recovered": 11, "versions_quarantined": 0, "versions_skipped": 0}}
+```
+
+`versions_recovered` are searchable now. `versions_quarantined` failed again and stay quarantined with their new reason. `versions_skipped` counts the Versions it left as they were, each under `skipped_<reason>`:
+
+| Reason | Meaning |
+| --- | --- |
+| `withdrawn`, `superseded` | The Record was withdrawn, or got a newer revision, meanwhile |
+| `not_quarantined` | The document left quarantine meanwhile |
+| `canceled` | The reprocess was canceled while it processed the document, which keeps or gets back its previous reason |
+| `not_republishable` | Its normalizer succeeded, but it could not be published again; it stays quarantined |
+| `not_settled` | Its processing ended neither searchable nor quarantined; it gets back its previous reason |
+
+Pause, resume or cancel it with `POST /v0/operations/{id}/pause`, `/resume` or `/cancel`. Use `/rerun` on a finished reprocess to take what is still stuck in the same scope and preserve the restart stage, with the plan active then. Each request takes an `idempotency_key` body.
+
+</Step>
+</Steps>
+
+## Check it worked
+
+List the Corpus again: the recovered documents are gone, and those that failed again show their new reason.
+
+```bash
+curl -s "$QUIVR_API_URL/v0/admin/quarantine?corpus_id=$CORPUS_ID" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  | jq '[.items[] | {version_id, code: .reason.code, message: .reason.message}]'
+```
+
+## What a reprocess does
+
+- **Normalization stage, or `from_stage: normalization`.** The normalizer of the active plan runs again. When it answers, the document is published with the normalized content, as it would have been the first time, and processed. The change feed announces it with `record.materialized`.
+- **Ingestion stage.** The ingestion plugin of the active plan segments and embeds the document again.
+- **As a first success.** A recovered document becomes its Record's current Version if the Record still wants it, is searchable, is evaluated by the alerts of its Corpus, and appears in the change feed with `record.retrieval_ready` and `record.enrichment_available`.
+- **Pace.** It runs on the backfill queue, at most `backfill.rate` Versions per second (see [Configuration](/reference/configuration#backfill)), so live ingestion keeps its capacity. One reprocess of a Corpus runs at a time.
+- **Plan.** It is pinned to the plan active when it was accepted, like other work. Temporary plugin unavailability retries with backoff; an execution-equivalent ingestion registration can serve it. Semantic changes require the original build or a new operation using the active plan.
+- **Interruptions.** A restart resumes the document it was processing. Canceling it puts a document it had started back in quarantine with its previous reason.
+
+## Troubleshooting
+
+### Recover work stranded by an earlier plugin update
+
+Earlier engine versions could quarantine Versions with `pinned_plugin_unavailable`
+when an in-place plugin update changed its manifest digest. Upgrading prevents
+new transport or discovery outages from causing this quarantine, but does not
+release existing holds.
+
+For a stranded Corpus rebuild, cancel its Operation and wait for cancellation to
+finish. Start a new rebuild with `POST /v0/corpora/{corpus_id}/rebuilds` under the
+active plan, following [Switch a vector model](/operate/vector-model).
+Then follow the dry-run and reprocess steps above with the same Corpus id and
+`code: pinned_plugin_unavailable`. Use fresh idempotency keys and confirm that
+the rebuilt Corpus and recovered Versions are searchable.
+
+| Answer | Cause | Fix |
+| --- | --- | --- |
+| `409 dry_run_required` | No dry run recorded under this key and Corpus | Send it with `"dry_run": true` first |
+| `409 idempotency_conflict` | The key was used with another scope or restart stage | Use a new key |
+| `409 reprocess_in_progress` | Another reprocess of the Corpus has not finished | Wait for it, or cancel it |
+| `422 invalid_reprocess` | `quarantined_after` is not before `quarantined_before` | Fix the window |
+| Every document fails again with the same code | The plugin still fails, or ingestion reuses bad normalizer output | Activate the fix; for bad normalizer output, use `from_stage: normalization` in both requests with a new key |
+
+## Reset and reload an installation
+
+Reset a dedicated installation, then recreate its collections (Corpora) and source connectors from a private JSON declaration.
+
+### Reset prerequisites
+
+The reset preflight refuses an external or unverifiable vector index before stopping writers or deleting volumes. A [dedicated vector host](/operate/scale#run-the-vector-index-on-a-dedicated-host) retains its data disk; this helper does not reset it. Migration to that host uses projection rebuilds from stored content instead.
+
+- A checkout of the same Quivr revision your installation runs, Python 3.12+ (`python3 --version`), and the built `quivr` binary (`quivr --version`).
+- For Compose, the running `make dev` Stack from this checkout and Docker Compose (`docker compose version`). Use its project name from `.scratch/`. Standalone Compose layouts and externally managed API processes are unsupported.
+- For Railway, the [checked-in deployment layout](/operate/deploy), Railway CLI with `railway api` and `railway ssh`, and an account/workspace `RAILWAY_API_TOKEN` with operator access to every environment. Unset project-scoped `RAILWAY_TOKEN`; it cannot prove project-wide volume isolation. Every service must use one stable, redeployable artifact; stop deployment automation during maintenance.
+- Three data volumes dedicated to this installation: PostgreSQL (including Temporal persistence), Weaviate and SeaweedFS. The object store must contain only the engine's `quivr-content` bucket. Source archives belong in a separate store.
+- `QUIVR_API_URL` and `QUIVR_API_KEY` for one organization, with `corpora:read`, `corpora:write`, `corpora:rename`, `connectors:read` and `connectors:write`. Install the required connector providers; credential deposits need the installation's credential encryption key.
+- If you declare plugins, `QUIVR_OPERATOR_KEY` with `plugins:admin`. Run the plugin hosts before applying; this command registers and activates them through the public API.
+
+Reset deletes documents, vectors, blobs, connector credentials and PostgreSQL state, and terminates running workflows in the default Temporal namespace. It preserves installation credentials, infrastructure settings and cached model files. Keep your declarations, secrets and replay journal outside the public repository.
+
+### Reset steps
+
+#### 1. Prepare private declarations
+
+Copy [the neutral sources example](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/examples/sources.json) outside your checkout. Replace the feed URL, source bucket and prefixes. The example lists an RSS feed and an object-storage archive; its placeholders do not point at working sources.
+
+Corpora use stable `idempotency_key` values and `name`. A connector's `corpus` references one of those keys. Each connector declares its own key, `source_namespace`, `kind`, nonsecret `config`, `work_queue` (`live` by default, or `bulk`) and `schedule.interval_seconds`. An omitted interval uses the installed kind's default.
+
+Put credential **environment variable names** in `credential_env`; load their values into your shell privately. Alternatively, set `credential_file` to a private `0600` JSON object matching the kind's credential schema. Existing credentials are not overwritten: the public replacement API has no conditional version fence. Use an explicit public rotation procedure, or reload after reset. Relative paths resolve beside the declaration. Never put secret values in the declaration, URLs or plugin configuration.
+
+A Corpus may select an existing `retrieval_profile` by name at creation. Apply refuses later profile changes; use the [plugin upgrade procedure](/operate/manage-plugins) for those changes.
+
+Optional `plugins` entries contain `idempotency_key`, `endpoint`, `manifest_file`, and nonsecret `configuration`. They accept `fixture_files` (fixture name to local path), `routes`, `kinds` and `spaces` from the [public registration API](/reference/api). Manifests and fixtures resolve beside the declaration. Conflicting declared plugin roles are refused before writes; a changed registration needs a new key. Plugin host secrets stay in the host environment.
+
+Copy either [the Compose installation example](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/examples/installation.compose.json) or [the Railway example](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/examples/installation.railway.json). Set your deployment name and selectors. `dedicated: true` asserts exclusive use of all three selected data volumes. Compose verifies project/service volume labels and refuses additional container attachments. Railway also verifies that no other environment attaches them; it refuses incomplete or unreadable ownership checks. Declare every Railway service with a supported role, including `autoscaler` when present.
+
+#### 2. Preview and reset
+
+The following commands are examples requiring your private declarations and deployment access. Preview reads deployment state without stopping services:
+
+```sh
+python3 deploy/reset.py -f /private/installation.json
+```
+
+Inspect the selected deployment, volume IDs, writer services and storage counts. Execute only after typing the declared deployment name exactly:
+
+```sh
+python3 deploy/reset.py -f /private/installation.json \
+  --confirm --deployment-name 'your declared deployment name'
+```
+
+Both confirmation inputs are required. Reset stops writers, terminates running workflows, replaces the three data volumes, applies startup migrations and restarts writers. Compose reports deleted volumes and storage counts. Railway restores the same deployed artifacts and reports detached old volumes whose deletion was acknowledged; provider retention can delay physical deletion.
+
+If Railway acknowledges a stop but leaves instances running after 30 seconds, reset removes that recorded deployment and verifies shutdown before replacing volumes. Restore redeploys the original recorded artifact, including a removed deployment.
+
+Attaching a Railway volume can start one or more deployments automatically. Reset observes the attached service for 10 seconds, removes those new deployments and waits for shutdown. A deployment on another service or after that window aborts the reset. Keep deployment automation stopped throughout maintenance.
+
+On Railway, check `volume_sizes` in the preview and result. Preview shows each old volume's `old_sizeMB`; `replacement_sizeMB` is `null` until the replacement exists. The result reports both measured sizes and marks `shrunk: true` when capacity decreased. Replacement volumes use Railway's default capacity, so dashboard increases on the old volumes are lost. **Grow the replacement data volumes in the Railway dashboard before applying sources or importing data.** Railway has no API or CLI command to resize them. The infrastructure `check` also reports `filesystem_capacity` drift when capacity is below your declared storage budget.
+
+#### 3. Preview and apply sources
+
+Use the same API address and organization key on every replay. The private journal binds to both and stores resource IDs, creation intents and keyed credential digests. It contains no credential values. Back up this journal with your private declaration.
+
+These commands are examples requiring your API access and source credentials:
+
+```sh
+quivr apply -f /private/sources.json \
+  --state-file /private/sources.state.json
+```
+
+Preview prints additions, name and schedule changes, and redacted credential differences. Confirm the displayed changes:
+
+```sh
+quivr apply -f /private/sources.json \
+  --state-file /private/sources.state.json --confirm
+```
+
+Keep the same journal after reset: missing resources are recreated and connectors receive the new Corpus IDs. Applying an unchanged declaration again prints `No changes.` and makes no remote writes.
+
+### Reset check it worked
+
+Reset checks that replacement blob and vector stores are empty before returning. Railway also checks the migrated database has no Corpora. After apply, list your Corpora and connectors through the public API; source import continues on their declared schedules. An unchanged confirmed apply must print `No changes.`.
+
+### Reset troubleshooting
+
+| Symptom | Cause and action |
+| --- | --- |
+| Unsupported change | Connector kind, config, Corpus, namespace and queue have no public in-place update API. Removal, credential changes and retrieval profile updates require explicit public lifecycle procedures. Apply refuses the entire preview before writing. |
+| Lifecycle or credential drift | Archived Corpora, paused or disabled connectors, and credential rotations outside the journal require deliberate reconciliation through the public API. |
+| API request failed | Apply is not atomic. Earlier actions may have succeeded. Keep the journal and original declaration/secret values for pending actions, then rerun. |
+| Journal binding or permission error | Keep the original API address and organization key, use private regular files and avoid simultaneous applies. API key rotation needs a deliberately new journal; retain the old one for audit. |
+| Reset incomplete | Railway names the failing checkpoint phase and service role or condition without provider diagnostics. Some writers may remain stopped. Keep the private reset checkpoint (`installation.json.reset-state.json` on Railway, Stack `reset-state.json` on Compose) and inspect it before recovery. Incomplete resets refuse blind replay. |
+| Other buckets or shared volume | Move source archives outside the installation data volumes. Use a dedicated installation; reset never deletes a shared volume. |
+
+### Reset next
+
+- [Connect sources](/guides/connect-a-source)
+- [Run a large import](/operate/scale#run-a-large-import)
+- [CLI reference](/reference/cli)

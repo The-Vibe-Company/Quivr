@@ -76,9 +76,8 @@ excluded = [
 "deploy/railway/autoscaler/README.md" = { audience = "functional", kind = "guide", summary = "scale Railway bulk workers from queue backlog" }
 "deploy/railway/README.md" = { audience = "functional", kind = "guide", summary = "run a hosted single-node evaluation demo" }
 "deploy/railway/hosted-embeddings.md" = { audience = "functional", kind = "guide", summary = "rebuild a Corpus into the multimodal embedding space" }
-"docs-site/run-quivr/single-machine.mdx" = { audience = "functional", kind = "guide", summary = "run a complete CPU evaluation stack from one Compose release bundle" }
-"docs-site/run-quivr/scale-quivr.mdx" = { audience = "functional", kind = "concept", summary = "capacity budgets, import lessons and incident checks for operators" }
-"docs-site/run-quivr/dedicated-vector-host.mdx" = { audience = "functional", kind = "guide", summary = "provision an authenticated index VM and rebuild it from stored content" }
+"docs-site/operate/install.mdx" = { audience = "functional", kind = "guide", summary = "run a complete CPU evaluation stack from one Compose release bundle" }
+"docs-site/operate/scale.mdx" = { audience = "functional", kind = "concept", summary = "capacity budgets, import lessons and incident checks for operators" }
 "docs/agents/documentation.md" = { audience = "contributor", kind = "guide", summary = "living and dated documents, the inventory, budgets and when docs may change" }
 "docs/agents/domain.md" = { audience = "contributor", kind = "guide", summary = "how the domain documentation is laid out" }
 "docs/agents/evaluation.md" = { audience = "contributor", kind = "guide", summary = "measure how well search ranks results on public and private evaluation sets" }
@@ -137,7 +136,6 @@ excluded = [
 
 # Maximum number of lines per page, in path order.
 [budgets]
-"docs-site/run-quivr/dedicated-vector-host.mdx" = 115
 "deploy/compose/README.md" = 85
 "deploy/infrastructure.md" = 170
 "deploy/modal/README.md" = 160
@@ -186,4 +184,4 @@ excluded = [
 
 "docs/agents/migrations.md" = 78
 
-"docs-site/run-quivr/single-machine.mdx" = 81
+"docs-site/operate/install.mdx" = 135

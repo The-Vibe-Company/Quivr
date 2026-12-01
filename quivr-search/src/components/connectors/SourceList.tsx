@@ -15,7 +15,7 @@ import { SourceLogo } from "../feed/SourceLogo";
 import { MoreMenu } from "../MoreMenu";
 import { PencilIcon } from "../RailIcons";
 
-// Plain words for the failure codes of the rss kind (https://docs.quivr.thevibecompany.co/guides/rss);
+// Plain words for the failure codes of the rss kind (https://docs.quivr.thevibecompany.co/guides/connect-a-source#rss-and-atom-feeds);
 // other kinds fall back to their code.
 export const FAILURES: Record<string, string> = {
   not_found: "flux introuvable (404)",

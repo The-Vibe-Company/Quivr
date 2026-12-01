@@ -136,7 +136,7 @@ primary served space. To run several configurations together, give each a distin
 its manifest. Pin every package and list those IDs in `ingestion.evaluation`.
 The generated space belongs to that ID. See
 [ingestion routing](https://docs.quivr.thevibecompany.co/reference/configuration#ingestion-routing)
-and [backfill](https://docs.quivr.thevibecompany.co/plugins/backfill-a-vector-space).
+and [backfill](https://docs.quivr.thevibecompany.co/operate/vector-model#fill-a-vector-space).
 
 Each changed configuration is a new immutable registration. For changes to
 vector or segmentation meaning, choose a new `plugin_version` (default `1.2.0`),

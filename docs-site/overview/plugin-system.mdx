@@ -1,0 +1,9 @@
+---
+title: "Plugin system"
+description: "See which jobs Quivr delegates to plugins and where those jobs fit."
+---
+
+Quivr does the bookkeeping that must work the same for everyone: storing, versioning, access, scheduling and retries. It asks **plugins** for the decisions that depend on your content: how to read a file, how to cut text and compute vectors, how to rank results, whether a document matches an alert, and how to collect a source. A plugin is a small web service; Quivr ships one for each job, and you can replace them or [write your own](/build/overview).
+
+
+[Manage plugins](/operate/manage-plugins) covers adding plugins to a deployment.

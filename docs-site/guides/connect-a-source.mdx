@@ -1,0 +1,737 @@
+---
+title: "Connect a source"
+description: "Let Quivr pull articles from a feed, a mailbox or a list on a schedule, and watch the source's health."
+keywords: ["connector", "connector instance", "schedule", "health", "credential", "rss"]
+---
+
+A Connector Instance collects from one source into one Corpus and Source Namespace, on a schedule. Collected items take the same path as articles you submit, so corrections, Receipts, search and alerts behave the same. This page covers what every kind has in common, with an RSS feed as the example. Each kind has its own page for its configuration: [RSS and Atom](#rss-and-atom-feeds), [Microsoft 365 mail](#microsoft-365-mail), [X lists](#x-lists).
+
+## Prerequisites
+
+- `QUIVR_API_URL`, `QUIVR_API_KEY` with `connectors:read` and `connectors:write` on the target Corpus, and a Corpus in `CORPUS_ID` ([Add content](/guides/add-content)).
+- The plugin that provides the kind, pinned. The local stack pins `rss`, `m365_mail` and `x_list`.
+- For kinds that need a secret, a `credential_key` in Quivr's configuration. Without it, Quivr refuses any credential with `503 credentials_unavailable`; kinds without a secret, such as public feeds, still work.
+
+## See what you can create
+
+```bash
+curl -s "$QUIVR_API_URL/v0/connector-kinds" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  | jq '{credential_deposits, min_interval_seconds, kinds: [.items[] | {kind, credential}]}'
+```
+
+Each kind comes with the JSON Schema of its configuration and credential, so an application can build its form from them. `credential` says whether the kind takes one: `none`, `optional` or `required`.
+
+## Create an instance
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/connectors" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" -d @- <<EOF | jq '{connector_id, kind, enabled, health: .health.state}'
+{
+  "idempotency_key": "city-news-feed",
+  "corpus_id": "$CORPUS_ID",
+  "source_namespace": "city-news",
+  "kind": "rss",
+  "config": {"url": "https://news.example.org/rss.xml"},
+  "schedule": {"interval_seconds": 300}
+}
+EOF
+```
+
+```bash
+export CONNECTOR_ID=<the connector_id above>
+```
+
+Replace the URL with a feed you may read. Collection starts right away, then follows `interval_seconds`, which must be at least the deployment's floor (30 seconds by default) and at most 24 hours.
+
+The Source Namespace partitions Record Keys: one enabled instance owns a Corpus and Source Namespace pair. To replace an instance, disable it and create the new one on the same namespace, so existing Records keep their identity. A configuration the kind's schema refuses is `422 invalid_config`, with a JSON Pointer to the field at fault in `field`, such as `/config/url`.
+
+## Watch its health
+
+```bash
+curl -s "$QUIVR_API_URL/v0/connectors/$CONNECTOR_ID" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  | jq '.health | {state, last_success_at, last_item_at, last_error}'
+```
+
+| `state` | Meaning | What to do |
+| --- | --- | --- |
+| `active` | Collecting normally | Nothing |
+| `silent` | No new item for `silent_after_seconds`, 24 hours by default | Check that the source still publishes |
+| `access_error` | The source refuses access, until a later run succeeds | Fix the permission or replace the credential |
+| `credential_expiring` | The credential expires within the warning window, 14 days by default | Replace it before it expires |
+| `disabled` | The instance was disabled | Nothing |
+
+Timeouts and server errors do not change the state: they show in `last_error` and are retried at the next run. Kinds that pay per item read also report `health.usage`, and a kind's own details appear in `health.diagnostics`. Rather than polling instances, follow `connector.health_changed` and the other `connector.*` events on the change feed (`GET /v0/changes`).
+
+## Change the schedule or check now
+
+```bash
+curl -s -X PUT "$QUIVR_API_URL/v0/connectors/$CONNECTOR_ID/schedule" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" -d '{"interval_seconds": 600}' | jq .schedule
+curl -s -X POST "$QUIVR_API_URL/v0/connectors/$CONNECTOR_ID/runs" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" -d '{"idempotency_key": "check-now-1"}' | jq '{run_at}'
+```
+
+A shorter interval brings the next run forward; a longer one applies after the run already scheduled. A run requested now still respects the deployment's floor and any `Retry-After` from the source.
+
+## Pause and resume collection
+
+Before using pause, [upgrade the workers before the API](/operate/upgrade) and confirm every previous worker has drained and stopped. Previous workers do not understand the paused state.
+
+Send `POST /v0/connectors/{connector_id}/pause` with an `idempotency_key` in the JSON body, using the instance's `CONNECTOR_ID` and a key with `connectors:write` on its Corpus. The response is the Connector resource with `paused_at` set. Pause stops scheduled collection, including a long import that keeps continuing; the last saved position is kept across worker restarts. A source request already in progress may finish, but cannot save a later position after pause.
+
+Send `POST /v0/connectors/{connector_id}/resume` with the same body shape to continue from that position. The response omits `paused_at`; collection becomes due immediately unless the source asked Quivr to wait with `Retry-After`. Repeating either call while already in that state changes nothing. Read or list connectors to check `paused_at`; `enabled` stays true and `health` reflects its last evaluation. Pause stops polling the source.
+
+A manual run request while paused returns `409 connector_paused`. You can change the schedule or rotate credentials while paused. Incoming push deliveries remain available; use permanent disable to stop the instance entirely. Disabled instances refuse pause and resume with `409 connector_disabled`.
+
+## Deposit or replace a credential
+
+Send the secret when you create the instance, in `credential`, or replace it later:
+
+```bash
+curl -s -X PUT "$QUIVR_API_URL/v0/connectors/$CONNECTOR_ID/credential" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"idempotency_key": "rotate-2027-01", "secret": {"token": "…"}, "expires_at": "2027-06-30T00:00:00Z"}'
+```
+
+Secrets are encrypted at rest and never returned or logged: reads show only the credential's version, deposit date and expiry. The new version applies from the next run. Set `expires_at` whenever the provider's secret expires, so health warns you in time.
+
+## Give a third party a push token
+
+[Receive and secure pushes](/operate/receive-pushes) shows how to issue a token, send data and read its Receipts. Use its [token lifecycle guide](/operate/receive-pushes#manage-tokens) for rotation and revocation; the operator key needs `connectors:admin`.
+
+## Disable an instance
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/connectors/$CONNECTOR_ID/disable" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" -d '{"idempotency_key": "disable-city-news"}' | jq '{enabled}'
+```
+
+Scheduling stops at once, and Records already collected stay searchable. A disabled instance cannot be enabled again: create a new one on the same Source Namespace.
+
+## What to expect
+
+- An item fetched again, for example after a restart, returns its original Receipt; it never creates a duplicate. A changed item becomes a new Version of its Record.
+- An item that disappears from the source is not withdrawn, unless the kind's page says otherwise.
+- Idempotency keys that start with `connector:` are reserved for connectors; your own submissions may not use them.
+
+## RSS and Atom feeds
+
+The `rss` kind polls one feed and turns each item into a Record. It reads RSS 0.9x, 2.0 and 1.0 (RDF), Atom and JSON Feed. The kind comes from the first-party `rss` plugin, which the local stack pins. [Collect from a source](/guides/connect-a-source) covers what every kind shares: health, schedule, credentials and disabling.
+
+### RSS create an instance
+
+Use one instance per feed:
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/connectors" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" -d @- <<EOF | jq '{connector_id, health: .health.state}'
+{
+  "idempotency_key": "tech-news-feed",
+  "corpus_id": "$CORPUS_ID",
+  "source_namespace": "tech-news",
+  "kind": "rss",
+  "config": {"url": "https://news.example.org/rss.xml", "honor_ttl": true},
+  "schedule": {"interval_seconds": 300}
+}
+EOF
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `config.url` | required | The feed's `http` or `https` URL, at most 2048 characters. Credentials inside the URL are refused; deposit them instead. |
+| `config.honor_ttl` | `true` | Skip polls until the feed's `<ttl>` has passed, capped at 60 minutes. |
+| `schedule.interval_seconds` | `300` | How often to poll, never below the deployment's floor. |
+
+The first run collects every item currently in the feed. Only the feed document is fetched: linked pages and enclosures are never downloaded.
+
+### Protected feeds
+
+Deposit the feed's credential as the instance's `credential.secret`. `{"username": "…", "password": "…"}` is sent as HTTP Basic authentication, and `{"token": "…"}` as a bearer token. The credential is only sent to the feed's host and its subdomains, and a redirect from `https` to `http` is refused (`insecure_redirect`). Never use it to collect paid content or to bypass a publisher's access controls.
+
+### What each item becomes
+
+| Part key | Role | Content |
+| --- | --- | --- |
+| `title` | `title` | The item title as text |
+| `body` | `body` | The full content, or the summary when there is no full content, as text |
+| `summary` | `summary` | The summary, when it differs from the body |
+| `body_html`, `summary_html` | `source_html` | The original markup, when the source had HTML |
+
+Only `title` and `body` are searched. The `connector.rss` extension holds the item's `guid`, `link`, authors, dates, categories and enclosure references, and the feed's title and link.
+
+The Record Key is the item's `guid` (RSS) or `id` (Atom), else its link, else a hash of its title and text. An edited item becomes a new Version of the same Record. An item that drops out of the feed is not withdrawn, since feeds only list their latest items.
+
+### Polling
+
+Each poll sends `If-None-Match` and `If-Modified-Since`, so an unchanged feed costs one `304 Not Modified`. A request times out after 20 seconds, follows at most 5 redirects and reads at most 10 MiB. At most the first 1,000 items of a feed are considered.
+
+The plugin refuses private, loopback and link-local addresses, including cloud metadata endpoints, after DNS resolution and on every redirect (`address_not_allowed`).
+
+### RSS health codes
+
+| `last_error.code` | Health | Meaning |
+| --- | --- | --- |
+| `unauthorized`, `forbidden`, `gone` | `access_error` | The feed answered 401, 403 or 410 |
+| `not_found`, `http_status` | unchanged | The feed answered 404 or another 4xx |
+| `server_error`, `rate_limited` | unchanged | The feed answered 5xx or 429; retried at the next run |
+| `timeout`, `dns_error`, `tls_error`, `connection_error` | unchanged | The feed could not be reached |
+| `malformed_feed` | unchanged | Not a feed, or unreadable XML; nothing from it is stored |
+| `response_too_large`, `too_many_redirects`, `address_not_allowed` | unchanged | The feed broke a bound above |
+
+### RSS troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `malformed_feed` | The URL may point at an HTML page. Look for `<link rel="alternate" type="application/rss+xml">` in the page and use that URL. |
+| `gone` | The publisher retired the feed. Disable the instance and create one for the new URL, on the same Source Namespace only if the new feed keeps the same item ids. |
+| Items arrive late | Check `interval_seconds` and the feed's `<ttl>`, or set `honor_ttl` to `false`. |
+
+## Microsoft 365 mail
+
+The `m365_mail` kind collects one folder of one Microsoft 365 mailbox, for example a shared mailbox that receives press releases or newsletters. Each mail becomes a Record; attachments are stored with it. The kind comes from the first-party `m365-mail` plugin. [Collect from a source](/guides/connect-a-source) covers what every kind shares.
+
+### Microsoft 365 prerequisites
+
+- A tenant administrator who can register an application in Microsoft Entra ID and run Exchange Online PowerShell.
+- A `credential_key` in Quivr's configuration, since the instance stores a secret.
+- The `m365-mail` plugin pinned, with outbound HTTPS to Microsoft and to Quivr's object storage. In the local stack it points at a local fake of Microsoft Graph, so use a real deployment to collect real mail.
+
+### Microsoft 365 steps
+
+<Steps>
+<Step title="Register an application">
+
+In the Microsoft Entra admin center, open **App registrations**, then **New registration**. Choose a single-tenant application with no redirect URI. Note its **Directory (tenant) ID** and **Application (client) ID**.
+
+Under **Certificates & secrets**, add a certificate (recommended) or a client secret, and note its expiry date.
+
+</Step>
+<Step title="Limit it to the monitored mailboxes">
+
+Quivr needs the `Mail.Read` application permission, which reads every mailbox of the tenant unless you scope it. Scope it with RBAC for Applications in Exchange Online:
+
+```powershell
+New-ServicePrincipal -AppId <application-client-id> -ObjectId <service-principal-object-id> -DisplayName "Quivr mail collection"
+New-ManagementScope -Name "Quivr monitored mailboxes" -RecipientRestrictionFilter "MemberOfGroup -eq '<group distinguished name>'"
+New-ManagementRoleAssignment -App <service-principal-object-id> -Role "Application Mail.Read" -CustomResourceScope "Quivr monitored mailboxes"
+Test-ServicePrincipalAuthorization -Identity <service-principal-object-id> -Resource monitoring@example.org
+```
+
+`InScope` must be `True` for a monitored mailbox and `False` for any other. With this method, do not also grant `Mail.Read` in Entra ID: grants add up, and a tenant-wide grant cancels the scope. Exchange applies changes within 30 minutes to 2 hours; until then Quivr may report `mailbox_access_denied`.
+
+</Step>
+<Step title="Create the instance">
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/connectors" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" -d @- <<EOF | jq '{connector_id, health: .health.state}'
+{
+  "idempotency_key": "monitoring-mailbox",
+  "corpus_id": "$CORPUS_ID",
+  "source_namespace": "monitoring-mailbox",
+  "kind": "m365_mail",
+  "config": {"tenant_id": "00000000-0000-0000-0000-000000000000", "mailbox": "monitoring@example.org", "folder": "inbox"},
+  "credential": {
+    "secret": {"client_id": "11111111-1111-1111-1111-111111111111", "client_secret": "<secret value>"},
+    "expires_at": "2027-06-30T00:00:00Z"
+  }
+}
+EOF
+```
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `config.tenant_id` | required | The Directory (tenant) ID, or a verified domain of the tenant |
+| `config.mailbox` | required | The mailbox's user principal name or object ID |
+| `config.folder` | `inbox` | A well-known folder name or a folder ID; subfolders are not included |
+| `config.backfill_since` | none | Also collect mail received since this instant, at most 7 days before the first poll |
+| `credential.secret` | required | `{client_id, client_secret}`, or `{client_id, certificate_pem, private_key_pem}` with an RSA key |
+| `credential.expires_at` | recommended | The secret's or certificate's expiry, which turns on the expiry warning |
+
+The instance polls every 60 seconds by default and collects mail received from its creation.
+
+</Step>
+</Steps>
+
+### What each mail becomes
+
+| Part key | Role | Content |
+| --- | --- | --- |
+| `title` | `title` | The subject |
+| `body` | `body` | The body as text; HTML is converted |
+| `original_body` | `original_body` | The original HTML body, stored as a file |
+| `attachment-01`, … | `attachment` | Each attachment of 25 MB or less, stored as a file |
+
+Search covers the subject and body; attachment text is not extracted. The `connector.m365_mail` extension holds the sender, recipients, dates, conversation id and the attachments that were skipped, with why. The Record Key is the mail's `internetMessageId`. Read flags do not create Versions, and moving or deleting a mail in the mailbox leaves its Record untouched.
+
+### Rotate the secret
+
+Add a new secret or certificate in Entra ID while the old one is valid, deposit it with `PUT /v0/connectors/{connector_id}/credential`, and delete the old one once health is `active` again. The next run uses the new secret.
+
+### Microsoft 365 health codes
+
+| `last_error.code` | Cause | Fix |
+| --- | --- | --- |
+| `invalid_client_credential`, `secret_expired`, `invalid_certificate` | The secret or certificate is wrong, expired or unreadable | Deposit a valid one |
+| `app_not_found`, `tenant_not_found` | Wrong `client_id` or `tenant_id` | Fix the credential, or create an instance with the right tenant |
+| `consent_missing` | The permission was never granted, or was revoked | Redo step 2 |
+| `mailbox_access_denied` | The mailbox is outside the scope | Fix the scope and allow for Exchange's delay |
+| `mailbox_not_found`, `folder_not_found` | Unknown mailbox or folder | Fix `config` in a new instance |
+| `throttled`, `source_unavailable` | Graph answered 429 or was unreachable | Nothing; the next run retries |
+
+All but the last row set the `access_error` health state until a later run succeeds. Secrets, tokens, addresses and subjects are never logged.
+
+## X lists
+
+The `x_list` kind collects the posts of one X list through the X API v2. Each post becomes a Record; an edit becomes a new Version, and a post deleted or made protected on X is withdrawn. The kind comes from the first-party `x-list` plugin. [Collect from a source](/guides/connect-a-source) covers what every kind shares.
+
+<Note>
+X bills API reads per post returned. Check your plan's prices and caps in the X Developer Console; Quivr's `max_reads_per_day` below is a guard, the console's spend limit is the hard stop.
+</Note>
+
+### X prerequisites
+
+- An X developer app and its app-only bearer token, able to read the list. For real-time mode, also the app's consumer secret, and a plan that includes Filtered Stream and webhooks.
+- The list's numeric id, from its URL: `https://x.com/i/lists/<list_id>`. An app-only token cannot read another account's private list.
+- A `credential_key` in Quivr's configuration, since the instance stores a secret.
+- The `x-list` plugin pinned. In the local stack it points at a local fake of the X API, so use a real deployment to collect real posts.
+
+### X create an instance
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/connectors" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" -d @- <<EOF | jq '{connector_id, health: .health.state}'
+{
+  "idempotency_key": "watchlist",
+  "corpus_id": "$CORPUS_ID",
+  "source_namespace": "x-watchlist",
+  "kind": "x_list",
+  "config": {"list_id": "1234567890123456789", "max_reads_per_day": 5000},
+  "schedule": {"interval_seconds": 120},
+  "credential": {"secret": {"bearer_token": "<bearer token>"}}
+}
+EOF
+```
+
+| Config field | Default | Meaning |
+| --- | --- | --- |
+| `list_id` | required | The numeric list id |
+| `backfill_since` | none | Also collect posts created since this instant, at most 7 days before the first poll |
+| `max_reads_per_day` | none | Stop polling for new posts once this many posts were read in the UTC day, at least 100 |
+| `recheck_window_seconds` | `86400` | How long collected posts are checked for deletion, 1 hour to 7 days |
+| `recheck_interval_seconds` | `600` | How often that check runs, at least 60 seconds |
+
+Collection starts at the first poll. Each run reads the list newest first, down to where the previous run stopped, at most 1,000 posts.
+
+### What each post becomes
+
+The Record Key is the id of the original post, so every edit of a post is a Version of the same Record. The `body` Part holds the post's full text. Quoted, replied-to and reposted posts become Relations to other Records of the same Source Namespace. The `connector.x_list` extension holds the author, dates, language, entities, media references and the post URL; media files are not downloaded.
+
+### Deletions
+
+X's developer policy requires removing content deleted or made protected on X. The plugin rechecks recent posts every `recheck_interval_seconds` and withdraws those that are gone, so a deletion is reflected within about 12 minutes with the defaults. It tracks at most 2,000 posts.
+
+<Warning>
+Posts older than `recheck_window_seconds` are not rechecked. If you must honour a removal request for an older post, withdraw its Record yourself with `POST /v0/records/withdrawals`.
+</Warning>
+
+### Spend
+
+`health.usage` estimates the posts read today and yesterday (UTC), counted as X deduplicates them. Roughly, each new post is read once, the top page of the list costs at most about 100 extra reads a day, and each post in the recheck window is read about once more per day. A shorter interval lowers latency without multiplying cost. When `max_reads_per_day` is reached, polling stops until the next UTC day with `last_error.code` `daily_read_cap_reached`; deletion rechecks continue.
+
+### Real-time mode
+
+With webhooks on, posts from the list's members arrive within seconds; polling stays on as the fallback. You need:
+
+1. `public_url` in Quivr's configuration: the address where X reaches the API, such as `https://quivr.example.com`. Each instance's webhook address is `<public_url>/v0/connectors/<connector_id>/api/receive`, shown as `webhook_url`.
+2. The `x-list` plugin pinned on the `api` processes too, since the API relays each delivery to it.
+3. The consumer secret deposited with the token: `{"bearer_token": "…", "consumer_secret": "…"}`.
+4. `"webhook": {"enabled": true}` in the instance's `config`. Set `max_rules` and `max_rule_length` to your plan's limits.
+
+POST deliveries use X's `x-twitter-webhooks-signature` HMAC header. The engine refuses repeated signatures or `Idempotency-Key` values within 300 seconds, and the plugin verifies the signature over the raw body. X does not sign a timestamp, so an identical signed body can be accepted again after that window. Successful pushes return `202` with Receipts. GET CRC challenges still answer synchronously. The old `/v0/connector-webhooks/{connector_id}` address is an alias with the same replay protection until engine 1.0.0.
+
+The plugin turns the list's members into Filtered Stream rules tagged `quivr:<connector_id>`, registers the webhook and keeps both in step at each resync. `health.push.state` is `pending` until then, `active` once deliveries arrive, and `degraded` with an `error` when polling had to take over. A post seen both ways is one Record with one Version. Turning the mode off leaves the rules and the webhook at X until you delete them in the developer console.
+
+### X health codes
+
+| `last_error.code` | Health | Meaning |
+| --- | --- | --- |
+| `unauthorized`, `forbidden` | `access_error` | X refused the token, or the app may not read the list |
+| `list_not_found` | `access_error` | The list id does not exist |
+| `credits_depleted` | `access_error` | Credits or the spend limit are exhausted in the X console |
+| `rate_limited` | unchanged | X answered 429; the next run waits for the reset |
+| `daily_read_cap_reached` | unchanged | `max_reads_per_day` was reached |
+| `source_unavailable` | unchanged | Network error, timeout or 5xx |
+| `invalid_config` | unchanged | `backfill_since` is more than 7 days before the first poll |
+
+## Import archives
+
+Use the `object_storage_archive` connector to import individual members of
+`.tar.gz` and `.zip` objects under an S3-compatible prefix. Each matching member
+becomes a raw source Blob, the immutable bytes Quivr normalizes into a document.
+
+### Archive import before you start
+
+You need a running Quivr with the `connector.object_storage_archive` plugin
+pinned. Version 1.1 requires Plugin API 0.19; earlier engines should retain
+the earlier plugin version. External processes require [engine call signing](/reference/plugin-protocol#signed-engine-requests);
+local and packaged launchers provision the signing ring automatically. Local stacks and the packaged worker include it. For an external
+plugin process, [pin its manifest and endpoint](/operate/manage-plugins#pin-a-plugin).
+
+Create a [Corpus](/guides/add-content), the collection that will hold the
+imported documents. Your API key needs `connectors:write`, `connectors:read`
+and access to that Corpus. A storage reader needs `ListBucket` on the prefix
+and `GetObject` on its archives. Temporary credentials also need their session
+token. A normalizer must support the configured media type: for XML, pin a
+normalizer with the matching XML route before importing.
+
+Keep the source objects immutable. Archives are visited in lexicographic
+object-key order. New keys must sort after the highest archive key already selected by the connector, including an in-progress archive. Use a
+separate Connector Instance, a scheduled source reader, to import earlier
+keys or a different historical range.
+
+### Choose the member identity
+
+A Record Key groups revisions of the same document. A Source Position is its
+non-negative numeric revision number; Quivr keeps the highest position current,
+even if an older version arrives later.
+
+By default, the key is the URL-decoded basename and the position is the
+matching-member ordinal across archives. **The ordinal default is correct only
+when archive order equals revision order.** A basename that includes a revision
+suffix also needs a key capture to group those revisions into one document.
+
+For example, these synthetic paths carry version 12 before version 3:
+
+```text
+2026/01/01/10/urn%3Aexample%3AITEM7-12.xml
+2026/01/02/11/urn%3Aexample%3AITEM7-3.xml
+```
+
+Use `record_key_pattern: "urn:example:([A-Z0-9]+)-"` and
+`source_position_pattern: "-([0-9]+)\\.xml$"`. The connector URL-decodes the
+path first, so the first capture sees `urn:example:ITEM7-12.xml` and yields
+`ITEM7`. The second yields `12` or `3`. Both revisions remain available;
+revision 12 stays current after importing the later folder.
+
+Each pattern is a Go regular expression with exactly one capture group.
+Every matched member must produce a nonempty key and a position containing
+only decimal digits. Encode a literal percent sign as `%25`; decoding is strict so identity captures cannot silently switch to a different path representation. A malformed URL escape or invalid capture stops the page
+before it can advance its checkpoint. Instance configuration is fixed: disable
+the failed instance and create one with a corrected mapping or member filter.
+Keep the same Corpus and `source_namespace` when the Record Key mapping remains
+the same; a new instance rereads the prefix. Changing keys creates different
+Records, so withdraw any previously accepted incorrect identities separately.
+Revisions of one Record may share a page and are submitted in archive order,
+with at most one revision of each key in flight. Only different keys run
+concurrently; a later older position still cannot replace a higher current position.
+
+### Configure and start the source
+
+Use the [connector creation and credential workflow](#create-an-instance)
+with kind `object_storage_archive`. Set `work_queue: "bulk"` at the creation
+request's top level, alongside `kind`, `config` and `schedule`, so this historical
+import uses bulk workers. For example, these are request fields, outside `config`:
+
+```json
+{"kind":"object_storage_archive","work_queue":"bulk"}
+```
+
+Put the storage settings below in `config`.
+This is an example for your own storage; replace the bucket, prefix and region:
+
+```json
+{
+  "bucket": "example-archives",
+  "prefix": "inbox/",
+  "region": "us-east-1",
+  "archive_patterns": ["**/*.tar.gz", "**/*.zip"],
+  "member_pattern": "**/*.xml",
+  "media_type": "application/xml",
+  "record_key_pattern": "urn:example:([A-Z0-9]+)-",
+  "source_position_pattern": "-([0-9]+)\\.xml$",
+  "batch_size": 100,
+  "concurrency": 8
+}
+```
+
+Set `endpoint` to an HTTP or HTTPS origin for an S3-compatible store.
+Omit it for AWS S3. Globs match the raw object key or member path; `*` stays
+within one directory, `**` spans directories, and `?` matches one character.
+Archive patterns default to both supported archive types; the member pattern
+defaults to `**`. Directories and links are excluded.
+
+Deposit `access_key_id`, `secret_access_key` and, when needed, `session_token`
+in the credential's `secret` object. These fields are write-only and never
+returned by the API. The plugin uses deposited credentials exclusively.
+Keep these values out of source control and shell history.
+
+`batch_size` accepts 1–1000 matching members, default 100. The page cache also
+caps the batch at 64 MiB. `concurrency` accepts 1–32 distinct Record submissions,
+default 1. Increase it only after measuring database and storage headroom on
+your installation; pages remain sequential. Each member must contain 1 byte to 25 MiB of uncompressed data.
+An empty or larger matched member stops the page with a source error.
+
+### Read progress and resume
+
+Read the Connector Instance's health as shown in [Check collection](#watch-its-health).
+Its diagnostics report:
+
+| Field | Meaning |
+| --- | --- |
+| `archive`, `member_offset` | Current object key and next archive entry |
+| `members_done` | Matching members processed across the prefix |
+| `archive_members_done` | Matching members processed in the current archive |
+| `members_left` | Remaining matching members in the ZIP archive, or across the prefix when `members_total` is supplied; unknown (`null`) for an unfinished tar.gz without a configured total |
+| `compressed_bytes_read`, `object_size_bytes` | Compressed source bytes read and current object size |
+| `progress_percent` | Compressed byte reads divided by object size, capped at 100; buffered or repeated ranged reads can reach 100 before every member is submitted |
+| `archive_complete` | All members of the current archive were traversed |
+| `page_items`, `page_bytes` | Matching members returned and their total uncompressed bytes |
+| `page_cut` | Why the archive reader ended this page; values below |
+| `acquisition` | Engine timing for this committed page; fields below |
+
+For a page from the current archive, `page_cut` is `batch_size`, `page_bytes`,
+or `archive_end`. These mean the requested item count, the 64 MiB
+page byte bound, or the end of that archive. Repeated Record Keys do not cut a page.
+The ZIP reader's 1 MiB read window bounds buffering; it does not limit page bytes.
+
+`acquisition.items` counts page members. `fetch_ms` is elapsed fetch time,
+including the engine's lease/archive admission and its release. `grant_ms`, `upload_ms`, `verify_ms`, `accept_ms`,
+`receipt_ms` and `describe_ms` sum time across workers for upload grants,
+plugin uploads, stored-byte verification, durable submission, replay checks
+and attachment descriptions. These sums overlap when submissions run in
+parallel; compare them with `page_ms` (elapsed fetch and submission time),
+rather than adding them to estimate elapsed time. Upload time includes the
+plugin's invocation, source/cache access, spooling and PUT. `run_ms` is elapsed
+time since the run began acquiring pages. Times are milliseconds.
+
+`more` reports whether acquisition can continue. `stop_reason` is empty for
+an intermediate page, or `source_drained`, `page_limit`, `soft_limit` or
+`attachment_budget` for the last page. Failed or interrupted page logs use
+`incomplete`; intentionally skipped or inactive runs emit no page diagnostic. Runs remain bounded to ten pages, two
+minutes before starting another page, and a 200 MiB attachment budget.
+`acquisition.stop_reason: page_limit` means the run reached ten pages;
+use `page_cut` to explain the size of an individual archive page.
+
+`continuation: true` means the engine requests another durable leased run
+immediately after a successful bounded run. The final page must report `more: true` and advance the checkpoint from both this page's input and the run's starting
+value.
+Replayed items and pages containing only filtered entries can advance this cursor
+without creating new versions. Unchanged checkpoints, source exhaustion, errors, notices and permanent
+item rejections keep the configured interval; `RetryAfter` and healthy push
+can make that wait longer. Each continuation has a new run sequence and remains
+in the same work queue. Dispatch and processing capacity still govern its pace.
+
+Before each bulk fetch, the engine checks the ingestion-only waiting count in
+the shared queue snapshot. At 1,000 waiting documents, acquisition defers to
+its interval until processing catches up. This count deduplicates pending
+receipts and documents awaiting baseline processing; active ingestion attempts,
+post-baseline enrichment, rebuilds and other operations do not contribute.
+Missing or stale observations also defer bulk acquisition. Live connectors
+continue polling independently. Snapshot refresh lag and concurrent pages can
+overshoot this watermark; it bounds prefetching rather than setting an import
+size limit.
+
+`acquisition.continuation_reason` explains a false continuation: `run_in_progress`,
+`source_drained`, `checkpoint_stalled`, `checkpoint_cycled`, `source_notice`,
+`item_rejected`, `store_unsupported` or `incomplete`. An empty value accompanies a requested
+continuation. A deferral before the next fetch logs `connector run deferred`
+with `continuation_reason: ingestion_backpressure` or `queue_unavailable`;
+it keeps the last committed page diagnostic and checkpoint. A run that defers
+before fetching its first page does not count as a successful source poll.
+
+`interval_ms` reports the configured wait used when continuation is false.
+For those runs, estimate scheduled idle share as
+`interval_ms / (run_ms + interval_ms)`; a continuation has no configured wait.
+Logs and successive committed pages show any additional dispatch delay.
+
+Diagnostics capture timing before checkpoint persistence. The `connector
+acquisition page` log includes that persistence in elapsed page/run time and
+reports a soft limit crossed during the commit. That crossing can also change
+`continuation` from false in the stored snapshot to true in the committed log;
+use the log's post-commit decision when classifying how the run ended. An incomplete page is logged
+without advancing its checkpoint. If kind diagnostics are omitted or null,
+already use `acquisition`, or adding timing would exceed the 16 KiB diagnostics
+bound, the engine preserves their existing behavior and reports timings in the
+log only.
+
+For a known total across the prefix, set optional `members_total`. Tar archives
+are never scanned once just to count members. ZIP's directory supplies its
+matching-member count. ZIP directories are bounded to 4 MiB and 100,000 entries before parsing; use tar.gz for larger member sets. ZIP member reads retain one 1 MiB range window. A percentage measures source reading, while
+`members_done` measures committed ingestion progress, including permanent
+rejections reported as `item_rejected` in health. Accepted members can still
+be waiting for normalization or search publication; acceptance does not mean
+searchability.
+
+Use [pause and resume](#pause-and-resume-collection) to stop
+collection and continue from its last saved checkpoint. Pause also stops
+continuing imports. A source request already in progress may finish, but cannot
+save a later checkpoint after pause; already accepted documents keep processing.
+Resume makes collection due immediately unless the source's `Retry-After` delays it.
+A manual run while paused is refused; permanent disable cannot be resumed.
+The checkpoint records the archive ETag and member
+offset. After a worker or plugin restart, the connector scans the compressed
+tar stream to that offset and continues. ZIP uses ranged member reads.
+Escape-heavy archive identities retain compact refs to fit the 1,024-byte
+protocol bound; recovering out-of-order uploads of those refs can require
+more than one gzip prefix scan.
+A small page cache accelerates upload grants; recovery also works when that
+cache is gone. Repeated submissions converge on idempotent receipts.
+
+Replacing an in-progress source archive reports `archive_changed`; deleting
+it reports `archive_missing`. Restore the original object with its original ETag
+and request another run, or disable it
+and create another for the replacement immutable source. Identical bytes alone
+may produce a different ETag. Credential failures show as access errors.
+Invalid identity captures and malformed archives show as source errors;
+retryable storage failures retain the last committed checkpoint.
+
+### Measure throughput
+
+On a running local demo or development stack, run `make measure-archive`
+with its stack name, as described in the plugin's
+[package README](https://github.com/The-Vibe-Company/quivr/blob/main/plugins/object-storage-archive/README.md).
+The measurement seeds synthetic source objects and reports accepted members
+per second against the 50 members/second acquisition target. It also reports
+searchable and enriched unique Records per second, stage rollups, worker service
+durations and hardware metadata. It waits for enrichment before finishing.
+Organization-wide rollups need an otherwise idle Organization; document timeline
+intervals include queue waits. Synthetic text uses built-in normalization.
+It is outside CI.
+
+To measure hosted embedding without calling a paid provider, use the loopback
+fake on the same local stack:
+
+```bash
+make measure-archive args='--hosted-fake --stack demo --items 5000 --batch-size 500 --concurrency 32 --provider-latency-ms 500'
+```
+
+The command temporarily pins `multimodal.embed`, then restores the stack configuration
+and processes. It records provider batch sizes and latency alongside the archive
+measurement under `.scratch/demo/`. Compare with `--batch-wait-ms 0` to disable
+cross-Version batching, keeping hardware, source settings and fake latency equal.
+The default 25 ms collection window groups document inputs from the same
+Organization within provider item and token limits; query embedding bypasses it.
+The ingestion worker admits four processing batch activities with up to 16
+receipts each, or 64 receipts per process. Each receipt keeps its pinned plan,
+stage deadlines and replay guards. Provider concurrency remains separately
+bounded by `max_concurrent_requests`. Add worker replicas only within your
+database and provider capacity.
+See [Run a large import](/operate/scale#run-a-large-import) for storage sizing,
+provider capacity and queue monitoring, and [hosted embedding settings](/operate/vector-model).
+
+## Pair media with metadata
+
+Some sources deliver a photo as two objects in one bucket: the media file
+(JPEG, PNG or WebP), and a metadata document that describes it, such as a
+NewsML-G2 picture item. Usually the media file carries no caption of its own,
+and the document only names the media file by URL. Collected one object at a
+time, they become two Records: one has pixels but no caption, the other has a
+caption but no pixels.
+
+With `sidecars`, the `object_storage_prefix` connector turns each pair into
+one Record. The current Version of that Record has:
+
+- the document's description: title, caption, subjects and
+  `common_metadata.persons`, from the normalizer routed for the document;
+- the media file as the `media` Blob Part. Multimodal embeddings and the
+  visual reranker use it like any image. Its dimensions, thumbnail and preview
+  come from the normalizer routed for the image; if that normalizer refuses
+  the file, the Part is published without them.
+
+### Sidecar pairing before you start
+
+You need an engine that serves Plugin API 0.26 and the
+`connector.object_storage_prefix` plugin 1.1 or later. Pin a normalizer for the
+document's media type, for example `newsml-g2`, and one for the image types,
+for example `image-metadata`. The storage credential needs `ListBucket` on the
+prefix and `GetObject` on its objects. Only the connector receives it, and it
+reads nothing but this bucket. Normalizers receive engine-signed references to
+the verified Blobs, never the credential.
+
+### Configure the connector
+
+Use the [connector creation workflow](#create-an-instance)
+with kind `object_storage_prefix`. This example uses synthetic names; replace
+them with your own:
+
+```json
+{
+  "bucket": "example-photos",
+  "prefix": "feed/",
+  "region": "eu-west-3",
+  "checkpoint_mode": "timestamp",
+  "media_type_by_extension": {".xml": "application/vnd.iptc.g2.newsitem+xml"},
+  "record_key_pattern": "/([^/]+?)(?:_[a-z]+\\.jpg|-[0-9]+\\.xml)$",
+  "sidecars": {
+    "patterns": ["feed/20*/**/*.xml"],
+    "reference_pattern": "<remoteContent[^>]*\\shref=\"([^\"]+)\"",
+    "media_patterns": ["feed/binary/**"],
+    "wait_seconds": 900
+  }
+}
+```
+
+- `patterns` selects the metadata documents. `media_patterns` selects the
+  objects a document may attach. Both must also be objects the connector
+  collects (`prefix`, `object_patterns`, `exclude_patterns`).
+- `reference_pattern` is a Go regular expression with one capture group. It is
+  matched against the document's bytes, and each capture is a reference.
+  References to other hosts, such as renditions on a CDN, are ignored. A
+  reference counts only when it is a relative path, `s3://<bucket>/<key>`, or
+  an http(s) URL of this bucket: on `endpoint`, on Amazon S3, or on a host you
+  list in `reference_hosts`. The URL path is decoded once, so a key that
+  contains `%2F` appears as `%252F` in the URL.
+- `record_key_pattern` must give the media file and its document the same
+  Record Key. The paired Record uses the media file's key. In the example,
+  `feed/binary/abc_hr.jpg` and `feed/2026/01/02/03/abc-1.xml` both give `abc`.
+- `wait_seconds` is how long a document waits when its media file is not in
+  the bucket yet. With the default `0`, a document that lands before its media
+  file is ingested alone at once, and that media file is never paired. Set it
+  to cover the delay between the two uploads for any feed where the document
+  can land first.
+- `ingest_lone_media: false` ingests media files only through a document. Use
+  it when every media file has a document, for example for a backfill in key
+  order. A media file read after its pair would otherwise become an older,
+  superseded Version.
+
+### What happens in each order
+
+| Arrival | Result |
+| --- | --- |
+| Media file, then document | The media file is ingested alone, then the paired Version replaces it. |
+| Document, then media file, with `wait_seconds` set | The document waits in the connector checkpoint. When the file appears within the wait, the pair is ingested once. |
+| Document, then media file, with `wait_seconds: 0` | The document is ingested alone under the media file's Record Key, and the media file is never paired: it is ingested alone as an older Version, or skipped when `ingest_lone_media` is false. |
+| Media file without a document | It is ingested alone, as without `sidecars` (unless `ingest_lone_media` is false). |
+| Document whose media file never arrives | After `wait_seconds`, it is ingested alone under the media file's Record Key. |
+| Document that names no file of the bucket | It is ingested as an ordinary object, under its own key. |
+
+At most 64 documents, and 32 KiB of waiting state in the checkpoint, wait at
+a time; beyond either limit, a document is ingested alone at once. The paired item's Source Position is placed above any position
+of a lone media file, so re-reading the bucket never makes the image-only
+Version current again. Collecting the same objects again changes nothing. A changed document
+or media file becomes a new Version. The instance's health diagnostics count
+`pairs_done`, `documents_alone` and `documents_waiting`.
+
+### Re-ingest an existing collection
+
+Records collected before `sidecars` was set keep their keys: one Record per
+document and one per media file. An instance's configuration is fixed, so
+create a new one:
+
+1. Create a Connector Instance with the `sidecars` configuration, in a new
+   Corpus or a new `source_namespace`, with `checkpoint_mode: "key"` and
+   `work_queue: "bulk"`. With key order, every pair is found whichever object
+   is listed first.
+2. Wait until its health shows the end of the prefix (`page_cut` is
+   `prefix_end`, with `more` false).
+3. Point searches and alerts at the new Corpus. Then disable the old instance
+   and withdraw or delete its Records.
+
+To keep the same Corpus and `source_namespace` instead, compare the old and
+new Record Keys. The new instance corrects each media file's Record into its
+paired Version when both configurations give that media file the same key.
+Records under keys the new configuration no longer produces, such as the old
+per-document Records, stay as they were: withdraw them. A withdrawn key can
+never be ingested again, so never withdraw a key the new configuration gives
+a media file or a document.

@@ -73,7 +73,7 @@ space in the hits. Corpora already serving that space can keep their generation.
 
 ## Remove the old pin
 
-[Move meaning alerts](https://docs.quivr.thevibecompany.co/run-quivr/move-meaning-alerts)
+[Move meaning alerts](https://docs.quivr.thevibecompany.co/operate/vector-model#move-meaning-alerts)
 to the new space. Keep the old encoder reachable until every affected Corpus
 has switched and old pinned work has drained. Then remove its plugin pin and retained entry, or
 unset `QUIVR_LEGACY_TEXT_EMBED_PIN` on the API, workers and migration process.

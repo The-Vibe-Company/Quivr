@@ -9,7 +9,7 @@ space for evaluation. Each is reached through a proxy that delays
 segment_and_embed by PLUGIN_DELAY, like a model would. Before each async
 switch, the proxy holds outgoing requests until the drain is observed. While a client ingests Records without pause and
 a sampler reads the API every 100 ms, an operator follows the upgrade guide
-(docs-site/run-quivr/upgrade-a-plugin.mdx):
+(docs-site/operate/manage-plugins.mdx):
 
 1. A alone.
 2. B is registered, checked and activated; A drains while the worker restarts.
