@@ -1,70 +1,71 @@
 ---
 title: "Glossary"
-description: "Every name the API and the documentation use, explained in one or two plain sentences."
-keywords: ["glossary", "terms", "vocabulary", "corpus", "record", "subscription", "match", "plugin"]
+description: "Plain definitions for the terms you encounter in the Quivr tour, guides, and API."
+keywords: ["glossary", "corpus", "record", "vector", "subscription"]
 ---
 
-The guides use plain words first, then the name the API uses. This page maps each API name back to what it means. [How Quivr works](/overview/how-quivr-works) shows how they fit together.
+Look up Quivr's terms as you follow the tour or use the API. The linked pages show where each term fits.
 
-## Content
+## Content and sources
 
-| Name | What it is |
+| Term | Meaning |
 | --- | --- |
-| **Organization** | The owner of collections, documents and alerts. Every API key belongs to one. |
-| **Corpus** | A collection of documents that you search together. It is also an access boundary for API keys. |
-| **Record** | One document, such as an article, an email or a post, independent of its successive texts. |
-| **Source Namespace** | A short name for where a document comes from, such as `news`. With the Record Key, it identifies the document. |
-| **Record Key** | The document's identity in its source, such as an article URL. It stays the same across corrections. |
-| **Record Version** | One text of a document, as it was sent. It never changes; a correction creates a new one. |
-| **Part** | A named piece of a version, such as `title`, `body` or one page of a PDF. Search results point to a Part. |
-| **Manifest** | The full description of a version: its Parts, files, metadata and where they came from. |
-| **Blob** | A stored file, such as an uploaded PDF, whose size and checksum Quivr verified when it was uploaded. |
-| **Idempotency key** | A name your application gives each request that creates something. Repeating the request with the same key returns the same result instead of a copy. |
-| **Ingestion Receipt** | Quivr's acknowledgement of a submitted document. Read it to follow processing until the document is searchable. |
-| **Quarantine** | A version a plugin could not process is kept but held out of search, with the reason, until an operator reprocesses it. |
-| **Withdrawal** | Removing a document from search and alerts for good. Its versions stay readable. |
+| **Organization** | The owner of a set of collections, documents, and alerts. An [API key](/reference/configuration#api-keys) belongs to one organization. |
+| **Corpus** | A collection of documents you can [search together](/guides/search). An API key can be limited to particular collections. |
+| **Record** | One document, such as a notice or an email, across all its [versions](/overview/how-quivr-works#corrections-and-withdrawals). |
+| **Source Namespace** | A name for where a document comes from, such as a feed name. It and the record key identify a document within its Corpus. |
+| **Record Key** | A document's identity in its source, such as an article URL. Use the same key when you [send a correction](/guides/add-content). |
+| **Record Version** | One edition of a document. A [correction](/overview/how-quivr-works#corrections-and-withdrawals) can create a new version. |
+| **Part** | A named piece of a version, such as its title, body, or a PDF page. Quivr uses parts to prepare [searchable passages](/overview/how-quivr-works#the-path-of-a-document). |
+| **Record Version Manifest** | The [description of one version](/overview/how-quivr-works#the-path-of-a-document), including its parts, files, and where they came from. |
+| **Blob** | The verified bytes of a stored file, such as a PDF [you upload](/guides/add-content). |
+| **Idempotency key** | A value you send so that [retrying the same request](/guides/add-content) returns the original result. |
+| **Ingestion Receipt** | What Quivr returns when it accepts a submission. Use it to [track processing](/get-started/first-search). |
+| **Connector kind** | A type of [source connector](/plugins/index#sources), such as RSS. |
+| **Connector Instance** | A [configured source](/guides/connect-a-source), such as a feed URL, that sends items to one Corpus under one source namespace. |
+| **Quarantine** | A version is held out of search when processing fails in a way that needs [operator attention](/operate/troubleshoot). |
+| **Withdrawal** | Permanently removing a document from [search and future alert matches](/overview/how-quivr-works#corrections-and-withdrawals). Readers with access can still open its versions. |
 
 ## Search
 
-| Name | What it is |
+| Term | Meaning |
 | --- | --- |
-| **Lexical search** | Search by the words you typed. |
-| **Semantic search** | Search by meaning, using vectors. It finds passages that say the same thing in other words. |
-| **Hybrid search** | Both together, ranked as one list. The default. |
-| **Segment** | A passage of a document, cut so it can be indexed and returned as a result. |
-| **Vector** | A list of numbers computed from a passage that captures its meaning, so close meanings have close vectors. |
-| **Vector Space** | All the vectors made by one embedding model in one way. Vectors from different spaces cannot be compared. |
-| **Retrieval Profile** | A named way to run a search with its own time and cost budget, such as `default` or `deep`. |
+| **Keyword (lexical) search** | [Find passages](/guides/search) using the words you type. |
+| **Meaning (semantic) search** | [Find passages](/guides/search) by comparing the vectors for the query and the content. |
+| **Hybrid search** | [Combine keyword and meaning matches](/guides/search) into one ranked list. |
+| **Segment** | A passage that [search can return](/overview/how-quivr-works#the-path-of-a-document). |
+| **Vector** | A list of numbers that lets Quivr [compare content by meaning](/overview/how-quivr-works#keyword-search-and-meaning-search). |
+| **Vector Space** | A set of comparable vectors produced using the same [model and settings](/operate/vector-model). |
+| **Space promotion** | [Switching search to a filled vector space](/operate/vector-model#go-back-to-the-previous-space). Promoting the previous space again switches back. |
+| **Retrieval Profile** | A named [search strategy](/operate/search-profiles) that specifies how to find and rank matches within a time and cost budget. |
 
-## Alerts
+## Alerts and changes
 
-| Name | What it is |
+| Term | Meaning |
 | --- | --- |
-| **Saved Query** | A saved search: what to look for and in which collections. Editing it creates a new Saved Query Version. |
-| **Subscription** | An alert: it switches a Saved Query on and names the rule that decides matches. Editing it creates a new Subscription Version. |
-| **Alert rule** | The plugin that decides whether a new document matches an alert, such as keyword rules or a meaning check. |
-| **Match** | A stored decision that one version of a document matches one alert, with the reason. It never changes. |
-| **Owner** | An identifier of one of your users attached to an alert. Quivr stores and echoes it without interpreting it. |
-| **Destination** | An address of your system that receives alerts as signed webhooks. Configured by the operator. |
-| **Delivery** | One notification of one match to one destination. Its attempts can repeat, so a webhook can arrive more than once. |
+| **Saved Query** | The search criteria and collections [an alert uses](/guides/alerts). |
+| **Subscription** | An [alert](/guides/alerts) that uses a saved query and a rule to check new content. |
+| **Alert rule** | The [plugin](/overview/plugin-system#five-plugin-jobs) that checks a document version against a saved query. |
+| **Owner** | An optional [alert field](/guides/alerts) for an identifier from your app. Quivr stores and returns it as given. |
+| **Match** | A recorded [alert decision](/overview/how-quivr-works#alerts-on-new-content) that a document version meets the rule, with the reason. |
+| **Destination** | A configured address for [sending alert notifications](/guides/alerts). |
+| **Delivery** | An [alert event notification](/guides/alerts) for one match and one destination. The webhook can arrive more than once. Use its event ID to recognize repeats. |
+| **Webhook** | An HTTP request Quivr sends for an [alert event](/guides/alerts), such as a new match or the withdrawal of a matched document. |
+| **Change feed and cursor** | The [ordered stream of changes](/guides/follow-changes) and the position your app can use to resume reading it. |
 
-## Sources and changes
+## Plugins
 
-| Name | What it is |
+| Term | Meaning |
 | --- | --- |
-| **Connector Instance** | A source that adds documents to one collection: an RSS feed, a mailbox, an X list, or pushes from a partner. |
-| **Connector kind** | The type of a source, such as `rss`, `m365_mail` or `x_list`, served by a plugin. |
-| **Change feed** | The ordered list of everything that happened in your collections, which your application reads or streams. |
-| **Cursor** | Your position in the change feed, so you can resume where you stopped. |
-| **Operation** | A long-running task, such as rebuilding an index, that you follow until it ends. |
+| **Plugin** | A service Quivr calls for [one or more jobs](/overview/plugin-system), such as reading a file or ranking results. |
+| **Normalizer** | A [format plugin](/plugins/index#formats) that reads a file and returns its pieces. |
+| **Plugin manifest** | The [file describing a plugin](/reference/plugin-manifest), its version, and the jobs it can do. |
+| **Pin** | A [startup configuration entry](/operate/manage-plugins) that tells Quivr about a plugin build and where to call it. |
 
-## Plugins and operation
+## Operations
 
-| Name | What it is |
+| Term | Meaning |
 | --- | --- |
-| **Plugin** | A small web service Quivr calls for a job that depends on your content. |
-| **Normalizer** | A plugin that reads a file format, such as PDF, and returns its text as Parts. |
-| **Pin** | Telling Quivr, in its configuration, to call a given plugin version at startup. |
-| **Backfill** | Preparing documents you already have for another vector space. The selected plugin can cut new passages and compute their vectors. |
-| **Space promotion** | Switching search to another vector space once it is filled. Promoting the old space again switches back. |
-| **Contract Runner** | `quivr plugin test`: it checks that a plugin follows the plugin protocol before you use it. |
+| **Operation** | A long-running task that you can track, such as a [backfill](/operate/vector-model). |
+| **Backfill** | Preparing [vectors for documents you already have](/operate/vector-model). |
+| **Contract Runner** | The tool that [checks whether a plugin follows the plugin protocol](/build/test-and-publish). |

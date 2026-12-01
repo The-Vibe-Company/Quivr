@@ -1,123 +1,98 @@
 ---
-title: "Product tour"
-description: "What Quivr is, what goes in and what comes out, who runs what, and a tour of the demo."
-keywords: ["overview", "what is quivr", "search engine", "monitoring", "demo", "architecture"]
+title: "Quivr"
+description: "Turn a stream of documents and images into search and alerts."
+keywords: ["search engine", "document ingestion", "image search", "alerts", "plugins"]
 ---
 
-Quivr is an open-source engine for content that keeps arriving: news, feeds, mailboxes, posts. It stores incoming documents, processes them in the background so you can search them, and tells you when a new document matches a topic you follow. Your application talks to it over an HTTP API.
+Quivr is an open-source engine that makes incoming documents searchable and alerts you when new content matches a rule. Your app can send content directly, or you can connect a source and let Quivr collect it.
 
-You build the application your users see, such as a newsroom tool, a media monitoring service or a research assistant. Quivr collects the content and powers search and alerts. A small demo app, toured [below](#tour-the-demo), shows what you can build on it.
+Plugins collect and prepare content for the index, power searches when you ask, and check alerts as content arrives.
 
-## Quivr at a glance
+<Frame caption="Select a stage to explore its plugins.">
+  <div className="relative">
+    <img className="block dark:hidden" src="/images/diagrams/quivr-pipeline.png" alt="Quivr collects, prepares and indexes content so you can search it or get alerts about new matches." />
+    <img className="hidden dark:block" src="/images/diagrams/quivr-pipeline-dark.png" alt="Quivr collects, prepares and indexes content so you can search it or get alerts about new matches." />
+    <a
+      href="/plugins/index#sources"
+      aria-label="Sources plugins"
+      className="absolute rounded-lg hover:ring-2 focus-visible:ring-2 ring-primary dark:ring-primary-light"
+      style={{ left: "4.0000%", top: "27.7632%", width: "26.0000%", height: "14.2105%" }}
+    />
+    <a
+      href="/plugins/index#formats"
+      aria-label="Formats plugins"
+      className="absolute rounded-lg hover:ring-2 focus-visible:ring-2 ring-primary dark:ring-primary-light"
+      style={{ left: "4.0000%", top: "50.3947%", width: "26.0000%", height: "14.2105%" }}
+    />
+    <a
+      href="/plugins/index#embedding"
+      aria-label="Embedding plugins"
+      className="absolute rounded-lg hover:ring-2 focus-visible:ring-2 ring-primary dark:ring-primary-light"
+      style={{ left: "4.0000%", top: "73.0263%", width: "26.0000%", height: "14.2105%" }}
+    />
+    <a
+      href="/plugins/index#search"
+      aria-label="Search plugins"
+      className="absolute rounded-lg hover:ring-2 focus-visible:ring-2 ring-primary dark:ring-primary-light"
+      style={{ left: "60.9375%", top: "25.6579%", width: "35.0000%", height: "38.9474%" }}
+    />
+    <a
+      href="/plugins/index#alerts"
+      aria-label="Alerts plugins"
+      className="absolute rounded-lg hover:ring-2 focus-visible:ring-2 ring-primary dark:ring-primary-light"
+      style={{ left: "60.9375%", top: "73.0263%", width: "35.0000%", height: "14.2105%" }}
+    />
+  </div>
+</Frame>
 
-Quivr calls plugins for the jobs that depend on your content. A plugin is a small web service that does one kind of job, such as reading PDF files, collecting a feed, preparing text for search or ranking results. Quivr ships with a plugin for each job, and you can swap them or add your own.
-
-Documents come in from your sources and your application, plugins do the jobs that depend on your content, and search results and alerts go out:
-
-```mermaid
-flowchart TD
-    sources["Sources"] -->|documents| quivr["Quivr"]
-    app["Your application"] <-->|"documents, searches,<br/>results, alerts"| quivr
-    quivr <-->|jobs| plugins["Plugins"]
-    quivr <-->|searches| agents["AI agents"]
-```
-
-In words:
-
-1. Sources are news feeds (RSS and Atom), Microsoft 365 mailboxes and lists on X, which Quivr collects on a schedule, and partners who push documents to it. Your application can send documents too.
-2. Quivr stores every version of every document, prepares it for search and checks it against your saved alerts.
-3. Plugins do the jobs that depend on your content: read files, collect sources, prepare text for search, rank results and decide alerts. Quivr asks them over HTTP. Only two jobs are required, preparing text for search and ranking results, and Quivr ships a plugin for each. The others are there when you need them.
-4. Your application searches Quivr and gets back ranked passages, each linked to its document and version.
-5. When a new document matches a saved alert, Quivr records the match with its reason. Your application reads it through the API, or receives it as a signed message (a webhook) at an address it runs, and decides how to tell people, by email or in your app.
-6. AI agents search Quivr through MCP, a standard way for agents to call tools, and quote what they find. Quivr returns passages; the agent writes the answer. See [Connect an AI agent](/guides/ai-agents).
-
-## What goes in, what comes out
-
-Take one news article: _Harbour strike halts the ferry_, with the line "The harbour strike stopped every ferry to the island on Friday." It comes from a feed Quivr follows, or your application sends it. Quivr files it in a collection (a Corpus, in the API) as a document (a Record).
-
-| What you do | What Quivr gives back |
-| --- | --- |
-| Search for `ferry` | The passage "The harbour strike stopped every ferry…", with the document, version and character positions it comes from |
-| Save the alert `"harbour strike" AND (ferry OR port) NOT football` | A match, recorded with its reason: `Matched "harbour strike" in title, body; "ferry" in title, body.` Your application reads it through the API, or gets a signed webhook |
-| Let an AI agent answer "what happened to the ferry?" | The same passage, which the agent quotes with its source |
-| Receive a correction of the article from the feed | A new version, searchable in place of the old one. The old one stays readable, and the alert sends a follow-up saying whether the new text still matches |
-
-The requests behind each row are in [Add content](/guides/add-content), [Search](/guides/search) and [Keyword alerts](/guides/alerts#keyword-alerts).
-
-## What you can do today
+## What you can build
 
 <CardGroup cols={2}>
-<Card title="Collect content" icon="inbox" href="/guides/add-content">
-Send documents one by one or in batches, as text or files such as PDFs. Or let Quivr pull them from RSS and Atom feeds, Microsoft 365 mailboxes and X lists, or receive them from a partner's webhook.
-</Card>
-<Card title="Search it" icon="search" href="/guides/search">
-Search by keywords, by meaning, or both. Each result names the document, the version and the exact passage it comes from.
-</Card>
-<Card title="Follow a topic" icon="bell" href="/guides/alerts">
-Save a keyword query or a plain-language description as an alert. Quivr records each document that matches, with the reason. Your application reads the matches through the API or receives them as signed webhooks.
-</Card>
-<Card title="Extend it with plugins" icon="puzzle" href="/plugins/overview">
-Add a file format, a source, a way to prepare text for meaning search or rank results, or an alert rule, in any language that serves HTTP.
-</Card>
+  <Card title="Add content and search" icon="magnifying-glass" href="/guides/add-content">
+    Send an article to a collection and find passages by keyword or meaning.
+  </Card>
+  <Card title="Connect a source" icon="rss" href="/guides/connect-a-source">
+    Collect new items from a feed into a searchable collection.
+  </Card>
+  <Card title="Get alerts" icon="bell" href="/guides/alerts">
+    Save what you are looking for and send matching arrivals to your app.
+  </Card>
+  <Card title="Search images" icon="image" href="/guides/search-images">
+    Use a description or an example image to find similar images in a collection set up for image search.
+  </Card>
+  <Card title="Connect an AI agent" icon="robot" href="/guides/ai-agents">
+    Give an agent access to search and read the documents its API key allows.
+  </Card>
 </CardGroup>
 
-## What Quivr promises
+## Your first search
 
-Quivr confirms a document only once it has stored it, so an outage delays processing but never loses what it confirmed. Every write can be retried safely, a correction never overwrites history, and every search result is checked against stored content and your access. [How Quivr works](/overview/how-quivr-works) explains these promises and the parts behind them.
+1. [Launch Quivr locally](/get-started/launch-quivr).
+2. Get the API address and key from the local setup.
+3. Create a collection, a group of documents you can search together.
+4. Send an article and track its progress with the receipt Quivr returns.
+5. Run a keyword search and read the matching passage.
 
-## Who runs what
+[Run your first search](/get-started/first-search) walks through the commands to create the collection, send an article, and find it.
 
-Quivr runs on servers you control, next to your application. Your users talk to your application, and your application calls Quivr.
+## Plugin catalog
 
-| Part | Who runs it, and what it does |
+<Card title="Browse first-party plugins" icon="puzzle-piece" href="/plugins/index">
+  Compare what each plugin does, what it needs, and where it starts enabled.
+</Card>
+
+| Maturity label | What to expect |
 | --- | --- |
-| Your application | You. It shows your screens, manages your users and calls Quivr from its server with an API key. |
-| Quivr | You, or an operator for you: an API and a worker with their own databases and file storage. The operator creates the API keys. |
-| Plugins | Small web services Quivr calls. The default ones run with Quivr; yours run wherever Quivr can reach them over HTTP. |
-| Alert receiver (optional) | You: an address in your system that receives alerts as signed webhooks. The operator lists it in Quivr's settings. Without one, your application reads alerts through the API. |
+| **Stable** | An established option for that role. |
+| **Beta** | An option to try with your own content before you rely on it. |
+| **Experimental** | An option for evaluating a different approach. |
+| **Local only** | A sample for the local development stack. |
+| **Superseded** | A legacy plugin with a successor. |
 
-By default, Quivr itself sends document text nowhere outside your installation: the plugins it runs by default work there, and so does the model that lets it search by meaning. Quivr sends text out only through a plugin the operator turns on that calls an outside service: a hosted model for meaning search, a paid service that re-orders search results, or one that judges alerts described in plain language. Alerts carry identifiers, not text. Anything that holds an API key, your application or an AI agent, reads the documents that key allows, and an agent may pass them to the AI service it runs on.
+In the default local setup, document text stays in your installation. A plugin you configure to call an outside service may send text there. See [where plugins send content](/plugins/overview#who-runs-what).
 
-## What you need
+## Next
 
-- **To see it:** nothing. The [tour](#tour-the-demo) below shows the demo app.
-- **To run it on your machine:** Linux on x86_64 or an Apple Silicon Mac, Docker, Go, Python, a few command-line tools and about 1 GB of downloads. The [Get started guide](/get-started/launch-quivr) walks through the setup.
-- **To build on it:** a running Quivr and an API key from its operator. A key belongs to one organization, can be limited to some collections, and carries only the permissions your application needs, such as `content:write` to add documents, and `content:read` with `search:query` to search them.
-
-## Tour the demo
-
-The repository includes a demo web app: a small monitoring dashboard built only on Quivr's API. It is an example of a product someone could build on Quivr, not part of the engine. Its interface is in French; the screenshots below show three made-up English news feeds.
-
-<Frame caption="The feed (Fil). (1) Documents arrive from three feeds, newest first. (2) The alerts that caught a document are tagged under its title. (3) Each alert counts what it caught.">
-  <img src="/images/demo-feed.png" alt="The demo's feed: a list of news headlines from three example feeds, alert tags under some headlines, and a side panel listing three alerts with their counts." />
-</Frame>
-
-<Frame caption="A search with Idées proches (similar ideas) on. (1) The question, in plain words. (2) The best result, a storm warning, shares none of the question's words: Quivr found it by meaning. The demo marks such results Même sujet, autres mots (same topic, other words). (3) Meaning search returns the closest documents it has, so less related ones follow.">
-  <img src="/images/demo-search.png" alt="The demo's search results for 'windy weather ahead, sailors beware': a storm warning first, found by meaning, then less related articles." />
-</Frame>
-
-<Frame caption="An open document. (1) Why each alert caught it. (2) The feed corrected the article: the demo shows what changed, word by word, and can open the earlier text.">
-  <img src="/images/demo-reader.png" alt="An open article in the demo, with the alerts that caught it and a correction notice showing the changed words." />
-</Frame>
-
-<Frame caption="The Admin tab, read-only. (1) How long documents took to become searchable in this demo. (2) Each document's time at every step: received, cut into passages, searchable by keyword, prepared for meaning search, checked against alerts.">
-  <img src="/images/demo-admin.png" alt="The demo's admin view: a summary saying documents become searchable in under a second, and a table of recent documents with the time spent at each processing step." />
-</Frame>
-
-To run it yourself, follow the [Launch Quivr](/get-started/launch-quivr) prerequisites, install Node 22 or later, then run `make demo` from the repository and open `http://127.0.0.1:5183`. The [demo's README](https://github.com/The-Vibe-Company/quivr/tree/main/quivr-search) explains each tab.
-
-The pictured feeds and alerts are example data, and your local demo starts empty. To try it, [add a news site](https://github.com/The-Vibe-Company/quivr/tree/main/quivr-search#sources) in the Sources tab, or paste a document with **Ajouter du texte** (add a text), then [set an alert](https://github.com/The-Vibe-Company/quivr/tree/main/quivr-search#alertes).
-
-## Next steps
-
-<CardGroup cols={3}>
-<Card title="Launch Quivr" icon="rocket" href="/get-started/launch-quivr">
-Start Quivr locally, then search your first article.
+<Card title="How Quivr works" icon="route" href="/overview/how-quivr-works">
+  Follow a ferry notice from arrival to search and alerts.
 </Card>
-<Card title="Glossary" icon="book-open" href="/overview/glossary">
-Look up the terms used in the API.
-</Card>
-<Card title="How Quivr works" icon="gears" href="/overview/how-quivr-works">
-The parts inside Quivr, the path of a document and what Quivr promises.
-</Card>
-</CardGroup>
