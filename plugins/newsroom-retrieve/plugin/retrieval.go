@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -127,6 +128,7 @@ type configuration struct {
 	RelevanceFloor         *float64 `json:"relevance_floor"`
 	RelevanceCutoffConf    float64  `json:"relevance_cutoff_conf"`
 	RelevanceCutoffMinKeep int      `json:"relevance_cutoff_min_keep"`
+	RelevanceCutoffFill    bool     `json:"relevance_cutoff_fill"`
 	TailDropGap            float64  `json:"tail_drop_gap"`
 
 	// Multimodal (photo + caption) VLM reranking (opt-in: an empty endpoint
@@ -576,7 +578,11 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	var rawVLM map[*recordBundle]float64
+	var fastOrder []*recordBundle
 	if deepRerankActive(req, cfg) {
+		if cfg.RelevanceCutoffFill && req.Limit > 0 {
+			fastOrder = slices.Clone(bundles)
+		}
 		if cfg.RerankVisualMode == "preserve_rank" {
 			isPinned, textBundles, pinnedCount := partitionPureVisual(bundles)
 			if pinnedCount > 0 {
@@ -623,7 +629,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 						pinned[b] = true
 					}
 				}
-				return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned), req.Limit), nil
+				eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned)
+				return rankTopBundles(fillShortDeepResults(eligible, fastOrder, req.Limit), req.Limit), nil
 			}
 		}
 
@@ -648,7 +655,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	return rankTopBundles(finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil), req.Limit), nil
+	eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil)
+	return rankTopBundles(fillShortDeepResults(eligible, fastOrder, req.Limit), req.Limit), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder

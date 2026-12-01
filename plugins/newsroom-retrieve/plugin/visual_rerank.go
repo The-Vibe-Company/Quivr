@@ -607,3 +607,28 @@ func finalizeDeepCutoffsWithVLM(
 	}
 	return applyRelevanceCutoffWithVLM(bundles, cfg, rawVLM, pinned)
 }
+
+// fillShortDeepResults keeps the eligible deep prefix and fills the page in
+// Stage-1 order. An empty ranking is the cutoff's abstention decision.
+func fillShortDeepResults(eligible, fastOrder []*recordBundle, limit int) []*recordBundle {
+	limit = min(limit, len(fastOrder))
+	if len(eligible) == 0 || len(eligible) >= limit {
+		return eligible
+	}
+	seen := make(map[*recordBundle]bool, len(eligible))
+	for _, b := range eligible {
+		seen[b] = true
+	}
+	for _, b := range fastOrder {
+		if seen[b] {
+			continue
+		}
+		b.FinalScore = min(b.FinalScore, eligible[len(eligible)-1].FinalScore)
+		appendExplanationTag(b, "cutoff_fill")
+		eligible = append(eligible, b)
+		if len(eligible) == limit {
+			break
+		}
+	}
+	return eligible
+}
