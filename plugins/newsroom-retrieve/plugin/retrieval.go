@@ -180,6 +180,7 @@ type configuration struct {
 	// Soft-AND BM25 keyword match (opt-in: 0 keeps the plain or).
 	BM25SoftAndRatio      float64 `json:"bm25_soft_and_ratio"`
 	BM25SoftAndMinAspects int     `json:"bm25_soft_and_min_aspects"`
+	PhotoPhraseLexical    bool    `json:"photo_phrase_lexical"`
 
 	// Separate visual_full and joint image calibration buckets (opt-in).
 	SplitVisualJointBuckets bool    `json:"split_visual_joint_buckets"`
@@ -1225,6 +1226,7 @@ func fuseAndScoreWithVisualDetailed(
 
 	// Primary BM25 leg.
 	lexStats := computeLegStats(lexicalFull)
+	photoPhrase := cfg.photoLexicalQuery(req)
 	for i, c := range lexicalFull {
 		b := getBundle(c, false)
 		if !b.HasLexical || c.Score > b.LexicalScore {
@@ -1351,7 +1353,12 @@ func fuseAndScoreWithVisualDetailed(
 			legs++
 		}
 		if b.HasLexical {
-			fused += cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, cfg.fusionSpec(b.effectiveModality()))
+			spec := cfg.fusionSpec(b.effectiveModality())
+			lexScore := normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, spec)
+			if photoPhrase.minimum > 0 {
+				lexScore = photoPhrase.score(lexicalFull[b.LexicalRank-1], lexScore, spec)
+			}
+			fused += cfg.LexicalWeight * lexScore
 			legs++
 		}
 		for li, el := range extras {

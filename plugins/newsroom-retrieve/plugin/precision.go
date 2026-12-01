@@ -89,15 +89,18 @@ func (c configuration) softAndMatch(query string) *quivrplugin.KeywordMatch {
 			seen[f] = true
 		}
 	}
-	n := len(seen)
-	if n < c.BM25SoftAndMinAspects {
-		return nil
-	}
-	minimum := min(n, int(math.Ceil(c.BM25SoftAndRatio*float64(n)-1e-9)))
+	minimum := c.softAndMinimum(len(seen))
 	if minimum <= 1 {
 		return nil
 	}
 	return &quivrplugin.KeywordMatch{Operator: "or", MinimumOrTokensMatch: minimum}
+}
+
+func (c configuration) softAndMinimum(n int) int {
+	if !(c.BM25SoftAndRatio > 0) || n < c.BM25SoftAndMinAspects {
+		return 1
+	}
+	return min(n, int(math.Ceil(c.BM25SoftAndRatio*float64(n)-1e-9)))
 }
 
 // foldNearDuplicates is the opt-in pre-rerank near-duplicate folding. Walking

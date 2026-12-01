@@ -489,6 +489,10 @@ configuration:
         maximum: 32
         default: 3
         description: Fewest distinct lexical query tokens for bm25_soft_and_ratio to apply.
+      photo_phrase_lexical:
+        type: boolean
+        default: false
+        description: In image-only text searches, prefer ordered phrases and captions meeting the soft-AND minimum (capped at three content words). Keep single-word matches as low-weight lexical evidence.
       split_visual_joint_buckets:
         type: boolean
         default: false
