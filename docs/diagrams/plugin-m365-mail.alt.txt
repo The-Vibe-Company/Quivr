@@ -1,0 +1,1 @@
+The Microsoft 365 mail plugin brings messages from one folder into Quivr for search and alerts.

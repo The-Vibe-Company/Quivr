@@ -3,8 +3,9 @@
 `connector.object_storage_archive` provides the `object_storage_archive` pull
 kind. It streams `.tar.gz` and `.zip` members under an S3-compatible prefix,
 then transfers their exact bytes through the engine's Upload Session grants.
-The [operator guide](https://docs.quivr.thevibecompany.co/guides/connect-a-source#import-archives)
-covers configuration, revision identity, progress and restart behavior.
+The [archive plugin page](https://docs.quivr.thevibecompany.co/plugins/object-storage-archive)
+covers setup. The [import guide](https://docs.quivr.thevibecompany.co/guides/connect-a-source#import-archives)
+covers revision identity, progress and restarts.
 
 The source prefix is an append-only sequence of immutable archives in
 lexicographic object-key order. A checkpoint pins the current key and ETag,
@@ -37,8 +38,8 @@ QUIVR_PLUGIN_PORT=9990 ./quivr-object-storage-archive
 
 This version requires Plugin API 0.19; earlier engines can keep their earlier
 plugin version. The packaged worker and local stacks pin this plugin automatically. An
-external installation pins this manifest and its HTTP endpoint as described
-in the operator guide. Ambient cloud credentials are never used: deposit
+external installation [pins this manifest and its HTTP endpoint](https://docs.quivr.thevibecompany.co/operate/manage-plugins#pin-a-plugin).
+Ambient cloud credentials are never used: deposit
 `access_key_id`, `secret_access_key` and an optional `session_token` through
 the Connector Instance credential API.
 
@@ -92,7 +93,8 @@ Missing or stale snapshots defer as well. Snapshot lag and concurrent pages may
 overshoot the watermark. `continuation_reason` explains suppression; deferrals
 before fetching log `ingestion_backpressure` or `queue_unavailable` without
 replacing the last committed page diagnostic.
-See the operator guide for all fields and diagnostics-size fallback behavior.
+See [import progress](https://docs.quivr.thevibecompany.co/guides/connect-a-source#read-progress-and-resume)
+for all fields and diagnostics-size fallback behavior.
 For a page from the current archive, `page_cut` names its boundary:
 `batch_size` (requested item count), `page_bytes` (64 MiB uncompressed bytes),
 or `archive_end`. Repeated Record Keys do not cut a page.

@@ -4,6 +4,36 @@
     "plugin-call.png": "d75fc594e6694d2b14dd05ca0cc3636cecf3414c654289e834fad38c7a48c5cd",
     "scene": "af9e38575048190c2e450b889f5e207d422906ccca0f6f3ff89a72ab00f329fd"
   },
+  "plugin-m365-mail": {
+    "plugin-m365-mail-dark.png": "136f690eb4a8b7b821a835fc4dfb41379fde499acd115a344a19a25ed23d0303",
+    "plugin-m365-mail.png": "6bd59b8c66fdd6e7a681e6ea8651cd0133012feabcc2aeba1d52ec5bbfb03886",
+    "scene": "54513c091cf1696953dfc9b2b510c364b3ce6e396129e6272dbe408c0a1d1fa6"
+  },
+  "plugin-object-storage-archive": {
+    "plugin-object-storage-archive-dark.png": "a3f53d6635b6de61e31dddbfac0bf96fe578b7cf7edd27ed28139363b6db5934",
+    "plugin-object-storage-archive.png": "2308839fa4f440032bf6eef821f699cdec49eec0103b09f68711b4b09ec573a3",
+    "scene": "65f447044b679b22ab13fbb992e23c4e23b96066de9da670c4c7f0678327611c"
+  },
+  "plugin-object-storage-prefix": {
+    "plugin-object-storage-prefix-dark.png": "6c726ff8a13859de53741bfeacfcfee730e0e89bfab9b4571499e1325ec07208",
+    "plugin-object-storage-prefix.png": "c950af88690f765cf7d2b2874a3f5f3e6e5d881c0e03ec0be573a8733f4620dc",
+    "scene": "cc5ff976b8b255997a346beb6ef837f9ef6ddf4e87eba89424bc5d0306692ad2"
+  },
+  "plugin-push-source-sample": {
+    "plugin-push-source-sample-dark.png": "68e83cc3fa2e41779bf94ff4e8f327145e6c3a409cb2d16588633c3ebe03e284",
+    "plugin-push-source-sample.png": "0098b782a14a4ca72a034823c0c3c0651ee8d4a9d9a716fc1dbc1ae9d54822be",
+    "scene": "c1874aa763b3007d6db1686909eebfe332c032d8b32a40885e98580d985db75c"
+  },
+  "plugin-rss": {
+    "plugin-rss-dark.png": "719e0efe817a77781f562adcf80ab67a0366d435b7ce9d563a6dc4b6e7bfd03b",
+    "plugin-rss.png": "433169ec1512840cb3a36443fa1c64afe82644da5fda4b458e9472b508547525",
+    "scene": "e6368fead252f2987e3c7a4c6a5c267e9389ec5b1dd1c148afd77439e55e3a15"
+  },
+  "plugin-x-list": {
+    "plugin-x-list-dark.png": "a33c42e08e2802e41b695ff144778b1ee03e0ba10f5fd04fd02f47a179e15b4d",
+    "plugin-x-list.png": "dfbabf5553f2dd5b9bc12b25bad0abf89a2dabd79724fbcf95838e617ab3d760",
+    "scene": "4119c35c55cd6f013d57cc5d8204342ed539f7d229b0dfc57dc73a7d8286e99e"
+  },
   "quivr-pipeline": {
     "quivr-pipeline-dark.png": "fbd4b6cb508e080a93aab660dda38b9b1eaa4ad6b5f65fa43df3d32267e26f86",
     "quivr-pipeline.png": "0caf72bc76635093131c4b5e1a7a8fc8b1009ba1d6b153360befd01ba4c17d15",

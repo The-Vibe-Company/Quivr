@@ -9,21 +9,29 @@ import { plugin } from "/snippets/plugins/push-source.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+The push sample receives records your script sends to the local stack.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/plugin-push-source-sample.png" alt="The push sample receives text records from a script so Quivr can read and index them." />
+  <img className="hidden dark:block" src="/images/diagrams/plugin-push-source-sample-dark.png" alt="The push sample receives text records from a script so Quivr can read and index them." />
+</Frame>
 
 ## What it does
 
-Use this sample to try sending records from a script on your development machine. For a provider integration, [write a push source](/plugins/push-source).
+Try sending a text record from a script to a local Quivr stack. The sample receives the request as soon as you send it. Use [Write a push source](/plugins/push-source) to build an integration for a provider.
 
 ## Before you start
 
-Start a local Quivr development stack and have a collection ready for the sample records.
+Start the local Quivr stack with `make dev`. The [offline push example](/operate/receive-pushes#prerequisites) lists the tools and permissions and shows how to export the local API URL and key.
 
 ## Enable it
 
 <Steps>
   <Step title="Create a sample instance">
-    Follow the [offline push example](/operate/receive-pushes#steps) to create an `events` instance and get an instance token.
+    Follow [Create a collection and source instance](/operate/receive-pushes#create-a-collection-and-source-instance) to create an `events` instance. Use an empty configuration object. The local stack already loads the sample.
+  </Step>
+  <Step title="Issue an instance token">
+    Follow [Issue a token and push](/operate/receive-pushes#issue-a-token-and-push). Use the Quivr API key to issue the token and save the returned secret for the sender.
   </Step>
 </Steps>
 
@@ -31,20 +39,27 @@ Start a local Quivr development stack and have a collection ready for the sample
 
 ### Send a record
 
-Send a title, text, key and revision to the instance’s publish route using the example in the guide.
+In the offline example, send `key`, `revision`, `title` and `text` as JSON to `POST /v0/connectors/<connector_id>/api/records`. Authenticate with the instance token. Keep the same key for a correction and give it a new revision and `Idempotency-Key` header value.
+
+The response is `202` with a receipt ID. [Read the receipt](/operate/receive-pushes#check-it-worked) until its state is `resolved` and it identifies the stored record. [Revoke the token](/operate/receive-pushes#manage-tokens) when you finish.
 
 ## Settings
 
 <PluginSettings plugin={plugin} />
 
+The sample has no source settings or third-party credentials. Its scheduled check reports channel health.
+
 ## What it produces
 
-The sample stores the supplied title and text using the sender’s key and revision.
+Quivr stores the title and text as a record under the key and revision you sent.
 
 ## Limits and troubleshooting
 
-If a request is refused, check that the token belongs to the instance whose URL you are calling.
+| Symptom | What to check |
+| --- | --- |
+| The push is refused | Use a valid token issued for the instance in the URL. Use the Quivr API key to issue the token and look up receipts. |
+| The body is refused | Include all four fields as nonempty strings. Blank text is refused. |
 
 ## Related plugins
 
-[Write a push source](/plugins/push-source) · [RSS and Atom feeds](/plugins/rss)
+[X lists](/plugins/x-list) for a source that can receive provider webhooks.

@@ -9,9 +9,12 @@ import { plugin } from "/snippets/plugins/connector.rss.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+RSS brings feed entries into Quivr for search and alerts.
 
-The feed supplies entries, the RSS plugin turns them into records, and Quivr indexes those records for search and alerts.
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/plugin-rss.png" alt="The RSS plugin brings feed entries into Quivr to be read and indexed for search and alerts." />
+  <img className="hidden dark:block" src="/images/diagrams/plugin-rss-dark.png" alt="The RSS plugin brings feed entries into Quivr to be read and indexed for search and alerts." />
+</Frame>
 
 ## What it does
 
@@ -19,8 +22,8 @@ Use RSS when a publisher exposes a feed and you want Quivr to collect new or edi
 
 ## Before you start
 
-- Have an HTTP or HTTPS feed URL and a Corpus to collect into.
-- Use an API key with `connectors:read`, `connectors:write`, `content:read` and `search:query` for that Corpus. Set `QUIVR_API_URL`, `QUIVR_API_KEY` and `CORPUS_ID` for the examples.
+- Have an HTTP or HTTPS feed URL and a collection (a Corpus in the API).
+- Use an API key with `connectors:read`, `connectors:write`, `content:read` and `search:query` for that Corpus. Follow [Collect from a source](/guides/connect-a-source) to set up the API URL, key and collection ID.
 - For a protected feed, get its username and password or bearer token. Store it as an instance credential rather than putting it in the URL.
 
 ## Enable it
@@ -38,28 +41,13 @@ Use RSS when a publisher exposes a feed and you want Quivr to collect new or edi
 
 ### Collect a public feed
 
-Create one instance per feed. Replace the example URL with the address of the feed document.
-
-```bash
-curl --fail-with-body -sS "$QUIVR_API_URL/v0/connectors" \
-  -H "Authorization: Bearer $QUIVR_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d @- <<EOF
-{
-  "idempotency_key": "city-news-feed",
-  "corpus_id": "$CORPUS_ID",
-  "source_namespace": "city-news",
-  "kind": "rss",
-  "config": {"url": "https://example.org/feed.xml"}
-}
-EOF
-```
-
-Save the returned `connector_id`. After the first poll, [search the Corpus](/guides/search) for words in a recent entry’s title.
+Follow [Create an RSS instance](/guides/connect-a-source#rss-create-an-instance) with kind `rss`. Set `config.url` to the feed document's URL. Create one instance per feed.
 
 ### Collect a protected feed
 
-Set `credential.secret` when you create the instance. Use an object with `username` and `password` for HTTP Basic authentication, or an object with `token` for bearer authentication. Follow [Collect from a source](/guides/connect-a-source) to rotate the credential or check the instance’s health.
+Create the instance as you would for a public feed and supply `credential.secret` in the same request. Use an object with `username` and `password` for HTTP Basic authentication, or an object with `token` for bearer authentication. Follow [Collect from a source](/guides/connect-a-source) to rotate the credential or check the instance’s health.
+
+For either recipe, save the returned `connector_id` and [check instance health](/guides/connect-a-source#watch-its-health). Once Quivr indexes the entries collected in the first poll, [search the collection](/guides/search) for words in a recent entry's title.
 
 ## Settings
 

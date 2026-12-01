@@ -9,29 +9,51 @@ import { plugin } from "/snippets/plugins/connector.object_storage_prefix.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+The prefix plugin brings files from a bucket into Quivr so it can read and index them.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/plugin-object-storage-prefix.png" alt="The prefix plugin brings files under a bucket prefix into Quivr to be read and indexed." />
+  <img className="hidden dark:block" src="/images/diagrams/plugin-object-storage-prefix-dark.png" alt="The prefix plugin brings files under a bucket prefix into Quivr to be read and indexed." />
+</Frame>
 
 ## What it does
 
-Use it to collect individual files under a prefix as they appear. Use the archive source when the files are packaged in ZIP or tar.gz archives.
+Collect individual files under a prefix in an S3-compatible bucket. The plugin can also join a photo with a separate metadata document that describes it.
 
 ## Before you start
 
-Have an S3-compatible bucket and prefix. Supply `access_key_id` and `secret_access_key` as instance credentials, plus `session_token` for temporary credentials. The plugin uses the instance credential to list and read objects.
+- Have a bucket, its signing region and a prefix (the start of an object key, such as `feed/`).
+- Deposit an instance credential with `access_key_id` and `secret_access_key`. Include `session_token` for temporary credentials. Give it permission to list the prefix and read its objects. The plugin does not read ambient AWS credentials.
+- Choose a collection (a Corpus in the API) and make sure Quivr can read the file formats you want to collect.
+
+Only this source plugin uses the storage credential to read the bucket. Plugins that read file formats receive temporary Quivr-signed links to the verified files.
 
 ## Enable it
 
 <Steps>
-  <Step title="Create a prefix source">
-    Use the [source setup guide](/guides/connect-a-source) to create an instance of kind `object_storage_prefix`.
+  <Step title="Find the prefix source">
+    Look for `object_storage_prefix` in `GET /v0/connector-kinds`. If it is missing, [pin the plugin](/operate/manage-plugins#pin-a-plugin).
+  </Step>
+  <Step title="Create an instance">
+    Follow [Collect from a source](/guides/connect-a-source#create-an-instance) with kind `object_storage_prefix`. Set `bucket`, `prefix` and `region` in `config`. For an S3-compatible provider, set `endpoint` to its storage origin. Include the storage credential in `credential.secret` in the same request.
   </Step>
 </Steps>
 
 ## Use it
 
-### Pair a file with its metadata
+### Collect files as they arrive
 
-Follow [Pair metadata and media](/guides/connect-a-source#pair-media-with-metadata) if a separate document names the media it describes.
+Set `object_patterns` to match the keys you want, such as `["feed/**/*.jpg", "feed/**/*.xml"]` for photos and XML. Keep the default `key` checkpoint mode for large imports or when new keys always sort after old keys. Use `timestamp` to pick up overwrites and new files that sort earlier. It scans the prefix to order objects by modification time.
+
+### Pair a photo with its caption
+
+A sidecar pair joins a media file with a separate document that describes it. For example, a NewsML-G2 XML document can supply a caption and name its JPEG under the same bucket prefix in a `remoteContent` link.
+
+1. In `sidecars.patterns`, match the XML documents. In `sidecars.media_patterns`, match the JPEGs they may attach. Both files must pass the source's object filters.
+2. Set `sidecars.reference_pattern` to capture the JPEG reference from the XML. Use the same `record_key_pattern` capture for both names and map `.xml` to `application/vnd.iptc.g2.newsitem+xml` in `media_type_by_extension`.
+3. Use [the working layout and configuration](/guides/connect-a-source#configure-the-connector) and enable the [NewsML-G2](/plugins/newsml-g2) and [image metadata](/plugins/image-metadata) plugins. If the XML can arrive first, set `sidecars.wait_seconds` to cover the upload gap. For an import where every photo has a sidecar, set `sidecars.ingest_lone_media` to `false`.
+
+Search for a word in the caption and open the result to check that it has the image.
 
 ## Settings
 
@@ -39,12 +61,18 @@ Follow [Pair metadata and media](/guides/connect-a-source#pair-media-with-metada
 
 ## What it produces
 
-Objects become records. With pairing configured, a metadata document and its media can become one record.
+Files become records. When a pair is found, the document supplies the description and the image appears on the same record. The pair uses the media file's record key and takes precedence over a version containing only the image.
 
 ## Limits and troubleshooting
 
-For backfills, check that your patterns match the objects and your checkpoint mode matches how the objects are written.
+| Symptom | What to check |
+| --- | --- |
+| A new object was missed | In `key` mode, check whether its key sorts after the last key read. Use `timestamp` for future out-of-order arrivals. |
+| A link did not attach its image | Check the bucket, prefix and patterns. An allowed link resolves to an object in the configured bucket. The plugin reads that object through S3. |
+| The document arrived alone | Check `pairs_done`, `documents_waiting` and `documents_alone` in the run diagnostics. With the default zero wait or after the wait expires, the document can be stored alone and later arrival of the photo does not complete that pair. |
 
 ## Related plugins
 
-[Object storage archive](/plugins/object-storage-archive) · [Image metadata](/plugins/image-metadata)
+- [Object storage archive](/plugins/object-storage-archive) for packaged files.
+- [NewsML-G2](/plugins/newsml-g2) for the caption and other descriptive fields.
+- [Image metadata](/plugins/image-metadata) for image dimensions and thumbnails.

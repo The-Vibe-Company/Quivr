@@ -9,21 +9,32 @@ import { plugin } from "/snippets/plugins/connector.m365_mail.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+The mail plugin brings messages from one folder into Quivr for search and alerts.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/plugin-m365-mail.png" alt="The Microsoft 365 mail plugin brings messages from one folder into Quivr for search and alerts." />
+  <img className="hidden dark:block" src="/images/diagrams/plugin-m365-mail-dark.png" alt="The Microsoft 365 mail plugin brings messages from one folder into Quivr for search and alerts." />
+</Frame>
 
 ## What it does
 
-Use it to collect messages and attachments from an inbox or folder. Use a bucket connector for files that already live in object storage.
+Collect messages and attachments from one folder in a Microsoft 365 mailbox, including a shared mailbox. Use a separate source instance for each folder you want to collect.
 
 ## Before you start
 
-Have a Microsoft Graph application and a mailbox the application can read.
+- Ask a tenant admin for the directory ID and a Microsoft Entra app registration with app-only `Mail.Read` access to the target mailbox. Follow the [Microsoft 365 setup guide](/guides/connect-a-source#microsoft-365-steps) to scope access in Exchange Online.
+- Get the application client ID and either a client secret or a certificate and its RSA private key. Register the public certificate on the Entra app.
+- Have a collection (a Corpus in the API), a key with `connectors:read` and `connectors:write` for it, and a Quivr deployment configured to store source credentials.
 
 ## Enable it
 
 <Steps>
-  <Step title="Create a mail source">
-    Follow the [Microsoft 365 setup guide](/guides/connect-a-source#microsoft-365-mail) to register the app and put its credentials on the instance.
+  <Step title="Find the mail source">
+    Look for `m365_mail` in `GET /v0/connector-kinds`. If it is missing, [pin the plugin](/operate/manage-plugins#pin-a-plugin). Local development points to a simulated Graph API.
+  </Step>
+  <Step title="Create an instance">
+    Follow [Collect from a source](/guides/connect-a-source#create-an-instance) with kind `m365_mail`. Set `tenant_id` and `mailbox` in `config`. Use the mailbox's address or object ID.
+    In the same request, supply `client_id` with either `client_secret` or both `certificate_pem` and `private_key_pem` in `credential.secret`. [Rotate the credential](/guides/connect-a-source#rotate-the-secret) before it expires.
   </Step>
 </Steps>
 
@@ -31,7 +42,9 @@ Have a Microsoft Graph application and a mailbox the application can read.
 
 ### Collect a mailbox folder
 
-Set the instance to collect the folder you need and check the run status after the first poll.
+Leave `config.folder` unset to collect the inbox, or set it to a well-known folder name or Graph folder ID. Collection starts with mail received from the first poll by default. To include recent mail, set `config.backfill_since` to an RFC 3339 timestamp within the seven days before that poll.
+
+After Quivr indexes the messages from a successful run, search the collection for words from a message's subject or body.
 
 ## Settings
 
@@ -39,12 +52,16 @@ Set the instance to collect the folder you need and check the run status after t
 
 ## What it produces
 
-Quivr receives mail records and their attachments.
+Each message becomes a record with its subject, body, and details such as sender and received date. Quivr stores the original HTML body when present and keeps supported attachments with the message. The subject and body are searchable. Moving or deleting a message leaves the collected record in Quivr.
 
 ## Limits and troubleshooting
 
-Check the app permissions and the mailbox scope if Microsoft Graph refuses access. The local development stack uses a fake Graph API.
+| Symptom | What to check |
+| --- | --- |
+| `mailbox_access_denied` | Verify the app has `Mail.Read` access to this mailbox with the [Exchange Online scope check](/guides/connect-a-source#microsoft-365-steps). |
+| `mailbox_not_found` or `folder_not_found` | Check the mailbox ID or address and the folder name or ID. |
+| An attachment is missing | Check `attachments_skipped` in the message metadata. The plugin skips empty attachments, ones over 25 MiB, and links to files stored elsewhere. |
 
 ## Related plugins
 
-[Object storage prefix](/plugins/object-storage-prefix)
+[Object storage prefix](/plugins/object-storage-prefix) for files delivered to a bucket.
