@@ -56,6 +56,9 @@ func validatePrecision(cfg *configuration) error {
 	if !(cfg.BM25SoftAndRatio >= 0 && cfg.BM25SoftAndRatio <= 1) || cfg.BM25SoftAndMinAspects < 2 || cfg.BM25SoftAndMinAspects > 32 {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "bm25_soft_and_ratio must be between 0 and 1 and bm25_soft_and_min_aspects between 2 and 32")
 	}
+	if !(cfg.LexicalCoveragePower >= 0 && cfg.LexicalCoveragePower <= 4) {
+		return quivrplugin.TerminalSearchError("invalid_configuration", "lexical_coverage_power must be between 0 and 4")
+	}
 	if !(cfg.CARZJointSigma > 0 && cfg.CARZJointSigma <= 1) || !(cfg.CARZJointMu >= -1 && cfg.CARZJointMu <= 1) {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "carz_joint_mu must be between -1 and 1 and carz_joint_sigma above 0 and at most 1")
 	}

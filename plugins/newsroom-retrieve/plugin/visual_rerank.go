@@ -3,6 +3,7 @@ package plugin
 import (
 	"context"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"unicode"
@@ -34,6 +35,9 @@ type blendParams struct {
 	ProtectTau    float64 // Stage-1 z-score from which a photo is visually protected (0: off)
 	Protect       float64 // fraction of a negative reranker z-score removed when protected
 	ProtectSource string  // "fused" (default) or "visual_only"
+	// ExtraGate holds further yes/no margins the confidence gate reads besides
+	// the blended scores (the VLM's own margins, see vlmGateMargins).
+	ExtraGate []float64
 }
 
 // visualAwareBlend is the modality-aware generalization of gatedZBlend.
@@ -53,10 +57,14 @@ type blendParams struct {
 // confirmation is never reduced. It returns the blended scores and which
 // documents were protected.
 func visualAwareBlend(rawLogits, base []float64, info []blendInfo, p blendParams) ([]float64, []bool) {
-	wq := confidenceGateWeight(rawLogits, p.W, p.Lo, p.Hi)
+	gate := rawLogits
+	if len(p.ExtraGate) > 0 {
+		gate = append(slices.Clone(rawLogits), p.ExtraGate...)
+	}
+	wq := confidenceGateWeight(gate, p.W, p.Lo, p.Hi)
 	wPhoto := wq
 	if p.PhotoW > 0 {
-		wPhoto = confidenceGateWeight(rawLogits, p.PhotoW, p.Lo, p.Hi)
+		wPhoto = confidenceGateWeight(gate, p.PhotoW, p.Lo, p.Hi)
 	}
 	zr, zb := zScores(rawLogits), zScores(base)
 	var zVis []float64
