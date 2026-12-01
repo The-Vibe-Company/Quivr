@@ -1,0 +1,3 @@
+Save the current plan, validate and activate the new plugin, then restore the saved plan if the new plugin fails.
+
+Keep the old build reachable at its recorded address so Quivr can verify it during rollback.

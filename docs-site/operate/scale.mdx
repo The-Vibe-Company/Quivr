@@ -1,474 +1,15 @@
 ---
 title: "Scale Quivr"
-description: "Find capacity limits, budget large imports and protect live traffic across workers, providers and storage."
-keywords: ["capacity planning", "bulk ingestion", "PostgreSQL", "Weaviate", "incident playbook"]
+description: "Add capacity where work is waiting and protect live searches during imports and rebuilds."
 ---
 
-Scale Quivr by measuring the dependency that limits completed work, then increasing that capacity before adding workers. Separate live and bulk work, leave room for rebuilds, and check search latency while importing.
-
-This page explains the capacity model and operating lessons for Kubernetes, virtual machines, Docker Compose or a hosted platform. Use [Run a large import](#run-a-large-import) for the procedure and sample measurements. Numbers below are labelled observations or worksheet assumptions, not throughput or availability guarantees.
-
-## What scales
-
-The API serves requests; live workers collect feeds, process pushes and evaluate alerts; bulk workers run imports, rebuilds, backfills and quarantine reprocessing. API and worker commands use the same binary. Select worker lanes with `worker.queues`, and use separate processes to reserve live activity slots.
-
-Replicas keep no durable local work: PostgreSQL and Temporal hold claims, progress and retries. Replicas share the database, workflow namespace, storage and active plugin plan. An API process bounds concurrent searches with an adaptive concurrency limiter (starting at 64, adjusting with latency and overload) and a short bounded wait queue; a search's time budget comes from its profile, commonly 2 seconds. More API replicas increase admission, but cannot make a slow provider or index faster.
-
-### Slots and replicas
-
-A worker slot runs one activity. An ingestion activity admits up to 16 documents concurrently, so its process ceiling is `worker.slots.<lane> × 16`. A rebuild step instead admits `rebuild.concurrency` Versions, with a ceiling of `worker.slots.bulk × rebuild.concurrency` when all bulk slots run rebuilds. A Version is one revision of a document; a passage is one cut of its text.
-
-Rebuilds, imports and backfills share bulk slots and compete for the same provider, database and vector index. A rebuild queues a step at a time. Its estimated remaining Versions count toward backlog before any worker admits them. Lower rebuild concurrency to reduce per-step pressure. If you need to stop an active rebuild, send `POST /v0/operations/{operation_id}/cancel` with an `idempotency_key` body. The bulk slot becomes available after the work stops safely. Keep live workers available for interactive ingestion. See the [worker](../reference/configuration.mdx#worker-queues) and [rebuild](../reference/configuration.mdx#rebuild) settings.
-
-### Read the autoscaler signal
-
-The scaling rule is `replicas = clamp(ceil(waiting / documents_per_replica), min, max)`: round up waiting work divided by the target, then bound it by the minimum and maximum. Scale-up has no stabilization window; scale-down retains the highest recent recommendation, typically over five minutes. The bundled scaler also spaces scale actions. Keep at least one bulk worker for admitted work.
-
-The signal `queues.bulk.waiting` includes estimated rebuild, backfill and quarantine work. Overlapping work can count twice. **Example observations:** 247,000 rebuild Versions kept a scaler at its maximum with no acquisition waiting; 87,000 waiting at 20,000 per replica recommended five replicas, despite an eight-replica cap. Read the observed count, not the cap.
-
-Queue observations read running backlog totals and indexed oldest arrivals. Imports update these totals as work changes. Rebuild scope discovery runs in resumable pages outside observation refresh; an unfinished scope contributes estimated bulk work even when no import is running. Connector backpressure reads the ingestion-only part of the same observation. During mixed-version upgrades, counts can lag behind older writers until the next resumable reconciliation reaches their changes; see [queue initialization](./upgrade.mdx#initialize-queue-observations).
-
-Parallel imports reconcile counts independently of acceptance. Queue observations can remain available while recent changes await reconciliation. Their freshness budget includes the oldest unresolved change and expires after two refresh intervals, with a minimum of one minute. The interval defaults to 15 seconds. Availability returns when the next refresh captures reconciled counts.
-
-A missing observation or queue endpoint `503` means unknown work, never zero. Use a dedicated all-corpus `queues:read` key. Installation-wide metrics use `max` across replicas, not `sum`.
-
-[Scale workers on backlog](./deploy.mdx#scale-workers-on-backlog) owns the variables, queue fields, KEDA/Prometheus examples, bundled scaler backends and manual scaling procedure. Check platform-injected variables for collisions with your target configuration. When changing a Dockerfile path or service definition, update the platform's build settings too.
-
-**Recommendation:** diagnose before raising replicas. More workers once produced roughly 180 journal-lock waiters; another increase overloaded embedding. Both lengthened downstream queues without increasing completed work.
-
-### Abandoned index generations
-
-Cancelled or superseded rebuild generations are deleted in resumable windows of at most 256 objects. A request timeout halves the window down to 16; a successful full window grows it by 16 toward 256. This learning survives sweeps and resets safely on worker restart. Selection uses the batch-delete endpoint's filtered dry run, whose UUID list and count are capped by Weaviate's `QUERY_MAXIMUM_RESULTS`; the capped count is a lower bound. Before broad selection, a single-ID probe checks that this setting is between 1 and 10,000. The cap applies per shard during UUID resolution, so watch index IO and search latency on sharded deployments.
-
-`projection_purge_timeout` gives each selection or delete request its own deadline, default `60s`, positive and at most `120s`. Each worker runs one purge sweep at a time, claims at most four items, and gives the whole sweep twice that timeout plus 15 seconds (135 seconds by default, at most 255). A final checkpoint may take five further seconds; the combined budget remains below the five-minute lease. On expiry, the sweep stops after checkpointing its current item; unvisited claims become due when their lease expires. The worker waits one second before its next sweep. Confirmed deletions are checkpointed in PostgreSQL even when a later request fails. A lost reply may leave the confirmed count below the number actually deleted; repeating selection finds survivors, and a later zero-match dry run proves completion.
-
-Adaptive sizing bounds actual deletes; dry-run selection still depends on the server cap and can time out under severe index pressure. Check continuing search, import and rebuild progress while a large purge drains.
-
-PostgreSQL metadata cleanup selects a bounded window within the abandoned generation, checks each candidate's collection, and persists its cursor across transactions. It advances over neighboring collection rows that remain live. Each SQL transaction has a budget below five seconds; a timeout rolls back the batch and leaves it available for another sweep.
-
-On the worker's private `/metrics`, watch `quivr_projection_purge_failures_total`, `quivr_projection_purge_oldest_observed_age_seconds`, and `quivr_projection_purge_remaining_objects_lower_bound`, alongside `quivr_projection_purged_objects_total`. Age and remaining objects describe unfinished items in the last nonempty sweep, not the whole backlog. Remaining objects are a lower bound from a capped window, never an exact generation size. A rising age with failures or flat deletion progress indicates a stuck purge; worker logs include the sanitized provider reason. Check search latency and index IO while cleanup runs.
-
-## Capacity per dependency
-
-### Operational history
-
-Set [history retention](../reference/configuration.mdx#history-retention) to reclaim old import payloads, alert evidence and pull-only notice bodies. The default minimum age is 30 days; bounded hourly scans may take longer to reach every row. Increase scan frequency when history grows faster than it drains. Delivery records and append-only attempts remain indefinitely; pending work and compact replay identities stay protected, so retention does not cap the total number of rows. Export alert evidence before its retention window if you need a lasting copy.
-
-### Embedding provider
-
-Measure the provider's knee: the concurrency above which latency rises substantially while throughput barely improves. Sweep requests in flight using representative passage lengths and batches; record successful passages per second, p95 latency and HTTP errors. Include provider requests-per-minute and tokens-per-minute limits separately.
-
-**Example measurement:** two GPUs, batches of 32 passages of roughly 400 tokens:
-
-| Requests in flight | Passages/s | p95 latency |
-| --- | --- | --- |
-| 4 | 11 | Not recorded |
-| 16 | 133 | 4.0 s |
-| 32 | 141 | 7.4 s |
-
-For that workload, 16 was the knee. These batches and token lengths must also fit your provider's input limits and plugin token-cost estimate.
-
-Budget provider admission for `bulk plugin processes × max_concurrent_requests`, plus live ingestion and query encoding. A sidecar per worker makes plugin count follow worker replicas; a shared plugin service has its own process count. Set the autoscaler maximum and concurrency so the total offered requests stay below measured capacity, with live headroom.
-
-**Example incident:** eight bulk replicas at 16 requests per process offered about 128 requests to a two-GPU service. Provider `503`s became `embedding_incomplete`; documents retried for roughly 11 seconds per attempt and rebuild progress stopped. Increasing that service's GPU cap to four restored successful responses and about 16–21 Versions/s. This describes that service, not a four-GPU sizing rule.
-
-Batch across documents. **Example measurements:** tiny calls of roughly 80 tokens, one document per call and four calls in flight limited an archive to 3–4 documents/s. In a separate synthetic measurement, batches averaging about 11 documents raised searchable throughput from 8 to 55.5 documents/s. `multimodal.embed` collects document inputs within each Organization and plugin process. Queries bypass the collection window but share remote admission; cooldown after `429` or `503` is process-local, with no fleet-wide coordination.
-
-[Tune execution](./vector-model.mdx#tune-execution-without-changing-the-model) and the [multimodal embedding README](https://github.com/The-Vibe-Company/quivr/blob/main/plugins/multimodal-embed/README.md#limits-and-defaults) own the settings. Check endpoint request-size limits as well as token limits: a byte limit once rejected every input over 2 KB. Oversized text needs more passages, rather than truncation.
-
-### PostgreSQL
-
-**Connections:** usable server capacity must cover `sum(replicas × pool per process) + other clients + rolling-deploy headroom`. Subtract reserved server connections. Worker slots and pool connections are independent. **Example:** one API, one live worker and eight bulk workers with pools of 16 can use 160 connections; a stock 100-connection server previously refused a four-replica bulk deployment.
-
-In `pg_stat_activity`, group client connections by `application_name` and `state`. API and worker pools default to `quivr-api`, `quivr-worker`, `quivr-worker-live` or `quivr-worker-bulk`. The `journal` and `storage` commands default to `quivr-journal` and `quivr-storage`. An explicit `application_name` applies to every command. For `idle in transaction`, inspect `xact_start`, `wait_event` and `query`. Long transactions can hold locks and delay the journal's publication boundary. For idle connections, compare each role's count and pool acquisition waits before resizing its pool.
-
-Link engine pools to [PostgreSQL connections](../reference/configuration.mdx#postgresql-connections), and server settings to the [shared startup script](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/postgres/start.sh), [connection, memory and WAL guide](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/compose/README.md) and [shared infrastructure declaration](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/infrastructure.md). Set an explicit memory budget or container limit. Stock `shared_buffers` of 128 MB on a 32 GB machine left much of its useful cache capacity unused. Leave memory for sort/hash operations, connections, autovacuum and OS cache; multiplying pools also multiplies potential memory use.
-
-**WAL and checkpoints:** write-ahead log (WAL) records changes for recovery. Frequent checkpoints can repeatedly write full-page images. Compare changes in `pg_stat_checkpointer.num_requested` and `num_timed` over the same period, alongside `WALInsert`/`WALWrite` waits. **Example incident:** 370 requested versus 111 timed checkpoints accompanied about 226 GB of WAL and 33.5 million full-page images in a day with a 1 GB WAL budget. A larger WAL budget, longer checkpoint interval and LZ4 compression removed that forced-checkpoint pattern.
-
-The linked startup guide owns the memory-relative settings and volume-relative WAL calculation. Larger WAL allowances consume disk and can lengthen crash recovery; compression costs CPU. `max_wal_size` is a soft limit: heavy writes, retained replication WAL or failed archiving can exceed it. Budget additional free space and verify effective settings after a planned restart.
-
-**Keep durability enabled.** `synchronous_commit`, `fsync` and `full_page_writes` protect acknowledged writes against crashes. **Example measurement:** asynchronous commit improved one lock-limited import only from 5.8 to 7.1 documents/s. Fix its bottleneck rather than making acknowledged data expendable.
-
-**Parallel acceptance:** after [bridge rollout and explicit activation](./upgrade.mdx#enable-parallel-imports), independent documents avoid the organization journal and queue aggregate write locks. Increase acceptance concurrency while watching accepted items/s, database pool saturation, lock waits and `quivr journal status`. Publication may lag canonical commits; it retains stable per-document order without promising exact commit order across documents. Completion of ingestion evaluation jobs also records a durable queue change in the same transaction. Bounded reconciliation applies it to the counters after commit. Queue snapshot freshness includes the oldest unapplied change. Legacy mode remains the initial setting during rolling upgrades.
-
-**Busy small tables:** inspect lock waits and table/index bloat, even when row counts are tiny. **Example incidents:** autovacuum truncation took an exclusive lock on the busy `organization_journals` row; `queue_document_attempts` had seven live rows but a 39 MB index and roughly 190 `BufferContent` waiters. Shipped migrations disable vacuum truncation on six busy tables and tune selected tables for frequent updates. Ensure those migrations are applied. If the attempt primary key bloats again, use the concurrent reindex procedure in [Upgrade Quivr](./upgrade.mdx). It needs temporary disk space; avoid `VACUUM FULL` during an import.
-
-**Queries and indexes:** examine expensive plans with `pg_stat_statements`. One backlog query spent 4.1 seconds of 8.2 seconds compiling JIT code; fixing the query removed that cost without globally disabling JIT. Missing indexes also caused full scans of 4.1 million text pieces and slow vector deletion. Managed performance indexes build concurrently after startup. Read `migration_busy`, `index_setup_busy` and the readiness header with the [upgrade diagnostics](./upgrade.mdx#check-it-worked); keep a live process running so background setup can finish.
-
-**Maintenance recommendations:** commit large deletes in bounded batches, for example 5,000 rows, adjusting from measured transaction time. Use a server-side job runner for long work, so a dropped remote shell does not abandon it. Cancel unwanted SQL with `pg_cancel_backend`, rather than killing a database server process and triggering crash recovery. The shipped PostgreSQL profiles preload `pg_prewarm` and enable `pg_prewarm.autoprewarm`. It saves the shared-buffer block list every 300 seconds and at clean shutdown, then reloads those blocks asynchronously after restart. A crash restores the last saved list; a first boot has no saved list. Set `QUIVR_POSTGRES_AUTOPREWARM=off` to disable restoration, then restart PostgreSQL. The infrastructure settings check reports the configured value; it does not prove that restoration has finished.
-
-Measure database bytes per new Version on a matched sample, including heap, TOAST and indexes. **Example observation:** storage compaction and page cleanup reduced a comparable corpus from about 40 GB to 10 GB, roughly 51 KB per Version. Your audit retention, passage count and cleanup state change this figure; use [sample storage measurements](#2-measure-a-representative-sample).
-
-### Vector index
-
-Weaviate stores passages and a graph for approximate nearest-neighbor search (HNSW). A raw 768-dimensional float32 vector is `768 × 4 = 3,072` bytes, about 3 KB, before graph, metadata and runtime overhead. Compression reduces vector memory; it does not shrink every part of the service by the same factor.
-
-Quivr's `vector_index.quantization` applies per vector space, including spaces added later. Use [search index compression](../reference/configuration.mdx#search-index-compression) for configuration and existing-Corpus rebuild requirements. Weaviate reports up to fourfold vector compression and roughly 98–99% recall in its [RQ-8 tests](https://docs.weaviate.io/weaviate/configuration/compression/rq-compression); measure quality on your own queries. Full-precision vectors remain on disk for rescoring.
-
-Set the soft Go runtime limit `GOMEMLIMIT` from measured vector-cache, graph and active-write memory, while leaving separate room for index files in the operating system's page cache. See [Weaviate resource planning](https://docs.weaviate.io/weaviate/concepts/resources). It does not cap RSS or make an oversized index fit. Compare anonymous process memory with reclaimable page cache. **Example:** a container reporting 29 GB used held about 3.8 GB process memory and 23.6 GB page cache.
-
-The shared `large` profile sets `ASYNC_INDEXING=true` and
-`PERSISTENCE_MEMTABLES_MAX_SIZE_MB=1024`, a 64 GB memory limit, `GOMEMLIMIT=16GiB` and
-`RAFT_BOOTSTRAP_TIMEOUT=3600`; it retains RQ-8, disabled schema and the `none` vectorizer.
-These are unbenchmarked opt-in settings: async object writes may precede vector visibility,
-and memtable memory multiplies across active buckets and shards. Choose limits from measurements.
-
-**Watch disk I/O pressure, even with idle CPU.** Linux `io.pressure` reports time tasks stall on I/O. **Example incident:** 24–87% I/O pressure accompanied search timeouts with only 12 of 32 cores busy; pressure fell below 5% after writes slowed. One network volume delivered only about 1,600 read IOPS and 55 MB/s. Prefer local NVMe or adequately provisioned IOPS for large indexes, and verify sustained write/search performance on your actual disk.
-
-Old and replacement search generations coexist during a rebuild. Budget roughly twice steady objects, memory and disk when both are comparable; purging after cutover also uses I/O. Retained older generations can require more. **Example incident:** loading 3.2 million uncompressed vectors took over ten minutes and the node repeatedly failed startup. Plan compression and startup allowances before big jobs; schedule restarts and supported-version upgrades between them. Restarting a saturated index mid-rebuild can extend the outage.
-
-Compare `usage.phases.index_query_ms` with traces using [Diagnose slow searches during imports](./deploy.mdx#diagnose-slow-searches-during-imports). Fast individual keyword requests can still add up to a slow search. **Example observation:** during a 16 Versions/s import, index lexical p95 was 173–267 ms and semantic p95 was 11–30 ms. These are index timings, not whole-request targets.
-
-Quivr keeps durable vector artifacts in object storage independently of Weaviate. A supported Corpus rebuild can reuse those vectors when text and recipe match, reducing provider work. **Example recovery:** an index rebuild reused all stored vectors with zero provider calls. Preserve durable content, artifacts and metadata; an index wipe is not a routine scaling action.
-
-### Cold-index search
-
-When shared-host memory reclamation or disk limits dominate cold reads, [run the index on a dedicated host](#run-the-vector-index-on-a-dedicated-host) with a persistent SSD and separate memory budget.
-
-An idle index can have fast warm queries and still exceed search's deadline on its first request. A restart rebuilds in-process vector caches; memory pressure can reclaim the operating system's file cache. A large import also leaves flushes and compaction competing with reads. A zero vector queue does not prove that this maintenance has finished. Search retains its hard deadline and can return `search_unavailable` while these costs exceed its budget.
-
-New corpora start on the tenant-backed `QuivrTextV5` collection. Upgrades keep existing corpora on their recorded collection. To move one, use `POST /v0/corpora/{id}/rebuilds`. The old generation keeps serving until the new one has passed coverage validation and Quivr switches the route. After the purge grace period, Quivr retires a V5 generation by deleting its tenant. Older generations use the existing object purge.
-
-Archiving or unarchiving commits the corpus state and queues a worker update for its Weaviate tenant. Archived corpora stop admitting searches at once. Searches can reactivate the tenant after unarchive. An operation admitted before archive can also reactivate the tenant. A repeated archive request or routine version purge restores it to inactive.
-
-Quivr defaults RQ-8 to `rescore_limit: -1`, which rescores the HNSW candidate shortlist with full-precision vectors. Existing named vectors take the new setting in place at their first vector search or write from an upgraded process. Rescoring can add random reads when vectors are outside the file cache. Measure recall, ranking quality, and cold and warm query latency on your workload before choosing a limit. Set `0` to disable RQ-8 rescoring. See [search index compression](../reference/configuration.mdx#search-index-compression) for rollout steps.
-
-**Size RAM for data on disk + compressed vector cache and graph + headroom.** Object fetches and BM25 posting blocks still need the file cache even with rescoring disabled. Include active memtables, runtime allocations and simultaneous rebuilds in headroom. The shared large profile allows 64 GB, with a 16 GiB Go runtime target leaving roughly 47 GB for file cache and other memory. Neither the runtime target nor free RAM guarantees cache residency; compare anonymous process memory with file-cache memory and file refaults under your workload. Recalculate after imports or adding a vector space. Startup prefill on eagerly loaded shards is synchronous in the pinned version; it does not load every object or keyword page.
-
-A provider cap can require a smaller allocation. Railway infrastructure preview shows the selected project's numeric memory/CPU caps and volume `volumeIopsLimit` (operations/s) and `volumeBpsLimit` (bytes/s); apply refuses oversized or unknown memory/CPU caps before any settings write. Use the [infrastructure override example](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/infrastructure.md#apply-and-verify) to fit the large profile within a reported 32 GB cap. With the same 16 GiB Go target, only about 15 GB remains for file cache and other memory. Index data that no longer fits in page cache needs disk reads again after eviction; compressed vectors do not eliminate object or keyword-page reads. Storage IOPS and bandwidth can then become the limiter even with spare CPU. For example, a reported 3,000 IOPS / 70,000,000 bytes/s cap means 3,000 random reads take at least one second at the IOPS ceiling, and 70 MB of reads take at least one second at the bandwidth ceiling, before competing writes or other query work. These are provider limits to read from preview, not universal Railway capacity guarantees; measure cold-read latency and refaults on your own workload.
-
-Volume capacity and CPU count do not determine random-read IOPS or bandwidth. Prefer local SSD/NVMe or adequately provisioned network-volume IOPS. Check the volume's limits, observed `io.pressure`, read latency and file-cache refaults. For example, 3,000 random reads on a volume capped at 3,000 IOPS already consume about one second before other query work. Leave I/O headroom for compaction after an import. A low vector backlog does not establish that compaction has finished.
-
-Check actual engine searches with expected results in lexical, semantic and hybrid modes after restart, idle time and import completion. [Weaviate query profiling](https://docs.weaviate.io/weaviate/search/query-profile) separates vector traversal, rescoring, object fetch and keyword work. The opt-in local measurement `scripts/measure_cold_index.py` compares RQ-8 limits 20 and 0 on an isolated fixture; its small-sample direct-store timings exclude encoding, routing and hydration. Measure your installation's recovery window and the engine's hard bound separately. No periodic keep-warm service runs. If first queries still time out, reduce import contention or increase resident-memory and storage throughput; this profile cannot guarantee a universal recovery deadline.
-
-### Tokenizer helpers
-
-A tokenizer counts and cuts model inputs. A configured local tokenizer uses persistent helper processes; concurrent requests can queue behind too few helpers. **Example observations:** a serialized helper left short documents waiting 1.5–55 seconds; a pool cut a 16-request microbenchmark from 378 to 133 ms.
-
-Tune `tokenizer_processes` when cutting queues and CPU/memory have room. Auto uses `min(GOMAXPROCS, 4)`; each plugin process owns its pool. **Example memory measurement:** Python 3.12 and tokenizers 0.23.2 with a 768-dimensional model's vocabulary used roughly 440 MiB per loaded helper. Vocabulary and runtime, rather than vector dimensions alone, determine memory. Leave startup headroom and measure your tokenizer; the byte-count fallback starts no helpers. The [multimodal embedding README](https://github.com/The-Vibe-Company/quivr/blob/main/plugins/multimodal-embed/README.md#limits-and-defaults) owns pool bounds and deadlines.
-
-### Object storage and disk guards
-
-Object storage grows with raw content, parts and vector files. Measure physical bytes, including retained object versions, separately from referenced files. **Example observations with an older recipe:** index disk grew 2.5–3.9 GB/h, PostgreSQL 1.9 GB/h and object storage 1.5–2.6 GB/h. These rates are workload-specific and are not estimates for a different recipe.
-
-Use a disk guard to pause connectors before a volume fills, for example at 85% used. This is an operator policy, not a built-in Quivr threshold. Leave room for already accepted work, WAL and cleanup. Check how every volume grows before importing; some platforms require a manual console operation.
-
-The [shared large profile](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/infrastructure.md) declares a 500,000,000,000-byte (500 GB decimal) planning budget for each PostgreSQL and Weaviate service. PostgreSQL derives `QUIVR_POSTGRES_VOLUME_MB=476837` unless overridden; checks report filesystem capacity against that minimum and do not resize volumes or verify shared filesystem quotas.
-
-## Efficient ingestion
-
-Put archive-scale connectors on top-level `work_queue: "bulk"`; keep feeds and pushes live. Reuse HTTP connections, keep acquisition moving while work remains, and measure `batch_size` and `concurrency` with [Import archives](../guides/connect-a-source.mdx#import-archives). **Example observation:** connection reuse reduced 482 connections for 512 sends to 32 and page acquisition from 2.6 seconds to 0.28 seconds. Connector checkpoints survive restarts; archive progress describes the share read, not a document count.
-
-Older revisions whose newer revision is already accepted can be quarantined as `normalization_superseded` before normalization. This avoids unnecessary work. **Example:** roughly 230,000 superseded Versions were misread as waiting work. An archive with 1.6 revisions per document does not necessarily need 1.6 searchable documents or all their vectors retained.
-
-Measure passages per Version before scaling. **Example observations:** per-paragraph cuts produced 13–15.5 passages per item; 512-token packing brought that near four, and another measured recipe near 2.5. A packing regression silently restored roughly 15 passages, multiplying embedding, graph and disk work. Long inputs still require additional passages; preserve their full text.
-
-Unchanged embedded text and recipe can reuse stored vectors on rebuild. Execution-only tuning preserves recipe identity under the [manifest conditions](./vector-model.mdx#tune-execution-without-changing-the-model). Packed vector files group vectors for a document's segmentation and space, reducing row and object overhead. Temporary ingestion pages hold work until canonical cuts and requested vectors are durable. Late writers can leave retained pages; follow [current storage and page-cleanup guidance](./upgrade.mdx) rather than assuming all leftovers disappear automatically.
-
-### The per-organization journal ceiling
-
-Database writes in an Organization serialize through one change-journal row. Adding worker replicas cannot remove this ceiling. Look for transaction/tuple lock waits involving `organization_journals`, then reduce competing writers or pause acquisition.
-
-**Example measurements:** earlier lock-heavy processing managed about 6–7 documents/s with 150–180 waiting transactions and waits up to 15 seconds. Taking the lock later and grouping publication improved one deployment to about 15–21 Versions/s. A local 64-writer measurement went from 114 to 592 documents/s on different hardware. Neither rate predicts your deployment; use your sample's completed-Version rate for sizing.
-
-Worker restarts resume durable work; a tracking lease is a short-lived record of an executing attempt. Document tracking leases expire about 15 seconds after renewal stops, while dependency failures can delay fresh observations. Tracking is best-effort and does not fail completed work. **Example incident:** slow lease renewals previously coincided with 18 rebuild-step failures in 30 minutes. Inspect actual Operation progress and errors, not just transient tracking counts.
-
-## Model changes and rebuilds
-
-Plan the model and packing recipe before importing. Replacing the served configuration's model identity or segmentation recipe requires rebuilding existing documents; compatible additional evaluation spaces can use backfill and promotion instead. [Vector model](./vector-model.mdx#know-which-changes-need-a-rebuild) owns that distinction.
-
-After a served-space replacement, new documents can be found by keyword while vector enrichment reports `rebuild_required`. Semantic or hybrid queries requiring an incompatible served space can return `422`, including a query across several Corpora when one is incompatible. Inspect the error and rebuild Operation; keyword availability does not prove vector readiness.
-
-Rebuilds check for new eligible Versions before cutover, so scope can grow during an import. **Example observation:** one operation grew from 249,000 to 402,000 Versions without a separate catch-up pass. Scope growth and new documents still awaiting vector enrichment make a fixed completion-time estimate unreliable.
-
-`rebuild.concurrency` keeps a sliding window of Versions in flight, refilling as each finishes. Increase it only within provider, connection, journal and disk budgets. Pausing an import can let its competing rebuild finish sooner. Stored first-writer vectors and coverage support retries; confirm the Operation completed and vector coverage is ready after activation. High retry rates during a recipe change merit inspecting the failing stage and pinned registrations, rather than adding workers.
+Find where work is waiting before you add capacity. Start with a representative import and increase load only while completed work rises and live search stays within your latency target.
 
 ## Protect live traffic
 
-Separate worker queues protect live activity capacity, but remote embedding has no fleet-wide live/query priority or reserved capacity. Bulk embedding can occupy shared provider admission. **Example observations:** remote query encoding took 1.1–1.9 seconds under bulk load and returned `503`s; a matching CPU encoder experiment reduced whole-search latency to roughly 110–300 ms.
+Run live and bulk workers as separate processes against the same dependencies. Use `worker.queues` to select `live` or `bulk` and `worker.slots` to set how much work each process takes. Give live work its own slots. Bulk imports, rebuilds and backfills still share the database, embedding provider and vector index with live traffic.
 
-Recommendations:
-
-- Reserve provider headroom by capping bulk concurrency below the measured knee.
-- Where routing permits, use separate plugin/provider pools for live work and queries. Verify the same model identity, templates and vector compatibility before serving queries.
-- Consider CPU query encoding only where your plugin/deployment supports it and parity, cold start and latency are measured. It is not a universal engine route or a commitment to retain the optional implementation.
-- Slow bulk writes or lower `rebuild.concurrency` when index I/O pressure rises and live search latency matters.
-- [Pause and resume connectors](../guides/connect-a-source.mdx#pause-and-resume-collection) to stop acquisition while retaining the checkpoint. Already accepted work continues; a long schedule interval does not stop a running import.
-
-Treat shared-provider priority as an operating limitation. Plan explicit capacity isolation rather than relying on an unimplemented reservation mechanism.
-
-## Observe completed work
-
-Read queue counts with the dedicated `queues:read` key; inspect document state and Operations with the permissions of your operator tools. Database catalog access, private process `/metrics`, provider telemetry and host/container resource metrics require separate access. Restrict them to operators.
-
-| Signal | What it reveals |
-| --- | --- |
-| `/v0/admin/queues` waiting, in-progress and oldest age per lane | Estimated backlog, executing work and oldest waiting age. Estimated operation scopes can overlap. |
-| Admin document/stage view | Where a Version waits, retries or is quarantined. |
-| `pg_stat_activity` wait events | Journal locks, `WALInsert`/`WALWrite`, `BufferContent` or client waits. Correlate waits with the executing SQL. |
-| `pg_stat_checkpointer` and `pg_stat_statements` | Requested/timed checkpoints and expensive SQL. Compare interval deltas, not lifetime totals alone. |
-| Pool saturation in `/metrics` | Process connection pressure; compare acquired connections with pool maximum and acquisition waits. |
-| Index `io.pressure` and anonymous memory | I/O stalls and process memory, separated from page cache. |
-| Provider status codes, p95 and successful passages/s | Overload, throttling and useful embedding throughput. |
-| `embedding_incomplete` in plugin diagnostics | Embedding could not finish within the invocation; inspect provider errors and budgets. |
-| Rebuild `versions_covered`, `passages_covered`, `versions_quarantined` | Completed revision work, passage work and exclusions; units differ. |
-| Search `usage.phases.index_query_ms` | Time spent querying/decoding/selecting index results inside a successful search. |
-
-`baseline_unavailable` means retryable baseline processing failed, not necessarily embedding. The structured `processing outcome` log records `failure_step` (`route`, `derive` or `index`) and `failure_kind`. Plugin failures can also carry `plugin_code`, `plugin_http_status` and `plugin_retryable`. Use those safe diagnostics to distinguish registration, provider, database and indexing failures before changing capacity.
-
-### Read counters in their own units
-
-- A Record is a document identity; Versions are its revisions. An explorer showing 60,000 Records alongside 90,000 ingested Versions can be correct.
-- Archive members can be auxiliary files or rejected items; they are not necessarily documents.
-- Passages and vectors are not documents. A passage counter rate of 21/s can mean roughly one document/s with many passages.
-- `normalization_superseded` is avoided processing, not waiting work.
-- A maximum replica setting is not the observed replica count.
-- During a build, `is_current` and labels such as superseded describe visibility/state, not a definitive processing backlog. Compare stage state, Operation coverage and quarantine.
-- Zero waiting alone does not prove completion. Check in-progress work, failed/paused Operations, quarantine, vector coverage and representative searches.
-
-## Incident playbook
-
-Use these checks before increasing load. Each row gives a symptom, a check and an action; settings and maintenance procedures stay with their linked owner guides above.
-
-| Symptom | Check | Fix |
-| --- | --- | --- |
-| Provider `503`, `embedding_incomplete`, retrying documents, rebuild at zero | Provider status; diagnostic cause; total plugin concurrency against measured knee. | Scale provider first or lower bulk replica cap/concurrency; reserve live headroom. |
-| Import flat at a few documents/s with idle CPUs | Journal transaction/tuple lock waits and competing writers. | Reduce competing writers; pause acquisition. Extra workers cannot remove this per-organization ceiling. |
-| WAL waits and slow rebuild | Interval requested checkpoints greatly exceed timed; disk/WAL pressure. | Increase WAL allowance and checkpoint interval; enable compression within disk/CPU budgets. |
-| `too many clients`, deploy fails | Sum all pools, other clients and rollout headroom against usable server connections. | Resize pools/server connection capacity within memory limits. |
-| `storage_unavailable`, many `BufferContent` waits | Busy-table/index bloat and applied hot-table migrations. | Apply migration settings; concurrently reindex a bloated attempt primary key with temporary disk headroom. |
-| PostgreSQL `No space left on device` | Data/WAL disk and shared-memory allocation; identify which filled. | Grow/free the affected storage; use shipped mmap shared memory and bounded deletes for shared-memory exhaustion. |
-| Search `503` during import | Index I/O pressure and search traces; also provider/API admission. | Slow the measured bottleneck's bulk load; provision faster disk if I/O-bound. Avoid an unplanned restart. |
-| Index crash-loops during startup | Object count, compression, memory, loading duration and startup timeout. | Plan compression/rebuild recovery, memory and startup allowances; preserve durable artifacts and metadata. |
-| Semantic/hybrid `422` after model change | Error code, served-space compatibility and rebuild status. | Complete the applicable rebuild/cutover; use keyword search meanwhile if available. |
-| Rebuild crawling | Version counters, failures, provider capacity and competing imports. | Pause competing import; raise concurrency only with measured downstream headroom. |
-| Slow cutting | Tokenizer queue, CPU and helper memory. | Tune `tokenizer_processes` within memory and manifest constraints. |
-| Queue endpoint `503` | Observation age, refresh logs and database availability. | Hold scaling from that signal; repair observation. Unknown never means zero. |
-| Import does not stop | Connector paused state, continuing run and accepted backlog. | Use pause, not schedule interval; let accepted work drain. |
-| API startup reports busy setup | `migration_busy`, `index_setup_busy`, readiness header and lock holder. | Diagnose abandoned/conflicting transactions; rerun migration or allow background index retry as appropriate. |
-
-## Sizing worksheet
-
-Replace every assumption below with your [representative sample](#2-measure-a-representative-sample). Record document/revision mix, passage count, sustained completed Versions/s, provider knee, bytes per Version and physical storage growth. GB/KB below use decimal units; GiB/MiB use powers of 1,024.
-
-**Example workload assumptions:** 1,000,000 documents, 1.6 input revisions each, four passages per processed Version, one 768-dimensional space, RQ-8. Budget up to 1,600,000 processed Versions conservatively. If only one Version per document needs vectors, the low case is 1,000,000. Superseded revisions can reduce work; retained history or additional spaces increase it.
-
-### Work and elapsed time
-
-| Budget | Example calculation |
-| --- | --- |
-| Vectors | `processed Versions × passages`: 4–6.4 million. Count additional spaces separately. |
-| Provider work | `passages / measured successful passages/s`: 6.4M / 130 ≈ 13.7 hours for one measured 16-in-flight pool. |
-| Additional provider pools | Two independent identical pools suggest 6.8 hours of encoding only, if load balances and no shared limit intervenes. |
-| Journal floor | 1.6M / 15–20 completed Versions/s ≈ 22.2–29.6 hours in one Organization, using an illustrative measured ceiling. |
-
-The 130 passages/s figure was measured with all 16 requests available to encoding. Remeasure bulk passages/s after reserving live headroom; the 12-request bulk allocation below may take longer.
-
-Use the largest measured bottleneck time as a lower bound, then allow time for retries, acquisition, rebuilds and variability. Provider-only time is not import completion time. The example's journal floor exceeds its provider encoding time.
-
-### Workers and connections
-
-**Example admission assumptions:** a measured provider knee of 16 requests total; reserve four for live/query traffic; each bulk plugin sidecar allows four. Maximum bulk replicas are `floor((16 - 4) / 4) = 3`. Without that reservation, four would use the entire measured knee. For shared plugins, perform this calculation with plugin processes rather than workers.
-
-Start with one bulk slot per replica: at most 16 ingestion documents per process, 48 across three replicas. With `rebuild.concurrency = 8`, those same slots instead admit up to 24 rebuilding Versions. These are sample starting allocations; reduce them when the database or index saturates. Raise them only if provider admission is underused and completed throughput improves.
-
-**Example connection assumptions:** one API + one live + three maximum bulk = five processes, pool 16 each = 80. Allow 32 connections for two overlapping replacement processes and 16 for other clients: 128 usable connections needed, plus server-reserved connections. Memory must support that concurrency. Measure pool waits to decide whether 16 per process is useful; worker slots do not require one connection each for the full activity.
-
-### Disk, WAL and memory
-
-**Example storage assumptions:** a matched sample reports 51 KB database bytes per added Version, 10 KB index disk per vector, 2 GB/h physical object-store growth, and 2.4 GB total steady index process memory per million vectors. The memory coefficient includes graph/runtime overhead; it is a worksheet placeholder to replace with a sample, not a vendor guarantee for 768 dimensions. Weaviate's [RQ benchmark](https://weaviate.io/blog/8-bit-rotational-quantization) uses a different 1,536-dimensional dataset, so copying its totals would mis-size this example.
-
-| Budget | Example calculation |
-| --- | --- |
-| PostgreSQL base | 1.6M × 51 KB = 81.6 GB, before additional WAL and temporary work. |
-| Database volume | Illustrative reserve: another 81.6 GB for rebuild/maintenance + 32 GiB WAL + 40 GB free ≈ 237.6 GB; choose 256 GiB. |
-| WAL on that volume | Startup's 10% rule gives about 25.6 GiB, below its 32 GiB cap. Retained/excess WAL needs extra space. |
-| Index disk | 6.4M × 10 KB = 64 GB steady; 128 GB during a comparable rebuild, plus purge/temp/free-space headroom. |
-| Object storage | 2 GB/h × 29.6 h ≈ 59.2 GB growth, plus existing objects, versions, backups and delayed cleanup. |
-| Raw vector payload | 6.4M × 768 × 4 bytes = 19.66 GB; RQ-8 codes alone ≈ 4.92 GB before graph/runtime. |
-| Index memory | 6.4 × 2.4 GB = 15.36 GB steady; about 30.72 GB for two comparable generations, plus transient overhead. |
-| Index allocation | With 128 GB disk during rebuild + 30.72 GB process memory, allow at least 159 GB plus headroom. For example, 192 GiB with a measured 40 GiB Go target. |
-| Tokenizer memory | Four helpers × 440 MiB ≈ 1.72 GiB per plugin process; five such processes ≈ 8.59 GiB, before startup/headroom. |
-
-The database reserve is a planning assumption, not a claim that every rebuild duplicates its whole database. Likewise, compressed vector RAM does not predict index disk, which retains full-precision data. Measure rebuild and cleanup peaks; older retained generations or a second space can exceed the two-generation allowance. Slowdowns extend object-storage growth time. Put a disk guard below your unsafe threshold and confirm volume expansion before starting.
-
-## Next
-
-- [Run a large import](#run-a-large-import).
-- [Scale workers on backlog](./deploy.mdx#scale-workers-on-backlog).
-- [Vector model](./vector-model.mdx).
-
-## Run the vector index on a dedicated host
-
-<Note>
-Experimental: running the vector index on a dedicated host may still change in a minor 2.x release. See [Versions and compatibility](../reference/compatibility.mdx#stable-and-experimental-features).
-</Note>
-
-Run Weaviate, Quivr's search index, on a separate machine with authenticated HTTPS and a persistent data disk.
-
-### Dedicated host prerequisites
-
-- An operator checkout of the Quivr revision you deploy, Python 3.12+ (`python3 --version`), and SSH (`ssh -V`).
-- For the Azure example, Azure CLI (`az version`), an authenticated subscription (`az account show`), and permissions to create the resources below, invoke VM Run Command to read its public SSH host key, and update the VM tag when reconciling. Your region and zone must offer Premium SSD v2 and the selected VM size.
-- A private SSH identity file outside the repository, its public key, an admin username, and the public CIDRs your operator connections originate from. Before sending the API key, the script verifies the SSH host key through Azure's authenticated control plane. It saves a private trust file beside your SSH identity, or at `--known-hosts FILE`, and uses strict host-key checking thereafter. Keep that trust file for repeat runs.
-- A regular `0600` API-key file containing 16–256 URL-safe characters. Generate and store it outside the repository. The same key becomes `WEAVIATE_API_KEY` in the engine's API and every worker.
-- A running installation with API-key-capable Weaviate clients. For migration, preserve PostgreSQL, canonical content and stored vector artifacts. Your Quivr API key needs `corpora:read`, `projections:rebuild`, `operations:read` and `search:query`.
-
-Use a dedicated host when shared-host memory reclamation or limited disk I/O makes searches slow after idle time. It also separates index compaction from application work. A restart still loses warm caches; isolation alone does not promise a search deadline.
-
-Budget **RAM ≥ index data on disk + compressed vector cache and graph + headroom**. Include runtime allocations, active memtables and simultaneous rebuilds. The shared `large` profile caps Weaviate at 64,000,000,000 bytes with `GOMEMLIMIT=16GiB`; a larger VM needs a corresponding container-memory override. The installer requires at least 2 GiB beyond the container limit for the host and proxy. Increase that margin for your workload.
-
-Provision SSD IOPS and throughput for random reads, imports and compaction. The VM's uncached disk limits can cap a faster disk. Leave room for the OS disk and maintenance. See [cold-index sizing](#cold-index-search).
-
-### Dedicated host steps
-
-#### 1. Inspect the portable definition
-
-The files in [`deploy/vector-host/`](https://github.com/The-Vibe-Company/quivr/tree/main/deploy/vector-host) reuse the pinned image and profile environment from `deploy/infrastructure.json`. They force API-key authentication on and anonymous access off. Caddy provides automatic certificates through TCP 443; raw Weaviate ports and HTTP port 80 remain closed. Firewall rules permit SSH only from your operator CIDRs.
-
-This credential-free preview was run locally. The DNS name and device are placeholders; rendering never touches the device:
-
-```sh
-python3 deploy/vector-host/host.py render \
-  --hostname index.example.invalid --operator-cidr 192.0.2.0/24 \
-  --data-device /dev/disk/by-id/example.vector-host \
-  --profile large --output .scratch/vector-host-preview
-```
-
-Inspect `compose.json`, `Caddyfile`, `firewall.nft` and the systemd units in the output directory. No API key appears in rendered files. `--overrides FILE` accepts the [shared override format](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/infrastructure.md).
-
-On another Ubuntu 24.04 x86_64 VM, install Docker with Compose v2, nftables and Python, copy this checkout, and run `host.py apply` as root with those host arguments and `--api-key-file FILE`. Use `--initialize-empty-disk` only for a new blank whole data disk. Existing ext4 filesystems are retained; root disks, partitioned disks, foreign mounts and other filesystem types are refused. The installation mounts by UUID and refuses to start on a missing or wrong disk, including when Docker restarts.
-
-#### 2. Provision the Azure host
-
-Set the variables below from your private deployment configuration: resource group and VM names, region, zone, globally available DNS label, admin username, operator CIDR, and paths to your SSH identity/public key and API-key file. All names are configurable; omitted component names derive from the VM name.
-
-Example requiring your Azure account and private files; not run against a cloud provider:
-
-```sh
-python3 deploy/vector-host/azure.py \
-  --resource-group "$VECTOR_RESOURCE_GROUP" --name "$VECTOR_HOST_NAME" \
-  --location "$VECTOR_LOCATION" --zone "$VECTOR_ZONE" \
-  --dns-label "$VECTOR_DNS_LABEL" --admin-user "$VECTOR_ADMIN_USER" \
-  --operator-cidr "$VECTOR_OPERATOR_CIDR" \
-  --ssh-public-key "$VECTOR_SSH_PUBLIC_KEY_FILE" \
-  --ssh-identity "$VECTOR_SSH_IDENTITY_FILE" \
-  --api-key-file "$VECTOR_API_KEY_FILE"
-```
-
-Repeat `--operator-cidr` for additional operator networks. Defaults are `Standard_E8s_v5` (8 vCPU / 64 GiB), Ubuntu 24.04 x86_64, and a separate `PremiumV2_LRS` disk with 512 GiB, 12,000 IOPS and 250 MB/s. Host caching is `None`, required for Premium SSD v2. A new IPv4 virtual network and subnet are created. This example requires a zonal VM for Premium SSD v2; VM and disk use the same zone selected with `--zone`.
-
-Use `--vm-size`, `--image`, `--disk-size`, `--disk-iops`, `--disk-mbps`, `--vnet-cidr` and `--subnet-cidr` to change defaults. Component names use `--disk-name`, `--nsg-name`, `--public-ip-name`, `--vnet-name`, `--subnet-name` and `--nic-name`. The script checks VM RAM and uncached disk limits and caps the resolved container CPU limit to its vCPU count. Preserve that CPU setting in overrides when comparing installation checks. See [Azure disk requirements](https://learn.microsoft.com/en-us/azure/virtual-machines/disks-deploy-premium-v2) and [VM sizing](https://learn.microsoft.com/en-us/azure/virtual-machines/sizes/memory-optimized/esv5-series).
-
-Azure creates a static public IP with your DNS label, a network security group allowing 443 from anywhere and 22 from operator CIDRs, and a retained data disk. Cloud-init installs the portable definition and mounts the disk by UUID. After verifying SSH trust and the expected bootstrap, the API key travels separately over SSH stdin into a root-owned `0600` file at `/etc/quivr-vector-host/weaviate.env`. It stays out of cloud-init, resource tags and command arguments.
-
-The command returns `weaviate_url` and `resolved_weaviate_limits` after Weaviate is ready and its running settings match. Check public TLS and authentication before cutover. Repeating the same declaration on a healthy host preserves service uptime. If the first run fails, inspect the owned resources privately and rerun it.
-To upgrade an existing Azure host, schedule a maintenance window and rerun `python3 deploy/vector-host/azure.py` from the new checkout with `--reconcile` and the installation's profile and overrides. Remove any obsolete override image pin to inherit the shared pin. Reconciliation verifies the original bootstrap and Azure resources and reuses the VM and data disk. After checking the running host, it records the applied declaration locally on the VM and in a VM tag, allowing subsequent runs of the same declaration without `--reconcile`. If apply or tag publication fails, rerun reconciliation. Set `--startup-timeout SECONDS` if recovery needs longer than 600 seconds.
-
-#### 3. Move the installation
-
-Schedule downtime for search while the new index is built. Pause source collection and writes, stop workers that write to the old host, and preserve its disk for recovery. Set `WEAVIATE_URL` to the returned HTTPS URL and `WEAVIATE_API_KEY` to the matching key on the API and every worker. For native configuration, use `weaviate_url` and `weaviate_api_key`; keep TLS verification enabled. See [runtime configuration](../reference/configuration.mdx).
-
-Run the installation's schema bootstrap (`quivr migrate`) against the new host, then start the API and rebuild workers with the new settings. Enumerate every organization's document collections (Corpora) and request a rebuild for each through `POST /v0/corpora/{corpus_id}/rebuilds` (`rebuildCorpusProjection`). Supply a new `idempotency_key` in the action body; list Corpora with `GET /v0/corpora`. See the [HTTP API](../reference/api.mdx). Follow the returned Operation until it completes. A projection is the searchable representation of stored content; rebuilding uses canonical text and retained vector artifacts, without re-importing sources. Compatible stored vectors can avoid new embedding calls. Rebuild failures leave search unavailable for the affected Corpus; inspect and retry through the supported Operation workflow.
-
-Check counts, coverage and real lexical, semantic and hybrid searches before resuming source collection and normal writes. Keep all roles on the same index endpoint. If you return to the old host after accepting new writes, rebuild its projections from current durable content before reopening search.
-
-#### 4. Check the host and reset scope
-
-Example requiring access to the provisioned host; not run against a cloud provider:
-
-```sh
-ssh "$VECTOR_ADMIN_USER@$VECTOR_HOST_DNS" \
-  sudo python3 /opt/quivr-vector-host/deploy/vector-host/host.py check
-```
-
-The host check compares the live image, reported version, readiness, startup settings, container limits, and mounted disk with the applied definition. It exits 0 for match, 1 for drift, and 2 for unknown. For a check against the current operator checkout, pass `--vector-host SSH_TARGET` to the Compose or Railway infrastructure CLI with the same profile and overrides, including the resolved CPU cap. These SSH probes use your configured identity and known host key. To install the observer on an existing Azure host, run `python3 deploy/vector-host/azure.py --reconcile` with the Azure deployment arguments in step 2.
-
-`host.py apply` preserves the data and certificate disk. The installation reset helper refuses an external or unverifiable vector endpoint before stopping writers or deleting volumes. It does not erase this host. Follow [reset and reload](./troubleshoot.mdx#reset-and-reload-an-installation) only for a supported installation with its selected local index; migration never requires a reset.
-
-### Dedicated host check it worked
-
-Verify a protected endpoint such as `/v1/schema`: a request without a key is refused and the matching bearer key succeeds over HTTPS. Readiness alone does not prove authentication. Check that 443 is reachable, raw index ports/80 are closed, and 22 is reachable only from operator networks.
-
-After a VM or Docker restart, the same data UUID mounts before the index starts. A missing disk prevents startup. Reapply the unchanged declaration and check that resources, data and service uptime are preserved. Test engine searches after idle time, restart and import completion; monitor memory refaults and disk latency. These live checks require the provisioned host and were not performed by the worker.
-
-### Dedicated host troubleshooting
-
-- If provisioning refuses capacity or drift, inspect the selected Azure resources privately. Check region/zone availability, VM limits and the original declaration; retain the disk.
-- If initialization fails, inspect `cloud-init status`, its logs and the host service journal privately, then rerun. Ensure your public IP is in an operator CIDR.
-- If certificates are unavailable, check the DNS label resolves to the static IP and TCP 443 reaches Caddy directly. TLS-ALPN validation needs that port.
-- If checks report unknown, supply a reachable SSH target with sudo observation access, or inspect directly on the host. Unknown does not prove a match.
-- If search slows after quiet time, revisit resident-memory and storage budgets; compare warm/cold searches and maintenance load.
-
-### Dedicated host clean up
-
-Resources incur ongoing cloud charges. Stop all writers before retiring a host. VM deletion detaches the data disk; the provisioner never deletes it. Back up durable engine storage and the retained disk before explicitly deleting Azure resources. Keep private declarations and keys outside this public repository.
-
-### Dedicated host next
-
-- [Scale Quivr](./scale.mdx)
-- [Run a large import](#run-a-large-import)
-- [Reset and reload](./troubleshoot.mdx#reset-and-reload-an-installation)
-
-## Run a large import
-
-Run historical collection on the bulk queue, with separate live workers and enough database and embedding capacity. Start with a representative sample, then increase load while checking completed work and live search latency.
-
-### Large import prerequisites
-
-- A [ready Quivr deployment](./deploy.mdx), its ingestion and normalization plugins, and operator access to worker, database and model-server settings.
-- A collection of documents (Corpus) and a connector supported by your source. [Import archives](../guides/connect-a-source.mdx#import-archives) covers immutable object-storage archives and source credentials.
-- A key with `connectors:write` and `connectors:read` on the Corpus. Rebuilds need `projections:rebuild`; reading their Operations needs `operations:read`.
-- A separate installation-wide queue key with only `queues:read` and `corpora: ["*"]`. Keep this key out of application clients.
-- For hosted inference, the provider's credentials in the plugin environment, its concurrency and rate allowances, and permission to send document text there.
-
-The configuration fragments below are examples, not deployment runs. Merge them into your installation's configuration; they omit addresses and secrets. API procedures are linked to their existing guides.
-
-### Large import steps
-
-#### 1. Finish model changes before importing
-
-[Vector model](./vector-model.mdx) and pin its exact configuration first. Replacing the served owner or its configuration requires a Corpus rebuild when the vector-space identity changes. Until the replacement activates, new documents can become searchable by keywords while their vector enrichment reports `rebuild_required`; their vectors serve after the rebuild and subsequent processing complete.
-
-For a plugin that adds a new evaluation space with compatible stored cuts, use [backfill and space promotion](./vector-model.mdx#fill-a-vector-space) instead. Complete the applicable [model-switch procedure](./vector-model.mdx), wait for rebuild activation or backfill and promotion, and verify vector coverage and semantic search. Plan this before a large import: model preparation and importing together consume the same provider, storage and indexing capacity. Keep previous registrations reachable while their pinned work drains.
-
-#### 2. Measure a representative sample
-
-Import a bounded sample with the same document lengths, revisions, media types and model as the full collection. Record accepted and searchable documents per second, passages per document, provider latency and peak memory. Acceptance means the source was durably submitted; it does not mean it is searchable.
-
-Measure storage before and after the sample with the read-only [storage helper](https://github.com/The-Vibe-Company/quivr/blob/main/scripts/measure_storage.py). It needs Python 3, `psql`, a protected Quivr configuration and database read access. For example, not run; use your deployment configuration and an existing private report directory:
-
-```sh
-python3 scripts/measure_storage.py --config /etc/quivr/config.json \
-  --output /private/reports/storage-after.json
-```
-
-The report includes table heap, TOAST and index bytes, database bytes, document and Version counts, and bytes per document. Use `public_table_bytes` from both reports for incremental table storage, or `database_bytes` from both for the whole database. Estimate bytes per new document as `(after_bytes - before_bytes) / (after_documents - before_documents)`, using the report's `documents` counts on an otherwise idle sample. For imports adding revisions, use the change in `versions` as the denominator instead. A zero denominator cannot produce this estimate. Physical allocation includes dead tuples, retained audit detail and empty tables; an aggregate average is not a fixed document cost.
-
-Measure object-storage and Weaviate disk growth separately using your platform's bucket-size and volume-usage metrics over the same sample interval. Count physical retained objects, including versions if bucket versioning is enabled. The helper's referenced-file counts do not measure all physical object bytes or search-index storage. Allow room for source blobs, vectors, retained generations, WAL, temporary rebuild data and backups. Keep the reports private and compare matched sample sizes when changing settings.
-
-#### 3. Budget PostgreSQL and Weaviate
-
-Set `postgres.max_connections` for each engine process. The server's usable connection limit must cover the sum of pools across all replicas, other clients and rolling-deployment headroom. One API, one live worker and eight bulk workers with pools of 16 can use 160 connections. Activity slots do not set the pool size.
-
-Use the shipped [PostgreSQL connection, memory and WAL settings](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/compose/README.md), shared by Compose and Railway. Set a container memory limit or an explicit memory budget; leave room for concurrent sort/hash operations, connections, autovacuum and the OS cache. Monitor each process's pool saturation and database I/O before adding workers.
-
-Watch changes in `pg_stat_checkpointer.num_requested` and `num_timed` over the same interval. Requested checkpoints far above timed ones, together with WAL pressure, can indicate a checkpoint storm. PostgreSQL's stock 1 GB `max_wal_size` can be too small for a sustained import: repeated checkpoints generate more full-page-image WAL. Raise `max_wal_size`, lengthen `checkpoint_timeout` and enable `wal_compression` rather than increasing worker load into that bottleneck.
-
-The shared startup settings budget maximum WAL at 10% of the data filesystem, capped at 32 GiB, with `checkpoint_timeout=15min` and `wal_compression=lz4`. Set `QUIVR_POSTGRES_VOLUME_MB` to the allocated quota in integer MiB if the mount reports host capacity. The linked guide lists size overrides and floors. `max_wal_size` is a soft limit; leave disk headroom. Larger WAL budgets can lengthen crash recovery; compression costs CPU. Keep `synchronous_commit`, `fsync` and `full_page_writes` on. See [PostgreSQL WAL configuration](https://www.postgresql.org/docs/17/wal-configuration.html).
-
-Restart PostgreSQL after changing the template's startup budgets, then verify the effective settings. Check WAL growth, checkpoint rates and write latency during the sample before increasing import load.
-
-For Weaviate, size by passage count, vector dimensions and the selected index compression, then measure RSS and disk under import and search load. Quivr defaults to `rq-8`; `rq-1` uses less vector memory and `none` uses full precision. Compressed indexes retain full-precision vectors on disk for rescoring. Evaluate search quality before changing compression; [index configuration](../reference/configuration.mdx#search-index-compression) applies to existing Corpora only after a rebuild.
-
-Set a container memory budget and leave runtime and OS headroom. For example, `GOMEMLIMIT=3GiB` on a 4 GiB service is a starting soft limit; it does not bound RSS or make an oversized index fit. Follow [Weaviate resource planning](https://docs.weaviate.io/weaviate/concepts/resources) and measure your sample. Give index loading enough startup time and watch disk free space, indexing throughput and search latency.
-
-#### 4. Put collection on the bulk queue
-
-When [creating the Connector Instance](../guides/connect-a-source.mdx#create-an-instance), set `work_queue: "bulk"` at the request's top level, alongside `kind`, `config` and `schedule`. It is an engine field, outside the connector's `config`. The queue follows each run and accepted document through processing. Rebuilds, backfills and quarantine reprocessing also use bulk; direct submissions and pushes use live.
-
-Run separate live and bulk worker processes against the same dependencies and plugin plan. For example, these fragments select one class per process:
+For example, merge each fragment into the JSON configuration for its worker process:
 
 ```json Live worker
 {"worker":{"queues":["live"],"slots":{"live":4}}}
@@ -478,58 +19,48 @@ Run separate live and bulk worker processes against the same dependencies and pl
 {"worker":{"queues":["bulk"],"slots":{"bulk":2}},"rebuild":{"concurrency":8}}
 ```
 
-A slot runs one activity; an ingestion activity processes up to 16 documents concurrently. Two bulk ingestion slots therefore admit up to 32 documents per worker, before downstream limits. Replicas multiply this process-local capacity. Rebuild concurrency is separate: the upper bound per worker is `worker.slots.bulk × rebuild.concurrency` Versions when every slot runs a rebuild. Backfills and other bulk work share those slots.
+A slot runs one worker activity. An ingestion activity can handle up to 16 documents at once, so two bulk slots can offer up to 32 concurrent documents per worker when both slots run ingestion. `rebuild.concurrency` sets the number of document revisions in flight per rebuild step. These settings determine the work offered to shared dependencies. Check the [worker settings](../reference/configuration.mdx#worker-queues) and [rebuild settings](../reference/configuration.mdx#rebuild) before tuning them.
 
-Separate queues reserve worker capacity. Live and bulk still share databases, provider requests and search indexing. See [worker queues](../reference/configuration.mdx#worker-queues) and [rebuild settings](../reference/configuration.mdx#rebuild) for defaults and bounds.
+## Find the bottleneck
 
-#### 5. Scale the embedding provider before workers
-
-For a plugin sidecar per bulk worker, size provider admission for at least `bulk replicas × max_concurrent_requests`, plus live workers and query traffic. Eight bulk replicas at four provider requests per process can offer 32 concurrent requests before that additional load. If workers share one plugin service, use the number of plugin processes instead: its request cap is process-local.
-
-Above a server's capacity, it can answer `503`. Documents then repeat their baseline processing retries and rebuilds stall, even with idle worker slots. Scale the provider first, or lower plugin concurrency and bulk replicas. Check completed throughput before raising workers again. Concurrency does not enforce a provider's requests-per-minute or tokens-per-minute allowance.
-
-`multimodal.embed` batches text inputs within each Organization and plugin process. `batch_size` limits inputs per request; `max_batch_tokens` limits the summed token-cost estimate, which can differ from the provider's actual or billed count. Queries bypass the collection window but share remote provider admission. A `429` or `503` shares `Retry-After` cooldown across that plugin process; other replicas still have their own limits and cooldowns. Follow the [execution-only tuning procedure](./vector-model.mdx#tune-execution-without-changing-the-model) when changing these controls.
-
-The image path batches up to 32 inputs and 11 MiB of raw image bytes per
-request. Text queries configured to run on the local CPU encoder bypass
-the remote admission limit, while image queries still use the remote endpoint.
-
-Lower `rebuild.concurrency` if provider, PostgreSQL or Weaviate pressure increases. Add replicas only after the sample shows spare downstream capacity. [Scale workers on backlog](./deploy.mdx#scale-workers-on-backlog) covers KEDA and `quivr-autoscaler` on Kubernetes or Railway. Set its maximum replicas within your provider and connection budgets; retain at least one bulk worker to finish in-flight work.
-
-#### 6. Watch backlog and pause acquisition when needed
-
-Read `GET /v0/admin/queues` with the dedicated queue key. For each of `queues.bulk` and `queues.live`, watch:
-
-| Field | What to check |
+| Signal | What to check |
 | --- | --- |
-| `waiting` | Is admitted work draining at the expected rate? |
-| `in_progress` | Is work executing, even when waiting reaches zero? |
-| `oldest_waiting_age_seconds` | Is old work moving, or is waiting time continually rising? |
+| Queue age keeps rising | Compare waiting and executing work with document completions. |
+| Embedding latency or throttling rises | Reduce bulk concurrency or add provider capacity. Measure after the change. |
+| Database waits rise | Check connection pool saturation, write latency and lock waits before adding workers. |
+| Search slows during writes | Check vector index I/O and memory. Slow bulk writes or lower rebuild concurrency. |
+| Search slows after idle time | Compare cold and warm queries. Check memory pressure and disk latency. |
 
-The bulk autoscaler counts rebuild work in its waiting signal, alongside import, backfill and quarantine work. Rebuild/backfill counts are estimates and overlapping operation work can count more than once. A larger backlog can therefore be a rebuild, not additional source documents.
+Read `GET /v0/admin/queues` with a dedicated queue key containing only `queues:read` and `corpora: ["*"]`. Use separate keys for application and operator requests. If `admin_listen` is set, send this request there and configure the queue key under `admin_keys`. Watch `waiting`, `in_progress` and `oldest_waiting_age_seconds` for each lane. Bulk waiting includes estimates for background work whose scopes can overlap. A `503` means the signal is unavailable. Use the maximum across replicas when aggregating installation-wide queue metrics. See [worker autoscaling](../operate/deploy.mdx#scale-workers-on-backlog) for deployment settings.
 
-Observations refresh every 15 seconds by default. Missing, stale or unavailable observations return `503`; treat that as unknown capacity, not zero work. Replica metrics expose the same installation-wide snapshot: aggregate with `max`, not `sum`. See [queue observation rules](../reference/configuration.mdx#worker-queues).
+## Run a large import
 
-Compare queue progress with connector health, searchable-document counts, provider errors and database/index load. [Pause the connector](../guides/connect-a-source.mdx#pause-and-resume-collection) to stop further acquisition when downstream work cannot keep up. Pause retains its last saved checkpoint; already accepted work keeps processing. A source request already running can finish but cannot advance the checkpoint after pause. Resume makes collection due immediately unless the source's `Retry-After` delays it. A longer schedule does not stop a continuing import.
+<Steps>
+<Step title="Measure a sample">
+Use representative document sizes and formats. Measure searchable documents per minute, provider latency and errors, and database and index growth. Run searches during the sample to establish the live latency impact.
+</Step>
+<Step title="Send historical work to bulk">
+Set `work_queue: "bulk"` at the top level when you [create a connector instance](../guides/connect-a-source.mdx#create-an-instance). Keep separate live workers. Finish intended embedding and passage configuration changes early so you can limit [rebuilds](../operate/vector-model.mdx#rebuild-a-collection).
+</Step>
+<Step title="Increase load in steps">
+Budget provider concurrency across plugin processes. For example, eight processes capped at four concurrent requests can offer 32 total, before counting any additional live or query processes. Watch database connections, storage growth and index I/O. Leave disk and memory headroom for the old and new index during a rebuild.
+</Step>
+<Step title="Confirm the queue drains">
+Check Operations, quarantine and real searches in addition to queue totals. If shared dependencies cannot keep up, [pause collection](../guides/connect-a-source.mdx#pause-and-resume-collection) to retain its checkpoint. Already accepted work continues.
+</Step>
+</Steps>
 
-### Large import check it worked
+## Run the vector index on a dedicated host
 
-Confirm the connector reached source exhaustion, then let accepted work drain. Check both waiting and in-progress work, inspect quarantine and failed Operations, and verify vector coverage and representative lexical, semantic and hybrid searches. A zero waiting count alone does not prove completion; paused Operations and failures need separate inspection. Keep live search latency and source collection within your measured targets throughout.
+A separate Weaviate host gives the index its own RAM and disk I/O. Budget for the on-disk index's cache, vector graph, active writes and simultaneous rebuilds. Measure cold searches after a restart or idle period.
 
-### Large import troubleshooting
+Use the repository's [vector host tooling](https://github.com/The-Vibe-Company/quivr/tree/main/deploy/vector-host) to render the deployment or provision the Azure example. The [infrastructure guide](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/infrastructure.md) describes the shared profile and drift checks.
 
-For the complete symptom/check/fix playbook, see [Scale Quivr](#incident-playbook).
+To move an installation, schedule search downtime. Pause writes and source collection, stop writers to the old index, and retain its disk. Keep PostgreSQL and the stored documents and vector artifacts. Configure `weaviate_url` and `weaviate_api_key` for migration, the API and all workers, or their `WEAVIATE_URL` and `WEAVIATE_API_KEY` bindings on the deployment image. Verify HTTPS and API-key access, then run `quivr migrate` against the new index.
 
-| Symptom | Cause and action |
-| --- | --- |
-| Provider `503`, repeated document retries, stalled rebuild | Admission exceeds model-server capacity. Scale the provider or reduce process concurrency and replicas. |
-| Requested checkpoints grow much faster than timed ones | Inspect WAL pressure and disk headroom; apply the linked WAL sizing settings. |
-| Keyword hits but `rebuild_required` enrichment | The served generation has a different vector space. Finish the Corpus rebuild and verify vectors. |
-| Queue endpoint returns `503` | Observation is missing, stale or unavailable. Inspect database and refresh logs before scaling. |
-| Bulk waiting rises without new acquisition | Inspect rebuild/backfill Operations; they contribute to the autoscaling signal. |
+Start the API and rebuild workers, then [rebuild each Corpus](../operate/vector-model.mdx#rebuild-a-collection) from stored content. Check coverage and keyword, meaning and hybrid searches before resuming writes. The installation reset helper refuses an external or unverified index.
 
-### Large import next
+## Next
 
-- [Import archives](../guides/connect-a-source.mdx#import-archives).
-- [Scale Quivr](./scale.mdx).
-- [Run local load tests](./measure-search.mdx#run-local-load-tests).
+- [Run a local load test](../operate/measure-search.mdx#run-local-load-tests).
+- [Diagnose stuck documents](../operate/troubleshoot.mdx).

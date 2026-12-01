@@ -1,403 +1,65 @@
 ---
 title: "Measure search"
-description: "Store search evaluation results in a shared MLflow server, compare runs, and recover offline uploads."
-keywords: [evaluation, MLflow, search quality, leaderboard]
+description: "Compare search relevance, latency and cost before changing the settings your users rely on."
 ---
 
-<Note>
-Experimental: search measurement tooling may still change in a minor 2.x release. See [Versions and compatibility](/reference/compatibility#stable-and-experimental-features).
-</Note>
+Measure a search change against your current setup on the same queries and documents. Check whether the results get better and what happens to latency, failures and cost.
 
-Store search measurements in a shared MLflow server so you can compare runs from
-several machines. The results CLI keeps a local outbox when that server is offline.
+## Build a baseline
 
-## Prerequisites
+1. Pick queries that reflect your workload. Include exact names, meaning-based questions and searches that commonly miss.
+2. Collect relevance judgments, which say which results answer each query. Keep the query IDs, dataset version and split fixed across runs.
+3. Record the Quivr revision, plugin builds and settings, search profile, test machine and dataset version. Keep a separate held-out set for the final check.
+4. Measure relevance at the result depth users see. The evaluation tools report metrics such as `nDCG@10`, which gives more weight to relevant results near the top. Also record p95 latency, the rate of errors or fallbacks, and any reported provider spend.
 
-Use Python 3.9+ in a Quivr repository checkout. Your operator supplies an HTTPS
-tracking URL and HTTP Basic credentials through `MLFLOW_TRACKING_URI`,
-`MLFLOW_TRACKING_USERNAME` and `MLFLOW_TRACKING_PASSWORD`. Keep them in a secret
-manager. Paired comparisons need `scipy` from `scripts/eval/requirements.txt`.
-
-Measurements need the code commit, plugin digest, full configuration, dataset
-name/version/split/fingerprint, tier (`direct` or `engine`), machine, duration,
-provider cost, aggregate metrics and optional per-query scores. Use `null` for
-unmeasured values. Configuration contains no credentials; query scores contain
-opaque ids and numbers, never query or document text.
-
-The complete JSON fields and Python helper are in the repository's
-[results guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/eval-results.md).
+The repository's `make eval` runner searches public datasets. See the [evaluation guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/agents/evaluation.md) for its setup and report fields. On a running deployment, `GET /v0/admin/stats/searches` reports operational counts and latency by search mode and profile. Use a key with `observability:read` and grants for all Corpora in its Organization. If `admin_listen` is set, send the request there with a key from `admin_keys`.
 
 ## Log and compare
 
-For your measurement files, examples requiring your tracking credentials:
+Use the checkout's `scripts/eval/results` CLI to store results in an MLflow tracking server. Your tracking operator provides `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_USERNAME` and `MLFLOW_TRACKING_PASSWORD`. Keep credentials and the contents of private queries and documents out of the results. The [results guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/eval-results.md) covers required fields, Python dependencies, and separate storage and credentials for private per-query scores.
+
+Use your measurement files and tracking credentials. Install `jq` for this example and `scipy` for paired comparisons. Log the baseline and save its result key:
 
 ```sh
-scripts/eval/results log measurement.json
-scripts/eval/results log candidate.json --baseline <baseline-result-key>
-scripts/eval/results compare <candidate-result-key> <baseline-result-key>
+BASELINE_RECEIPT=$(scripts/eval/results log baseline.json) &&
+  BASELINE_RESULT_KEY=$(printf '%s\n' "$BASELINE_RECEIPT" | jq -er '.result_key') &&
+  printf '%s\n' "$BASELINE_RECEIPT"
 ```
 
-The log receipt supplies a content `result_key`, `status` (`synced` or `pending`)
-and, when uploaded, the MLflow `run_id`. Use `--baseline` before the candidate's
-first log to store paired statistics. Listing returns aggregates and lineage;
-query arrays are artifacts. Comparisons pair identical query ids on the same
-dataset fingerprint, split and tier. The paired Student t-test is two-sided, alpha 0.05, with no
-multiple-comparison correction.
-
-For a completed `make eval` report, use `log-engine report.json --experiment
-public/engine --lineage lineage.json --public-set miracl-fr`. Repeat `--public-set`
-for each known public set; all others default to private. The optional lineage
-JSON supplies `machine`, `plugin_digest` and full `config` settings absent from
-older reports. Direct bakeoff files use `log-direct <file> --experiment <name>`.
-Private rows follow the [separate credential rules](#restrict-private-query-scores).
-If the report was produced with `make eval` using the runner’s `--compare-to` option, both sides are imported. `lineage.baseline` supplies the baseline’s settings.
-
-## Check the leaderboard
-
-These commands were exercised locally with the imported public evidence:
+Log the candidate against that key, then compare the two runs:
 
 ```sh
-scripts/eval/results list --experiment public/embedding-comparison-2026-10-03
-scripts/eval/results leaderboard --experiment public/embedding-comparison-2026-10-03
+CANDIDATE_RECEIPT=$(scripts/eval/results log candidate.json --baseline "$BASELINE_RESULT_KEY") &&
+  CANDIDATE_RESULT_KEY=$(printf '%s\n' "$CANDIDATE_RECEIPT" | jq -er '.result_key') &&
+  printf '%s\n' "$CANDIDATE_RECEIPT" &&
+  scripts/eval/results compare "$CANDIDATE_RESULT_KEY" "$BASELINE_RESULT_KEY"
 ```
 
-For your experiment, for example:
-
-```sh
-scripts/eval/results leaderboard --experiment public/my-experiment \
-  --pareto quality,cost,latency
-```
-
-Pareto keeps trade-offs between nDCG@10, USD/search and p95 latency. A run is
-removed only when another comparable run beats or equals it in every objective
-and beats it in at least one. Runs missing a chosen metric are excluded. Different dataset versions or tiers
-are compared separately. All commands emit JSON.
-
-## Recover pending uploads
-
-Once credentials and the server are available, replay your outbox:
-
-```sh
-scripts/eval/results sync
-```
-
-The outbox is `.scratch/eval/results`; set `--directory` before the command to
-choose another public directory. Preserve it when retiring a worker. Listing
-uses cached aggregates when offline and marks them `source=local`. Authorization
-and input errors fail the command. Repeated logging retains the first result
-with the same experiment/config/dataset/code/plugin/tier key; incomplete uploads
-resume. Simultaneous writers can race on MLflow's search-before-create, and MLflow
-records remain mutable.
-
-## Restrict private query scores
-
-Set `dataset.private=true`. Aggregates stay in the ordinary experiment. Query
-arrays require a pre-provisioned `private/<experiment>` and separate credentials:
-`MLFLOW_PRIVATE_TRACKING_URI`, `MLFLOW_PRIVATE_TRACKING_USERNAME`,
-`MLFLOW_PRIVATE_TRACKING_PASSWORD`. Its owner grants ordinary agents access only
-to aggregates. The wrapper never creates private experiments.
-
-Private offline arrays stay outside the repository, by default in
-`~/.local/share/quivr/eval-private`. Keep that location on a private measurement
-machine; agents sharing its OS account can read its files. Without private
-credentials, sync refuses private arrays and compare shows aggregate deltas only.
-
-## Next
-
-- [Try and switch vector models](/operate/vector-model).
-- [Deploy the results store](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/mlflow/README.md).
-
-## Run a search campaign
-
-<Note>
-Experimental: search measurement tooling may still change in a minor 2.x release. See [Versions and compatibility](/reference/compatibility#stable-and-experimental-features).
-</Note>
-
-Run a campaign to compare search settings on public development or encrypted private
-working sets over several days. It keeps the
-best quality, cost and latency trade-offs while enforcing daily and total spending
-caps. The lead submits bounded proposals and exact usage receipts; daily summaries
-go to Linear and Slack. Promotion requires trusted full-engine confirmation.
-
-### Campaign prerequisites
-
-Use Python 3.12 and a committed Quivr checkout. Install
-`scripts/eval/requirements-campaign.txt`. Your operator supplies Modal access,
-measurement secrets, aggregate MLflow credentials and these environment variables:
-
-- `EVAL_CONTROL_DATABASE_URL`: the evaluation control PostgreSQL database.
-- `EVAL_STUDY_DATABASE_URL`: PostgreSQL for Optuna's separate `eval_optuna` schema.
-- `EVAL_CONTROL_CA_PEM` when the remote database needs a private certificate authority.
-
-Remote database URLs require `sslmode=verify-full`. A database owner applies
-`deploy/mlflow/eval-control.sql` and `deploy/mlflow/optuna.sql` first. Keep secrets
-outside campaign files. See the repository's
-[campaign guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/search-campaigns.md)
-for roles and runtime requirements.
-
-### Validate and start
-
-Copy `scripts/eval/examples/search-campaign.yaml` to an ignored operator file. Set
-an actual end date, deployment revision, opaque ticket reference and spending caps.
-The baseline is Cohere-Embed-V5-Pro, 1024 dimensions, hybrid weight 0.5.
-
-Run this validation without credentials or network:
-
-```sh
-python3 scripts/eval/search_campaign.py validate scripts/eval/examples/search-campaign.yaml
-```
-
-It prints the normalized goal, test sets, search ranges and budgets. Exploration
-accepts public development splits and private working descriptors only. It maximizes weighted nDCG@10 and minimizes
-worst-set serving cost and p95 latency. A Pareto front lists candidates whose scores
-cannot all be improved by another candidate. Gate failures remain visible but
-cannot qualify for promotion.
-
-For a private set, keep the enclosing set's `split: dev` and add its `input`
-descriptor under `policy.sets`: name, version,
-`split: working`, ciphertext digest, TREC fingerprint and `privacy: private`.
-Give eligible private sets a `goal.weights` entry. Your operator uploads only
-working ciphertext to a private Modal Volume, provisions a working age identity
-Secret and supplies `EVAL_WORKING_RUNTIME` on start and resume. Paths and keys
-stay outside the YAML. The [private working-set guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/eval-private-working.md)
-gives the upload, Secret and runtime format. Private paired statistics are computed
-inside the runner; only aggregate evidence is stored. Held-out descriptors and
-ciphertext encrypted to a separate held-out key cannot be used by tier 1.
-
-Examples requiring operator credentials and rented compute; not run during development:
-
-```sh
-python3 scripts/eval/search_campaign.py start .scratch/pilot.yaml --allow-paid
-python3 scripts/eval/search_campaign.py watchdog public-search-pilot --allow-paid
-python3 scripts/eval/search_campaign.py status public-search-pilot
-python3 scripts/eval/search_campaign.py resume public-search-pilot --allow-paid
-```
-
-`start` launches the supervisor. Run it and the watchdog as separate managed
-processes on a machine with this frozen checkout, Modal access and both databases.
-After registration, configure `resume` as the supervisor restart command. A running
-supervisor resumes automatically on the next UTC day after a daily cap; `resume`
-recovers a lost supervisor after the watchdog reconciles its compute. Terminal
-stops require a new campaign. Restart the watchdog automatically too.
-Daily exhaustion cancels compute and pauses until the next UTC day. Total caps,
-the end date and the trial limit stop the campaign. Conservative reservations
-include uncertain charges; Modal builds/storage and other account charges need
-separate budgeting. No measurements run in CI.
-
-Set `policy.reuse_campaign` to a prior campaign's identifier to reuse completed
-datasets after a stop. Keep code/scorer, baseline, prices, measurement policy and
-parallelism identical; budget caps and timeouts may differ. Source evidence stays intact.
-Modal settlement includes container execution, the startup bound and two shutdown
-seconds. Remote cache, provider and latency-window waits count; queue and client
-polling waits do not. Infrastructure restarts reserve
-another attempt. Missing receipts remain reserved, and genuine overruns stop paid work
-while preserving published dataset evidence.
-
-Each dataset compares baseline and candidate in one container, alternating fresh
-queries after both indexes and quality scores are ready. Up to `parallelism` trials
-prepare, index and score quality concurrently. Only paired fresh warmups and latency
-samples wait for an exclusive campaign-wide window; other trials continue quality work.
-Azure/Cohere requests share an adaptive limiter and 429 cooldown across containers.
-Busy trial slots wait for a later supervisor pass before paid dispatch.
-The latency gate measures local search work plus successful provider round trips.
-Retry HTTP, backoff, admission and ledger waits appear separately in
-`cost.search_timing_ms`, with wall time and the number of retried samples.
-See the [measurement guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/eval-modal.md)
-for the timing fields and replay behavior.
-
-Short network outages retry from 1 to 10 seconds for up to ten minutes. Configure
-`EVAL_NETWORK_OUTAGE_SECONDS` in the supervisor/watchdog environment (0–3600 seconds,
-default 600; 0 disables retries). Authentication/configuration refusals and uncertain
-transaction commits are not replayed. Local paid reservations pause while the Modal
-connection recovers. A detached exploration app runs independently of your machine.
-Once Modal returns a call ID, retrieval reconnects to that same call without another
-reservation or spawn. Measurements can keep progressing while only your machine is offline.
-
-Full-engine confirmations use a separate disconnect watchdog and may terminate
-after its keepalive deadline; the detached-call recovery above covers exploration.
-
-Ownership renews every ten seconds and expires after 120 seconds. The watchdog waits
-until lease expiry plus the recovery window recorded by that owner. This waiting
-period is the recovery grace: only that unreleased owner can renew during it, and
-paid work requires a current lease. Stop/release bypass grace.
-Past the retry window, the process exits unsuccessfully and the managed watchdog
-stops registered apps after grace and waits for termination acknowledgement. Lost
-app/spawn acknowledgements require that reconciliation. An app absent from a listing
-still leaves creation uncertain; an operator must resolve it with Modal before takeover.
-Uncertain charges and completed evidence stay recorded. A hard kill also waits grace.
-Adopt this behavior on the next campaign: `resume` requires its frozen checkout.
-
-### Check and stop
-
-`status` returns aggregate results, Pareto objectives, spending and held-out reads
-remaining. It exports no query IDs or raw records. `agent_token_usage: null` means
-unknown when no exact receipts have been ingested; usage is never estimated.
-Exploration does not consume held-out reads. Configure `EVAL_LINEAR_TOKEN`,
-`EVAL_SLACK_BOT_TOKEN` and `EVAL_SLACK_CHANNEL` outside the repository for daily
-summaries. The supervisor freezes one aggregate snapshot per UTC day and retries
-unacknowledged destinations. Slack timeouts can cause duplicate messages.
-See the [reporting guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/search-campaign-reporting.md)
-for proposals, receipt format and delivery recovery.
-
-Example requiring Modal and database credentials; not run during development:
-
-```sh
-python3 scripts/eval/search_campaign.py stop public-search-pilot --allow-paid
-```
-
-Stop closes paid admission and terminates only this campaign's compute. Check
-`cleanup_pending: false` before treating cleanup as complete. If termination cannot
-be acknowledged, the command returns a nonzero exit code; retry stop or let the
-managed watchdog retry. Uncertain charges and completed evidence are retained.
-SIGTERM and Ctrl-C stop the campaign; hard kills are recovered by the watchdog.
-
-### Campaign next
-
-Configure full-stack confirmation with `--confirmation-configuration` on `start`
-or `resume`. Your operator provisions protected inputs and supplies frozen held-out
-descriptors, actual development fingerprints, production/resource settings and the
-committed engine revision. The [reporting guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/search-campaign-reporting.md#confirm-and-promote)
-gives the file format and commands. The supervisor then confirms eligible Pareto
-finalists automatically. Rejected and unavailable outcomes appear in daily summaries.
-Only confirmed results passing quality, no-loss, latency and price gates, with
-synced evidence and acknowledged cleanup, open a settings PR for human review.
-Without configuration, `confirmation_available` is false and promotion stays pending.
-The engine smoke command cannot qualify a candidate.
-[Record and compare measurements](#log-and-compare).
+Pair the same query IDs on the same dataset fingerprint, split and evaluation tier. Inspect large per-query regressions alongside aggregate gains. Compare the settings you would actually deploy, including fallback behavior. If a log receipt reports `pending`, keep its local outbox and run `scripts/eval/results sync` once the server and credentials are available.
 
 ## Run local load tests
 
-<Note>
-Experimental: search measurement tooling may still change in a minor 2.x release. See [Versions and compatibility](/reference/compatibility#stable-and-experimental-features).
-</Note>
+Use `make load` from a checkout with the [local stack prerequisites](/get-started/launch-quivr). Install PyYAML from `contracts/http/v0/checks/requirements.txt` first, including for offline scenario validation. The load test starts an isolated stack with synthetic documents and deterministic fake models. The output measures engine behavior under load.
 
-Run `make load` from a Quivr checkout to measure search, ingestion and alerts on your machine.
-It starts isolated dependencies, uses deterministic fake models, and writes JSON and Markdown reports.
+Validate the smoke scenario without starting a stack:
 
-### Load test prerequisites
-
-Use Linux x86_64 or macOS with Apple Silicon, with the tools from the
-[Launch Quivr](/get-started/launch-quivr): Go at the version in `go.mod`, Docker with Compose,
-Python 3.12, and PyYAML from `contracts/http/v0/checks/requirements.txt`.
-Keep enough free disk space for the pinned dependency images and data.
-The first run downloads images and Go modules; it downloads no model weights.
-
-You need no existing deployment or API key. Each run creates its own stack,
-ports, credentials and synthetic documents. Existing development stacks can stay running.
-
-### Choose a scenario
-
-The versioned YAML files in `tests/load/scenarios/` describe the workload.
-Defaults run 30 concurrent search workers on one API and worker, then 60 on
-two replicas of each, then 60 while killing one API and worker halfway through.
-Each uses 300 rotating simulated client users and a fivefold ingestion burst.
-Quivr has no user accounts: these clients share one Organization credential.
-
-For a short first run, use the smoke scenario:
-
-```bash
-make load args='--scenario tests/load/smoke.yaml --out .scratch/load/smoke'
-```
-
-Run all three default scenarios with:
-
-```bash
-make load
-```
-
-To change the workload, copy a YAML file and pass its path with `--scenario`.
-Repeat that flag to run several files in order. Change the corpus size and
-words per document, duration, drain deadline, search concurrency and mode
-weights, alert count, ingestion rate and burst, replicas, or fake model delays.
-Durations are in seconds; fake delays are in milliseconds. Search mode weights
-set relative request frequency: four weights of `1` give an equal mix.
-`drain_seconds` is the time allowed for accepted work to finish after ingestion stops.
-Unknown fields, invalid values and killing the only replica are refused.
-The local driver also refuses more than one million scheduled ingestion arrivals.
-Validate a file without starting anything:
-
-```bash
+```sh
 make load args='--scenario tests/load/smoke.yaml --validate'
 ```
 
-### Read the report
+For example, to run that workload with Docker available:
 
-The command prints the path to `report.md`; `report.json` is beside it.
-The default output directory is `.scratch/load/<UTC timestamp>/`.
-The reports contain machine and tool versions, dependency image digests,
-Git revision and dirty state, and the full scenario with its hash.
-
-Request statistics include p50, p95 and maximum latency, HTTP and transport
-errors, and achieved attempts and successes per second. Percentiles use
-nearest rank and include failed requests. Search workers continuously issue
-requests; ingestion follows an independent arrival schedule. A full driver
-queue records dropped arrivals rather than slowing the requested rate silently.
-Simulated users rotate across completed request slots; `users_exercised` says
-how many were actually used.
-
-Lag starts at the scheduled document arrival. Searchable means a public hybrid
-search returned that document version with an embedding. Alerted means the
-local webhook receiver saw the first notice; the report also gives the time to
-receive all expected alerts. These are observed upper bounds: polling and probe
-backlog add delay. The initial corpus and warmup are outside timed statistics.
-Lag percentiles cover successful observations; always read missing documents
-and missing alerts alongside them.
-The JSON `work` object names these `missing_searchable` and `missing_alerts`.
-Every generated document matches every configured alert, so `expected_alerts`
-is accepted documents times the scenario's alert count. During timed load, receipt
-and search probes share a limit of 10 HTTP requests per second and rotate across live APIs.
-Setup and drain probes are uncapped, so this limit cannot make large runs miss
-their verification deadline.
-Receipt probes identify the stored record version from its acceptance receipt.
-The JSON `probes` object records `total_attempts` and `timed_window` statistics
-separately from workload requests.
-They share API capacity with the workload and can influence its latency.
-A pass over many pending documents can take longer than 100 ms.
-
-A run fails if requests fail, the driver drops arrivals, or accepted documents
-or expected notices remain missing at the drain deadline. A killed API may
-produce failed requests already in flight; those stay in the report. No latency
-threshold is assumed. Stack logs remain under `.scratch/quivr-load-<run id>/`.
-The harness stops its processes and removes its containers and volumes on exit.
-Running again starts fresh synthetic data; reusing `--out` overwrites its reports.
-
-### Measure a burst of documents
-
-`tests/load/burst-800.yaml` is not part of the default run. It submits 800
-documents from 16 clients at one common arrival after a small warmup, with six
-alerts per document and no search workers:
-
-```bash
-make load args='--scenario tests/load/burst-800.yaml'
+```sh
+make load args='--scenario tests/load/smoke.yaml --out .scratch/load/smoke'
 ```
 
-Set `ingestion.anchor_records` to choose the burst size; `per_second` must be `0`.
-Step times come from each document's stored processing timeline (accepted,
-materialized, segmented, retrieval ready, enriched and evaluated), measured from
-the common arrival. Enriched is when hybrid search can use the document's vectors.
-These times come from the database's clock. The report records its measured
-offset from the driver's clock, which matters when Docker runs in a VM, and the
-maximum amount by which that measurement can overstate step times.
-The receiver gives the time until all alerts of a document arrived. After the
-burst, public hybrid search checks every document. The run fails if any document
-is missing, an alert is missing, or the receiver saw a notice more than once.
-Searching during the burst would load the database it measures, so the
-report has no search lag for it.
+Read `report.md` and `report.json` for search latency, processing and drain progress, and missing work. Compare runs on the same hardware with the same scenario and fake delays. Use a relevance run with the production search path to measure real ranking and provider latency.
 
-### Share evidence
+## Run a search campaign
 
-Attach both reports to your requirements or release record. Compare runs with
-the same scenario, hardware, versions and fake delays. The local-only harness
-refuses execution in CI and accepts no external stack or provider configuration.
-Only `tests/fakes/load-plugin` is pinned: it implements the public embedding,
-ranking and alert plugin interfaces and has no provider client, URL or secret.
+For longer trials, the repository's experimental campaign tooling records candidate settings and their quality, latency and cost. Follow the [campaign guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/search-campaigns.md) for the control database, tracking access and paid compute setup. Use development data to explore and use the full engine against held-out data to confirm a candidate before promoting it.
 
-Real PostgreSQL, Temporal, SeaweedFS and Weaviate handle the work. Replicas
-share these dependencies and one fake plugin process on the same machine.
-The numbers measure engine behaviour with synthetic model work; they do not
-predict paid model latency, relevance or performance across several machines.
+## Next
 
-### Load test next
-
-- [Record search measurements](#log-and-compare) to measure relevance.
-- [Deploy and configure Quivr](/operate/deploy) to prepare your own deployment.
+- [Choose a search profile](/operate/search-profiles).
+- [Investigate capacity limits](/operate/scale).

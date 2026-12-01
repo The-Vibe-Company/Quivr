@@ -109,6 +109,11 @@
     "plugin-rss.png": "433169ec1512840cb3a36443fa1c64afe82644da5fda4b458e9472b508547525",
     "scene": "e6368fead252f2987e3c7a4c6a5c267e9389ec5b1dd1c148afd77439e55e3a15"
   },
+  "plugin-upgrade": {
+    "plugin-upgrade-dark.png": "102cf788ace1a0d87b74bcb716f45acc40c75ef8dc1603cfa5673d25712526f6",
+    "plugin-upgrade.png": "fb7a900b6fa8f928dd334ca04bfa5eac04a87bf6ecccd60e765192c519d3c619",
+    "scene": "ef05ff1b143681a5076723c2d1c3ca0108b351f8bdd06c0e2f813cc43d781ddc"
+  },
   "plugin-x-list": {
     "plugin-x-list-dark.png": "a33c42e08e2802e41b695ff144778b1ee03e0ba10f5fd04fd02f47a179e15b4d",
     "plugin-x-list.png": "dfbabf5553f2dd5b9bc12b25bad0abf89a2dabd79724fbcf95838e617ab3d760",
@@ -118,5 +123,10 @@
     "quivr-pipeline-dark.png": "fbd4b6cb508e080a93aab660dda38b9b1eaa4ad6b5f65fa43df3d32267e26f86",
     "quivr-pipeline.png": "0caf72bc76635093131c4b5e1a7a8fc8b1009ba1d6b153360befd01ba4c17d15",
     "scene": "39fe97e8d9fa39cd5c0a2e15acc3ce4561416e43935cab1f9e63468e07f40e86"
+  },
+  "vector-index-timeline": {
+    "scene": "d9ca1d7334a0bfaf57b9c7aa59dd6874d4af9e66cf2d8d844ada74649939b820",
+    "vector-index-timeline-dark.png": "2a7b5e1e64a341f7d9595d6328aa7fc23fda25ce7c5d187211ecebcbb673c37a",
+    "vector-index-timeline.png": "be3cbd8d7204e7f60d6ad1076dcdaedc40b7fe36f9cd00344c5985e0b2e5ed9e"
   }
 }
