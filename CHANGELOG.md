@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.12.0](https://github.com/The-Vibe-Company/quivr/compare/v2.11.0...v2.12.0) (2026-12-01)
+
+
+### Features
+
+* **eval:** add conformal zero-relevance calibration and QPP Pareto diagnostic ([#4205](https://github.com/The-Vibe-Company/quivr/issues/4205)) ([e54a7f6](https://github.com/The-Vibe-Company/quivr/commit/e54a7f68a07143ab7c9181b2f0a140eedcc7e243))
+* **retrieval:** add aspect-decomposed VLM entity verification and image-only weak-caption rescue ([#4209](https://github.com/The-Vibe-Company/quivr/issues/4209)) ([3333767](https://github.com/The-Vibe-Company/quivr/commit/33337678c40ef8b6b2368260b3c13bdaf16b01f2))
+* **retrieval:** opt-in precision gates and GPU/S3 savings for newsroom.retrieve ([#4201](https://github.com/The-Vibe-Company/quivr/issues/4201)) ([2ac6aaa](https://github.com/The-Vibe-Company/quivr/commit/2ac6aaae60a1f9076c5240dd5451130ae79bd463))
+* **retrieval:** wire genre prior, VLM work-shedding/routing, visual reserve, and tail drop gap ([#4210](https://github.com/The-Vibe-Company/quivr/issues/4210)) ([ee22469](https://github.com/The-Vibe-Company/quivr/commit/ee22469ef3429c61419945f3941327dc8621bac4))
+* **weaviate:** add opt-in GR-CLIP modality-gap correction across shared-space corpora ([#4208](https://github.com/The-Vibe-Company/quivr/issues/4208)) ([c70ffe4](https://github.com/The-Vibe-Company/quivr/commit/c70ffe42ad000729a71c2fb7531ff02cf4baa4d3))
+
+
+### Bug Fixes
+
+* **modal:** propagate deploy-time reranker env vars into H100 and web containers ([#4197](https://github.com/The-Vibe-Company/quivr/issues/4197)) ([c83901e](https://github.com/The-Vibe-Company/quivr/commit/c83901e33bc7f0d9785619818dc09e13f33cb2f1))
+
+
+### Performance Improvements
+
+* **content:** cache Version blobs, batch record lookups, cache thumbnails ([#4202](https://github.com/The-Vibe-Company/quivr/issues/4202)) ([3d86fef](https://github.com/The-Vibe-Company/quivr/commit/3d86fef3a09139802d3313a7a15c093e5ad86023))
+* **explorer:** eliminate Explorer BFF and thumbnail proxy waterfalls ([#4204](https://github.com/The-Vibe-Company/quivr/issues/4204)) ([21699be](https://github.com/The-Vibe-Company/quivr/commit/21699be0aadf4b91572583420d543059e29b566a))
+* **modal:** optimize 1x H100 VLM and 4B reranker latency ([#4203](https://github.com/The-Vibe-Company/quivr/issues/4203)) ([a82f79f](https://github.com/The-Vibe-Company/quivr/commit/a82f79f0e7a1c2d2bb24af85d178aa11cf53d1a0))
+* **retrieval:** keep semantic scores across corpora and skip short-query tokenization ([#4200](https://github.com/The-Vibe-Company/quivr/issues/4200)) ([dc0096a](https://github.com/The-Vibe-Company/quivr/commit/dc0096ae0c756e528f97a0941b90c88f6389c337))
+
 ## [2.11.0](https://github.com/The-Vibe-Company/quivr/compare/v2.10.4...v2.11.0) (2026-11-30)
 
 
