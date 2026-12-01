@@ -119,7 +119,7 @@ func visualAwareBlend(rawLogits, base []float64, info []blendInfo, p blendParams
 // entityAspects returns the query aspects that come from capitalized query
 // words (named entities such as "Obama" in "Obama president"), after the same
 // folding, elision stripping and stopword filtering as queryAspects.
-func entityAspects(query string) map[string]bool {
+func entityAspects(query string, stem func(string) string) map[string]bool {
 	out := map[string]bool{}
 	for _, word := range strings.FieldsFunc(query, func(r rune) bool {
 		return unicode.IsSpace(r) || (unicode.IsPunct(r) && r != '\'' && r != '’' && r != '-')
@@ -133,14 +133,14 @@ func entityAspects(query string) map[string]bool {
 		if len(r) == 0 || !unicode.IsUpper(r[0]) {
 			continue
 		}
-		for _, a := range queryAspects(word) {
+		for _, a := range queryAspectsUsing(word, stem) {
 			out[a] = true
 		}
 	}
 	return out
 }
 
-// entityGatePenalties implements the opt-in entity-binding gate: for a
+// singleEntityGate implements the opt-in entity-binding gate: for a
 // multi-aspect query it picks the rarest aspect over the reranked head
 // (highest pool IDF among aspects present in some but not all documents),
 // preferring capitalized entity aspects when the query has any, and returns a
@@ -148,20 +148,22 @@ func entityAspects(query string) map[string]bool {
 // generic-word-only match ("president") therefore cannot outrank the true
 // entity match ("Obama"). Documents without any text evidence (captionless
 // photos) are never penalized. Returns nil when the gate does not apply.
-func entityGatePenalties(query string, head []*recordBundle, strength float64) []float64 {
+func (c configuration) singleEntityGate(query string, head []*recordBundle) []float64 {
+	strength := c.EntityGateStrength
 	if strength <= 0 || len(head) < 2 {
 		return nil
 	}
-	aspects := queryAspects(query)
+	aspects := queryAspectsUsing(query, c.contentStemmer(query))
 	if len(aspects) < 2 {
 		return nil
 	}
 	docSets := make([]map[string]bool, len(head))
 	for i, b := range head {
-		docSets[i] = bundleTokenSet(b)
+		text := bundleEvidenceText(b)
+		docSets[i] = tokenSetOfUsing(text, c.contentStemmer(text))
 	}
 	idfs := computePoolIDF(aspects, docSets)
-	entities := entityAspects(query)
+	entities := entityAspects(query, c.contentStemmer(query))
 	pick := func(entityOnly bool) int {
 		best := -1
 		for i, a := range aspects {
@@ -196,17 +198,11 @@ func entityGatePenalties(query string, head []*recordBundle, strength float64) [
 	}
 	pen := make([]float64, len(head))
 	for i, set := range docSets {
-		if len(set) > 0 && !set[aspects[rarest]] {
+		if len(set) > 0 && !set[aspects[rarest]] && !(c.QueryIntegrity && head[i].MultimodalScored) {
 			pen[i] = strength
 		}
 	}
 	return pen
-}
-
-// bundleTokenSet returns the content tokens of the evidence the reranker sees
-// for b: the photo surrogate for photos, else title and best passages.
-func bundleTokenSet(b *recordBundle) map[string]bool {
-	return tokenSetOf(bundleEvidenceText(b))
 }
 
 // bundleEvidenceText is the text evidence the reranker sees for b: the photo
@@ -233,9 +229,9 @@ func bundleEvidenceText(b *recordBundle) string {
 // head (nil when the gate does not apply).
 func (c configuration) entityGate(query string, head []*recordBundle) []float64 {
 	if c.EntityGateMode == entityGateMulti {
-		return multiEntityGatePenalties(query, head, c.EntityGateStrength, c.EntityGateProximity)
+		return c.multiEntityGate(query, head)
 	}
-	return entityGatePenalties(query, head, c.EntityGateStrength)
+	return c.singleEntityGate(query, head)
 }
 
 const (
@@ -259,7 +255,7 @@ type tokenForm struct{ folded, stem string }
 
 // contentTokenForms tokenizes like tokenizeContent but keeps each token's
 // folded surface form beside its stem, in text order.
-func contentTokenForms(text string) []tokenForm {
+func contentTokenForms(text string, stem func(string) string) []tokenForm {
 	raw := strings.FieldsFunc(text, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
@@ -272,7 +268,7 @@ func contentTokenForms(text string) []tokenForm {
 		if len([]rune(folded)) < 2 && !isAllDigits(folded) {
 			continue
 		}
-		out = append(out, tokenForm{folded: folded, stem: frenchLightStem(folded)})
+		out = append(out, tokenForm{folded: folded, stem: stem(folded)})
 	}
 	return out
 }
@@ -282,9 +278,9 @@ type gateDoc struct {
 	byFolded, byStem map[string][]int
 }
 
-func newGateDoc(text string) gateDoc {
+func newGateDoc(text string, stem func(string) string) gateDoc {
 	d := gateDoc{byFolded: map[string][]int{}, byStem: map[string][]int{}}
-	for i, t := range contentTokenForms(text) {
+	for i, t := range contentTokenForms(text, stem) {
 		d.byFolded[t.folded] = append(d.byFolded[t.folded], i)
 		d.byStem[t.stem] = append(d.byStem[t.stem], i)
 	}
@@ -327,7 +323,7 @@ func abs(x int) int {
 
 // queryGateTerms returns the distinct content terms of query in order,
 // marking the capitalized ones (named entities) like entityAspects.
-func queryGateTerms(query string) []gateTerm {
+func (c configuration) queryGateTerms(query string) []gateTerm {
 	entities := map[string]bool{}
 	for _, word := range strings.FieldsFunc(query, func(r rune) bool {
 		return unicode.IsSpace(r) || (unicode.IsPunct(r) && r != '\'' && r != '’' && r != '-')
@@ -337,14 +333,14 @@ func queryGateTerms(query string) []gateTerm {
 			w = w[i+len(string([]rune(w[i:])[0])):]
 		}
 		if r := []rune(w); len(r) > 0 && unicode.IsUpper(r[0]) {
-			for _, t := range contentTokenForms(w) {
+			for _, t := range contentTokenForms(w, foldedSurface) {
 				entities[t.folded] = true
 			}
 		}
 	}
 	seen := map[string]bool{}
 	var out []gateTerm
-	for _, t := range contentTokenForms(query) {
+	for _, t := range contentTokenForms(query, c.contentStemmer(query)) {
 		if seen[t.folded] {
 			continue
 		}
@@ -354,7 +350,7 @@ func queryGateTerms(query string) []gateTerm {
 	return out
 }
 
-// multiEntityGatePenalties is the "multi" entity gate. It requires the (up
+// multiEntityGate is the "multi" entity gate. It requires the (up
 // to) two rarest discriminating query terms over the reranked head, named
 // entities first (when the query names entities, only entities are
 // required), and penalizes a document with text evidence by strength times
@@ -364,17 +360,32 @@ func queryGateTerms(query string) []gateTerm {
 // adds strength * proximity times the share of the query's pairs a document
 // breaks. Captionless photos are never penalized. Returns nil when no
 // document is penalized.
-func multiEntityGatePenalties(query string, head []*recordBundle, strength, proximity float64) []float64 {
+func (c configuration) multiEntityGate(query string, head []*recordBundle) []float64 {
+	strength, proximity := c.EntityGateStrength, c.EntityGateProximity
 	if strength <= 0 || len(head) < 2 {
 		return nil
 	}
-	terms := queryGateTerms(query)
+	terms := c.queryGateTerms(query)
 	if len(terms) < 2 {
 		return nil
 	}
 	docs := make([]gateDoc, len(head))
+	checkCasing := c.QueryIntegrity && slices.ContainsFunc(terms, func(t gateTerm) bool { return t.entity })
+	evidence := aspectEvidence{capital: map[string]int{}, lower: map[string]int{}}
 	for i, b := range head {
-		docs[i] = newGateDoc(bundleEvidenceText(b))
+		text := bundleEvidenceText(b)
+		docs[i] = newGateDoc(text, c.contentStemmer(text))
+		if checkCasing {
+			evidence.scanUsing(text, foldedSurface)
+		}
+	}
+	if checkCasing {
+		// A descriptive word at the start of a sentence can look like a name.
+		// Require evidence of capitalization away from sentence boundaries.
+		for i := range terms {
+			word := terms[i].folded
+			terms[i].entity = terms[i].entity && evidence.capital[word] > evidence.lower[word]
+		}
 	}
 	has := func(d gateDoc, t gateTerm) bool { return len(d.positions(t)) > 0 }
 	df := make([]int, len(terms))
@@ -389,7 +400,7 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 	}
 	var picked []int
 	for ti, t := range terms {
-		if t.entity == hasEntity && df[ti] > 0 && df[ti] < len(docs) {
+		if t.entity == hasEntity && (hasEntity || !c.QueryIntegrity) && df[ti] > 0 && df[ti] < len(docs) {
 			picked = append(picked, ti)
 		}
 	}
@@ -423,7 +434,7 @@ func multiEntityGatePenalties(query string, head []*recordBundle, strength, prox
 	pen := make([]float64, len(head))
 	any := false
 	for di, d := range docs {
-		if d.empty() {
+		if d.empty() || (c.QueryIntegrity && head[di].MultimodalScored) {
 			continue
 		}
 		if len(picked) > 0 {

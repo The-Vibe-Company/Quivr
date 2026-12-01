@@ -192,6 +192,7 @@ type configuration struct {
 	// Entity gate variant and phrase proximity (opt-in beyond "single").
 	EntityGateMode      string  `json:"entity_gate_mode"`
 	EntityGateProximity float64 `json:"entity_gate_proximity"`
+	QueryIntegrity      bool    `json:"query_integrity"`
 
 	// Pre-rerank near-duplicate folding (opt-in: 0 disables it).
 	NearDupJaccard float64 `json:"near_dup_jaccard"`
@@ -1400,7 +1401,7 @@ func fuseAndScoreWithVisualDetailed(
 
 	var aspects []string
 	if cfg.TitleLeadWeight > 0 || cfg.MetadataOverlapWeight > 0 {
-		aspects = queryAspects(req.Query.Text)
+		aspects = queryAspectsUsing(req.Query.Text, cfg.contentStemmer(req.Query.Text))
 	}
 
 	// Stage 2: Title + Lead pool-IDF aspect coverage (single-pass tokenization).
@@ -1408,12 +1409,9 @@ func fuseAndScoreWithVisualDetailed(
 		titleLeadSets := make([]map[string]bool, len(bundles))
 		for i, b := range bundles {
 			t, l := extractTitleAndLead(b, cfg.LeadChars)
-			if t != "" && l != "" {
-				titleLeadSets[i] = tokenSetOf(t + " " + l)
-			} else if t != "" {
-				titleLeadSets[i] = tokenSetOf(t)
-			} else if l != "" {
-				titleLeadSets[i] = tokenSetOf(l)
+			text := strings.TrimSpace(t + " " + l)
+			if text != "" {
+				titleLeadSets[i] = tokenSetOfUsing(text, cfg.contentStemmer(text))
 			}
 		}
 		idfs := computePoolIDF(aspects, titleLeadSets)
@@ -1488,7 +1486,7 @@ func fuseAndScoreWithVisualDetailed(
 		metaSets := make([]map[string]bool, len(bundles))
 		anyMeta := false
 		for i, b := range bundles {
-			if ms := metadataTokenSet(b.CommonMetadata); len(ms) > 0 {
+			if ms := cfg.metadataTokenSet(b.CommonMetadata); len(ms) > 0 {
 				metaSets[i] = ms
 				anyMeta = true
 			}

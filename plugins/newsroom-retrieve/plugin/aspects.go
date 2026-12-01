@@ -106,6 +106,10 @@ func newAspectEvidence(photos []*recordBundle) aspectEvidence {
 // scan returns the stem of every word of text and counts the casing of the
 // content words that do not start a sentence, a line or a bracketed label.
 func (ev *aspectEvidence) scan(text string) []string {
+	return ev.scanUsing(text, frenchLightStem)
+}
+
+func (ev *aspectEvidence) scanUsing(text string, normalize func(string) string) []string {
 	var seq []string
 	sentenceStart := true
 	start := -1
@@ -119,7 +123,7 @@ func (ev *aspectEvidence) scan(text string) []string {
 		if folded == "" {
 			return
 		}
-		stem := frenchLightStem(folded)
+		stem := normalize(folded)
 		seq = append(seq, stem)
 		initial := sentenceStart
 		sentenceStart = false

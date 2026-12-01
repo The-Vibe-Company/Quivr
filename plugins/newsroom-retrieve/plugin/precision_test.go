@@ -627,11 +627,11 @@ func TestMultiEntityGateIsLanguageSafe(t *testing.T) {
 	if frenchLightStem("marie") != frenchLightStem("mars") {
 		t.Fatal("test premise: marie and mars share a light stem")
 	}
-	single := entityGatePenalties("Marie élection", head, 1)
+	single := (configuration{EntityGateStrength: 1}).entityGate("Marie élection", head)
 	if single == nil || single[1] != 0 {
 		t.Fatalf("test premise: the single gate conflates Marie with mars: %v", single)
 	}
-	multi := multiEntityGatePenalties("Marie élection", head, 1, 0)
+	multi := (configuration{EntityGateMode: entityGateMulti, EntityGateStrength: 1, EntityGateProximity: 0}).entityGate("Marie élection", head)
 	if multi == nil || multi[0] != 0 || multi[1] != 1 || multi[2] != 1 {
 		t.Fatalf("multi gate must match the name exactly: %v", multi)
 	}
@@ -645,7 +645,7 @@ func TestMultiEntityGateRequiresTwoRarestEntitiesAndPhrases(t *testing.T) {
 		textDoc("D", "The summit opened."),
 		photoWithCaption("P", ""),
 	}
-	pen := multiEntityGatePenalties("Obama Merkel summit", head, 1, 0)
+	pen := (configuration{EntityGateMode: entityGateMulti, EntityGateStrength: 1, EntityGateProximity: 0}).entityGate("Obama Merkel summit", head)
 	if want := []float64{0, 0.5, 0.5, 1, 0}; !slices.Equal(pen, want) {
 		t.Fatalf("penalties = %v, want %v (captionless photo never penalized)", pen, want)
 	}
@@ -656,10 +656,10 @@ func TestMultiEntityGateRequiresTwoRarestEntitiesAndPhrases(t *testing.T) {
 		textDoc("B", "La banque publique finance depuis des années une nouvelle centrale solaire, un projet salué par la Commission européenne."),
 		textDoc("C", "Selon la banque centrale, la croissance de la zone ralentit nettement selon la Commission européenne."),
 	}
-	if multiEntityGatePenalties("banque centrale européenne", phrase, 1, 0) != nil {
+	if (configuration{EntityGateMode: entityGateMulti, EntityGateStrength: 1, EntityGateProximity: 0}).entityGate("banque centrale européenne", phrase) != nil {
 		t.Fatal("without proximity no term discriminates: no penalty")
 	}
-	pen = multiEntityGatePenalties("banque centrale européenne", phrase, 1, 0.5)
+	pen = (configuration{EntityGateMode: entityGateMulti, EntityGateStrength: 1, EntityGateProximity: 0.5}).entityGate("banque centrale européenne", phrase)
 	if pen == nil || pen[0] != 0 || !(pen[1] > pen[2]) || !(pen[2] > 0) {
 		t.Fatalf("proximity penalties = %v: the phrase match must be free, the scattered words worst", pen)
 	}
@@ -669,7 +669,7 @@ func TestMultiEntityGateRequiresTwoRarestEntitiesAndPhrases(t *testing.T) {
 		t.Fatalf("entityGate(multi) = %v, want %v", got, pen)
 	}
 	legacy, _ := readConfig(json.RawMessage(`{"entity_gate_strength":1}`))
-	if got := legacy.entityGate("Obama Merkel summit", head); !slices.Equal(got, entityGatePenalties("Obama Merkel summit", head, 1)) {
+	if got := legacy.entityGate("Obama Merkel summit", head); !slices.Equal(got, (configuration{EntityGateStrength: 1}).entityGate("Obama Merkel summit", head)) {
 		t.Fatalf("default entity_gate_mode must stay the single gate: %v", got)
 	}
 }

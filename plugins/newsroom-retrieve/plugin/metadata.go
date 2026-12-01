@@ -40,7 +40,7 @@ type queryDate struct {
 // metadataTokenSet builds a folded, lightly-stemmed token set from semantic
 // CommonMetadata fields (subjects, tags, place, country, author, source, and
 // the depicted persons of Plugin API 0.25, counted exactly like subjects).
-func metadataTokenSet(m *quivrplugin.CommonMetadata) map[string]bool {
+func (c configuration) metadataTokenSet(m *quivrplugin.CommonMetadata) map[string]bool {
 	if m == nil {
 		return nil
 	}
@@ -49,7 +49,7 @@ func metadataTokenSet(m *quivrplugin.CommonMetadata) map[string]bool {
 		if strings.TrimSpace(s) == "" {
 			return
 		}
-		for _, tok := range tokenizeContent(s) {
+		for _, tok := range tokenizeContentUsing(s, c.contentStemmer(s)) {
 			if set == nil {
 				set = map[string]bool{}
 			}

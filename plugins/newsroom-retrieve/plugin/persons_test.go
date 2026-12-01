@@ -139,8 +139,8 @@ func mustPhotoSurrogate(t *testing.T, b *recordBundle, maxChars int) string {
 
 // Persons count in the CommonMetadata overlap signal exactly like subjects.
 func TestMetadataTokenSetCountsPersonsLikeSubjects(t *testing.T) {
-	asSubject := metadataTokenSet(&quivrplugin.CommonMetadata{Subjects: []string{"Barack Obama"}})
-	asPerson := metadataTokenSet(&quivrplugin.CommonMetadata{Persons: []string{"Barack Obama"}})
+	asSubject := (configuration{}).metadataTokenSet(&quivrplugin.CommonMetadata{Subjects: []string{"Barack Obama"}})
+	asPerson := (configuration{}).metadataTokenSet(&quivrplugin.CommonMetadata{Persons: []string{"Barack Obama"}})
 	if len(asPerson) == 0 || len(asPerson) != len(asSubject) {
 		t.Fatalf("persons tokens %v, subject tokens %v", asPerson, asSubject)
 	}
@@ -149,7 +149,7 @@ func TestMetadataTokenSetCountsPersonsLikeSubjects(t *testing.T) {
 			t.Fatalf("persons miss token %q: %v", tok, asPerson)
 		}
 	}
-	if got := metadataTokenSet(&quivrplugin.CommonMetadata{Persons: []string{" "}}); got != nil {
+	if got := (configuration{}).metadataTokenSet(&quivrplugin.CommonMetadata{Persons: []string{" "}}); got != nil {
 		t.Fatalf("blank persons produced tokens %v", got)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -160,23 +161,23 @@ func TestEntityGatePenalizesGenericOnlyMatches(t *testing.T) {
 		photoWithCaption("c", "The French president meets farmers."),
 		photoWithCaption("d", ""),
 	}
-	pen := entityGatePenalties("Obama president", head, 0.5)
+	pen := (configuration{EntityGateStrength: 0.5}).entityGate("Obama president", head)
 	if pen == nil || pen[0] != 0.5 || pen[1] != 0 || pen[2] != 0.5 || pen[3] != 0 {
 		t.Fatalf("unexpected penalties %v", pen)
 	}
-	if entityGatePenalties("Obama president", head, 0) != nil {
+	if (configuration{EntityGateStrength: 0}).entityGate("Obama president", head) != nil {
 		t.Fatal("gate must be off at strength 0")
 	}
-	if entityGatePenalties("obama", head, 0.5) != nil {
+	if (configuration{EntityGateStrength: 0.5}).entityGate("obama", head) != nil {
 		t.Fatal("single-aspect queries are never gated")
 	}
 	// French elision: d'Obama binds the entity "obama".
-	if pen := entityGatePenalties("le président d'Obama", head, 0.5); pen == nil || pen[1] != 0 || pen[0] != 0.5 {
+	if pen := (configuration{EntityGateStrength: 0.5}).entityGate("le président d'Obama", head); pen == nil || pen[1] != 0 || pen[0] != 0.5 {
 		t.Fatalf("elided entity must gate on obama, got %v", pen)
 	}
 	// Entity present in every document: no discrimination, no penalty.
 	all := []*recordBundle{photoWithCaption("x", "Obama president"), photoWithCaption("y", "Obama visits")}
-	if entityGatePenalties("Obama president", all, 0.5) != nil {
+	if (configuration{EntityGateStrength: 0.5}).entityGate("Obama president", all) != nil {
 		t.Fatal("non-discriminating entity must not gate")
 	}
 }
@@ -512,5 +513,32 @@ func TestRelevanceCutoffKeepsPinnedPreserveRankPhotos(t *testing.T) {
 				t.Fatalf("without pinning kept %s, want a", got)
 			}
 		})
+	}
+}
+
+func TestQueryIntegrityKeepsDescriptionsAndEnglishForms(t *testing.T) {
+	cfg, err := readConfig(json.RawMessage(`{"entity_gate_mode":"multi","entity_gate_strength":2,"query_integrity":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	head := []*recordBundle{
+		{Title: "A harbour summit and its organizers"},
+		{Title: "A coastal summit and its organizers"},
+	}
+	for _, query := range []string{"harbour summit", "Harbour summit"} {
+		if got := cfg.entityGate(query, head); got != nil {
+			t.Errorf("descriptive query %q produced penalties %v", query, got)
+		}
+	}
+
+	for _, tc := range []struct {
+		text, want string
+	}{
+		{"a trainer with a whistle", "trainer"},
+		{"un entraîneur dans un stade avec un sifflet", "entraineu"},
+	} {
+		if got := tokenizeContentUsing(tc.text, cfg.contentStemmer(tc.text)); !slices.Contains(got, tc.want) {
+			t.Errorf("terms for %q = %v, want %q", tc.text, got, tc.want)
+		}
 	}
 }

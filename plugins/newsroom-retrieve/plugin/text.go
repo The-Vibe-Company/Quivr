@@ -254,6 +254,10 @@ func frenchLightStem(word string) string {
 // tokenizeContent splits text into folded, lightly-stemmed content tokens
 // preserving order. Stopwords and 1-char tokens (except digits) are filtered out.
 func tokenizeContent(text string) []string {
+	return tokenizeContentUsing(text, frenchLightStem)
+}
+
+func tokenizeContentUsing(text string, stem func(string) string) []string {
 	raw := strings.FieldsFunc(text, func(r rune) bool {
 		return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 	})
@@ -266,13 +270,17 @@ func tokenizeContent(text string) []string {
 		if utf8.RuneCountInString(folded) < 2 && !isAllDigits(folded) {
 			continue
 		}
-		out = append(out, frenchLightStem(folded))
+		out = append(out, stem(folded))
 	}
 	return out
 }
 
 func tokenSetOf(text string) map[string]bool {
-	toks := tokenizeContent(text)
+	return tokenSetOfUsing(text, frenchLightStem)
+}
+
+func tokenSetOfUsing(text string, stem func(string) string) map[string]bool {
+	toks := tokenizeContentUsing(text, stem)
 	set := make(map[string]bool, len(toks))
 	for _, t := range toks {
 		set[t] = true
@@ -281,7 +289,11 @@ func tokenSetOf(text string) map[string]bool {
 }
 
 func queryAspects(query string) []string {
-	toks := tokenizeContent(query)
+	return queryAspectsUsing(query, frenchLightStem)
+}
+
+func queryAspectsUsing(query string, stem func(string) string) []string {
+	toks := tokenizeContentUsing(query, stem)
 	seen := make(map[string]bool, len(toks))
 	out := make([]string, 0, len(toks))
 	for _, t := range toks {
@@ -291,6 +303,36 @@ func queryAspects(query string) []string {
 		}
 	}
 	return out
+}
+
+func foldedSurface(word string) string { return word }
+
+// contentStemmer uses surface forms when the text gives insufficient evidence
+// for French. Short or mixed-language descriptions often have no language hint.
+func (c configuration) contentStemmer(text string) func(string) string {
+	if !c.QueryIntegrity || likelyFrench(text) {
+		return frenchLightStem
+	}
+	return foldedSurface
+}
+
+func likelyFrench(text string) bool {
+	firstMarker := ""
+	confirmed := false
+	for word := range strings.FieldsSeq(strings.ToLower(text)) {
+		word = strings.TrimFunc(word, unicode.IsPunct)
+		switch word {
+		case "the", "with", "and", "from", "are", "has", "have", "this", "that", "is", "of":
+			return false
+		case "de", "des", "du", "les", "une", "avec", "dans", "sur", "qui", "est", "et", "pour", "sont":
+			if firstMarker == "" {
+				firstMarker = word
+			} else if firstMarker != word {
+				confirmed = true
+			}
+		}
+	}
+	return confirmed
 }
 
 func isAllDigits(s string) bool {

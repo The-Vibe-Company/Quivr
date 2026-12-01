@@ -608,3 +608,56 @@ func TestMultimodalBridgeIsTheSameScaleForPhotoOnlyAndMixedPools(t *testing.T) {
 		}
 	}
 }
+
+func TestQueryIntegrityPreservesVLMScoresAcrossPools(t *testing.T) {
+	tei := newTEI(t, func(_ string, pos int) float64 { return 0.2 + 0.1*float64(pos) })
+	mm := newMMServer(t, func(photo int) float64 { return 0.2 + 0.1*float64(photo) })
+	r := retriever{client: newRerankHTTPClient()}
+	for _, space := range []string{"logit", "prob"} {
+		for _, pool := range []string{"image", "mixed", "text"} {
+			t.Run(space+"/"+pool, func(t *testing.T) {
+				cfg := mmConfig(t, tei.srv.URL, mm.srv.URL, fmt.Sprintf(
+					`,"rerank_score_space":%q,"entity_gate_mode":"multi","entity_gate_strength":2,"query_integrity":true`, space))
+				bundles := func() []*recordBundle {
+					var head []*recordBundle
+					if pool != "text" {
+						a, b := photoBundle(0, true, 0.9), photoBundle(1, true, 0.8)
+						a.BestSeg.Text = "The Aurora summit opens."
+						b.BestSeg.Text = "The coastal summit opens."
+						head = append(head, a, b)
+					}
+					if pool != "image" {
+						head = append(head,
+							&recordBundle{RecordID: "match", Title: "The Aurora summit opens", FinalScore: 0.7},
+							&recordBundle{RecordID: "missing", Title: "The coastal summit opens", FinalScore: 0.6})
+					}
+					return head
+				}
+				scores := func(cfg configuration) map[string]float64 {
+					t.Helper()
+					out, meta, _, err := r.applyDeepRerankWithState(context.Background(), deepReq("Aurora summit"), cfg, time.Now(), bundles(), cascadeTierFull, nil)
+					if err != nil || meta.Fallback || meta.MultimodalFallback != "" || (pool != "text" && meta.MultimodalDocs != 2) {
+						t.Fatalf("could not score the intended pool: meta=%+v err=%v", meta, err)
+					}
+					result := make(map[string]float64, len(out))
+					for _, b := range out {
+						result[b.RecordID] = b.FinalScore
+					}
+					return result
+				}
+				control := cfg
+				control.EntityGateStrength = 0
+				want, got := scores(control), scores(cfg)
+				for id, before := range want {
+					after, ok := got[id]
+					if id == "missing" {
+						before -= 2
+					}
+					if !ok || math.Abs(after-before) > 1e-9 {
+						t.Errorf("record %s score = %v (present=%v), want %v", id, after, ok, before)
+					}
+				}
+			})
+		}
+	}
+}

@@ -511,6 +511,10 @@ configuration:
         maximum: 1
         default: 0.032
         description: Static null standard deviation of joint image+text dense scores; also the floor of the query-conditioned estimate.
+      query_integrity:
+        type: boolean
+        default: false
+        description: Use folded surface forms for coverage and entity-gate matching unless the text has clear French markers. In multi mode, require evidence of a named entity for individual-term penalties. Exempt photos scored by the multimodal reranker from entity-gate penalties.
       entity_gate_mode:
         type: string
         enum: [single, multi]
