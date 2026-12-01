@@ -33,6 +33,14 @@ docker compose up -d
 
 `init` writes `.env` with mode `0600` and renders `compose.yaml` from the release pins. `prepare` fills a named model cache and verifies the files against locked checksums. Keep `.env` private and retain its `COMPOSE_PROJECT_NAME`, which determines the persistent volume names.
 
+To import an existing API key before initialization, use `python3 setup.py init --secret-file QUIVR_API_KEY=/protected/api-key`. Use a private, regular file containing 64 lowercase hexadecimal characters and give it mode `0600`. Initialization keeps credentials already recorded in `.env`.
+
+## Prepare for offline use
+
+To prepare the model from an internal mirror, pass `--mirror https://mirror.example.org/models` to `python3 setup.py prepare`. The mirror must preserve the model, revision and file paths and serve identical bytes. For a local snapshot, pass `--source /path/to/snapshot` and use regular files at the locked paths.
+
+Prepare the model and pull the images on the target host before disconnecting. Include `docker compose --profile demo pull` if you use the demo. For an air-gap transfer, use a registry that preserves the image manifests and digests. After preparation, set `QUIVR_OFFLINE=1` in `.env` and rerun `python3 setup.py init` to isolate the internal network. The API and demo also join a bridge for their loopback ports, where outbound access is governed by your host firewall.
+
 ## Check it worked
 
 For example, inspect the services and optionally start the demo:

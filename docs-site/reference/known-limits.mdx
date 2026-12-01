@@ -8,7 +8,7 @@ This page lists what Quivr 2.0 does not do, and the limits you are most likely t
 
 ## What Quivr does not do
 
-- **Audio and video.** The shipped search plugins support text and images. Audio and video contents are not searched. [Image search](/guides/search-images) requires an image-capable deployment.
+- **Audio and video.** The shipped search plugins support text and images. They do not search audio or video contents. [Image search](/guides/search-images) requires an image-capable deployment.
 - **Scanned PDFs.** The [PDF reader](/plugins/pdf-text) extracts selectable text and has no optical character recognition (OCR). Run OCR before ingestion to make scanned pages searchable.
 - **Microsoft 365 mail.** Search covers the subject and body. The connector can store attachment files, but their text is not extracted for mail search.
 - **Files it can read.** Text files (`text/*`) are read directly. Other file types need a reader plugin; Quivr ships one for PDF. Anything else is refused.

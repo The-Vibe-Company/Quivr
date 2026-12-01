@@ -43,7 +43,9 @@ Use this sequence for a deployment that can run overlapping instances. A rolling
 
 Check the API and worker [readiness probes](/operate/deploy#check-that-it-is-ready), ingest a document, and confirm it appears in search. `quivr storage status` checks the PostgreSQL schema.
 
-If both versions support the data written so far, application rollback can use the previous image, configuration and pins while leaving the additive changes in place. Rebuilding into a newer index format, enabling features that older writers can't support, or applying destructive migrations can close this window. After you retire all previous instances and accept closing the window, use `quivr migrate --contract` only if the release calls for it. It applies all pending contracts. Recovery after an incompatible change requires a forward fix or restoring the coordinated backup.
+If both versions support the data written so far, application rollback can use the previous image, configuration and pins while leaving the additive changes in place. Rebuilding into a newer index format, enabling features that older writers can't support, or applying destructive migrations can close this window. Recovery after an incompatible change requires a forward fix or restoring the coordinated backup.
+
+If the release calls for `quivr migrate --contract`, first retire the previous instances and review every deferred change. Confirm that the current application works both before and after those changes. The command applies all pending contracts and closes the application rollback window.
 
 ## Initialize document totals
 
@@ -57,7 +59,9 @@ After an upgrade that changes queue totals, keep a current API or worker running
 
 For an upgrade from before the parallel journal was introduced, first run a version that supports both modes on all replicas. Drain and retire every writer that only supports legacy mode. Check `quivr journal status`, then run `quivr journal activate --previous-writers-retired` and confirm it reports `parallel: true`. Keep both versions in your rollback window compatible with parallel mode.
 
-Use the [command reference](/reference/cli) for `quivr journal legacy --writers-drained` and `quivr journal restored --writers-drained`. Run the restore command before restarting any writer after a logical restore to a new PostgreSQL cluster. Clients with expired snapshot cursors then restart from the catalog.
+To return to legacy numbering, retire every writer that predates the two-mode release and run `quivr journal legacy --writers-drained`. A timeout leaves the previous mode active. Use `quivr journal status` to confirm the result.
+
+After a logical restore to a new PostgreSQL cluster, run `quivr journal restored --writers-drained` before restarting any writer. Clients with expired snapshot cursors then restart from the catalog. See the [journal command reference](/reference/cli#quivr-journal).
 
 ## Reset a dedicated installation
 
@@ -66,7 +70,7 @@ Reset deletes stored content, workflows and index data. Confirm the target and b
 </Warning>
 
 - **Release bundle.** From its directory, check the project name in `.env` and review the services with `docker compose --profile demo ps -a`. To discard that bundle's data and model cache, run `docker compose --profile demo down --volumes`. Run `python3 setup.py prepare` before starting it again.
-- **Repository Compose or Railway deployment.** Start from the matching [installation declaration](https://github.com/The-Vibe-Company/quivr/tree/main/deploy/examples) and fill in the identifiers for your dedicated environment. For example, run `python3 deploy/reset.py -f /path/to/installation.json` from the checkout to preview. After reviewing the scope, repeat the command with `--confirm --deployment-name` followed by the exact declared deployment name.
+- **Repository Compose or Railway deployment.** Start from the matching [installation declaration](https://github.com/The-Vibe-Company/quivr/tree/main/deploy/examples) and fill in the identifiers for your dedicated environment. For example, run `python3 deploy/reset.py -f /path/to/installation.json` from the checkout to preview. After reviewing the scope, repeat it with `--confirm --deployment-name "Example evaluation"`, replacing the quoted name with the exact declared deployment name.
 
 ## Next
 
