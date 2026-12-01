@@ -811,24 +811,27 @@ func (r retriever) scoreProgressive(
 	for i := 0; i < res.bandN; i++ {
 		extDocs = append(extDocs, opts.rerankDoc(tail[res.tailOffset+i], cfg.RerankBandMaxChars, cfg.RerankPhotoMaxChars, true))
 	}
-	var skip []bool
-	if cfg.RerankProgressiveSkipVLText && mmCh != nil {
+	skipExtension := false
+	if cfg.RerankProgressiveSkipVLText && mmCh != nil && len(extDocs) > 0 {
 		// Use the entire overlay set to check authority, including the probe
-		// and band. Only document slots in the extension may be omitted.
+		// and band. Keep the original batch when any extension score matters:
+		// changing the batch shape can move even the retained text logits.
 		overlay := slices.Clone(head)
 		for i := 0; i < res.bandN; i++ {
 			overlay = append(overlay, tail[res.tailOffset+i])
 		}
 		mask := textSkipMask(cfg, overlay, mmPhotos)
-		if mask != nil {
-			skip = make([]bool, len(extDocs))
-			for i, w := range extra {
-				skip[i] = mask[slices.Index(want, w)]
+		if mask != nil && !slices.Contains(mask[len(head):], false) {
+			skipExtension = true
+			for _, w := range extra {
+				if !mask[slices.Index(want, w)] {
+					skipExtension = false
+					break
+				}
 			}
-			copy(skip[len(extra):], mask[len(head):])
 		}
 	}
-	extScores, err := r.scoreProgressiveExtension(ctx, cfg, req.Query.Text, extDocs, skip, mmCh, &res)
+	extScores, err := r.scoreProgressiveExtension(ctx, cfg, req.Query.Text, extDocs, skipExtension, mmCh, &res)
 	if err != nil {
 		// Without a probe there are no scores to keep: a full fallback.
 		if len(probe) == 0 || !cfg.fallbackOnError() {
@@ -857,50 +860,27 @@ func (r retriever) scoreProgressive(
 	return res, nil
 }
 
-// scoreProgressiveExtension leaves slots for the shared VL overlay while
-// scoring the remaining extension rows concurrently with VL. If VL fails,
-// rescore the complete extension to recover the parent's text batch.
+// scoreProgressiveExtension lets the shared VL overlay provide all extension
+// scores when their text batch is redundant. If VL fails, score the original
+// batch within the same request deadline.
 func (r retriever) scoreProgressiveExtension(ctx context.Context, cfg configuration, query string,
-	docs []string, skip []bool, mmCh <-chan multimodalResult, res *progressiveResult,
+	docs []string, skip bool, mmCh <-chan multimodalResult, res *progressiveResult,
 ) ([]float64, error) {
-	score := func(batch []string) ([]float64, error) {
-		if len(batch) == 0 {
-			return nil, nil
-		}
-		res.docsSent += len(batch)
-		res.requests++
-		scores, err := r.callRerankerScores(ctx, cfg, query, batch)
-		return cfg.scoresOf(scores), err
-	}
-	if !slices.Contains(skip, true) {
-		return score(docs)
-	}
-	batch := make([]string, 0, len(docs))
-	for i, doc := range docs {
-		if !skip[i] {
-			batch = append(batch, doc)
+	if skip {
+		mm := <-mmCh
+		res.mm = &mm
+		if mm.err == nil {
+			res.textSkipped = len(docs)
+			return make([]float64, len(docs)), nil
 		}
 	}
-	scores, err := score(batch)
-	if err != nil {
-		return nil, err
+	if len(docs) == 0 {
+		return nil, nil
 	}
-	mm := <-mmCh
-	res.mm = &mm
-	if mm.err != nil {
-		return score(docs)
-	}
-	out := make([]float64, len(docs))
-	j := 0
-	for i, omitted := range skip {
-		if omitted {
-			res.textSkipped++
-		} else {
-			out[i] = scores[j]
-			j++
-		}
-	}
-	return out, nil
+	res.docsSent += len(docs)
+	res.requests++
+	scores, err := r.callRerankerScores(ctx, cfg, query, docs)
+	return cfg.scoresOf(scores), err
 }
 
 // mapDepthWant returns the documents the map_safe and map_fast budgets warrant
