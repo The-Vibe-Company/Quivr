@@ -2,6 +2,7 @@ package plugins_test
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
@@ -19,15 +20,21 @@ func TestCandidateCommonMetadataStripsPersonsForOlderRanges(t *testing.T) {
 	}{
 		{"no persons", `{"tags": ["persons"], "source": "a\\b"}`, "="},
 		{"jsonb spacing", `{"tags": ["x"], "persons": ["Jane Example"]}`, `{"tags":["x"]}`},
-		{"escaped key", `{"persons": ["Jane Example"], "language": "en"}`, `{"language":"en"}`},
+		{"escaped key", `{"person\u0073": ["Jane Example"], "language": "en"}`, `{"language":"en"}`},
 		{"duplicate persons", `{"persons": ["a"], "language": "en", "persons": null}`, `{"language":"en"}`},
 		{"persons only", `{"persons": []}`, ""},
+		{"surrogates kept", `{"source": "\ud83d\ude00 \ud83d", "persons": ["a"]}`, `{"source":"\ud83d\ude00 \ud83d"}`},
+		{"number kept", `{"n": 1.0e+2, "persons": ["a"]}`, `{"n":1.0e+2}`},
+		{"leading zero is not JSON", `{"n": 01, "persons": ["a"]}`, "="},
 		{"persons as a value", `{"source": "persons"}`, "="},
 		{"not an object", `["persons"]`, "="},
 		{"invalid JSON", `{"persons": [}`, "="},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := json.RawMessage(tc.raw)
+			if tc.name == "escaped key" && strings.Contains(tc.raw, "persons") {
+				t.Fatal("the escaped key case must not hold the literal key")
+			}
 			if got := plugins.CandidateCommonMetadata(current, raw); string(got) != tc.raw {
 				t.Fatalf("0.25 range changed metadata: %s", got)
 			}
