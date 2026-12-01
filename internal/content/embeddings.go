@@ -81,8 +81,9 @@ type VectorIndex struct {
 	DynamicEFFactor int    `json:"dynamic_ef_factor,omitempty"`
 }
 
-// DefaultVectorIndex compresses vectors to 8 bits.
-var DefaultVectorIndex = VectorIndex{Quantization: QuantizationRQ8}
+// DefaultVectorIndex compresses vectors to 8 bits and enables automatic
+// full-precision rescoring.
+var DefaultVectorIndex = VectorIndex{Quantization: QuantizationRQ8, RescoreLimit: -1}
 
 // Validate checks quantization, rescoring, and HNSW query settings.
 func (x VectorIndex) Validate() error {

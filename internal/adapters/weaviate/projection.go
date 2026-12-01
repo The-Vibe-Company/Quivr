@@ -52,8 +52,13 @@ type Store struct {
 	// after them stay searchable in one query.
 	LegacySpace string
 	// DefaultIndex configures the legacy named vector created and reconciled
-	// during Bootstrap; nil preserves content.DefaultVectorIndex (rq-8, rescoreLimit 0).
+	// during Bootstrap. Nil preserves the bare adapter's historical settings.
 	DefaultIndex *content.VectorIndex
+	// RuntimeIndex supplies deployment-wide query settings by space key. Set
+	// before use. A new process reconciles each collection and vector on demand.
+	RuntimeIndex func(space string) content.VectorIndex
+	// LockVectorSchema serializes class schema updates across processes.
+	LockVectorSchema func(context.Context, string) (func(), error)
 	// vectors remembers the named vectors known to exist, by collection.
 	vectors            *sync.Map
 	vectorSchema       *semaphore.Weighted
@@ -79,10 +84,10 @@ const lexicalProperty = "lexicalText"
 
 // VectorName is the named vector a generation stores a space's vectors
 // under: legacyVector for a generation built before named spaces; for a
-// space the generation records an index setting for, a name derived from
-// the space key and that setting, so a changed setting builds a new index;
-// otherwise legacyVector for the built-in space and a name derived from the
-// space key alone.
+// space the generation records an index setting for, a name derived from the
+// space key and the recorded settings. Retain the historical rescore limit in
+// this hash for existing graphs. Runtime settings never enter the hash.
+// Otherwise use legacyVector for the built-in space or hash the space key alone.
 func (s *Store) VectorName(g content.Generation, space string) string {
 	if !g.SpacesProjected {
 		return legacyVector
@@ -122,7 +127,7 @@ func distance(metric string) string {
 // also opts out of a quantization the database applies by default.
 func vectorConfig(metric string, index *content.VectorIndex) map[string]any {
 	if index == nil {
-		index = &content.DefaultVectorIndex
+		index = &content.VectorIndex{Quantization: content.QuantizationRQ8}
 	}
 	config := map[string]any{"distance": distance(metric)}
 	applyHNSWQuerySettings(config, index)
@@ -143,21 +148,28 @@ func vectorConfig(metric string, index *content.VectorIndex) map[string]any {
 	return map[string]any{"vectorizer": map[string]any{"none": nil}, "vectorIndexType": "hnsw", "vectorIndexConfig": config}
 }
 
-// rq8Setting identifies a mutable RQ-8 limit using the generation's recorded
-// setting. Other compression settings and unrelated vector options stay intact.
-func rq8Setting(raw any, index *content.VectorIndex) (map[string]any, int, bool) {
-	if index != nil && index.Quantization != content.QuantizationRQ8 {
-		return nil, 0, false
+// rqSetting locates the mutable limit on an index with the expected RQ bits.
+func rqSetting(raw any, index *content.VectorIndex) (map[string]any, int, bool) {
+	bits := float64(8)
+	limit := 0
+	if index != nil {
+		limit = index.RescoreLimit
+		switch index.Quantization {
+		case content.QuantizationRQ8:
+		case content.QuantizationRQ1:
+			bits = 1
+			if limit == 0 {
+				limit = 512 // Weaviate 1.39 default for RQ-1.
+			}
+		default:
+			return nil, 0, false
+		}
 	}
 	vector, _ := raw.(map[string]any)
 	config, _ := vector["vectorIndexConfig"].(map[string]any)
 	rq, _ := config["rq"].(map[string]any)
-	if vector["vectorIndexType"] != "hnsw" || rq["enabled"] != true || rq["bits"] != float64(8) {
+	if vector["vectorIndexType"] != "hnsw" || rq["enabled"] != true || rq["bits"] != bits {
 		return nil, 0, false
-	}
-	limit := 0
-	if index != nil {
-		limit = index.RescoreLimit
 	}
 	return rq, limit, true
 }
@@ -213,18 +225,44 @@ func applyHNSWQuerySettings(config map[string]any, index *content.VectorIndex) {
 	}
 }
 
-// ensureVectors adds missing spaces and reconciles RQ-8 limits and HNSW
+func (s *Store) runtimeIndex(sp content.GenerationSpace) (*content.VectorIndex, bool) {
+	if s.RuntimeIndex == nil {
+		return sp.Index, true
+	}
+	index := content.VectorIndex{Quantization: content.QuantizationRQ8}
+	if sp.Index != nil {
+		index = *sp.Index
+	}
+	runtime := s.RuntimeIndex(sp.ID)
+	index.EF = runtime.EF
+	index.DynamicEFMin = runtime.DynamicEFMin
+	index.DynamicEFMax = runtime.DynamicEFMax
+	index.DynamicEFFactor = runtime.DynamicEFFactor
+	sameQuantization := index.Quantization == runtime.Quantization
+	if sameQuantization {
+		index.RescoreLimit = runtime.RescoreLimit
+	}
+	// A former generation can still serve after a quantization change.
+	// Keep its live rescore limit and use the snapshot only to create a graph.
+	return &index, sameQuantization
+}
+
+// ensureVectors adds missing spaces and reconciles RQ limits and HNSW
 // query settings before caching a generation's named vectors.
 func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
+	spaces := g.Spaces
 	if !g.SpacesProjected {
-		return nil
+		if s.RuntimeIndex == nil || g.SpaceID == "" {
+			return nil
+		}
+		spaces = []content.GenerationSpace{{ID: g.SpaceID}}
 	}
 	known := s.vectors
 	if known == nil {
 		known = &sync.Map{}
 	}
 	cached := func() bool {
-		for _, sp := range g.Spaces {
+		for _, sp := range spaces {
 			if _, ok := known.Load(g.Collection + "/" + s.VectorName(g, sp.ID)); !ok {
 				return false
 			}
@@ -245,6 +283,13 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 			return nil
 		}
 	}
+	if s.LockVectorSchema != nil {
+		release, err := s.LockVectorSchema(ctx, g.Collection)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	var class map[string]any
 	if _, err := s.call(ctx, "GET", "/v1/schema/"+g.Collection, nil, &class); err != nil {
 		return err
@@ -254,35 +299,32 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 		configs = map[string]any{}
 	}
 	changed := false
-	limits := map[string]int{}
+	rescoreSettings := map[string]*content.VectorIndex{}
 	querySettings := map[string]*content.VectorIndex{}
-	for _, sp := range g.Spaces {
+	for _, sp := range spaces {
 		name := s.VectorName(g, sp.ID)
+		index, tuneRescore := s.runtimeIndex(sp)
 		if _, ok := configs[name]; !ok {
-			configs[name] = vectorConfig(sp.Metric, sp.Index)
+			configs[name] = vectorConfig(sp.Metric, index)
 			changed = true
-			if sp.Index == nil || sp.Index.Quantization == content.QuantizationRQ8 {
-				limit := 0
-				if sp.Index != nil {
-					limit = sp.Index.RescoreLimit
-				}
-				limits[name] = limit
+			if index == nil || index.Quantization != content.QuantizationNone {
+				rescoreSettings[name] = index
 			}
-			if sp.Index != nil {
-				querySettings[name] = sp.Index
+			if index != nil {
+				querySettings[name] = index
 			}
 		} else {
-			if rq, limit, ok := rq8Setting(configs[name], sp.Index); ok {
-				limits[name] = limit
+			if rq, limit, ok := rqSetting(configs[name], index); ok && tuneRescore {
+				rescoreSettings[name] = index
 				if rq["rescoreLimit"] != float64(limit) {
 					rq["rescoreLimit"] = limit
 					changed = true
 				}
 			}
-			if cfg := hnswQueryConfig(configs[name]); cfg != nil && sp.Index != nil {
-				querySettings[name] = sp.Index
-				if !hnswQuerySettingsMatch(cfg, sp.Index) {
-					applyHNSWQuerySettings(cfg, sp.Index)
+			if cfg := hnswQueryConfig(configs[name]); cfg != nil && index != nil {
+				querySettings[name] = index
+				if !hnswQuerySettingsMatch(cfg, index) {
+					applyHNSWQuerySettings(cfg, index)
 					changed = true
 				}
 			}
@@ -299,13 +341,13 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 		}
 		configs, _ = class["vectorConfig"].(map[string]any)
 	}
-	for _, sp := range g.Spaces {
+	for _, sp := range spaces {
 		name := s.VectorName(g, sp.ID)
 		if _, ok := configs[name]; !ok {
 			return errors.New("projection named vector missing")
 		}
-		if limit, check := limits[name]; check {
-			rq, _, ok := rq8Setting(configs[name], sp.Index)
+		if index, check := rescoreSettings[name]; check {
+			rq, limit, ok := rqSetting(configs[name], index)
 			if !ok || rq["rescoreLimit"] != float64(limit) {
 				return errors.New("projection named vector rescore setting differs")
 			}
@@ -317,7 +359,7 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 			}
 		}
 	}
-	for _, sp := range g.Spaces {
+	for _, sp := range spaces {
 		name := s.VectorName(g, sp.ID)
 		known.Store(g.Collection+"/"+name, true)
 	}
@@ -444,6 +486,13 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 	if !className.MatchString(collection) {
 		return errors.New("invalid projection route")
 	}
+	if s.LockVectorSchema != nil {
+		release, err := s.LockVectorSchema(ctx, collection)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
 	var existing struct {
 		VectorConfig map[string]any `json:"vectorConfig"`
 		MultiTenancy struct {
@@ -486,7 +535,7 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 		}
 		// Bootstrap owns only the legacy default. Other named vectors require
 		// their generation's recorded settings, reconciled by ensureVectors.
-		rq, wantRescore, checkRescore := rq8Setting(existing.VectorConfig[legacyVector], s.DefaultIndex)
+		rq, wantRescore, checkRescore := rqSetting(existing.VectorConfig[legacyVector], s.DefaultIndex)
 		needRescore := checkRescore && rq["rescoreLimit"] != float64(wantRescore)
 		cfg := hnswQueryConfig(existing.VectorConfig[legacyVector])
 		needQuerySettings := cfg != nil && s.DefaultIndex != nil && !hnswQuerySettingsMatch(cfg, s.DefaultIndex)
@@ -497,7 +546,7 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 			}
 			configs, _ := class["vectorConfig"].(map[string]any)
 			if needRescore {
-				rq, _, ok := rq8Setting(configs[legacyVector], s.DefaultIndex)
+				rq, _, ok := rqSetting(configs[legacyVector], s.DefaultIndex)
 				if !ok {
 					return errors.New("projection legacy vector setting changed")
 				}
@@ -517,7 +566,7 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 				return err
 			}
 			if needRescore {
-				rq, _, ok := rq8Setting(existing.VectorConfig[legacyVector], s.DefaultIndex)
+				rq, _, ok := rqSetting(existing.VectorConfig[legacyVector], s.DefaultIndex)
 				if !ok || rq["rescoreLimit"] != float64(wantRescore) {
 					return errors.New("projection legacy vector rescore setting differs")
 				}

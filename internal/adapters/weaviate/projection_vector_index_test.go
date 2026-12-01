@@ -38,10 +38,11 @@ func TestVectorNamesFromV211(t *testing.T) {
 	}
 }
 
-func TestNamedVectorDynamicEFSettings(t *testing.T) {
+func TestNamedVectorRuntimeSettings(t *testing.T) {
 	const (
 		collection = "DynamicEfTest"
 		space      = "example.space@1"
+		name       = "s_12c2659a5265a18dc19f5fb0"
 	)
 	type namedVector struct {
 		VectorIndexType   string         `json:"vectorIndexType"`
@@ -53,9 +54,13 @@ func TestNamedVectorDynamicEFSettings(t *testing.T) {
 	var mu sync.Mutex
 	class := schema{}
 	writes := 0
+	locked := false
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
 		defer mu.Unlock()
+		if r.URL.Path == "/v1/schema/"+collection && !locked {
+			t.Error("class schema request outside the deployment lock")
+		}
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/v1/schema/"+collection:
 			_ = json.NewEncoder(w).Encode(class)
@@ -74,15 +79,44 @@ func TestNamedVectorDynamicEFSettings(t *testing.T) {
 		}
 	}))
 	defer server.Close()
-	for i, index := range []content.VectorIndex{
-		{Quantization: content.QuantizationRQ8, RescoreLimit: -1, EF: -1, DynamicEFMin: 140, DynamicEFMax: 260, DynamicEFFactor: 5},
-		{Quantization: content.QuantizationRQ8, RescoreLimit: -1, EF: -1, DynamicEFMin: 160, DynamicEFMax: 420, DynamicEFFactor: 3},
-		{Quantization: content.QuantizationRQ8, RescoreLimit: -1, EF: -1},
+	g := content.Generation{
+		ID: "g1", Collection: collection, SpaceID: space, SpacesProjected: true,
+		Spaces: []content.GenerationSpace{{ID: space, Index: &content.VectorIndex{
+			Quantization: content.QuantizationRQ8, RescoreLimit: 64, EF: 256,
+		}}},
+	}
+	for i, tc := range []struct {
+		index   content.VectorIndex
+		rescore int
+	}{
+		{content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 64, EF: 256}, 64},
+		{content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 128, EF: -1, DynamicEFMin: 140, DynamicEFMax: 260, DynamicEFFactor: 5}, 128},
+		{content.VectorIndex{Quantization: content.QuantizationNone, EF: 192}, 128},
+		{content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: -1, EF: 128}, -1},
+		{content.VectorIndex{Quantization: content.QuantizationRQ8}, 0},
 	} {
+		index := tc.index
 		store := weaviate.New(server.URL)
-		g := content.Generation{
-			ID: "g1", Collection: collection, SpaceID: space, SpacesProjected: true,
-			Spaces: []content.GenerationSpace{{ID: space, Index: &index}},
+		store.LockVectorSchema = func(_ context.Context, key string) (func(), error) {
+			mu.Lock()
+			if key != collection || locked {
+				t.Errorf("unexpected schema lock for %q (already locked: %t)", key, locked)
+			}
+			locked = true
+			mu.Unlock()
+			return func() {
+				mu.Lock()
+				locked = false
+				mu.Unlock()
+			}, nil
+		}
+		if i > 0 {
+			store.RuntimeIndex = func(key string) content.VectorIndex {
+				if key != space {
+					t.Errorf("runtime lookup got key %q, want %q", key, space)
+				}
+				return index
+			}
 		}
 		_, err := store.Search(context.Background(), []retrieval.Route{{CorpusID: "c1", Generation: g}},
 			corpus.Scope{Organization: "org-1", Corpora: []string{"*"}},
@@ -91,19 +125,21 @@ func TestNamedVectorDynamicEFSettings(t *testing.T) {
 			t.Fatal(err)
 		}
 		mu.Lock()
-		updated, gotWrites := class, writes
+		updated, gotWrites, stillLocked := class, writes, locked
 		mu.Unlock()
+		if stillLocked {
+			t.Fatal("search retained the deployment schema lock")
+		}
 		if gotWrites != i+1 {
 			t.Fatalf("schema writes = %d, want %d for %+v", gotWrites, i+1, index)
 		}
-		name := store.VectorName(g, space)
 		cfg := updated.VectorConfig[name].VectorIndexConfig
 		if len(updated.VectorConfig) != 1 || cfg == nil {
 			t.Fatalf("schema vector config = %+v, want only %s", updated.VectorConfig, name)
 		}
 		rq, _ := cfg["rq"].(map[string]any)
-		if got := rq["rescoreLimit"]; got != float64(-1) {
-			t.Errorf("schema rq.rescoreLimit = %v, want -1", got)
+		if got := rq["rescoreLimit"]; got != float64(tc.rescore) || rq["bits"] != float64(8) || rq["enabled"] != true {
+			t.Errorf("schema rq = %v, want RQ-8 with rescoreLimit=%d", rq, tc.rescore)
 		}
 		for key, want := range map[string]int{
 			"ef": index.EF, "dynamicEfMin": index.DynamicEFMin,

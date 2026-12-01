@@ -1,10 +1,15 @@
 package app
 
 import (
+	"context"
 	"fmt"
 	"sort"
+	"strings"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // VectorIndexSetting is how the search index stores a space's vectors. An
@@ -22,9 +27,9 @@ type VectorIndexSetting struct {
 }
 
 // VectorIndexConfig is the deployment's vector index setting, rq-8 when
-// omitted, with overrides by space id ("<id>" or "<id>@<version>"). A change
-// applies to generations built afterwards: new Corpora, and existing ones
-// once rebuilt.
+// omitted, with overrides by space id ("<id>" or "<id>@<version>"). RQ
+// rescoring and HNSW query controls apply to existing indexes. A change in
+// quantization applies to newly built generations.
 type VectorIndexConfig struct {
 	VectorIndexSetting
 	Spaces map[string]VectorIndexSetting `json:"spaces,omitempty"`
@@ -34,12 +39,13 @@ type VectorIndexConfig struct {
 func (c VectorIndexConfig) For(key, id string) content.VectorIndex {
 	out := content.DefaultVectorIndex
 	override := c.override(key, id)
+	var rescore *int
 	for _, setting := range []VectorIndexSetting{c.VectorIndexSetting, override} {
 		if setting.Quantization != "" {
 			out.Quantization = setting.Quantization
 		}
 		if setting.RescoreLimit != nil {
-			out.RescoreLimit = *setting.RescoreLimit
+			rescore = setting.RescoreLimit
 		}
 		if setting.EF != nil {
 			out.EF = *setting.EF
@@ -55,9 +61,66 @@ func (c VectorIndexConfig) For(key, id string) content.VectorIndex {
 		}
 	}
 	if override.Quantization == content.QuantizationNone && override.RescoreLimit == nil {
+		rescore = nil
+	}
+	if rescore != nil {
+		out.RescoreLimit = *rescore
+	} else if out.Quantization != content.QuantizationRQ8 {
 		out.RescoreLimit = 0
 	}
 	return out
+}
+
+func (c VectorIndexConfig) forKey(key string) content.VectorIndex {
+	if builtin := BuiltinSpace(); key == builtin.ID {
+		return c.For(key, builtin.Name)
+	}
+	id, _, _ := strings.Cut(key, "@")
+	return c.For(key, id)
+}
+
+// projectionSpaces records the configuration that determines a new graph's
+// identity. The deployment separately supplies query-time controls to Weaviate.
+func (cfg Config) projectionSpaces(pins *plugins.PinSet) []content.RegisteredSpace {
+	spaces := cfg.DeploymentSpaces(pins)
+	for i := range spaces {
+		index := spaces[i].Index
+		index.RescoreLimit = 0
+		index.EF = 0
+		index.DynamicEFMin = 0
+		index.DynamicEFMax = 0
+		index.DynamicEFFactor = 0
+	}
+	return spaces
+}
+
+// vectorSchemaLock serializes Weaviate class updates across API and worker
+// processes. Weaviate replaces the full array of named-vector settings on PUT.
+func vectorSchemaLock(pool *pgxpool.Pool) func(context.Context, string) (func(), error) {
+	return func(ctx context.Context, collection string) (func(), error) {
+		acquire, cancelAcquire := context.WithTimeout(ctx, 15*time.Second)
+		defer cancelAcquire()
+		tx, err := pool.Begin(acquire)
+		if err != nil {
+			return nil, err
+		}
+		release := func() {
+			cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
+			defer cancel()
+			_ = tx.Rollback(cleanup)
+		}
+		// Keep the lock through the bounded Weaviate requests even when the
+		// pool's normal SQL timeout is shorter than a schema round trip.
+		if _, err := tx.Exec(acquire, "SET LOCAL transaction_timeout = 0; SET LOCAL idle_in_transaction_session_timeout = 0"); err != nil {
+			release()
+			return nil, err
+		}
+		if _, err := tx.Exec(acquire, `SELECT pg_advisory_xact_lock(hashtextextended('quivr.weaviate.vector-config:' || $1, 0))`, collection); err != nil {
+			release()
+			return nil, err
+		}
+		return release, nil
+	}
 }
 
 func (c VectorIndexConfig) override(key, id string) VectorIndexSetting {
