@@ -76,6 +76,15 @@
       "skillPath": "skills/engineering/codebase-design/SKILL.md",
       "computedHash": "5a17552cc1482f1a40124bf4e6c9dbd90ac0dbb47e71c07d47369f9e5f2ae3b5"
     },
+    "design-excalidraw-tools": {
+      "source": "The-Vibe-Company/vibe",
+      "sourceType": "github",
+      "skillPath": "skills/design-excalidraw-tools",
+      "ref": "2917b0e",
+      "license": "MIT",
+      "modified": "v0.8.0 without the gallery or evals. Quivr uses required .alt.txt, pinned local rendering and fixes from integration review. The supplied MIT notice is preserved.",
+      "computedHash": "ad4875acddded31fa5331ebc516a48d9ccd169f83b927b252a9a90c99a7317c9"
+    },
     "diagnosing-bugs": {
       "source": "mattpocock/skills",
       "sourceType": "github",
