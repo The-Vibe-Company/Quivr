@@ -600,8 +600,8 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 		return nil
 	}
 	writes := &pgx.Batch{}
-	writes.Queue(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role,companion_route_projected)
- VALUES($1,$2,$3,$4,CASE WHEN EXISTS(SELECT FROM projection_coverage WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND role='served') THEN 'evaluation' ELSE 'served' END,true) ON CONFLICT DO NOTHING`, org, seg.VersionID, g.ID, seg.ID)
+	writes.Queue(publishBaselineCoverageSQL(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role,companion_route_projected)
+ VALUES($1,$2,$3,$4,CASE WHEN EXISTS(SELECT FROM projection_coverage WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND role='served') THEN 'evaluation' ELSE 'served' END,true)`), org, seg.VersionID, g.ID, seg.ID)
 	writes.Queue(`UPDATE record_versions SET baseline_ready=true,processing='idle',error_code='',retrieval_ready_at=`+firstStep("retrieval_ready_at")+` WHERE organization=$1 AND id=$2`, org, seg.VersionID)
 	if desired == seg.VersionID {
 		writes.Queue(`UPDATE records SET current_version_id=$3 WHERE organization=$1 AND id=$2`, org, recordID, seg.VersionID)

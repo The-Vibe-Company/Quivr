@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"regexp"
@@ -1208,6 +1209,7 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 					object.Properties[itemKind] = "passage"
 				}
 				missingCompanions := map[string]any{}
+				comparison := object.Properties
 				var companions []string
 				if !item {
 					for i := range content.MaxCompanions {
@@ -1215,13 +1217,16 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 						if value, wanted := object.Properties[key].(string); wanted {
 							companions = append(companions, value)
 							if stored.Properties[key] == nil {
+								if len(missingCompanions) == 0 {
+									comparison = maps.Clone(object.Properties)
+								}
 								missingCompanions[key] = value
-								delete(object.Properties, key)
+								delete(comparison, key)
 							}
 						}
 					}
 				}
-				if sameProperties(stored.Properties, object.Properties) {
+				if sameProperties(stored.Properties, comparison) {
 					if len(missingCompanions) > 0 {
 						mediaType, _ := object.Properties[sourceMediaTypeProperty].(string)
 						owner, _ := object.Properties[projectionPluginProperty].(string)

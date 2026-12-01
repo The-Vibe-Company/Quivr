@@ -1,8 +1,9 @@
 package postgres
 
 // The accepted command retains verified companions in input order, including
-// for Versions published before companion routing. Normalized Parts may have
-// different roles and contain other Blobs.
+// for Versions published before companion routing. History retention only
+// clears commands for Versions that cannot serve again (deadVersionSQL).
+// Normalized Parts may have different roles and contain other Blobs.
 func companionMediaTypesSQL(revision string) string {
 	companion := revision + ".command->'companions'"
 	return `CASE WHEN jsonb_typeof(` + companion + `)='array' THEN ARRAY(
@@ -55,4 +56,13 @@ func servingCoverageOwnerSQL(routing, revision, coverage, generationID string) s
  AND old_owner.plugin_id=selected.source_owner AND NOT old_owner.companion_route_projected)
  THEN selected.source_owner ELSE selected.owner END FROM (SELECT ` + routedOwnerSQL(routing, revision) + ` AS owner,
  ` + sourceOwnerSQL(routing, revision) + ` AS source_owner) selected)`
+}
+
+// A baseline replay has already published the anchor. Mark only the same
+// cut as companion-aware, while preserving either kind of insert conflict.
+func publishBaselineCoverageSQL(insert string) string {
+	return `WITH inserted AS (` + insert + ` ON CONFLICT DO NOTHING RETURNING 1)
+ UPDATE projection_coverage SET companion_route_projected=true
+ WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND segmentation_id=$4
+ AND NOT companion_route_projected AND NOT EXISTS(SELECT FROM inserted)`
 }

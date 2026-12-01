@@ -84,9 +84,10 @@ func queueServingProjection(ctx context.Context, tx pgx.Tx, org, versionID strin
  JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("r.organization", "r.corpus_id")+`
  JOIN active_pipeline_plan a ON true JOIN plugin_registrations pr ON pr.plugin_id=`+routedOwnerSQL("g.ingestion_routing", "ar")+`
  JOIN pipeline_plan_roles rr ON rr.plan_id=a.plan_id AND rr.registration_id=pr.id AND rr.role='ingestion:'||pr.plugin_id
- WHERE v.organization=$1 AND v.id=$2 AND (r.desired_version_id=v.id OR r.current_version_id=v.id) AND (NOT v.baseline_ready OR v.enrichment_error=$3 OR NOT EXISTS(
+ WHERE v.organization=$1 AND v.id=$2 AND (r.desired_version_id=v.id OR r.current_version_id=v.id) AND (NOT v.baseline_ready OR v.enrichment_error=$3 OR (pr.plugin_id<>`+sourceOwnerSQL("g.ingestion_routing", "ar")+` AND NOT EXISTS(
  SELECT FROM projection_coverage pc WHERE (pc.organization,pc.version_id,pc.generation_id,pc.plugin_id)=(v.organization,v.id,g.id,pr.plugin_id)
- ) OR EXISTS(SELECT FROM routing_coverage_gaps gap JOIN routing_switch_state st ON st.singleton AND gap.epoch=st.epoch WHERE gap.organization=r.organization AND gap.record_id=r.id AND gap.version_id=v.id)) AND NOT v.quarantined AND NOT r.withdrawn AND NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id)`, org, versionID, content.CodeRebuildRequired).Scan(&job.RecordID, &job.GenerationID, &job.PluginID, &job.RegistrationID, &job.PlanID, &registration.Version, &registration.Endpoint, &registration.ManifestDigest, &registration.Manifest, &settings, &recipe, &provenance, &generationSpaces, &modelSelection)
+ AND pc.role='served' AND pc.companion_route_projected
+ )) OR EXISTS(SELECT FROM routing_coverage_gaps gap JOIN routing_switch_state st ON st.singleton AND gap.epoch=st.epoch WHERE gap.organization=r.organization AND gap.record_id=r.id AND gap.version_id=v.id)) AND NOT v.quarantined AND NOT r.withdrawn AND NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id)`, org, versionID, content.CodeRebuildRequired).Scan(&job.RecordID, &job.GenerationID, &job.PluginID, &job.RegistrationID, &job.PlanID, &registration.Version, &registration.Endpoint, &registration.ManifestDigest, &registration.Manifest, &settings, &recipe, &provenance, &generationSpaces, &modelSelection)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -388,7 +389,7 @@ func (s ServingProjectionStore) coverServingProjectionAttempt(ctx context.Contex
 	if _, err = tx.Exec(ctx, `UPDATE projection_coverage SET role='evaluation' WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND role='served' AND plugin_id<>$4`, j.Organization, j.VersionID, g.ID, j.PluginID); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(ctx, `UPDATE projection_coverage SET role='served' WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND plugin_id=$4`, j.Organization, j.VersionID, g.ID, j.PluginID); err != nil {
+	if _, err = tx.Exec(ctx, `UPDATE projection_coverage SET role='served',companion_route_projected=true WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND plugin_id=$4`, j.Organization, j.VersionID, g.ID, j.PluginID); err != nil {
 		return err
 	}
 	if err = resolveRoutingGap(ctx, tx, j.Organization, j.VersionID, g.ID, j.PluginID); err != nil {

@@ -37,8 +37,9 @@ document first, then uses the first explicitly routed companion in command
 order. If neither matches, Quivr uses the default ingestion plugin.
 See [Ingestion routing](/reference/configuration#ingestion-routing).
 
-After upgrading and configuring the routes, rebuild the Corpus or re-ingest
-existing pairs to generate their image vectors.
+For an upgrade, run `quivr migrate` from the new build before deploying the
+new API and workers. After configuring the routes, rebuild the Corpus or
+re-ingest existing pairs to generate their image vectors.
 
 ## Configure the connector
 

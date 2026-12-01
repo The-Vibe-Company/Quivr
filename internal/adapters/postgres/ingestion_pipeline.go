@@ -184,7 +184,7 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 				group.records[guard.record] = true
 			}
 		} else {
-			writes.Queue(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,companion_route_projected) VALUES($1,$2,$3,$4,true) ON CONFLICT DO NOTHING`, group.organization, seg.VersionID, g.ID, seg.ID)
+			writes.Queue(publishBaselineCoverageSQL(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,companion_route_projected) VALUES($1,$2,$3,$4,true)`), group.organization, seg.VersionID, g.ID, seg.ID)
 			writes.Queue(`UPDATE record_versions SET baseline_ready=true,processing='idle',error_code='',retrieval_ready_at=`+firstStep("retrieval_ready_at")+` WHERE organization=$1 AND id=$2`, group.organization, seg.VersionID)
 			if guard.desired == seg.VersionID {
 				writes.Queue(`UPDATE records SET current_version_id=$3 WHERE organization=$1 AND id=$2`, group.organization, guard.record, seg.VersionID)

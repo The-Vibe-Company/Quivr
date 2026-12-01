@@ -209,17 +209,23 @@ func TestCompanionIngestionRoutesToImageSpace(t *testing.T) {
 	}
 	old, oldSeg := legacyBaseline("before-upgrade")
 	legacy, legacySeg := legacyBaseline("before-upgrade-with-evaluation")
-	version, err := contents.ProcessingVersion(ctx, scope.Organization, legacy.ID)
-	if err != nil {
-		t.Fatal(err)
+	seedEvaluation := func(receipt string) content.Segmentation {
+		t.Helper()
+		version, err := contents.ProcessingVersion(ctx, scope.Organization, receipt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seg, data, err := processor.Plugin.FillIndependent(ctx, scope.Organization, c.ID, version, []string{imageSpace})
+		if err != nil || len(data) != 1 {
+			t.Fatalf("setup: create an evaluation projection for receipt %s: %+v (%v)", receipt, data, err)
+		}
+		if err = store.CoverEvaluation(ctx, scope.Organization, g, seg, []content.Embedding{data[0].Artifact}); err != nil {
+			t.Fatal(err)
+		}
+		return seg
 	}
-	evaluationSeg, evaluationData, err := processor.Plugin.FillIndependent(ctx, scope.Organization, c.ID, version, []string{imageSpace})
-	if err != nil || len(evaluationData) != 1 {
-		t.Fatalf("setup: create an evaluation projection for receipt %s: %+v (%v)", legacy.ID, evaluationData, err)
-	}
-	if err = store.CoverEvaluation(ctx, scope.Organization, g, evaluationSeg, []content.Embedding{evaluationData[0].Artifact}); err != nil {
-		t.Fatal(err)
-	}
+	seedEvaluation(old.ID)
+	evaluationSeg := seedEvaluation(legacy.ID)
 	if _, err = pool.Exec(ctx, `UPDATE projection_coverage SET companion_route_projected=false WHERE organization=$1 AND version_id=ANY($2)`,
 		scope.Organization, []string{oldSeg.VersionID, legacySeg.VersionID}); err != nil {
 		t.Fatal(err)
@@ -250,7 +256,9 @@ func TestCompanionIngestionRoutesToImageSpace(t *testing.T) {
 	}
 	candidates := []content.Candidate{{SegmentID: oldSeg.Segments[0].ID, GenerationID: g.ID}, {SegmentID: newSeg.Segments[0].ID, GenerationID: g.ID}}
 	hits, err := store.Hydrate(ctx, scope, candidates)
-	if err != nil || len(hits) != 1 || hits[1].SpaceID != imageSpace || hits[1].EmbeddingID == "" {
+	// Hydrate keys hits by their original candidate index.
+	imageHit, found := hits[1]
+	if err != nil || len(hits) != 1 || !found || imageHit.SpaceID != imageSpace || imageHit.EmbeddingID == "" {
 		t.Fatalf("serving handoff coverage: %+v (%v), want only the image projection", hits, err)
 	}
 }
