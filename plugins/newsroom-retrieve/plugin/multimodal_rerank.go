@@ -29,6 +29,8 @@ import (
 // document. The VLM's yes/no logit margins replace the text margins of those
 // photos before the shared confidence-gated blend; a VLM error or timeout keeps
 // the text margins (graceful fallback). Image-to-Image (Path A) never calls it.
+// The opt-in short-caption cascade knobs (image-only routing, image-only
+// bridge, VLM/text blend) are described in short_caption.go.
 const (
 	defaultRerankMultimodalTopK      = 20
 	defaultRerankMultimodalTimeoutMS = 500
@@ -80,8 +82,26 @@ func (c configuration) multimodalBridgeEnabled() bool { return c.RerankMultimoda
 // in logit space (the margins are used as they are, or bridged when the bridge
 // is set), or the affine bridge is configured. The text reranker pass over those photos is then redundant and
 // is skipped (they are text-scored only if the multimodal call fails).
+//
+// A blend (rerank_multimodal_alpha < 1) needs the text margins of the VLM
+// photos, so they are then always text-scored.
 func (c configuration) multimodalReplacesText(allScoredAreVLMPhotos bool) bool {
+	if c.multimodalBlendEnabled() {
+		return false
+	}
 	return (allScoredAreVLMPhotos && c.RerankScoreSpace == "logit") || c.multimodalBridgeEnabled()
+}
+
+// multimodalBlendEnabled reports whether bridged image+text VLM margins are
+// blended with the text reranker margins (rerank_multimodal_alpha < 1).
+func (c configuration) multimodalBlendEnabled() bool {
+	return c.multimodalBridgeEnabled() && c.RerankMultimodalAlpha < 1
+}
+
+// multimodalIOBridgeEnabled reports whether image-only VLM margins get their
+// own affine bridge (rerank_multimodal_io_scale > 0).
+func (c configuration) multimodalIOBridgeEnabled() bool {
+	return c.multimodalBridgeEnabled() && c.RerankMultimodalIOScale > 0
 }
 
 // validateMultimodal applies defaults and bounds to the multimodal knobs.
@@ -129,10 +149,13 @@ func multimodalCandidates(req *quivrplugin.SearchRequest, cfg configuration, win
 	return out
 }
 
-// multimodalResult is the outcome of one multimodal rerank call.
+// multimodalResult is the outcome of one multimodal rerank call. imageOnly
+// holds the photos the VLM scored on their image alone (see
+// callMultimodalReranker).
 type multimodalResult struct {
-	margins map[*recordBundle]float64
-	err     error
+	margins   map[*recordBundle]float64
+	imageOnly map[*recordBundle]bool
+	err       error
 }
 
 // startMultimodalRerank scores photos on the VLM endpoint in the background,
@@ -146,16 +169,23 @@ func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration,
 	go func() {
 		callCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.RerankMultimodalTimeoutMS)*time.Millisecond)
 		defer cancel()
-		margins, err := r.callMultimodalReranker(callCtx, cfg, query, photos)
+		margins, imageOnly, err := r.callMultimodalReranker(callCtx, cfg, query, photos)
 		if err != nil {
 			ch <- multimodalResult{err: err}
 			return
 		}
 		out := make(map[*recordBundle]float64, len(photos))
+		var imgOnly map[*recordBundle]bool
 		for i, b := range photos {
 			out[b] = margins[i]
+			if imageOnly[i] {
+				if imgOnly == nil {
+					imgOnly = make(map[*recordBundle]bool)
+				}
+				imgOnly[b] = true
+			}
 		}
-		ch <- multimodalResult{margins: out}
+		ch <- multimodalResult{margins: out, imageOnly: imgOnly}
 	}()
 	return ch
 }
@@ -163,7 +193,8 @@ func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration,
 type multimodalDocument struct {
 	Text        string `json:"text,omitempty"`
 	ImageBase64 string `json:"image_base64"`
-	// WeakCaption flags a short caption that says nothing about the query.
+	// WeakCaption flags a short caption that says nothing about the query,
+	// or (rerank_multimodal_short_cap_io_runes) any caption that short.
 	// An endpoint deployed with MM_WEAK_CAPTION_IMAGE_ONLY=on scores such a
 	// photo on its pixels alone, because a generic caption anchors even a VLM
 	// on its text. Other endpoints score it with the caption as usual.
@@ -192,7 +223,7 @@ func buildMultimodalRequest(cfg configuration, query string, photos []*recordBun
 				if queryStems == nil {
 					queryStems = tokenSetOf(query)
 				}
-				docs[i].WeakCaption = weakPhotoCaption(b, queryStems)
+				docs[i].WeakCaption = weakPhotoCaption(b, queryStems) || cfg.shortCaptionImageOnly(b)
 			}
 		}
 	}
@@ -233,56 +264,98 @@ func weakPhotoCaption(b *recordBundle, queryStems map[string]bool) bool {
 }
 
 // callMultimodalReranker posts the photos to the VLM endpoint and returns their
-// yes/no logit margins in photo order.
-func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration, query string, photos []*recordBundle) ([]float64, error) {
-	body, err := json.Marshal(buildMultimodalRequest(cfg, query, photos))
+// yes/no logit margins in photo order, and which photos were scored on their
+// image alone: those the endpoint reports in "image" mode when every result
+// carries a mode, else (older endpoints) those sent without text.
+func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration, query string, photos []*recordBundle) ([]float64, []bool, error) {
+	mmReq := buildMultimodalRequest(cfg, query, photos)
+	body, err := json.Marshal(mmReq)
 	if err != nil {
-		return nil, errors.New("could not encode multimodal reranker request")
+		return nil, nil, errors.New("could not encode multimodal reranker request")
 	}
+	margins, modes, err := r.postMultimodal(ctx, cfg, body, len(photos))
+	if err != nil {
+		return nil, nil, err
+	}
+	imageOnly := make([]bool, len(photos))
+	for i := range imageOnly {
+		if modes != nil {
+			imageOnly[i] = modes[i] == "image"
+		} else {
+			imageOnly[i] = mmReq.Documents[i].Text == ""
+		}
+	}
+	return margins, imageOnly, nil
+}
+
+// postMultimodal sends one encoded request and decodes the n margins (logit
+// space) and, when every result reports one, the per-document scoring modes.
+func (r retriever) postMultimodal(ctx context.Context, cfg configuration, body []byte, n int) ([]float64, []string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.RerankMultimodalEndpoint, bytes.NewReader(body))
 	if err != nil {
-		return nil, errors.New("could not construct multimodal reranker request")
+		return nil, nil, errors.New("could not construct multimodal reranker request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	if r.apiKey != "" {
 		if req.URL.Scheme != "https" {
-			return nil, errors.New("multimodal reranker authentication requires HTTPS")
+			return nil, nil, errors.New("multimodal reranker authentication requires HTTPS")
 		}
 		req.Header.Set("Authorization", "Bearer "+r.apiKey)
 	}
 	resp, err := r.client.Do(req)
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, errMultimodalTimeout
+			return nil, nil, errMultimodalTimeout
 		}
-		return nil, errors.New("multimodal reranker request failed")
+		return nil, nil, errors.New("multimodal reranker request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("multimodal reranker returned HTTP %d", resp.StatusCode)
+		return nil, nil, fmt.Errorf("multimodal reranker returned HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRerankResponseBytes+1))
 	if err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, errMultimodalTimeout
+			return nil, nil, errMultimodalTimeout
 		}
-		return nil, errors.New("multimodal reranker read failed")
+		return nil, nil, errors.New("multimodal reranker read failed")
 	}
 	if len(raw) > maxRerankResponseBytes {
-		return nil, errors.New("multimodal reranker response exceeds size limit")
+		return nil, nil, errors.New("multimodal reranker response exceeds size limit")
 	}
-	rs, err := decodeRerankScoresFull(raw, "tei", len(photos))
+	rs, err := decodeRerankScoresFull(raw, "tei", n)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Margins are always compared in logit space: raw_score when present.
-	return rs.logitSpace(), nil
+	return rs.logitSpace(), decodeMultimodalModes(raw, n), nil
 }
 
-// applyMultimodalMargins overlays VLM margins on the scores of the documents
-// (head followed by band) the text reranker scored, and reports how many it
-// replaced.
+// decodeMultimodalModes returns the "mode" of each result of a validated
+// multimodal response by document index, or nil when any result lacks one.
+// Indices were already checked by decodeRerankScoresFull.
+func decodeMultimodalModes(raw []byte, n int) []string {
+	var results []struct {
+		Index *int    `json:"index"`
+		Mode  *string `json:"mode"`
+	}
+	if json.Unmarshal(raw, &results) != nil || len(results) != n {
+		return nil
+	}
+	modes := make([]string, n)
+	for _, e := range results {
+		if e.Index == nil || *e.Index < 0 || *e.Index >= n || e.Mode == nil {
+			return nil
+		}
+		modes[*e.Index] = *e.Mode
+	}
+	return modes
+}
+
+// applyMultimodalResult overlays the VLM margins of res on the scores of the
+// documents (head followed by band) the text reranker scored, and reports how
+// many it replaced.
 //
 // The two models' margins have different scales, so they are standardized per
 // reranker before pooling: when every scored document is a VLM-scored photo
@@ -296,9 +369,17 @@ func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration
 // rerank_multimodal_scale is set, every VLM margin m instead maps to
 // scale*m + bias in every case, photo-only or mixed: a calibrated bridge onto
 // the text reranker's configured scale that needs no text score at all.
+// With the bridge, two opt-in refinements apply in both score spaces and in
+// every pool: rerank_multimodal_io_scale > 0 maps the margins of photos the
+// VLM scored image-only (their logit scale differs from image+text) to
+// io_scale*m + io_bias instead, and rerank_multimodal_alpha < 1 blends each
+// bridged image+text margin with the photo's text margin,
+// alpha*bridged + (1-alpha)*text. Image-only margins are never blended: the
+// caption the text reranker judged is the one that was set aside.
 // Every replaced photo is marked MultimodalScored.
-func applyMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, margins map[*recordBundle]float64) int {
-	n := overlayMultimodalMargins(cfg, scored, scores, margins)
+func applyMultimodalResult(cfg configuration, scored []*recordBundle, scores []float64, res multimodalResult) int {
+	margins := res.margins
+	n := overlayMultimodalMargins(cfg, scored, scores, margins, res.imageOnly)
 	if n > 0 {
 		for _, b := range scored {
 			if _, ok := margins[b]; ok {
@@ -309,7 +390,7 @@ func applyMultimodalMargins(cfg configuration, scored []*recordBundle, scores []
 	return n
 }
 
-func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, margins map[*recordBundle]float64) int {
+func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, margins map[*recordBundle]float64, imageOnly map[*recordBundle]bool) int {
 	if len(margins) == 0 || len(scored) != len(scores) {
 		return 0
 	}
@@ -330,7 +411,16 @@ func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores 
 	// raw logits in score (see logitSpace), where a sigmoid would be wrong.
 	if cfg.multimodalBridgeEnabled() {
 		for _, i := range idx {
-			scores[i] = cfg.RerankMultimodalScale*margins[scored[i]] + cfg.RerankMultimodalBias
+			b := scored[i]
+			if imageOnly[b] && cfg.multimodalIOBridgeEnabled() {
+				scores[i] = cfg.RerankMultimodalIOScale*margins[b] + cfg.RerankMultimodalIOBias
+				continue
+			}
+			bridged := cfg.RerankMultimodalScale*margins[b] + cfg.RerankMultimodalBias
+			if cfg.multimodalBlendEnabled() && !imageOnly[b] {
+				bridged = cfg.RerankMultimodalAlpha*bridged + (1-cfg.RerankMultimodalAlpha)*scores[i]
+			}
+			scores[i] = bridged
 		}
 		return len(idx)
 	}

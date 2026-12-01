@@ -44,6 +44,12 @@ type mmServer struct {
 	delay    time.Duration
 	score    func(photo int) float64
 	authSeen []string
+	// weakImageOnly mimics an endpoint deployed with
+	// MM_WEAK_CAPTION_IMAGE_ONLY=on: weak_caption documents report mode
+	// "image". Documents without text always do.
+	weakImageOnly bool
+	// noModes mimics an older endpoint whose results carry no mode.
+	noModes bool
 }
 
 func newMMServer(t *testing.T, score func(photo int) float64) *mmServer {
@@ -55,7 +61,7 @@ func newMMServer(t *testing.T, score func(photo int) float64) *mmServer {
 		m.mu.Lock()
 		m.bodies = append(m.bodies, body)
 		m.authSeen = append(m.authSeen, r.Header.Get("Authorization"))
-		status, delay := m.status, m.delay
+		status, delay, weakImageOnly, noModes := m.status, m.delay, m.weakImageOnly, m.noModes
 		m.mu.Unlock()
 		if delay > 0 {
 			select {
@@ -71,14 +77,27 @@ func newMMServer(t *testing.T, score func(photo int) float64) *mmServer {
 		docs, _ := body["documents"].([]any)
 		out := make([]map[string]any, len(docs))
 		for i, d := range docs {
-			raw, _ := base64.StdEncoding.DecodeString(d.(map[string]any)["image_base64"].(string))
+			doc := d.(map[string]any)
+			raw, _ := base64.StdEncoding.DecodeString(doc["image_base64"].(string))
 			margin := m.score(int(raw[len(raw)-1]))
-			out[i] = map[string]any{"index": i, "score": 0.5, "raw_score": margin, "mode": "image_text"}
+			out[i] = map[string]any{"index": i, "score": 0.5, "raw_score": margin}
+			if !noModes {
+				out[i]["mode"] = "image_text"
+				if text, _ := doc["text"].(string); text == "" || (weakImageOnly && doc["weak_caption"] == true) {
+					out[i]["mode"] = "image"
+				}
+			}
 		}
 		_ = json.NewEncoder(w).Encode(out)
 	}))
 	t.Cleanup(m.srv.Close)
 	return m
+}
+
+// applyMultimodalMargins applies margins without any image-only photo, as a
+// response without modes from text-carrying documents would.
+func applyMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, margins map[*recordBundle]float64) int {
+	return applyMultimodalResult(cfg, scored, scores, multimodalResult{margins: margins})
 }
 
 func (m *mmServer) calls() int {
@@ -469,14 +488,14 @@ func TestCallMultimodalRerankerSendsAspects(t *testing.T) {
 	cfg := mmConfig(t, "http://text.example.invalid/rerank", mm.srv.URL, "")
 	r := retriever{client: newRerankHTTPClient()}
 	photos := captionedPhotos("Singer Lena Varga poses for a portrait in her studio.", "A portrait of a fisherman at dawn.")
-	margins, err := r.callMultimodalReranker(context.Background(), cfg, "Lena Varga portrait", photos)
+	margins, _, err := r.callMultimodalReranker(context.Background(), cfg, "Lena Varga portrait", photos)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(margins) != 2 || margins[0] != 0 || margins[1] != 1 {
 		t.Fatalf("unexpected margins %v", margins)
 	}
-	if _, err := r.callMultimodalReranker(context.Background(), cfg, "harbour storm", photos); err != nil {
+	if _, _, err := r.callMultimodalReranker(context.Background(), cfg, "harbour storm", photos); err != nil {
 		t.Fatal(err)
 	}
 	mm.mu.Lock()

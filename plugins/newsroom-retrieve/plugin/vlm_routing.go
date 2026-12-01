@@ -412,8 +412,9 @@ func selectMultimodalPhotos(
 // shouldSkipMultimodal implements the opt-in conditional VLM skip
 // (rerank_multimodal_skip_4b_margin): after the text reranker scores head,
 // skip the VLM call when the text reranker already returns high-confidence
-// top-3 photo caption margins >= threshold and no reserved pure-visual
-// candidate disagrees with the text verdict.
+// top-3 photo caption margins >= threshold, no reserved pure-visual
+// candidate disagrees with the text verdict, and the short-caption trigger
+// (rerank_multimodal_short_cap_trigger_runes) does not fire.
 func shouldSkipMultimodal(
 	head []*recordBundle,
 	headScores []float64,
@@ -443,6 +444,9 @@ func shouldSkipMultimodal(
 	sort.Sort(sort.Reverse(sort.Float64Slice(photoScores)))
 	need := min(multimodalSkipRequiredTopConfidenceN, len(photoScores))
 	if photoScores[need-1] < cfg.RerankMultimodalSkip4BMargin {
+		return false
+	}
+	if shortCaptionVLMTrigger(head, mmPhotos, pureVisual, cfg) {
 		return false
 	}
 

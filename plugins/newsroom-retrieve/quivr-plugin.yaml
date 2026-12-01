@@ -618,6 +618,56 @@ configuration:
           type: string
           maxLength: 128
         description: Optional operator-supplied phrase list folded and matched against title and opening lead for the structural genre prior (empty by default).
+      visual_regions:
+        type: array
+        minItems: 1
+        maxItems: 3
+        items:
+          type: string
+          enum: [full, joint, visual_full]
+        description: Opt-in region labels of the Text-to-Image visual legs (unset keeps every segment except the four visual_crop_* corners, including unlabelled ones). When set, those legs keep only segments with one of these regions (full = visual_full whole image, joint = joint image+text), e.g. [full, joint] or [full]; unlabelled segments are dropped. Image-to-Image legs are unaffected and keep the crops.
+      rerank_multimodal_short_cap_io_runes:
+        type: integer
+        minimum: 0
+        maximum: 4000
+        default: 0
+        description: Opt-in short-caption image-only routing (0 disables). Above 0, a VLM photo whose caption has at most this many runes is flagged weak_caption, so an endpoint deployed with MM_WEAK_CAPTION_IMAGE_ONLY=on scores it on its pixels alone in the same VLM call.
+      rerank_multimodal_short_cap_trigger_runes:
+        type: integer
+        minimum: 0
+        maximum: 4000
+        default: 0
+        description: Opt-in query-level VLM trigger for rerank_multimodal_skip_4b_margin (0 disables). Above 0, the VLM is never skipped while a photo it would score has a caption of at most this many runes and a pure-visual z-score of at least rerank_multimodal_short_cap_trigger_vis_z.
+      rerank_multimodal_short_cap_trigger_vis_z:
+        type: number
+        minimum: -10
+        maximum: 10
+        default: 0
+        description: Pure-visual cosine z-score (over the reranked head's photos) a short-caption photo needs to fire rerank_multimodal_short_cap_trigger_runes.
+      rerank_multimodal_io_scale:
+        type: number
+        minimum: 0
+        maximum: 30
+        default: 0
+        description: Opt-in affine bridge for image-only VLM margins (0 uses rerank_multimodal_scale for them too; requires rerank_multimodal_scale > 0). Above 0, a margin m of a photo the VLM scored on its image alone (reported mode image, or sent without text) becomes rerank_multimodal_io_scale * m + rerank_multimodal_io_bias, as image-only logits have their own scale.
+      rerank_multimodal_io_bias:
+        type: number
+        minimum: -30
+        maximum: 30
+        default: 0
+        description: Offset of the image-only affine bridge (see rerank_multimodal_io_scale).
+      rerank_multimodal_alpha:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 1
+        description: Blend of the bridged VLM margin with the text reranker margin for image+text VLM photos, alpha * bridged + (1 - alpha) * text (1 replaces the text margin; below 1 requires rerank_multimodal_scale > 0 and keeps the VLM photos in the text reranker call). Image-only margins are never blended.
+      rerank_captionless_vlm_weight:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0
+        description: Opt-in z-score blend weight of the VLM verdict for pixel-only VLM photos (0 disables). Above 0, a VLM-scored captionless photo gets w * z(rerank) + (1 - w) * z(stage1) instead of its caption-length weighted blend, and a captioned photo the VLM scored image-only gets it when that lifts the photo.
     if:
       properties:
         rerank_protocol:
