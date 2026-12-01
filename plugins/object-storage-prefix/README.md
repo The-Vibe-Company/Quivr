@@ -2,6 +2,8 @@
 
 Streams individual objects (text, XML, documents, images) under an S3-compatible prefix through Quivr attachment upload grants with resumable checkpoints.
 
+See the [prefix plugin page](https://docs.quivr.thevibecompany.co/plugins/object-storage-prefix) for setup and a photo pairing recipe.
+
 ## Modes
 
 - `key` (default): streams objects in lexicographic key order using `ListObjectsV2` `StartAfter`. Best for append-only, backfilled, or large prefixes.

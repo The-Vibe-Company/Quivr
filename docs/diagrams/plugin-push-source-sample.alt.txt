@@ -1,0 +1,1 @@
+The push sample receives text records from a script so Quivr can read and index them.

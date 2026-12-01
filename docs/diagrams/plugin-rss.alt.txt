@@ -1,0 +1,1 @@
+The RSS plugin brings feed entries into Quivr to be read and indexed for search and alerts.

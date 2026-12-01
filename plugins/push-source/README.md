@@ -16,5 +16,5 @@ The fixture covers an accepted record and a refused blank record. Contract Runne
 checks plugin handling; the engine owns token authentication. Send a stable `key`
 and a new `revision` whenever source content changes.
 
-See [Receive pushed records](https://docs.quivr.thevibecompany.co/plugins/push-source)
-for pinning, token creation, delivery and reading the resulting Record.
+See [the push source sample](https://docs.quivr.thevibecompany.co/plugins/push-source-sample)
+for local setup, token creation, delivery and reading the resulting Record.

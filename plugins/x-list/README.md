@@ -3,7 +3,7 @@
 The first-party connector plugin behind the `x_list` kind: it polls the posts
 of one X list through the X API v2 and withdraws posts deleted or made
 protected at the source. The operator guide is
-[X lists](https://docs.quivr.thevibecompany.co/guides/connect-a-source#x-lists); this page is for people who
+[X lists](https://docs.quivr.thevibecompany.co/plugins/x-list); this page is for people who
 build, test or pin the plugin.
 
 - **Built only on the Go SDK** ([sdks/go](../../sdks/go/README.md)), as its own

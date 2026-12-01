@@ -9,29 +9,42 @@ import { plugin } from "/snippets/plugins/connector.object_storage_archive.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+The archive plugin extracts files from archives so Quivr can read and index them.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/plugin-object-storage-archive.png" alt="The archive plugin brings individual files from bucket archives into Quivr to be read and indexed." />
+  <img className="hidden dark:block" src="/images/diagrams/plugin-object-storage-archive-dark.png" alt="The archive plugin brings individual files from bucket archives into Quivr to be read and indexed." />
+</Frame>
 
 ## What it does
 
-Use it to import files packaged in ZIP or tar.gz archives. Use the prefix source for files stored individually in a bucket.
+Import files from ZIP or tar.gz archives in an S3-compatible bucket. Quivr collects the files inside each archive so they can be processed individually.
 
 ## Before you start
 
-Put the finished archives under a bucket prefix. Have credentials that can list the prefix and read the archive objects.
+- Put finished archives under one bucket prefix (the start of an object key, such as `inbox/`). The plugin imports in lexicographic order by object key. Pad numbers with leading zeros, such as `archive-0002.zip` and `archive-0010.zip`, so numerical order matches key order.
+- Have credentials with permission to list the prefix and read the objects. Supply `access_key_id` and `secret_access_key` as instance credentials, plus `session_token` for temporary credentials. The plugin does not read ambient AWS credentials.
+- Choose a collection (a Corpus in the API) and make sure Quivr can read the files inside the archives. Use an API key with `connectors:read`, `connectors:write`, `content:read` and `search:query` for the collection.
+- Set `credential_key` in your Quivr deployment so it can store the storage credential.
 
 ## Enable it
 
 <Steps>
-  <Step title="Create an archive source">
-    Follow [Import an archive](/guides/connect-a-source#import-archives) to create an `object_storage_archive` instance for the bucket and prefix.
+  <Step title="Find the archive source">
+    Look for `object_storage_archive` in `GET /v0/connector-kinds`. If it is missing, [pin the plugin](/operate/manage-plugins#pin-a-plugin).
+  </Step>
+  <Step title="Create an instance">
+    Follow [Import an archive](/guides/connect-a-source#configure-and-start-the-source). Set the bucket, prefix, region and media type of the files inside the archive. Include the storage credential in `credential.secret` in the same request.
   </Step>
 </Steps>
 
 ## Use it
 
-### Import selected archive members
+### Import only the files you need
 
-Set `media_type` for the files and use `archive_patterns` or `member_pattern` to select the archive objects or the files within them.
+For ZIP archives containing XML files, set `archive_patterns` to `["**/*.zip"]`, `member_pattern` to `"**/*.xml"` and `media_type` to `"application/xml"`. The first pattern matches bucket keys. The second matches paths inside each archive. Set a media type supported by the plugin that will read your files.
+
+If the same document appears in more than one archive, follow [Choose the member identity](/guides/connect-a-source#choose-the-member-identity) to give its revisions the same record key and the right order. [Check import progress](/guides/connect-a-source#read-progress-and-resume) before looking for the files in your collection.
 
 ## Settings
 
@@ -39,12 +52,19 @@ Set `media_type` for the files and use `archive_patterns` or `member_pattern` to
 
 ## What it produces
 
-Matching files inside the archives become records with their original content.
+For each matching file, the plugin submits the original bytes. Quivr uses the configured media type to decide how to read the file.
 
 ## Limits and troubleshooting
 
-Keep the archive objects immutable. Check the prefix and patterns if expected files are missing.
+| Symptom | What to check |
+| --- | --- |
+| An archive is missing from the import | Check the prefix and patterns. New keys must sort after the latest archive key the instance has saved, including an archive in progress. |
+| `archive_changed` or `archive_missing` | Restore the original archive at the same key with its original ETag, the tag supplied by the storage service. |
+| `zip_directory_too_large` | Use tar.gz if the ZIP directory exceeds 4 MiB or 100,000 entries. |
+
+Use a separate instance to import a replacement archive or an earlier range. Choose a prefix or pattern that selects only those archives.
 
 ## Related plugins
 
-[Object storage prefix](/plugins/object-storage-prefix) · [NewsML-G2](/plugins/newsml-g2)
+- [Object storage prefix](/plugins/object-storage-prefix) for files stored individually.
+- [NewsML-G2](/plugins/newsml-g2) to read NewsML-G2 files inside an archive.
