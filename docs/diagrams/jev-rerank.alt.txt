@@ -1,0 +1,1 @@
+Jev reranks Core search's shortlist before Quivr returns the results.

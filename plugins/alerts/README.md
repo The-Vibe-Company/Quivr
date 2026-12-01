@@ -1,5 +1,7 @@
 # alerts
 
+[Public plugin guide](https://docs.quivr.thevibecompany.co/plugins/alerts).
+
 Quivr's first-party alert rules, a `subscription` plugin built with the
 [Python Plugin SDK](../../sdks/python/README.md). A Subscription pinned to
 `{"plugin_id": "alerts", "version": "0.4.0"}` gets a Match when a new article

@@ -9,29 +9,44 @@ import { plugin } from "/snippets/plugins/jev.rerank.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+Jev takes a shortlist from Core search and scores how well each passage answers your query.
+
+<div style={{ maxWidth: "30rem" }}>
+  <Frame>
+    <img className="block dark:hidden" src="/images/diagrams/jev-rerank.png" alt="Jev reranks Core search's shortlist before Quivr returns the results." />
+    <img className="hidden dark:block" src="/images/diagrams/jev-rerank-dark.png" alt="Jev reranks Core search's shortlist before Quivr returns the results." />
+  </Frame>
+</div>
 
 ## What it does
 
-Use it when you want Jev to refine hybrid search results. Use [Core search](/plugins/core-retrieve) for a single ranking pass.
+Use Jev to give hybrid search a second ranking pass (reranking). Quivr first finds keyword and meaning matches, then sends the query and shortlisted passages to TypeSafe's paid Jev service.
 
 ## Before you start
 
-Get a TypeSafe API key and a collection with working hybrid search.
+Keep `core.retrieve/default` available and have a collection with working hybrid search. Use an API key with `content:read` and `search:query` on that collection. Paid reranking needs a TypeSafe API key.
 
 ## Enable it
 
 <Steps>
-  <Step title="Enable the deep profile">
-    Follow [Rerank with Jev](/operate/search-profiles#re-rank-with-jev) to configure the plugin and profile.
+  <Step title="Start and pin Jev">
+    On Railway, set `QUIVR_DEMO_JEV_RERANK=1` on both the API and worker services. Set `TYPESAFE_API_KEY` on the API service, which passes it to Jev, and redeploy both services. This maps `deep` to `jev.rerank/deep` and leaves Core search as `default`. On a custom installation, follow [Re-rank deep searches with Jev](/operate/search-profiles#re-rank-with-jev) to run, pin and map the plugin. Supply the key to its process environment.
   </Step>
 </Steps>
 
 ## Use it
 
-### Compare rankings
+### Compare Core search and Jev
 
-Run the same query against the default and deep profiles to see how the top results change.
+Use the same hybrid request from the [search guide](/guides/search) twice. Select `core.retrieve/default` first and `jev.rerank/deep` second. Compare the top results and look for Jev's probability in each reranked hit's explanation. Check `usage.paid_calls` for paid work on the request. A repeated query can reuse scores already in the plugin's cache.
+
+### Reranking options
+
+| Plugin | What scores the shortlist |
+| --- | --- |
+| [Jev reranker](/plugins/jev-rerank) | Paid TypeSafe Jev service over Core search's hybrid results. |
+| [HTTP reranker](/plugins/http-rerank) | A scoring model you choose, behind a TEI- or Cohere-compatible endpoint. |
+| [Newsroom search](/plugins/newsroom-retrieve) | Built into the `deep` profile. Scores article excerpts and photo descriptions via your endpoint. |
 
 ## Settings
 
@@ -39,12 +54,12 @@ Run the same query against the default and deep profiles to see how the top resu
 
 ## What it produces
 
-The deep profile returns the shortlist in reranked order when Jev scores the candidates.
+With default settings, Jev orders the shortlist by the probability that each passage answers the query. Set `ranking` to `rrf` to combine Jev's rank with the original hybrid rank.
 
 ## Limits and troubleshooting
 
-The plugin falls back to hybrid order when the TypeSafe key is absent.
+Jev always asks Core search for hybrid candidates, even if the caller requests keyword search. If the key is missing, the call runs out of time or the provider is unavailable, look for `re-ranker unavailable` in the explanation. Quivr returns the hybrid order in those cases.
 
 ## Related plugins
 
-[HTTP reranker](/plugins/http-rerank) · [Core search](/plugins/core-retrieve)
+[Core search](/plugins/core-retrieve) · [HTTP reranker](/plugins/http-rerank) · [Newsroom search](/plugins/newsroom-retrieve)

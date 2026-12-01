@@ -124,8 +124,8 @@ availability = "Single Machine, Railway and local dev"
 name = "Jev reranker"
 role = "Search"
 summary = "Use TypeSafe Jev to reorder the best matches from an initial search."
-maturity = "beta"
-needs = "TypeSafe API key"
+maturity = "experimental"
+needs = "Core search and a TypeSafe key for paid calls"
 enabled_by_default = false
 availability = "Opt in on Railway or pin manually"
 

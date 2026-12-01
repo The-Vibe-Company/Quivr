@@ -1,0 +1,1 @@
+Core search takes candidates from the index and ranks them for the results list.

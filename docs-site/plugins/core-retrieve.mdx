@@ -9,29 +9,47 @@ import { plugin } from "/snippets/plugins/core.retrieve.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+Core search ranks matches from the index when you ask a question.
+
+<div style={{ maxWidth: "30rem" }}>
+  <Frame>
+    <img className="block dark:hidden" src="/images/diagrams/core-retrieve.png" alt="Core search takes candidates from the index and ranks them for the results list." />
+    <img className="hidden dark:block" src="/images/diagrams/core-retrieve-dark.png" alt="Core search takes candidates from the index and ranks them for the results list." />
+  </Frame>
+</div>
 
 ## What it does
 
-Use it for keyword search, meaning-based search or a blend of both. Add a reranker when you want a second pass over the top matches.
+Use Core search for general-purpose ranking. It can match your words, look for related meaning, or blend both. The built-in `default` and `deep` profiles use the same ranking.
 
 ## Before you start
 
-Have a collection with indexed records. Meaning-based search also needs a serving vector index.
+Have a collection (Corpus) with searchable documents and an API key with `content:read` and `search:query` on that collection. For meaning search, the collection needs a serving vector space, an index that stores representations of document meaning.
 
 ## Enable it
 
 <Steps>
-  <Step title="Pin core search">
-    On a custom installation, follow [Pin a plugin](/operate/manage-plugins#pin-a-plugin) to add `plugins/core-retrieve/quivr-plugin.yaml` and its endpoint. Use [search profiles](/operate/search-profiles) to confirm it serves the default profile.
+  <Step title="Check the installed profile">
+    Single Machine, Railway and local dev pin Core search. Check `GET /v0/search/profiles` for `core.retrieve/default` and see which profile has the `default` alias.
+  </Step>
+  <Step title="Pin Core search on a custom installation">
+    Run the plugin from `plugins/core-retrieve` using its manifest's run command. Follow [Pin a plugin](/operate/manage-plugins#pin-a-plugin) to register that manifest and the running plugin's URL. If you run several search plugins, map `default` to `core.retrieve/default` in [search profiles](/reference/configuration#search-profiles).
   </Step>
 </Steps>
 
 ## Use it
 
-### Search a collection
+### Compare search modes
 
-Follow the [search guide](/guides/search) to try keyword, semantic and hybrid search with the same query.
+Use the same collection and query from the [search guide](/guides/search). Set `profile` to `core.retrieve/default` and make three searches, changing only `mode`.
+
+| Mode | What the index looks for |
+| --- | --- |
+| `lexical` | Query terms in titles and body text. |
+| `semantic` | Passages close to the query in meaning. |
+| `hybrid` | A blend of keyword and meaning scores. |
+
+Try a phrase from a title, then a paraphrase. Compare which documents are first and which passages the results show. To tune hybrid search, lower `dense_weight` to give keywords more weight and repeat the same queries.
 
 ## Settings
 
@@ -39,12 +57,12 @@ Follow the [search guide](/guides/search) to try keyword, semantic and hybrid se
 
 ## What it produces
 
-The plugin returns a ranked list of matches from the collection.
+You get one result per matching document across the searched spaces, with its best available passage and an explanation of the search method.
 
 ## Limits and troubleshooting
 
-Quivr needs a retrieval plugin to serve search. Check the pin and active profile if search cannot start.
+If a collection's vectors are unavailable, hybrid search keeps keyword matches and reports `vectors_unavailable` in `retrieval_profile.degraded`. An explicit semantic search without a serving space returns `422 unsupported_search`. If results are shorter than you requested, check whether `candidate_count` is smaller than your search limit.
 
 ## Related plugins
 
-[HTTP reranker](/plugins/http-rerank) · [EmbeddingGemma 2](/plugins/multimodal-embed)
+[Newsroom search](/plugins/newsroom-retrieve) · [HTTP reranker](/plugins/http-rerank) · [EmbeddingGemma 2](/plugins/multimodal-embed)
