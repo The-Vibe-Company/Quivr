@@ -244,3 +244,94 @@ func TestVisualRerankConfigValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestVisualAwareBlendVisualOnlyProtectSource(t *testing.T) {
+	// Photo 2 has a generic caption (low fused Stage-1 zb, negative text logit)
+	// but the highest pure-visual cosine (0.95 vs 0.50/0.51). Under "fused" it
+	// is NOT protected; under "visual_only" it IS protected.
+	logits := []float64{4.0, 3.0, -3.5, 2.0}
+	base := []float64{0.95, 0.90, 0.20, 0.85} // photo 2 has low fused Stage-1 score
+	info := []blendInfo{
+		{IsPhoto: true, CaptionRunes: 200, VisualScore: 0.50, HasVisualScore: true},
+		{IsPhoto: true, CaptionRunes: 200, VisualScore: 0.51, HasVisualScore: true},
+		{IsPhoto: true, CaptionRunes: 200, VisualScore: 0.95, HasVisualScore: true},
+		{IsPhoto: true, CaptionRunes: 200}, // BM25-only caption hit, no pure-visual score
+	}
+	fusedScores, fusedFlags := visualAwareBlend(logits, base, info, blendParams{
+		W: 0.9, PhotoW: 0.6, RichRunes: 160, ProtectTau: 1.0, Protect: 0.8, ProtectSource: visualProtectFused,
+	})
+	if fusedFlags[2] {
+		t.Fatalf("fused source must not protect low-zb photo 2, got flags=%v", fusedFlags)
+	}
+	visScores, visFlags := visualAwareBlend(logits, base, info, blendParams{
+		W: 0.9, PhotoW: 0.6, RichRunes: 160, ProtectTau: 1.0, Protect: 0.8, ProtectSource: visualProtectVisualOnly,
+	})
+	if !visFlags[2] || visFlags[0] || visFlags[1] || visFlags[3] {
+		t.Fatalf("visual_only source expected only photo 2 protected, got flags=%v", visFlags)
+	}
+	if !(visScores[2] > fusedScores[2]) {
+		t.Fatalf("visual_only protection should lift photo 2: %v <= %v", visScores[2], fusedScores[2])
+	}
+}
+
+func TestTailDropGapAndVLMRescueFloorCutoffAndAbstention(t *testing.T) {
+	cfg, err := readConfig(json.RawMessage(`{"tail_drop_gap":5.8,"rerank_multimodal_rescue_floor":0.45,"relevance_cutoff_min_keep":1}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ids := func(bs []*recordBundle) string {
+		s := make([]string, len(bs))
+		for i, b := range bs {
+			s[i] = b.RecordID
+		}
+		return strings.Join(s, ",")
+	}
+	a := scored("a", 6.0)
+	b := scored("b", 1.0)  // gap 5.0 <= 5.8 -> kept
+	c := scored("c", -1.0) // gap 7.0 > 5.8 -> dropped unless rescued/protected
+	d := scored("d", -2.0) // gap 8.0 > 5.8 -> rescued by raw VLM >= 0.45
+	e := scored("e", -3.0) // gap 9.0 > 5.8 -> raw VLM 0.20 < 0.45 -> dropped
+	tailDoc := &recordBundle{RecordID: "tail", BestSeg: quivrplugin.Candidate{SegmentID: "tail"}, HasBestSeg: true}
+	pool := []*recordBundle{a, b, c, d, e, tailDoc}
+	rawVLM := map[*recordBundle]float64{d: 0.60, e: 0.20}
+
+	if got := ids(applyRelevanceCutoffWithVLM(pool, cfg, rawVLM)); got != "a,b,d" {
+		t.Fatalf("tail_drop_gap + rescue_floor = %s, want a,b,d", got)
+	}
+	// Visual protection also shields c from tail_drop_gap.
+	c.VisualProtected = true
+	if got := ids(applyRelevanceCutoffWithVLM(pool, cfg, rawVLM)); got != "a,b,c,d" {
+		t.Fatalf("visually protected photo must survive tail_drop_gap, got %s", got)
+	}
+	c.VisualProtected = false
+
+	// Abstention gate with rerank_multimodal_rescue_floor:
+	absFloor := -3.0
+	cfg.AbstentionLogitFloor = &absFloor
+
+	// 1) Junk query: bridged photo RerankScore (-2.0) >= abstention_logit_floor (-3.0),
+	//    but maxRawVLM (-0.5) < rescue_floor (0.45) -> MUST abstain!
+	junkPhoto := scored("jp", -2.0)
+	junkPhoto.Modality = "image"
+	junkPhoto.MultimodalScored = true
+	junkText := scored("jt", -4.0)
+	if !shouldAbstainWithVLM([]*recordBundle{junkPhoto, junkText}, cfg, map[*recordBundle]float64{junkPhoto: -0.5}) {
+		t.Fatal("expected abstention when text < floor and maxRawVLM < rescue_floor")
+	}
+
+	// 2) Genuine visual match: bridged RerankScore (-4.0) < floor (-3.0),
+	//    but raw VLM margin (0.80) >= rescue_floor (0.45) -> rescued, NO abstention!
+	goodPhoto := scored("gp", -4.0)
+	goodPhoto.Modality = "image"
+	goodPhoto.MultimodalScored = true
+	if shouldAbstainWithVLM([]*recordBundle{goodPhoto, junkText}, cfg, map[*recordBundle]float64{goodPhoto: 0.80}) {
+		t.Fatal("raw VLM >= rescue_floor must veto abstention")
+	}
+
+	// 3) Genuine text match in mixed pool: text passes floor (4.0 >= -3.0) while
+	//    photo raw VLM is junk (-1.5 < 0.45) -> NO abstention!
+	goodText := scored("gt", 4.0)
+	if shouldAbstainWithVLM([]*recordBundle{goodText, junkPhoto}, cfg, map[*recordBundle]float64{junkPhoto: -1.5}) {
+		t.Fatal("passing text article must veto abstention even when photos fail rescue_floor")
+	}
+}

@@ -552,6 +552,72 @@ configuration:
         type: boolean
         default: true
         description: Send each photo's caption surrogate (the same text the text reranker sees) with its thumbnail; false scores the pixels alone.
+      rerank_multimodal_depth_policy:
+        type: string
+        enum: [fixed, disagreement]
+        default: fixed
+        description: Opt-in multimodal VLM depth routing policy. "fixed" sends up to rerank_multimodal_top_k photos inside the depth policy's reachable scored set. "disagreement" skips the VLM when fewer than 2 photos are in the scored set, and lowers the VLM cap to rerank_multimodal_top_k_min when the visual-leg and text/caption-leg top-10 Jaccard reaches rerank_multimodal_agree_jaccard and the visual top-1 z-margin reaches rerank_multimodal_agree_margin.
+      rerank_multimodal_top_k_min:
+        type: integer
+        minimum: 1
+        maximum: 30
+        default: 8
+        description: Reduced multimodal VLM photo budget used by rerank_multimodal_depth_policy "disagreement" when visual and caption legs agree (clamped to rerank_multimodal_top_k).
+      rerank_multimodal_agree_jaccard:
+        type: number
+        minimum: 0
+        maximum: 1
+        default: 0.6
+        description: Minimum visual-leg vs text/caption-leg top-10 Jaccard overlap for rerank_multimodal_depth_policy "disagreement" to shrink K_vlm to rerank_multimodal_top_k_min.
+      rerank_multimodal_agree_margin:
+        type: number
+        minimum: 0
+        maximum: 20
+        default: 1.0
+        description: Minimum visual top-1 z-margin (z_0 - z_1 over scored photos' visual scores) for rerank_multimodal_depth_policy "disagreement" to shrink K_vlm to rerank_multimodal_top_k_min.
+      rerank_multimodal_rescue_floor:
+        type: number
+        minimum: 0
+        maximum: 30
+        default: 0
+        description: Opt-in raw VLM margin rescue floor (0 disables). Above 0, a photo with raw VLM margin at least this value is protected from relevance_floor and tail_drop_gap cutoffs, and VLM-scored photos pass zero-relevance abstention iff their raw VLM margin reaches this floor.
+      rerank_multimodal_skip_4b_margin:
+        type: number
+        minimum: 0
+        maximum: 30
+        default: 0
+        description: Opt-in conditional VLM skip threshold in logit space (0 disables, running VLM concurrently). Above 0, runs the text reranker first and skips the VLM call when the top-3 photo caption margins are at least this value and no reserved pure-visual candidate disagrees.
+      visual_reserve_k:
+        type: integer
+        minimum: 0
+        maximum: 400
+        default: 0
+        description: Opt-in Stage-1 pure-visual recall reserve (0 disables). Above 0, guarantees the top visual_reserve_k pure-visual (whole-image, non-joint) photos enter the Stage-2 and VLM rerank window even when BM25/caption legs score them 0.
+      rerank_visual_protect_source:
+        type: string
+        enum: [fused, visual_only]
+        default: fused
+        description: Z-score source checked by rerank_visual_protect_tau in visualAwareBlend. "fused" checks Stage-1 fused zb; "visual_only" checks pure-visual dense cosine z-scores across photos in the reranked head.
+      tail_drop_gap:
+        type: number
+        minimum: 0
+        maximum: 50
+        default: 0
+        description: Opt-in top-1 logit drop gap cutoff in rerank_score_space (0 disables). When the top document clears relevance_cutoff_conf, drops reranked Records at rank >= relevance_cutoff_min_keep whose score trails top1 by more than tail_drop_gap (unless visually protected, neutral, or rescued by rerank_multimodal_rescue_floor), plus the unscored Stage-1 tail.
+      genre_prior_weight:
+        type: number
+        minimum: 0
+        maximum: 5
+        default: 0
+        description: Opt-in post-blend structural genre prior weight for text documents (0 disables). Subtracts genre_prior_weight * listiness * (1 - aspect_coverage(best_passage)) using language-neutral structural features (title separators, clock-marker density, bullet density, short-lead reinforcement) and optional genre_phrases.
+      genre_phrases:
+        type: array
+        maxItems: 200
+        default: []
+        items:
+          type: string
+          maxLength: 128
+        description: Optional operator-supplied phrase list folded and matched against title and opening lead for the structural genre prior (empty by default).
     if:
       properties:
         rerank_protocol:

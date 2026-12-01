@@ -699,6 +699,7 @@ func (r retriever) scoreProgressive(
 	window, bundles []*recordBundle,
 	maxDocChars int,
 	tier cascadeTier,
+	reserved map[*recordBundle]bool,
 ) (progressiveResult, error) {
 	policy := cfg.RerankDepthPolicy
 	modalities := req.Scope.Modalities
@@ -768,6 +769,17 @@ func (r retriever) scoreProgressive(
 	if tier == cascadeTierFull && cfg.AdaptiveCascade {
 		if fastK, _ := cfg.rerankParams(cascadeTierFast); fastK > 0 {
 			want = unionIdx(want, firstN(window, fastK))
+		}
+	}
+	if len(reserved) > 0 {
+		var resIdx []int
+		for i, b := range window {
+			if reserved[b] {
+				resIdx = append(resIdx, i)
+			}
+		}
+		if len(resIdx) > 0 {
+			want = unionIdx(want, resIdx)
 		}
 	}
 	extra := diffIdx(want, probe)
