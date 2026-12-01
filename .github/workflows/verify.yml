@@ -123,16 +123,19 @@ jobs:
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: ${{ runner.temp }}/age.tar.gz
-        key: age-${{ env.AGE_SHA256 }}
+        key: age-v1-${{ env.AGE_SHA256 }}
     - name: Install age
       if: startsWith(matrix.group, 'eval-')
       env:
         AGE_CACHE_HIT: ${{ steps.age-cache.outputs.cache-hit }}
       run: |
-        if [ "$AGE_CACHE_HIT" != true ]; then
-          curl --fail --silent --show-error --location https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-linux-amd64.tar.gz -o "$RUNNER_TEMP/age.tar.gz"
+        verify_age_archive() {
+          printf '%s  %s\n' "$AGE_SHA256" "$RUNNER_TEMP/age.tar.gz" | sha256sum --check
+        }
+        if [ "$AGE_CACHE_HIT" != true ] || ! verify_age_archive; then
+          curl --fail --silent --show-error --location --retry 1 https://github.com/FiloSottile/age/releases/download/v1.3.1/age-v1.3.1-linux-amd64.tar.gz -o "$RUNNER_TEMP/age.tar.gz"
+          verify_age_archive
         fi
-        printf '%s  %s\n' "$AGE_SHA256" "$RUNNER_TEMP/age.tar.gz" | sha256sum --check
         tar -xzf "$RUNNER_TEMP/age.tar.gz" -C "$RUNNER_TEMP"
         echo "$RUNNER_TEMP/age" >> "$GITHUB_PATH"
     - name: Cache verified age archive
@@ -140,7 +143,7 @@ jobs:
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       with:
         path: ${{ runner.temp }}/age.tar.gz
-        key: age-${{ env.AGE_SHA256 }}
+        key: age-v1-${{ env.AGE_SHA256 }}
     - if: startsWith(matrix.group, 'eval-')
       run: docker exec -i "${{ job.services['evaluation-postgres'].id }}" psql -U evaluation -d evaluation_tests < deploy/mlflow/eval-control.sql
     - if: matrix.group == 'contracts'
