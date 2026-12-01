@@ -446,6 +446,10 @@ configuration:
         maximum: 400
         default: 3
         description: Number of leading Records the relevance floor never removes. 0 lets the floor empty the result when every reranked Record falls below it.
+      relevance_cutoff_fill:
+        type: boolean
+        default: false
+        description: Opt in to filling a shortened deep result to the requested limit with remaining fused candidates in Stage-1 order. Preserves the surviving deep prefix and leaves empty results empty.
       abstention_logit_floor:
         type: number
         minimum: -30
