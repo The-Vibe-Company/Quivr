@@ -18,24 +18,21 @@ The repository's `make eval` runner searches public datasets. See the [evaluatio
 
 Use the checkout's `scripts/eval/results` CLI to store results in an MLflow tracking server. Your tracking operator provides `MLFLOW_TRACKING_URI`, `MLFLOW_TRACKING_USERNAME` and `MLFLOW_TRACKING_PASSWORD`. Keep credentials and the contents of private queries and documents out of the results. The [results guide](https://github.com/The-Vibe-Company/quivr/blob/main/docs/eval-results.md) covers required fields, Python dependencies, and separate storage and credentials for private per-query scores.
 
-For example, with your measurement files, tracking credentials, and `scipy` installed for paired comparisons:
+Use your measurement files and tracking credentials. Install `jq` for this example and `scipy` for paired comparisons. Log the baseline and save its result key:
 
 ```sh
-scripts/eval/results log baseline.json
+BASELINE_RECEIPT=$(scripts/eval/results log baseline.json) &&
+  BASELINE_RESULT_KEY=$(printf '%s\n' "$BASELINE_RECEIPT" | jq -er '.result_key') &&
+  printf '%s\n' "$BASELINE_RECEIPT"
 ```
 
-Copy the baseline receipt’s `result_key` into the assignment before logging the candidate:
+Log the candidate against that key, then compare the two runs:
 
 ```sh
-BASELINE_RESULT_KEY='<result_key from the baseline receipt>'
-scripts/eval/results log candidate.json --baseline "$BASELINE_RESULT_KEY"
-```
-
-Copy the candidate receipt’s `result_key` before comparing:
-
-```sh
-CANDIDATE_RESULT_KEY='<result_key from the candidate receipt>'
-scripts/eval/results compare "$CANDIDATE_RESULT_KEY" "$BASELINE_RESULT_KEY"
+CANDIDATE_RECEIPT=$(scripts/eval/results log candidate.json --baseline "$BASELINE_RESULT_KEY") &&
+  CANDIDATE_RESULT_KEY=$(printf '%s\n' "$CANDIDATE_RECEIPT" | jq -er '.result_key') &&
+  printf '%s\n' "$CANDIDATE_RECEIPT" &&
+  scripts/eval/results compare "$CANDIDATE_RESULT_KEY" "$BASELINE_RESULT_KEY"
 ```
 
 Pair the same query IDs on the same dataset fingerprint, split and evaluation tier. Inspect large per-query regressions alongside aggregate gains. Compare the settings you would actually deploy, including fallback behavior. If a log receipt reports `pending`, keep its local outbox and run `scripts/eval/results sync` once the server and credentials are available.
