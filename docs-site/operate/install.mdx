@@ -13,11 +13,15 @@ Run the API, worker, bundled plugins and storage on one Linux machine. This setu
 - A local SSD. Start with 16 GiB RAM and four vCPUs for a small trial.
 - A [GitHub release](https://github.com/The-Vibe-Company/quivr/releases) with a `quivr-compose-VERSION.tar.gz` asset. The bundle pins image digests and the CPU text encoder for EmbeddingGemma 2 (`google/embeddinggemma-2`).
 
-Allow HTTPS to the image registries and Hugging Face during setup. The bundle supplies the installer and deployment files.
+Allow HTTPS to the image registries and Hugging Face during setup. For a restricted network, see [Prepare for offline use](#prepare-for-offline-use).
 
 ## Start the stack
 
-Extract the bundle and change into the extracted directory. For example, initialize the installation there:
+Extract the bundle and change into the extracted directory.
+
+To import an existing API key before initialization, use `python3 setup.py init --secret-file QUIVR_API_KEY=/protected/api-key`. Use a private, regular file containing 64 lowercase hexadecimal characters and give it mode `0600`. Initialization keeps credentials already recorded in `.env`.
+
+For example, initialize the installation there:
 
 ```sh
 python3 setup.py init
@@ -32,8 +36,6 @@ docker compose up -d
 ```
 
 `init` writes `.env` with mode `0600` and renders `compose.yaml` from the release pins. `prepare` fills a named model cache and verifies the files against locked checksums. Keep `.env` private and retain its `COMPOSE_PROJECT_NAME`, which determines the persistent volume names.
-
-To import an existing API key before initialization, use `python3 setup.py init --secret-file QUIVR_API_KEY=/protected/api-key`. Use a private, regular file containing 64 lowercase hexadecimal characters and give it mode `0600`. Initialization keeps credentials already recorded in `.env`.
 
 ## Prepare for offline use
 
