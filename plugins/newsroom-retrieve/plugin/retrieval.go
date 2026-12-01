@@ -149,8 +149,9 @@ type configuration struct {
 	RerankMultimodalSkip4BMargin float64 `json:"rerank_multimodal_skip_4b_margin"`
 	// Opt-in VLM request extensions (default false: the request body is
 	// byte-identical for endpoints that reject unknown keys).
-	RerankMultimodalWeakCaption bool `json:"rerank_multimodal_weak_caption"`
-	RerankMultimodalAspects     bool `json:"rerank_multimodal_aspects"`
+	RerankMultimodalWeakCaption       bool `json:"rerank_multimodal_weak_caption"`
+	RerankMultimodalAspects           bool `json:"rerank_multimodal_aspects"`
+	RerankPhotoConstraintVerification bool `json:"rerank_photo_constraint_verification"`
 	// Short-caption image-only routing, image-only bridge, VLM/text blend and
 	// captionless VLM weight (opt-in; see short_caption.go).
 	RerankMultimodalShortCapIORunes      int      `json:"rerank_multimodal_short_cap_io_runes"`
@@ -1712,19 +1713,24 @@ func (r retriever) applyDeepRerankWithState(
 	// photos outside head+band are never sent to the VLM (work-shedding), then
 	// apply optional disagreement depth routing and visual recall reserve.
 	possibleScored := possibleScoredBundles(req, cfg, bundles[:topK], bundles, tier, reservedSet)
-	mmPhotos := selectMultimodalPhotos(req, cfg, bundles[:topK], possibleScored, pureVisual, reservedSet)
+	opts := newSurrogateOpts(cfg, req.Query.Text)
+	verifyPhotos := opts.photoContext && len(opts.aspects) >= 3
+	mmCfg := cfg
+	if verifyPhotos {
+		mmCfg.RerankMultimodalTopK = min(cfg.RerankMultimodalTopK, photoVerificationTopK)
+	}
+	mmPhotos := selectMultimodalPhotos(req, mmCfg, bundles[:topK], possibleScored, pureVisual, reservedSet)
 	var mmAspects []multimodalAspect
-	if len(mmPhotos) > 0 {
+	if len(mmPhotos) > 0 && !verifyPhotos {
 		mmAspects = cfg.multimodalRequestAspects(req.Query.Text, bundles[:topK])
 	}
-	deferVLM := cfg.RerankMultimodalSkip4BMargin > 0 && cfg.RerankScoreSpace == "logit" && len(mmPhotos) > 0
+	deferVLM := !verifyPhotos && cfg.RerankMultimodalSkip4BMargin > 0 && cfg.RerankScoreSpace == "logit" && len(mmPhotos) > 0
 	var neutral []int // indices into all of photos given a neutral score
 	var mmCh <-chan multimodalResult
 	if !deferVLM {
-		mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects)
+		mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects, verifyPhotos)
 	}
 	var mmRes *multimodalResult
-	opts := newSurrogateOpts(cfg, req.Query.Text)
 
 	var all []float64
 	var err error
@@ -1751,7 +1757,7 @@ func (r retriever) applyDeepRerankWithState(
 			scoredSet = append(scoredSet, b)
 		}
 		var skip []bool
-		if !deferVLM {
+		if !deferVLM && !verifyPhotos {
 			skip = textSkipMask(cfg, scoredSet, mmPhotos)
 		}
 		var fs fixedScores
@@ -1782,7 +1788,7 @@ func (r retriever) applyDeepRerankWithState(
 			meta.MultimodalSkipped = true
 			mmTag = "mm_skip"
 		} else {
-			mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects)
+			mmCh = r.startMultimodalRerank(callCtx, cfg, req.Query.Text, mmPhotos, mmAspects, false)
 		}
 	}
 	var rawVLM map[*recordBundle]float64
@@ -1803,6 +1809,15 @@ func (r retriever) applyDeepRerankWithState(
 				meta.MultimodalFallback = "timeout"
 			}
 			mmTag = "mm_fallback=" + meta.MultimodalFallback
+		} else if mmRes.constraintPenalties != nil {
+			for i, b := range scored {
+				if penalty, ok := mmRes.constraintPenalties[b]; ok {
+					all[i] = subtractPhotoConstraintPenalty(all[i], penalty, cfg.RerankScoreSpace)
+					meta.MultimodalDocs++
+				}
+			}
+			meta.Requests += len(photoConstraintInstructions)
+			mmTag = "mm_verify"
 		} else {
 			if len(mmRes.margins) > 0 {
 				rawVLM = make(map[*recordBundle]float64, len(mmRes.margins))

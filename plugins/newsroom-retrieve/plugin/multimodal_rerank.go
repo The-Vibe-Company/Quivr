@@ -166,15 +166,16 @@ func multimodalCandidates(req *quivrplugin.SearchRequest, cfg configuration, win
 // holds the photos the VLM scored on their image alone (see
 // callMultimodalReranker).
 type multimodalResult struct {
-	margins   map[*recordBundle]float64
-	imageOnly map[*recordBundle]bool
-	err       error
+	margins             map[*recordBundle]float64
+	imageOnly           map[*recordBundle]bool
+	constraintPenalties map[*recordBundle]float64
+	err                 error
 }
 
 // startMultimodalRerank scores photos on the VLM endpoint in the background,
 // bounded by rerank_multimodal_timeout_ms and ctx. The returned channel
 // yields exactly one result; nil means there is nothing to score.
-func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration, query string, photos []*recordBundle, aspects []multimodalAspect) <-chan multimodalResult {
+func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration, query string, photos []*recordBundle, aspects []multimodalAspect, verify bool) <-chan multimodalResult {
 	if len(photos) == 0 {
 		return nil
 	}
@@ -182,6 +183,10 @@ func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration,
 	go func() {
 		callCtx, cancel := context.WithTimeout(ctx, time.Duration(cfg.RerankMultimodalTimeoutMS)*time.Millisecond)
 		defer cancel()
+		if verify {
+			ch <- r.verifyPhotoConstraints(callCtx, cfg, query, photos)
+			return
+		}
 		margins, imageOnly, err := r.callMultimodalReranker(callCtx, cfg, query, photos, aspects)
 		if err != nil {
 			ch <- multimodalResult{err: err}

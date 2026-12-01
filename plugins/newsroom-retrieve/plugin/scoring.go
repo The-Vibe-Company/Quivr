@@ -698,6 +698,10 @@ const photoNoCaptionMarker = "[PHOTO] (no caption)"
 // counted before the caption budget, so caption truncation never removes it.
 // Without persons the surrogate is byte-identical to the one before 0.25.
 func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
+	return buildPhotoSurrogateWithContext(b, maxChars, nil)
+}
+
+func buildPhotoSurrogateWithContext(b *recordBundle, maxChars int, aspects []string) (string, bool) {
 	if b == nil || !b.HasBestSeg || maxChars <= 0 || b.effectiveModality() != "image" {
 		return "", false
 	}
@@ -745,7 +749,12 @@ func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
 		}
 		budget := maxChars - used - utf8.RuneCountInString(captionPrefix)
 		if budget > 0 {
-			sections = append(sections, captionPrefix+truncateRunes(caption, budget))
+			if len(aspects) > 0 {
+				caption = focusSnippet(caption, budget, aspects)
+			} else {
+				caption = truncateRunes(caption, budget)
+			}
+			sections = append(sections, captionPrefix+caption)
 		}
 	}
 	sections = append(sections, tailSections...)
