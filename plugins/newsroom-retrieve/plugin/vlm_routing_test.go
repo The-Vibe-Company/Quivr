@@ -430,15 +430,16 @@ func TestVisualReservePromotesPureVisualPhotosIntoWindowAndVLM(t *testing.T) {
 	}
 }
 
-// The successful skip is covered through Search in TestAllKnobsOnComposition.
+// TestConditionalVLMSkipVetoes checks the conditions that require a VLM
+// verdict. TestAllKnobsOnComposition owns the positive skip contract through
+// Search in the logit/work-shedding/conditional case and checks that the
+// corresponding probability case still invokes the VLM.
 func TestConditionalVLMSkipVetoes(t *testing.T) {
 	req := deepReq("harbour cranes", "image")
 	r := retriever{client: newRerankHTTPClient()}
 
-	// Confident captions never skip the VLM when a candidate
-	// has a weak caption (the text reranker cannot judge it), when it has a
-	// short caption routed image-only, or when aspects are requested for an
-	// "<entity> <descriptor>" query (the caption-names-the-person trap).
+	// Even with confident text scores, weak or image-only captions and an
+	// aspect request each require a visual verdict.
 	for _, tc := range []struct {
 		name, query, extra, caption string
 	}{
