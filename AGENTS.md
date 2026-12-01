@@ -13,13 +13,11 @@
 
 ### Issue tracker
 
-Specs and tickets are tracked in Linear, in The Vibe Company workspace and under the Quivr V2 investigation `THE-531`. See `docs/agents/issue-tracker.md`.
-
-**Required: record every substantive iteration in Linear.** Before research, prototyping, or implementation, identify or create its ticket and record the objective, intended outcome, and assumptions being tested. After each iteration, append a succinct comment with the research or experiments performed, evidence links, actual results versus the objective, and the decision or next step with its rationale. Include failed attempts and remaining uncertainty when they affect that rationale. Preserve prior comments; an iteration is complete only when its evidence and conclusions are recorded on the ticket.
+**Every unit of agent work has an OpenBoard task.** Before research, prototyping or implementation, claim the task and record the objective, intended outcome and assumptions with `ob reply`. After each substantive iteration, reply with the work performed, evidence links, results against the objective and the next decision or step with its rationale. Include failed attempts and uncertainty when they affect the decision. Reference `OpenBoard #<id>` in the PR body. Linear is optional roadmap context maintained by humans. Continue from the OpenBoard task if Linear is unavailable. See [the issue tracker guide](docs/agents/issue-tracker.md) for tracker operations.
 
 ### Implementation dashboard
 
-Program progress is shown at https://quivr-v2-dashboard.vercel.app (private: Vercel Authentication, The Vibe Company team). It is derived entirely from Linear, so every ticket you create or update must stay readable by it:
+Program progress is shown at https://quivr-v2-dashboard.vercel.app (private: Vercel Authentication, The Vibe Company team). It reads the human-maintained roadmap in Linear. Roadmap entries use these conventions:
 
 - **Everything lives under `THE-531`** in the `Quivr V2` project, reachable through parent links. An issue outside that tree is invisible.
 - **A spec is a direct child of `THE-531` titled `Spec N/M — <name>`** (em dash). `N` orders the roadmap; when adding a spec, bump `M` on every spec title. Other direct children of `THE-531` are shown as investigation or decision work.
@@ -29,15 +27,12 @@ Program progress is shown at https://quivr-v2-dashboard.vercel.app (private: Ver
 - **Dependencies use native Linear blocked-by relations**, between sub-issues and between specs. Text in a description is not read.
 - **Status is the Linear workflow state**: move a ticket to In Progress when work starts and to Done only when its PR is merged. Use Canceled or Duplicate, never deletion, for dropped work.
 - **Link the pull request** on the ticket (GitHub attachment or PR URL) so it appears in the in-flight view.
-- **Assign the ticket and work on a branch named after it** (`feature/the-<number>-…`, as Linear suggests) so the control tower can match branches, PRs and CI to the ticket.
-- **Declare your state with Linear labels**: exactly one **Agent phase** (`planning`, `awaiting-approval`, `implementing`, `shipping`, `blocked`, `ready-to-merge`) and one **Agent runtime** (`Claude Code`, `Codex`, `Conductor`), updated at every transition.
-- **Start every Linear comment you post with a status line**: `Agent status: <phase> — <one-line summary>`, using the same phase names. The rest of the comment keeps the iteration record required above.
 
 Dashboard code, data derivation, snapshot refresh and redeploy instructions live in the separate `quivr-v2-dashboard` repository's `AGENTS.md`. Never put Linear or GitHub tokens in either repository.
 
 ### Triage labels
 
-The project uses the five canonical triage labels. See `docs/agents/triage-labels.md`.
+The Linear roadmap uses the five canonical triage labels. See `docs/agents/triage-labels.md`.
 
 ### Domain docs
 
