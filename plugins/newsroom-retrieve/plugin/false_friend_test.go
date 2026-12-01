@@ -131,6 +131,38 @@ func TestDeepRerankVLMVerdictLeadsAHeadTheTextRerankerCannotRead(t *testing.T) {
 	}
 }
 
+// A VLM margin that does not replace its photo's score (a mixed window with a
+// single VLM photo keeps the text margin) must not open the confidence gate:
+// the blend would then rerank on text scores the gate never trusted.
+func TestDeepRerankGateIgnoresVLMMarginItDidNotApply(t *testing.T) {
+	tei := probTEI(t, func(doc string) float64 {
+		switch {
+		case strings.Contains(doc, photoNoCaptionMarker):
+			return -5.7
+		case strings.Contains(doc, "Dispatch"):
+			return -3
+		default:
+			return -4
+		}
+	})
+	mm := newMMServer(t, func(int) float64 { return 3 })
+	cfg := mmConfig(t, tei.URL, mm.srv.URL, `,"rerank_multimodal_top_k":1`)
+	article := textBundles(1)[0]
+	article.FinalScore = 0.5
+	head := []*recordBundle{uncaptionedPhoto(0, 0.9), article}
+	r := retriever{client: newRerankHTTPClient()}
+	out, meta, _, err := r.applyDeepRerankWithState(context.Background(), deepReq("harbour storm"), cfg, time.Now(), head, cascadeTierFull, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mm.calls() != 1 || meta.MultimodalDocs != 0 {
+		t.Fatalf("the single VLM margin must be fetched but not applied: calls=%d meta=%+v", mm.calls(), meta)
+	}
+	if out[0].RecordID != "rec_P000" {
+		t.Fatalf("an unsure text reranker must keep the Stage-1 order, got %s first", out[0].RecordID)
+	}
+}
+
 // The VLM margins of uncaptioned photos take the mean and spread of the text
 // scores of the documents the text reranker could read, not of the constant
 // no-caption score; captioned VLM photos keep anchoring on themselves.

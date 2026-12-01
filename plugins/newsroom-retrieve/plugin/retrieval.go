@@ -1891,7 +1891,9 @@ func (r retriever) applyDeepRerankWithState(
 			}
 		}
 		bp := cfg.blendParams(gateLo, gateHi)
-		bp.ExtraGate = vlmGateMargins(cfg, reranked, rawVLM)
+		if len(vlmScored) > 0 { // the margins replaced the photos' scores
+			bp.ExtraGate = vlmGateMargins(cfg, reranked, rawVLM)
+		}
 		blended, protected := visualAwareBlend(scores, baseScores, info, bp)
 		applyCaptionlessVLMWeight(cfg.RerankCaptionlessVLMWeight, blended, protected, scores, baseScores, reranked, vlmScored, vlmImageOnly)
 		if pen := cfg.entityGate(req.Query.Text, reranked); pen != nil {
