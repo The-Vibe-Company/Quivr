@@ -8,14 +8,17 @@ import (
 )
 
 // VectorIndexSetting is how the search index stores a space's vectors. An
-// omitted quantization, rescore limit or HNSW ef takes the deployment's, except
-// that a space set to "none" has nothing to rescore. A limit of 0 disables RQ-8
-// rescoring and keeps the index's RQ-1 default. EF of 0 leaves the index default
-// and -1 selects dynamic ef.
+// omitted space setting takes the deployment's, except that a space set to
+// "none" has nothing to rescore. A limit of -1 lets Weaviate choose. A limit
+// of 0 disables RQ-8 rescoring and keeps the RQ-1 default. EF of -1 selects
+// dynamic ef. Zero uses Weaviate's default for EF and the dynamic ef settings.
 type VectorIndexSetting struct {
-	Quantization string `json:"quantization,omitempty"`
-	RescoreLimit *int   `json:"rescore_limit,omitempty"`
-	EF           *int   `json:"ef,omitempty"`
+	Quantization    string `json:"quantization,omitempty"`
+	RescoreLimit    *int   `json:"rescore_limit,omitempty"`
+	EF              *int   `json:"ef,omitempty"`
+	DynamicEFMin    *int   `json:"dynamic_ef_min,omitempty"`
+	DynamicEFMax    *int   `json:"dynamic_ef_max,omitempty"`
+	DynamicEFFactor *int   `json:"dynamic_ef_factor,omitempty"`
 }
 
 // VectorIndexConfig is the deployment's vector index setting, rq-8 when
@@ -40,6 +43,15 @@ func (c VectorIndexConfig) For(key, id string) content.VectorIndex {
 		}
 		if setting.EF != nil {
 			out.EF = *setting.EF
+		}
+		if setting.DynamicEFMin != nil {
+			out.DynamicEFMin = *setting.DynamicEFMin
+		}
+		if setting.DynamicEFMax != nil {
+			out.DynamicEFMax = *setting.DynamicEFMax
+		}
+		if setting.DynamicEFFactor != nil {
+			out.DynamicEFFactor = *setting.DynamicEFFactor
 		}
 	}
 	if override.Quantization == content.QuantizationNone && override.RescoreLimit == nil {

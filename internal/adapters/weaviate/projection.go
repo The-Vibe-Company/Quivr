@@ -125,16 +125,15 @@ func vectorConfig(metric string, index *content.VectorIndex) map[string]any {
 		index = &content.DefaultVectorIndex
 	}
 	config := map[string]any{"distance": distance(metric)}
-	if index.EF != 0 {
-		config["ef"] = index.EF
-	}
+	applyHNSWQuerySettings(config, index)
+
 	switch index.Quantization {
 	case content.QuantizationRQ8, content.QuantizationRQ1:
 		rq := map[string]any{"enabled": true, "bits": 8}
 		if index.Quantization == content.QuantizationRQ1 {
 			rq["bits"] = 1
 		}
-		if index.Quantization == content.QuantizationRQ8 || index.RescoreLimit > 0 {
+		if index.Quantization == content.QuantizationRQ8 || index.RescoreLimit != 0 {
 			rq["rescoreLimit"] = index.RescoreLimit
 		}
 		config["rq"] = rq
@@ -163,46 +162,59 @@ func rq8Setting(raw any, index *content.VectorIndex) (map[string]any, int, bool)
 	return rq, limit, true
 }
 
-// hnswEFSetting identifies a mutable HNSW query-time ef setting. When index
-// requests ef=0 (index default), it matches only if an explicit non-default
-// ef override is currently present so reconciliation removes it cleanly.
-func hnswEFSetting(raw any, index *content.VectorIndex) (map[string]any, int, bool) {
-	if index == nil {
-		return nil, 0, false
-	}
+// hnswQueryConfig locates the query settings on a named HNSW vector.
+func hnswQueryConfig(raw any) map[string]any {
 	vector, _ := raw.(map[string]any)
+	if vector["vectorIndexType"] != "hnsw" {
+		return nil
+	}
 	config, _ := vector["vectorIndexConfig"].(map[string]any)
-	if vector["vectorIndexType"] != "hnsw" || config == nil {
-		return nil, 0, false
+	return config
+}
+
+type hnswQuerySetting struct {
+	key                string
+	want, defaultValue int
+}
+
+func hnswQuerySettings(index *content.VectorIndex) [4]hnswQuerySetting {
+	return [4]hnswQuerySetting{
+		{"ef", index.EF, -1},
+		{"dynamicEfMin", index.DynamicEFMin, content.DefaultDynamicEFMin},
+		{"dynamicEfMax", index.DynamicEFMax, content.DefaultDynamicEFMax},
+		{"dynamicEfFactor", index.DynamicEFFactor, content.DefaultDynamicEFFactor},
 	}
-	if index.EF == 0 {
-		if val, ok := config["ef"]; !ok || val == nil || val == float64(-1) {
-			return nil, 0, false
+}
+
+func hnswQuerySettingsMatch(config map[string]any, index *content.VectorIndex) bool {
+	for _, option := range hnswQuerySettings(index) {
+		got := config[option.key]
+		want := option.want
+		if want == 0 {
+			if got == nil {
+				continue
+			}
+			want = option.defaultValue
 		}
-		return config, 0, true
+		if got != float64(want) {
+			return false
+		}
 	}
-	return config, index.EF, true
+	return true
 }
 
-func hnswEFMatches(config map[string]any, want int) bool {
-	if want == 0 {
-		val, ok := config["ef"]
-		return !ok || val == nil || val == float64(-1)
+func applyHNSWQuerySettings(config map[string]any, index *content.VectorIndex) {
+	for _, option := range hnswQuerySettings(index) {
+		if option.want == 0 {
+			delete(config, option.key)
+		} else {
+			config[option.key] = option.want
+		}
 	}
-	return config["ef"] == float64(want)
 }
 
-func applyHNSWEF(config map[string]any, want int) {
-	if want == 0 {
-		delete(config, "ef")
-		return
-	}
-	config["ef"] = want
-}
-
-// ensureVectors adds missing spaces and reconciles mutable RQ-8 limits before
-// caching a generation's named vectors. Vector names and graph contents stay
-// unchanged, including for generations recorded before index settings.
+// ensureVectors adds missing spaces and reconciles RQ-8 limits and HNSW
+// query settings before caching a generation's named vectors.
 func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 	if !g.SpacesProjected {
 		return nil
@@ -243,7 +255,7 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 	}
 	changed := false
 	limits := map[string]int{}
-	efs := map[string]int{}
+	querySettings := map[string]*content.VectorIndex{}
 	for _, sp := range g.Spaces {
 		name := s.VectorName(g, sp.ID)
 		if _, ok := configs[name]; !ok {
@@ -256,8 +268,8 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 				}
 				limits[name] = limit
 			}
-			if sp.Index != nil && sp.Index.EF != 0 {
-				efs[name] = sp.Index.EF
+			if sp.Index != nil {
+				querySettings[name] = sp.Index
 			}
 		} else {
 			if rq, limit, ok := rq8Setting(configs[name], sp.Index); ok {
@@ -267,10 +279,10 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 					changed = true
 				}
 			}
-			if cfg, ef, ok := hnswEFSetting(configs[name], sp.Index); ok {
-				efs[name] = ef
-				if !hnswEFMatches(cfg, ef) {
-					applyHNSWEF(cfg, ef)
+			if cfg := hnswQueryConfig(configs[name]); cfg != nil && sp.Index != nil {
+				querySettings[name] = sp.Index
+				if !hnswQuerySettingsMatch(cfg, sp.Index) {
+					applyHNSWQuerySettings(cfg, sp.Index)
 					changed = true
 				}
 			}
@@ -298,11 +310,10 @@ func (s *Store) ensureVectors(ctx context.Context, g content.Generation) error {
 				return errors.New("projection named vector rescore setting differs")
 			}
 		}
-		if ef, check := efs[name]; check {
-			vec, _ := configs[name].(map[string]any)
-			cfg, _ := vec["vectorIndexConfig"].(map[string]any)
-			if cfg == nil || !hnswEFMatches(cfg, ef) {
-				return errors.New("projection named vector ef setting differs")
+		if index, check := querySettings[name]; check {
+			cfg := hnswQueryConfig(configs[name])
+			if cfg == nil || !hnswQuerySettingsMatch(cfg, index) {
+				return errors.New("projection named vector HNSW query settings differ")
 			}
 		}
 	}
@@ -477,9 +488,9 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 		// their generation's recorded settings, reconciled by ensureVectors.
 		rq, wantRescore, checkRescore := rq8Setting(existing.VectorConfig[legacyVector], s.DefaultIndex)
 		needRescore := checkRescore && rq["rescoreLimit"] != float64(wantRescore)
-		cfg, wantEF, checkEF := hnswEFSetting(existing.VectorConfig[legacyVector], s.DefaultIndex)
-		needEF := checkEF && !hnswEFMatches(cfg, wantEF)
-		if needRescore || needEF {
+		cfg := hnswQueryConfig(existing.VectorConfig[legacyVector])
+		needQuerySettings := cfg != nil && s.DefaultIndex != nil && !hnswQuerySettingsMatch(cfg, s.DefaultIndex)
+		if needRescore || needQuerySettings {
 			var class map[string]any
 			if _, err = s.call(ctx, "GET", "/v1/schema/"+collection, nil, &class); err != nil {
 				return err
@@ -492,12 +503,12 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 				}
 				rq["rescoreLimit"] = wantRescore
 			}
-			if needEF {
-				cfg, _, ok := hnswEFSetting(configs[legacyVector], s.DefaultIndex)
-				if !ok {
+			if needQuerySettings {
+				cfg := hnswQueryConfig(configs[legacyVector])
+				if cfg == nil {
 					return errors.New("projection legacy vector setting changed")
 				}
-				applyHNSWEF(cfg, wantEF)
+				applyHNSWQuerySettings(cfg, s.DefaultIndex)
 			}
 			if _, err = s.call(ctx, "PUT", "/v1/schema/"+collection, class, nil); err != nil {
 				return err
@@ -511,11 +522,10 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 					return errors.New("projection legacy vector rescore setting differs")
 				}
 			}
-			if needEF {
-				vec, _ := existing.VectorConfig[legacyVector].(map[string]any)
-				cfg, _ := vec["vectorIndexConfig"].(map[string]any)
-				if cfg == nil || !hnswEFMatches(cfg, wantEF) {
-					return errors.New("projection legacy vector ef setting differs")
+			if needQuerySettings {
+				cfg := hnswQueryConfig(existing.VectorConfig[legacyVector])
+				if cfg == nil || !hnswQuerySettingsMatch(cfg, s.DefaultIndex) {
+					return errors.New("projection legacy vector HNSW query settings differ")
 				}
 			}
 		}
