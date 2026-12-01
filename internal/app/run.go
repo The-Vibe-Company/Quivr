@@ -685,6 +685,8 @@ func Run(command string, args ...string) error {
 	projection.LegacySpace = builtin.ID
 	defaultVectorIndex := cfg.VectorIndex.For(builtin.ID, builtin.Name)
 	projection.DefaultIndex = &defaultVectorIndex
+	projection.RuntimeIndex = cfg.VectorIndex.forKey
+	projection.LockVectorSchema = vectorSchemaLock(pool)
 	if command != "migrate" && modalityCentering.Mode != weaviate.ModalityCenteringOff {
 		stopModalityCentering := projection.SetModalityCentering(modalityCentering)
 		prevClose := closeProjection
@@ -711,7 +713,7 @@ func Run(command string, args ...string) error {
 			}
 		}
 		// Required PostgreSQL setup runs first and needs no other dependency.
-		if err = BootstrapDatabase(ctx, pool, cfg.DeploymentSpaces(cfg.migrationPins())); err != nil {
+		if err = BootstrapDatabase(ctx, pool, cfg.projectionSpaces(cfg.migrationPins())); err != nil {
 			if errors.Is(err, content.ErrSpaceOwner) || errors.Is(err, content.ErrSpaceChanged) || errors.Is(err, postgres.ErrIndexSetup) || errors.Is(err, postgres.ErrMigrationBusy) || errors.As(err, &prerequisite) {
 				return err
 			}
@@ -874,7 +876,7 @@ func Run(command string, args ...string) error {
 	// The registry checks registered plugins with the Contract Runner (api)
 	// and records activations with the spaces they register, refusing one
 	// that breaks a startup rule of this engine.
-	pluginRegistry := pluginregistry.Service{Store: postgres.PluginStore{Pool: pool}, Spaces: cfg.DeploymentSpaces, Wake: make(chan struct{}, 1),
+	pluginRegistry := pluginregistry.Service{Store: postgres.PluginStore{Pool: pool}, Spaces: cfg.projectionSpaces, Wake: make(chan struct{}, 1),
 		Validate: func(set *plugins.PinSet) error {
 			if command == "api" && len(set.Retrievals()) == 0 {
 				return errors.New("the active pipeline plan requires a retrieval plugin")
@@ -952,7 +954,7 @@ func Run(command string, args ...string) error {
 	// space claimed by another owner, or changed under the same version,
 	// refuses startup. New Corpora then start on the registered spaces.
 	register, cancel := context.WithTimeout(ctx, 5*time.Second)
-	err = spaces.RegisterSpaces(register, cfg.DeploymentSpaces(resolved))
+	err = spaces.RegisterSpaces(register, cfg.projectionSpaces(resolved))
 	if err == nil {
 		err = alignDefaultGeneration(register, baseline)
 	}

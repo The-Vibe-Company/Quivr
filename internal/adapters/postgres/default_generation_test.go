@@ -15,6 +15,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/app"
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
+	"github.com/The-Vibe-Company/quivr/internal/plugins"
 )
 
 // An upgraded deployment whose ingestion spaces changed (THE-787): after
@@ -53,6 +54,8 @@ func TestNewCorporaStartOnTheRegisteredSpaces(t *testing.T) {
 	}
 
 	served, evaluation := pluginSpace("example.words", "example.words.small", 4, content.SpaceServed), pluginSpace("example.words", "example.words.large", 6, content.SpaceEvaluation)
+	legacyIndex := content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 64, EF: 256}
+	served.Index = &legacyIndex
 	if err := app.BootstrapDatabase(ctx, pool, []content.RegisteredSpace{served, evaluation}); err != nil {
 		t.Fatal(err)
 	}
@@ -72,8 +75,19 @@ func TestNewCorporaStartOnTheRegisteredSpaces(t *testing.T) {
 	if err := app.BootstrapDatabase(ctx, pool, []content.RegisteredSpace{served, evaluation}); err != nil {
 		t.Fatal(err)
 	}
+	served.Index = &content.VectorIndex{
+		Quantization: content.QuantizationRQ8, RescoreLimit: -1, EF: -1,
+		DynamicEFMin: 128, DynamicEFMax: 400, DynamicEFFactor: 4,
+	}
+	if err := app.BootstrapDatabase(ctx, pool, []content.RegisteredSpace{served, evaluation}); err != nil {
+		t.Fatal(err)
+	}
+	tuned, err := store.Generation(ctx, f.org, f.corpus("tuned"))
+	if err != nil || tuned.ID != g.ID || len(tuned.Spaces) != 2 || tuned.Spaces[0].Index == nil || *tuned.Spaces[0].Index != legacyIndex {
+		t.Fatalf("mutable settings must keep default %s and its historical named vector index %+v, got %+v (%v)", g.ID, legacyIndex, tuned, err)
+	}
 	if again := f.routed(f.corpus("later")); again != g.ID {
-		t.Fatalf("migrate again moved the default from %s to %s", g.ID, again)
+		t.Fatalf("a Corpus after recall tuning starts on %s, want %s", again, g.ID)
 	}
 	second := f.rebuild(kept, "second")
 	if done, err := f.activate(second.ID); err != nil || !done {
@@ -106,11 +120,31 @@ func TestNewCorporaStartOnTheRegisteredSpaces(t *testing.T) {
 	if indexed.ID == g.ID || len(indexed.Spaces) != 2 || indexed.Spaces[0].Index == nil || *indexed.Spaces[0].Index != *served.Index || indexed.Spaces[1].Index != nil {
 		t.Fatalf("a new Corpus after the index change starts on %s with spaces %+v, want a new default recording %+v", indexed.ID, indexed.Spaces, *served.Index)
 	}
+	served.Index = &content.VectorIndex{Quantization: content.QuantizationRQ1, RescoreLimit: -1}
 	if err := app.BootstrapDatabase(ctx, pool, []content.RegisteredSpace{served, evaluation}); err != nil {
 		t.Fatal(err)
 	}
 	if again := f.routed(f.corpus("indexed-later")); again != indexed.ID {
-		t.Fatalf("an unchanged index setting moved the default from %s to %s", indexed.ID, again)
+		t.Fatalf("an RQ-1 rescore change moved the default from %s to %s", indexed.ID, again)
+	}
+
+	// The same space key rejects new dimensions. A new version rotates the default.
+	served.Dimensions++
+	if err := app.BootstrapDatabase(ctx, pool, []content.RegisteredSpace{served, evaluation}); !errors.Is(err, content.ErrSpaceChanged) {
+		t.Fatalf("changing dimensions of %s returned %v, want ErrSpaceChanged", served.ID, err)
+	}
+	served.Version = "2"
+	served.ID = plugins.SpaceKey(served.Name, served.Version)
+	served.Manifest = plugins.SpaceManifest(served.OwnerPluginID, served.Name, plugins.VectorSpace{
+		Version: served.Version, Model: served.Model, Metric: served.Metric, Dimensions: served.Dimensions,
+		Indexes: served.Indexes, QueryModalities: served.QueryModalities,
+	})
+	if err := app.BootstrapDatabase(ctx, pool, []content.RegisteredSpace{served, evaluation}); err != nil {
+		t.Fatal(err)
+	}
+	resized, err := store.Generation(ctx, f.org, f.corpus("resized"))
+	if err != nil || resized.ID == indexed.ID || resized.SpaceID != served.ID {
+		t.Fatalf("new space dimensions must rotate default %s to space %s, got %+v (%v)", indexed.ID, served.ID, resized, err)
 	}
 }
 

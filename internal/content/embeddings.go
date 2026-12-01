@@ -54,43 +54,78 @@ const (
 	QuantizationNone = "none"
 )
 
-// MaxVectorIndexEF bounds HNSW query-time ef. Zero leaves the index default;
-// -1 selects dynamic ef.
+// MaxVectorIndexEF bounds HNSW query-time ef and its dynamic settings.
 const MaxVectorIndexEF = 4096
+
+// These defaults match the HNSW query settings in Weaviate 1.39.
+const (
+	DefaultDynamicEFMin    = 100
+	DefaultDynamicEFMax    = 500
+	DefaultDynamicEFFactor = 8
+)
 
 // VectorIndex is how the search index stores one space's vectors: an HNSW
 // graph over vectors compressed by Quantization. A compressed index keeps
-// the full-precision vectors on disk and rescores the best RescoreLimit
-// candidates with them; zero disables RQ-8 rescoring and keeps the RQ-1
-// default. EF sets HNSW query-time ef (0 keeps the index default, -1 selects
-// dynamic ef). A generation records it with each space, so changing
-// quantization or rescore_limit builds a new index through a rebuild. The
-// adapter reconciles mutable RQ-8 rescoreLimit and HNSW ef settings in place.
+// the full-precision vectors on disk. A rescore limit of -1 rescores the whole
+// candidate shortlist. Zero disables RQ-8 rescoring or uses Weaviate's RQ-1
+// rescore default. EF sets HNSW query-time ef. Zero uses
+// the index default and -1 selects dynamic ef. DynamicEFMin, DynamicEFMax,
+// and DynamicEFFactor configure how Weaviate derives ef from the query limit.
+// Zero uses the index default for each dynamic setting.
 type VectorIndex struct {
-	Quantization string `json:"quantization"`
-	RescoreLimit int    `json:"rescore_limit,omitempty"`
-	EF           int    `json:"ef,omitempty"`
+	Quantization    string `json:"quantization"`
+	RescoreLimit    int    `json:"rescore_limit,omitempty"`
+	EF              int    `json:"ef,omitempty"`
+	DynamicEFMin    int    `json:"dynamic_ef_min,omitempty"`
+	DynamicEFMax    int    `json:"dynamic_ef_max,omitempty"`
+	DynamicEFFactor int    `json:"dynamic_ef_factor,omitempty"`
+	// InitialRescoreLimit is the fallback for creating a graph after its
+	// deployment changes quantization. Older generations use RescoreLimit
+	// for that fallback and for their historical named-vector identity.
+	InitialRescoreLimit int `json:"initial_rescore_limit,omitempty"`
 }
 
-// DefaultVectorIndex compresses vectors to 8 bits.
-var DefaultVectorIndex = VectorIndex{Quantization: QuantizationRQ8}
+// DefaultVectorIndex compresses vectors to 8 bits and enables automatic
+// full-precision rescoring.
+var DefaultVectorIndex = VectorIndex{Quantization: QuantizationRQ8, RescoreLimit: -1}
 
-// Validate refuses an unknown quantization, a negative rescore limit, a
-// rescore limit without compression to rescore, or an out-of-range HNSW ef.
+// Validate checks quantization, rescoring, and HNSW query settings.
 func (x VectorIndex) Validate() error {
 	switch x.Quantization {
 	case QuantizationRQ8, QuantizationRQ1, QuantizationNone:
 	default:
 		return fmt.Errorf("quantization must be %s, %s or %s", QuantizationRQ8, QuantizationRQ1, QuantizationNone)
 	}
-	if x.RescoreLimit < 0 {
-		return errors.New("rescore_limit must not be negative")
+	if x.RescoreLimit < -1 {
+		return errors.New("rescore_limit must be -1 (automatic), 0, or positive")
 	}
-	if x.RescoreLimit > 0 && x.Quantization == QuantizationNone {
+	if x.RescoreLimit != 0 && x.Quantization == QuantizationNone {
 		return errors.New("rescore_limit needs a quantization to rescore")
 	}
 	if x.EF < -1 || x.EF > MaxVectorIndexEF {
 		return fmt.Errorf("ef must be -1 (dynamic), 0 (default), or between 1 and %d", MaxVectorIndexEF)
+	}
+	for _, setting := range []struct {
+		key   string
+		value int
+	}{
+		{"dynamic_ef_min", x.DynamicEFMin},
+		{"dynamic_ef_max", x.DynamicEFMax},
+		{"dynamic_ef_factor", x.DynamicEFFactor},
+	} {
+		if setting.value < 0 || setting.value > MaxVectorIndexEF {
+			return fmt.Errorf("%s must be 0 (default) or between 1 and %d", setting.key, MaxVectorIndexEF)
+		}
+	}
+	minEF, maxEF := x.DynamicEFMin, x.DynamicEFMax
+	if minEF == 0 {
+		minEF = DefaultDynamicEFMin
+	}
+	if maxEF == 0 {
+		maxEF = DefaultDynamicEFMax
+	}
+	if minEF > maxEF {
+		return errors.New("dynamic_ef_min must be less than or equal to dynamic_ef_max")
 	}
 	return nil
 }
