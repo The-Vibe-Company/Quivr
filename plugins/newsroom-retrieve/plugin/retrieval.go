@@ -180,6 +180,7 @@ type configuration struct {
 	// Soft-AND BM25 keyword match (opt-in: 0 keeps the plain or).
 	BM25SoftAndRatio      float64 `json:"bm25_soft_and_ratio"`
 	BM25SoftAndMinAspects int     `json:"bm25_soft_and_min_aspects"`
+	PhotoPhraseLexical    bool    `json:"photo_phrase_lexical"`
 
 	// Lexical coverage scaling of the BM25 legs (opt-in: 0 disables).
 	LexicalCoveragePower float64 `json:"lexical_coverage_power"`
@@ -1232,6 +1233,7 @@ func fuseAndScoreWithVisualDetailed(
 	if req != nil {
 		lexScale = cfg.lexicalCoverageScale(req.Query.Text, lexicalFull)
 	}
+	photoPhrase := cfg.photoLexicalQuery(req)
 	for i, c := range lexicalFull {
 		b := getBundle(c, false)
 		if !b.HasLexical || c.Score > b.LexicalScore {
@@ -1358,7 +1360,12 @@ func fuseAndScoreWithVisualDetailed(
 			legs++
 		}
 		if b.HasLexical {
-			fused += lexScale * cfg.LexicalWeight * normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, cfg.fusionSpec(b.effectiveModality()))
+			spec := cfg.fusionSpec(b.effectiveModality())
+			lexScore := normalizeLegScore(b.LexicalScore, b.LexicalRank, lexStats, spec)
+			if photoPhrase.minimum > 0 {
+				lexScore = photoPhrase.score(lexicalFull[b.LexicalRank-1], lexScore, spec)
+			}
+			fused += lexScale * cfg.LexicalWeight * lexScore
 			legs++
 		}
 		for li, el := range extras {
