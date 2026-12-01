@@ -72,6 +72,7 @@ type configuration struct {
 	RerankTopK                    int     `json:"rerank_top_k"`
 	RerankScoreSpace              string  `json:"rerank_score_space"`
 	RerankRanking                 string  `json:"rerank_ranking"`
+	RerankTextLanguageBlend       bool    `json:"rerank_text_language_blend"`
 	RerankWeight                  float64 `json:"rerank_weight"`
 	RerankMaxDocChars             int     `json:"rerank_max_doc_chars"`
 	RerankTimeoutMS               int     `json:"rerank_timeout_ms"`
@@ -586,6 +587,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	var fastPage []*recordBundle
 	var softPage *quivrplugin.SearchAnswer
 	if deepRerankActive(req, cfg) {
+		cfg.routeTextBlend(req)
 		if cfg.RelevanceCutoffFill && req.Limit > 0 {
 			// Fast has no reranker scores for abstention or the relevance floor.
 			// Snapshot the same fused page fast returns before deep reorders it.

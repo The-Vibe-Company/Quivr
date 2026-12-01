@@ -202,6 +202,10 @@ configuration:
         minimum: 0
         maximum: 1
         default: 0.90
+      rerank_text_language_blend:
+        type: boolean
+        default: false
+        description: Select the deep text-only blend from English or French function words in the query. English uses linear fusion at weight 0.50, and French uses zscore at 0.75. Queries with cues for both or neither language retain the configured blend.
       rerank_max_doc_chars:
         type: integer
         minimum: 200
