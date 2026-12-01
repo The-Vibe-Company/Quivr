@@ -79,7 +79,7 @@ func TestCommonMetadataExtensionPersonsRoundTrip(t *testing.T) {
 		t.Fatalf("persons has type %T, want []string", ext.Data["persons"])
 	}
 	if len(got) != 32 || got[0] != "Jane Example" || got[1] != strings.Repeat("é", 256) {
-		t.Fatalf("persons = %d values starting %q, want 32 bounded values", len(got), got[:2])
+		t.Fatalf("persons = %d values %q, want 32 bounded values", len(got), got)
 	}
 	raw, err := json.Marshal(ext.Data)
 	if err != nil {
