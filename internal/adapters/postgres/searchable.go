@@ -150,6 +150,19 @@ func (s ProjectionStore) Generation(ctx context.Context, org, corpusID string) (
 const generationColumnsSQL = `g.id,g.collection,g.profile_version,g.space_id,g.source_namespace_projected,g.spaces,g.spaces_projected,g.metadata_projected,g.item_keywords_projected,COALESCE(g.retrieval,c.retrieval) AS retrieval,g.ingestion_routing,g.modality_projected`
 const routedColumnsSQL = `routed.id,routed.collection,routed.profile_version,routed.space_id,routed.source_namespace_projected,routed.spaces,routed.spaces_projected,routed.metadata_projected,routed.item_keywords_projected,routed.retrieval,routed.ingestion_routing,routed.modality_projected`
 
+// RetainedCollections lists older collections still used by a Corpus or
+// recorded as a current or former default during collection upgrades.
+func (s ProjectionStore) RetainedCollections(ctx context.Context, current string) ([]string, error) {
+	rows, err := s.Pool.Query(ctx, `SELECT DISTINCT g.collection FROM projection_generations g
+ WHERE g.collection<>$1 AND (g.active OR g.default_until IS NOT NULL OR
+ EXISTS(SELECT FROM corpus_projection_routes r WHERE r.generation_id=g.id))
+ ORDER BY g.collection`, current)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
 // routedGenerationQuerySQL reads the generation routed for Corpus $2 of
 // Organization $1.
 var routedGenerationQuerySQL = `SELECT ` + generationColumnsSQL + ` FROM ` + effectiveGenerationsSQL + ` g, corpora c WHERE c.organization=$1 AND c.id=$2 AND g.id=` + routedGenerationSQL("$1", "$2")
@@ -528,14 +541,17 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 	var recordID, corpusID, desired string
 	var withdrawn, quarantined, ready, active bool
 	var digest, sourceMediaType *string
+	var companions []string
 	var routing []byte
 	err := readJournal(ctx, tx, org, `SELECT r.id,r.corpus_id,coalesce(r.desired_version_id,''),`+recordGoneSQL+`,v.quarantined,v.baseline_ready,
  $3=`+routedGenerationSQL("r.organization", "r.corpus_id")+`,
  (SELECT digest FROM segmentations WHERE organization=$1 AND id=$4 AND version_id=$2),
  (SELECT ingestion_routing FROM `+effectiveGenerationsSQL+` WHERE id=$3),
- (SELECT coalesce(nullif(ar.source_media_type,''),'text/plain') FROM accepted_revisions ar WHERE (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot))
+ CASE WHEN ar.record_id IS NOT NULL THEN COALESCE(NULLIF(ar.source_media_type,''),'text/plain') END,
+ `+companionMediaTypesSQL("ar")+`
  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
- WHERE v.organization=$1 AND v.id=$2 FOR UPDATE OF r,v`, []any{org, seg.VersionID, g.ID, seg.ID}, &recordID, &corpusID, &desired, &withdrawn, &quarantined, &ready, &active, &digest, &routing, &sourceMediaType)
+ LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
+ WHERE v.organization=$1 AND v.id=$2 FOR UPDATE OF r,v`, []any{org, seg.VersionID, g.ID, seg.ID}, &recordID, &corpusID, &desired, &withdrawn, &quarantined, &ready, &active, &digest, &routing, &sourceMediaType, &companions)
 	if err != nil {
 		return err
 	}
@@ -574,7 +590,7 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 		}
 		historicalRecipe = recipe != "" && content.PluginOfRecipe(recipe) == content.PluginOfRecipe(seg.Recipe) && recipe != seg.Recipe
 	}
-	if historicalRecipe || (g.IngestionRouting != nil && g.IngestionRouting.For(*sourceMediaType) != "" && g.IngestionRouting.For(*sourceMediaType) != content.PluginOfRecipe(seg.Recipe)) {
+	if historicalRecipe || (g.IngestionRouting != nil && g.IngestionRouting.For(*sourceMediaType, companions...) != "" && g.IngestionRouting.For(*sourceMediaType, companions...) != content.PluginOfRecipe(seg.Recipe)) {
 		if err = coverOwnerProjection(ctx, tx, org, g, seg, nil); err != nil {
 			return err
 		}
@@ -584,8 +600,8 @@ func promoteCanonical(ctx context.Context, tx pgx.Tx, org string, seg content.Se
 		return nil
 	}
 	writes := &pgx.Batch{}
-	writes.Queue(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role)
- VALUES($1,$2,$3,$4,CASE WHEN EXISTS(SELECT FROM projection_coverage WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND role='served') THEN 'evaluation' ELSE 'served' END) ON CONFLICT DO NOTHING`, org, seg.VersionID, g.ID, seg.ID)
+	writes.Queue(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role,companion_route_projected)
+ VALUES($1,$2,$3,$4,CASE WHEN EXISTS(SELECT FROM projection_coverage WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND role='served') THEN 'evaluation' ELSE 'served' END,true) ON CONFLICT DO NOTHING`, org, seg.VersionID, g.ID, seg.ID)
 	writes.Queue(`UPDATE record_versions SET baseline_ready=true,processing='idle',error_code='',retrieval_ready_at=`+firstStep("retrieval_ready_at")+` WHERE organization=$1 AND id=$2`, org, seg.VersionID)
 	if desired == seg.VersionID {
 		writes.Queue(`UPDATE records SET current_version_id=$3 WHERE organization=$1 AND id=$2`, org, recordID, seg.VersionID)

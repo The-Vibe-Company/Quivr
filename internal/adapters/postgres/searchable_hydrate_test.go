@@ -49,11 +49,12 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 	// one primary-key probe behind the batch's gap check; the served-space
 	// scan runs once per generation; leads reuse the hits' fences.
 	for fragment, want := range map[string]int{
-		"FROM accepted_revisions ar":     1,
-		"FROM routing_coverage_gaps gap": 2, // batch check, per-hit probe
-		"jsonb_array_elements(":          2, // served spaces, packed source ranges
-		"FROM projection_coverage pc":    1,
-		"FROM segments sg":               2, // hits, leads
+		"FROM accepted_revisions ar":                            1,
+		"FROM routing_coverage_gaps gap":                        2, // batch check, per-hit probe
+		"jsonb_array_elements(CASE WHEN jsonb_typeof(g.spaces)": 1,
+		"jsonb_array_elements(c.derivation->'source_ranges')":   1,
+		"FROM projection_coverage pc":                           1,
+		"FROM segments sg":                                      2, // hits, leads
 	} {
 		if got := strings.Count(hydrateSQL, fragment); got != want {
 			t.Fatalf("hydrateSQL has %d of %q, want %d", got, fragment, want)

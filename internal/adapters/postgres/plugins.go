@@ -369,28 +369,28 @@ func (s PluginStore) EvaluatorRegistrations(ctx context.Context) ([]registry.Reg
 }
 
 // PinWork pins a piece of work to plan unless it is pinned already, and
-// returns the plan it is pinned to: its first attempt's, whatever the active
-// plan is when it retries. stopped reports that a rollback stopped the work
+// returns its pinned plan and any already-bound ingestion registration. The active
+// plan can change between retries. stopped reports that a rollback stopped the work
 // (registry.PinnedWorkStop). A connector run pinned past
 // connectorRunPinExpiry no longer counts as draining work, so a run
 // dispatched again under the same identity is pinned again, to plan.
-func (s PluginStore) PinWork(ctx context.Context, kind, org, id, plan string) (pinned string, stopped bool, err error) {
+func (s PluginStore) PinWork(ctx context.Context, kind, org, id, plan string) (pinned string, stopped bool, registration string, err error) {
 	tx, err := database(ctx, s.Pool).Begin(ctx)
 	if err != nil {
-		return "", false, err
+		return "", false, "", err
 	}
 	defer tx.Rollback(ctx)
 	if err = lockProjectionRouting(ctx, tx); err != nil {
-		return "", false, err
+		return "", false, "", err
 	}
 	err = tx.QueryRow(ctx, `WITH pinned AS (INSERT INTO pipeline_plan_work(kind,organization,work_id,plan_id) VALUES($1,$2,$3,CASE WHEN $1='ingestion' THEN COALESCE((SELECT plan_id FROM active_pipeline_plan),$4) ELSE $4 END)
  ON CONFLICT (kind,organization,work_id) DO UPDATE SET plan_id=EXCLUDED.plan_id,pinned_at=now(),unavailable_attempts=0,stopped_at=NULL
- WHERE pipeline_plan_work.kind='connector_run' AND pipeline_plan_work.pinned_at<=now()-interval '`+connectorRunPinExpiry+`' RETURNING plan_id,stopped_at IS NOT NULL)
-	 SELECT plan_id, stopped_at IS NOT NULL OR `+routingWorkStoppedSQL+` FROM pipeline_plan_work w WHERE kind=$1 AND organization=$2 AND work_id=$3 AND NOT EXISTS(SELECT FROM pinned) UNION ALL SELECT * FROM pinned LIMIT 1`, kind, org, id, plan).Scan(&pinned, &stopped)
+ WHERE pipeline_plan_work.kind='connector_run' AND pipeline_plan_work.pinned_at<=now()-interval '`+connectorRunPinExpiry+`' RETURNING plan_id,stopped_at IS NOT NULL,coalesce(ingestion_registration_id,''))
+	 SELECT plan_id, stopped_at IS NOT NULL OR `+routingWorkStoppedSQL+`,coalesce(ingestion_registration_id,'') FROM pipeline_plan_work w WHERE kind=$1 AND organization=$2 AND work_id=$3 AND NOT EXISTS(SELECT FROM pinned) UNION ALL SELECT * FROM pinned LIMIT 1`, kind, org, id, plan).Scan(&pinned, &stopped, &registration)
 	if err != nil {
-		return pinned, stopped, err
+		return pinned, stopped, registration, err
 	}
-	return pinned, stopped, tx.Commit(ctx)
+	return pinned, stopped, registration, tx.Commit(ctx)
 }
 
 // ReleaseWork forgets a finished piece of work; a registration it kept

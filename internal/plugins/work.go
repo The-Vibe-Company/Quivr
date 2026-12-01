@@ -40,6 +40,8 @@ type Work struct {
 	// ingestion never calls its stopped owner again, including an owner retained
 	// for evaluation; other work stops calls to plugins that left the active plan.
 	Stopped bool
+	// IngestionRegistration is the owner already bound by an earlier attempt.
+	IngestionRegistration string
 	// BindIngestion records the routed owner for precise drain accounting.
 	BindIngestion func(context.Context, string) error
 	// PluginAttempt keeps failure budgets separate for each registration.

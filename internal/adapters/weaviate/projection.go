@@ -488,6 +488,61 @@ func (s *Store) Ready(ctx context.Context) error {
 	_, err := s.call(ctx, "GET", "/v1/.well-known/ready", nil, nil)
 	return err
 }
+
+type projectionProperty struct {
+	Name string `json:"name"`
+}
+
+// EnsureRoutingProperties upgrades a still-routed older collection in place.
+func (s *Store) EnsureRoutingProperties(ctx context.Context, collection string) error {
+	if !className.MatchString(collection) {
+		return errors.New("invalid projection route")
+	}
+	if s.LockVectorSchema != nil {
+		release, err := s.LockVectorSchema(ctx, collection)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+	var existing struct {
+		Properties []projectionProperty `json:"properties"`
+	}
+	status, err := s.call(ctx, "GET", "/v1/schema/"+collection, nil, &existing)
+	if status == http.StatusNotFound {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return s.ensureRoutingProperties(ctx, collection, existing.Properties)
+}
+
+func (s *Store) ensureRoutingProperties(ctx context.Context, collection string, existing []projectionProperty) error {
+	present := map[string]bool{}
+	for _, p := range existing {
+		present[p.Name] = true
+	}
+	properties := []map[string]any{
+		filterable(projectionPluginProperty),
+		filterable(sourceMediaTypeProperty),
+		filterable(sourceNamespaceProperty),
+		searchable(lexicalProperty),
+	}
+	for i := range content.MaxCompanions {
+		properties = append(properties, filterable(companionMediaTypeProperty(i)))
+	}
+	for _, property := range properties {
+		if present[property["name"].(string)] {
+			continue
+		}
+		if _, err := s.call(ctx, "POST", "/v1/schema/"+collection+"/properties", property, nil); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 	if !className.MatchString(collection) {
 		return errors.New("invalid projection route")
@@ -506,38 +561,15 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 			AutoTenantCreation   bool `json:"autoTenantCreation"`
 			AutoTenantActivation bool `json:"autoTenantActivation"`
 		} `json:"multiTenancyConfig"`
-		Properties []struct {
-			Name string `json:"name"`
-		} `json:"properties"`
+		Properties []projectionProperty `json:"properties"`
 	}
 	status, err := s.call(ctx, "GET", "/v1/schema/"+collection, nil, &existing)
 	if err == nil {
 		if collection == InitialCollection && (!existing.MultiTenancy.Enabled || existing.MultiTenancy.AutoTenantCreation || !existing.MultiTenancy.AutoTenantActivation) {
 			return errors.New("projection tenant configuration differs")
 		}
-		present := map[string]bool{}
-		for _, p := range existing.Properties {
-			present[p.Name] = true
-		}
-		// A collection created before source routing, named spaces, or lexical
-		// plugin metadata gains the missing properties. Older objects lack a
-		// value, so their immutable anchors keep their original bytes.
-		properties := []struct {
-			name   string
-			config map[string]any
-		}{
-			{projectionPluginProperty, filterable(projectionPluginProperty)},
-			{sourceMediaTypeProperty, filterable(sourceMediaTypeProperty)},
-			{sourceNamespaceProperty, filterable(sourceNamespaceProperty)},
-			{lexicalProperty, searchable(lexicalProperty)},
-		}
-		for _, property := range properties {
-			if present[property.name] {
-				continue
-			}
-			if _, err = s.call(ctx, "POST", "/v1/schema/"+collection+"/properties", property.config, nil); err != nil {
-				return err
-			}
+		if err := s.ensureRoutingProperties(ctx, collection, existing.Properties); err != nil {
+			return err
 		}
 		// Bootstrap owns only the legacy default. Other named vectors require
 		// their generation's recorded settings, reconciled by ensureVectors.
@@ -597,6 +629,9 @@ func (s *Store) Bootstrap(ctx context.Context, collection string) error {
 			property["indexFilterable"] = false
 		}
 		properties = append(properties, property)
+	}
+	for i := range content.MaxCompanions {
+		properties = append(properties, filterable(companionMediaTypeProperty(i)))
 	}
 	for _, name := range []string{"title", "body", lexicalProperty} {
 		properties = append(properties, searchable(name))
@@ -732,6 +767,12 @@ const projectionPluginProperty = "projectionPlugin"
 // plugin segmentation. Plugin recipes with no recorded type use text/plain.
 const sourceMediaTypeProperty = "sourceMediaType"
 
+// One scalar per position lets the query use the current routes in command
+// order, including after an operator changes a route on the same generation.
+func companionMediaTypeProperty(index int) string {
+	return "companionMediaType" + strconv.Itoa(index+1)
+}
+
 // searchable declares a text property keyword search scores (BM25).
 func searchable(name string) map[string]any {
 	return map[string]any{"name": name, "dataType": []string{"text"}, "tokenization": "word", "indexSearchable": true}
@@ -759,7 +800,13 @@ func enrichedID(org, generation, segment, payloadSHA string) string {
 	return uuidOf(content.StableID("projection-embedding", org, generation, segment, payloadSHA))
 }
 
-var lexicalProperties = []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, modalityProperty, regionLabelProperty}
+var lexicalProperties = func() []string {
+	properties := []string{"organization", "corpusId", "generationId", "versionId", "segmentationId", "segmentId", projectionPluginProperty, sourceMediaTypeProperty, sourceNamespaceProperty, recordACLProperty, recordACLRestrictedProperty, "body", "title", lexicalProperty, "recordId", itemKind, passageText, modalityProperty, regionLabelProperty}
+	for i := range content.MaxCompanions {
+		properties = append(properties, companionMediaTypeProperty(i))
+	}
+	return properties
+}()
 
 type storedObject struct {
 	Properties map[string]any       `json:"properties"`
@@ -1072,8 +1119,8 @@ func (s *Store) insertBatch(ctx context.Context, objects []projectionObject) err
 	return nil
 }
 
-// publishAnchors leaves matching anchors untouched, including anchors written
-// before routing properties were introduced. Batch upserts can change the
+// publishAnchors preserves matching anchors and upgrades routing metadata
+// when replaying an older companion projection. Batch upserts can change the
 // document ID of an existing anchor, so on replay inspect only IDs that exist.
 func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org string, objects []projectionObject) error {
 	if len(objects) == 0 {
@@ -1148,6 +1195,7 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 				tolerated := []string{modalitiesProperty}
 				if !item {
 					tolerated = []string{sourceNamespaceProperty, projectionPluginProperty, sourceMediaTypeProperty, modalityProperty, regionLabelProperty}
+
 				}
 				for _, key := range tolerated {
 					if stored.Properties[key] == nil {
@@ -1159,7 +1207,34 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 				if object.Properties[itemKind] == segmentKind && stored.Properties[itemKind] == "passage" {
 					object.Properties[itemKind] = "passage"
 				}
+				missingCompanions := map[string]any{}
+				var companions []string
+				if !item {
+					for i := range content.MaxCompanions {
+						key := companionMediaTypeProperty(i)
+						if value, wanted := object.Properties[key].(string); wanted {
+							companions = append(companions, value)
+							if stored.Properties[key] == nil {
+								missingCompanions[key] = value
+								delete(object.Properties, key)
+							}
+						}
+					}
+				}
 				if sameProperties(stored.Properties, object.Properties) {
+					if len(missingCompanions) > 0 {
+						mediaType, _ := object.Properties[sourceMediaTypeProperty].(string)
+						owner, _ := object.Properties[projectionPluginProperty].(string)
+						route := g.IngestionRouting
+						// Source-only fallback anchors must remain readable.
+						fallback := route != nil && owner == route.For(mediaType) && owner != route.For(mediaType, companions...)
+						if owner != "" && !fallback {
+							segment, _ := object.Properties["segmentId"].(string)
+							if err := s.repairCompanionProperties(ctx, g, org, id, segment, missingCompanions); err != nil {
+								return err
+							}
+						}
+					}
 					continue
 				}
 				if item {
@@ -1177,6 +1252,39 @@ func (s *Store) publishAnchors(ctx context.Context, g content.Generation, org st
 		pending = append(pending, object)
 	}
 	return s.insertBatch(ctx, pending)
+}
+
+// A previous writer may have committed search objects before the coverage
+// write. Upgrade that projection's routing properties without replacing its
+// vectors. Patch the anchor last so a partial retry still sees missing fields.
+func (s *Store) repairCompanionProperties(ctx context.Context, g content.Generation, org, anchorID, segmentID string, properties map[string]any) error {
+	where := and(generationFilter(ctx, org, g.ID), equal("segmentId", segmentID))
+	rows, err := s.projectionRows(ctx, g.Collection, where, embeddingInventoryLimit, searchOrder{}, nil, false)
+	if err != nil {
+		return err
+	}
+	if len(rows) >= embeddingInventoryLimit {
+		return retrieval.ErrProjectionMissing
+	}
+	patch := func(id string) error {
+		body := map[string]any{"class": g.Collection, "id": id, "properties": properties}
+		if tenant := tenantFrom(ctx); tenant != "" {
+			body["tenant"] = tenant
+		}
+		status, err := s.writeCall(ctx, http.MethodPatch, tenantPath(ctx, "/v1/objects/"+g.Collection+"/"+id), body, nil)
+		if status == http.StatusNotFound {
+			return retrieval.ErrProjectionMissing
+		}
+		return err
+	}
+	for _, row := range rows {
+		if id := row.Additional.ID; id != anchorID {
+			if err := patch(id); err != nil {
+				return err
+			}
+		}
+	}
+	return patch(anchorID)
 }
 
 // Publish seeds segments and, for item-keyword generations, writes a separate
@@ -1293,6 +1401,9 @@ func segmentAnchor(g content.Generation, org, corpusID, namespace string, v cont
 		}
 		properties[projectionPluginProperty] = pluginID
 		properties[sourceMediaTypeProperty] = mediaType
+		for i, companion := range v.CompanionMediaTypes {
+			properties[companionMediaTypeProperty(i)] = companion
+		}
 	}
 	if g.SpacesProjected && p.Derivation.LexicalText != "" {
 		properties[lexicalProperty] = p.Derivation.LexicalText
@@ -1405,19 +1516,7 @@ func projectionOwnerFilter(g content.Generation, evaluationPlugin string) filter
 	}
 	operands := []filter{and(legacy...)}
 	if routing := g.IngestionRouting; routing != nil && routing.Default != "" {
-		mediaTypes := make([]string, 0, len(routing.Routes))
-		for mediaType := range routing.Routes {
-			mediaTypes = append(mediaTypes, mediaType)
-		}
-		sort.Strings(mediaTypes)
-		for _, mediaType := range mediaTypes {
-			operands = append(operands, and(equal(projectionPluginProperty, routing.Routes[mediaType]), equal(sourceMediaTypeProperty, mediaType)))
-		}
-		defaultOperands := []filter{equal(projectionPluginProperty, routing.Default)}
-		for _, mediaType := range mediaTypes {
-			defaultOperands = append(defaultOperands, notEqual(sourceMediaTypeProperty, mediaType))
-		}
-		operands = append(operands, and(defaultOperands...))
+		operands = append(operands, ingestionRouteFilter(*routing))
 	} else {
 		owners := map[string]bool{}
 		for _, space := range g.Spaces {
@@ -1438,6 +1537,35 @@ func projectionOwnerFilter(g content.Generation, evaluationPlugin string) filter
 		return operands[0]
 	}
 	return or(operands...)
+}
+
+// Build inside out: the default applies after the last companion without an
+// explicit route. An earlier explicit route always wins, even if it names a
+// different owner than the projection. Absent properties follow NotEqual.
+func ingestionRouteFilter(routing content.IngestionRouting) filter {
+	selected := equal(projectionPluginProperty, routing.Default)
+	if len(routing.Routes) == 0 {
+		return selected
+	}
+	mediaTypes := make([]string, 0, len(routing.Routes))
+	for mediaType := range routing.Routes {
+		mediaTypes = append(mediaTypes, mediaType)
+	}
+	sort.Strings(mediaTypes)
+	for i := content.MaxCompanions - 1; i >= -1; i-- {
+		field := sourceMediaTypeProperty
+		if i >= 0 {
+			field = companionMediaTypeProperty(i)
+		}
+		choices := make([]filter, 0, len(mediaTypes)+1)
+		unmapped := make([]filter, 0, len(mediaTypes)+1)
+		for _, mediaType := range mediaTypes {
+			choices = append(choices, and(equal(field, mediaType), equal(projectionPluginProperty, routing.Routes[mediaType])))
+			unmapped = append(unmapped, notEqual(field, mediaType))
+		}
+		selected = or(append(choices, and(append(unmapped, selected)...))...)
+	}
+	return selected
 }
 
 // Search queries every routed (Corpus, generation) pair in one request so hybrid

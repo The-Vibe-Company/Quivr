@@ -83,17 +83,18 @@ func TestSourceFilterAppliesBeforeRanking(t *testing.T) {
 func TestProjectionRoutingFiltersOwnersBeforeScoring(t *testing.T) {
 	f := newAttachFixture(t)
 	g := f.gen
-	g.IngestionRouting = &content.IngestionRouting{Default: "plugin.default", Routes: map[string]string{"application/pdf": "plugin.pdf"}}
+	g.IngestionRouting = &content.IngestionRouting{Default: "plugin.default", Routes: map[string]string{"application/pdf": "plugin.pdf", "image/jpeg": "plugin.image"}}
 	g.Spaces = []content.GenerationSpace{
 		{ID: g.SpaceID, Role: content.SpaceServed, OwnerPluginID: "plugin.default"},
 		{ID: "pdf@1", Role: content.SpaceServed, OwnerPluginID: "plugin.pdf"},
+		{ID: "image@1", Role: content.SpaceServed, OwnerPluginID: "plugin.image"},
 		{ID: "evaluation@1", Role: content.SpaceEvaluation, OwnerPluginID: "plugin.evaluation"},
 	}
-	publish := func(id, owner, mediaType string) {
+	publish := func(id, owner, mediaType string, companions ...string) {
 		t.Helper()
 		seg := f.segmentation(id, "harbour owner routing")
 		seg.Recipe = "plugin:" + owner + "@1.0.0"
-		if err := f.store.Publish(f.ctx, g, f.org, f.corpusID, "example-feed", content.Version{ID: seg.VersionID, SourceMediaType: mediaType}, seg); err != nil {
+		if err := f.store.Publish(f.ctx, g, f.org, f.corpusID, "example-feed", content.Version{ID: seg.VersionID, SourceMediaType: mediaType, CompanionMediaTypes: companions}, seg); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -102,7 +103,19 @@ func TestProjectionRoutingFiltersOwnersBeforeScoring(t *testing.T) {
 	publish("pdf-pdf", "plugin.pdf", "application/pdf")
 	publish("pdf-text", "plugin.pdf", "text/plain")
 	publish("evaluation-pdf", "plugin.evaluation", "application/pdf")
+	publish("image-companion", "plugin.image", "text/plain", "application/xml", "image/jpeg", "application/pdf")
+	publish("pdf-after-image", "plugin.pdf", "text/plain", "image/jpeg", "application/pdf")
+	publish("pdf-source", "plugin.pdf", "application/pdf", "image/jpeg")
+	publish("image-after-source", "plugin.image", "application/pdf", "image/jpeg")
+	publish("default-with-companion", "plugin.default", "text/plain", "image/jpeg")
 	f.publish(g, f.segmentation("legacy", "harbour legacy anchor"))
+	// An evaluation may have reached Weaviate before the worker crashed.
+	// Replaying its publication after upgrade must repair both search objects.
+	publish("older-image-projection", "plugin.image", "text/plain")
+	vector := unitVector(1)
+	if err := f.store.PublishEmbeddings(f.ctx, g, f.org, []content.EmbeddingData{f.embedding(g, "older-image-projection", vector)}); err != nil {
+		t.Fatal(err)
+	}
 
 	search := func(q retrieval.Request, generation content.Generation) []string {
 		t.Helper()
@@ -118,11 +131,28 @@ func TestProjectionRoutingFiltersOwnersBeforeScoring(t *testing.T) {
 		sort.Strings(got)
 		return got
 	}
-	if got := search(retrieval.Request{}, g); !equalStrings(got, []string{"default-text", "legacy", "pdf-pdf"}) {
+	if got := search(retrieval.Request{}, g); !equalStrings(got, []string{"default-text", "image-companion", "legacy", "pdf-pdf", "pdf-source"}) {
 		t.Fatalf("normal routed search = %v, want served routes plus legacy anchors", got)
 	}
 	if got := search(retrieval.Request{EvaluationPlugin: "plugin.evaluation"}, g); !equalStrings(got, []string{"evaluation-pdf"}) {
 		t.Fatalf("evaluation-owner search = %v, want the selected owner only", got)
+	}
+
+	sameOwner := g
+	sameOwner.IngestionRouting = &content.IngestionRouting{Default: "plugin.image", Routes: map[string]string{"image/jpeg": "plugin.image"}}
+	orphan := f.segmentation("older-image-projection", "harbour owner routing")
+	orphan.Recipe = "plugin:plugin.image@1.0.0"
+	v := content.Version{ID: orphan.VersionID, SourceMediaType: "text/plain", CompanionMediaTypes: []string{"image/jpeg"}}
+	if err := f.store.Publish(f.ctx, sameOwner, f.org, f.corpusID, "example-feed", v, orphan); err != nil {
+		t.Fatal(err)
+	}
+	if got := search(retrieval.Request{}, g); !contains(got, "older-image-projection") {
+		t.Fatalf("replayed image anchor is missing from lexical results: %v", got)
+	}
+	candidates, err := f.store.Search(f.ctx, []retrieval.Route{{CorpusID: f.corpusID, Generation: g}}, corpus.Scope{Organization: f.org},
+		retrieval.Request{Mode: "semantic", Vector: vector, CorpusIDs: []string{f.corpusID}})
+	if err != nil || len(candidates) != 1 || candidates[0].SegmentID != "older-image-projection" {
+		t.Fatalf("replayed image vector is missing from semantic results: %+v (%v)", candidates, err)
 	}
 
 	fallback := g
@@ -150,8 +180,8 @@ func TestProjectionRoutingFiltersOwnersBeforeScoring(t *testing.T) {
 }
 
 // A collection created before Source Namespace filtering gains the property at
-// bootstrap, so publication keeps working with the engine's auto-schema off.
-func TestBootstrapUpgradesCollectionWithoutSourceNamespace(t *testing.T) {
+// migration, so publication keeps working with the engine's auto-schema off.
+func TestRoutingPropertiesUpgradeRetainedCollection(t *testing.T) {
 	f := newAttachFixture(t)
 	legacy := f.gen
 	legacy.Collection = f.gen.Collection + "Legacy"
@@ -171,9 +201,10 @@ func TestBootstrapUpgradesCollectionWithoutSourceNamespace(t *testing.T) {
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("create legacy collection: HTTP %d", res.StatusCode)
 	}
-	for i := 0; i < 2; i++ { // Bootstrap stays idempotent once upgraded.
-		if err = f.store.Bootstrap(f.ctx, legacy.Collection); err != nil {
-			t.Fatalf("bootstrap %d of a legacy collection: %v", i+1, err)
+	// The migrator upgrades properties on a retained collection in place.
+	for range 2 {
+		if err = f.store.EnsureRoutingProperties(f.ctx, legacy.Collection); err != nil {
+			t.Fatalf("upgrade a retained collection: %v", err)
 		}
 	}
 	var schema struct {
@@ -194,7 +225,7 @@ func TestBootstrapUpgradesCollectionWithoutSourceNamespace(t *testing.T) {
 	for _, property := range schema.Properties {
 		propertyNames[property.Name] = true
 	}
-	for _, name := range []string{"projectionPlugin", "sourceMediaType", "sourceNamespace", "lexicalText"} {
+	for _, name := range []string{"projectionPlugin", "sourceMediaType", "companionMediaType1", "companionMediaType4", "sourceNamespace", "lexicalText"} {
 		if !propertyNames[name] {
 			t.Fatalf("upgraded schema lacks %s: %+v", name, propertyNames)
 		}

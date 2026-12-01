@@ -248,7 +248,7 @@ type Generation struct {
 	// refuses a request for a named space until it is rebuilt.
 	Spaces          []GenerationSpace
 	SpacesProjected bool
-	// IngestionRouting selects the served projection by source media type.
+	// IngestionRouting selects the served projection by accepted media types.
 	// Nil retains the routing of generations recorded before evaluations.
 	IngestionRouting *IngestionRouting
 }
@@ -258,11 +258,24 @@ type IngestionRouting struct {
 	Routes  map[string]string `json:"routes,omitempty"`
 }
 
-func (r IngestionRouting) For(mediaType string) string {
-	if mediaType == "" {
-		mediaType = "text/plain"
+// MediaType selects an explicit source route, then the first explicit
+// companion route. With neither, keep the source type for evaluation lookup.
+func (r IngestionRouting) MediaType(source string, companions ...string) string {
+	if source == "" {
+		source = "text/plain"
 	}
-	if owner := r.Routes[mediaType]; owner != "" {
+	if r.Routes[source] == "" {
+		for _, mediaType := range companions {
+			if r.Routes[mediaType] != "" {
+				return mediaType
+			}
+		}
+	}
+	return source
+}
+
+func (r IngestionRouting) For(source string, companions ...string) string {
+	if owner := r.Routes[r.MediaType(source, companions...)]; owner != "" {
 		return owner
 	}
 	return r.Default

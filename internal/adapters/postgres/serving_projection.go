@@ -18,10 +18,10 @@ import (
 // currentServingRecipe returns the active registration's recipe only when it
 // can serve this generation's primary. A retired model waits for rebuild;
 // dispatching a current-plan job into that old space would recreate retries.
-const currentServingRecipeSQL = `SELECT pr.id,pr.plugin_id,pr.version,pr.endpoint,pr.manifest_digest,pr.manifest,pr.settings,COALESCE(rr.ingestion_recipe,''),rr.ingestion_provenance
+var currentServingRecipeSQL = `SELECT pr.id,pr.plugin_id,pr.version,pr.endpoint,pr.manifest_digest,pr.manifest,pr.settings,COALESCE(rr.ingestion_recipe,''),rr.ingestion_provenance
  FROM record_versions v JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  JOIN ` + effectiveGenerationsSQL + ` g ON g.id=$3 JOIN active_pipeline_plan a ON true
- JOIN plugin_registrations pr ON pr.plugin_id=COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')
+ JOIN plugin_registrations pr ON pr.plugin_id=` + routedOwnerSQL("g.ingestion_routing", "ar") + `
  JOIN pipeline_plan_roles rr ON rr.plan_id=a.plan_id AND rr.registration_id=pr.id AND rr.role='ingestion:'||pr.plugin_id
  WHERE v.organization=$1 AND v.id=$2`
 
@@ -82,9 +82,11 @@ func queueServingProjection(ctx context.Context, tx pgx.Tx, org, versionID strin
  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
  JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("r.organization", "r.corpus_id")+`
- JOIN active_pipeline_plan a ON true JOIN plugin_registrations pr ON pr.plugin_id=COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')
+ JOIN active_pipeline_plan a ON true JOIN plugin_registrations pr ON pr.plugin_id=`+routedOwnerSQL("g.ingestion_routing", "ar")+`
  JOIN pipeline_plan_roles rr ON rr.plan_id=a.plan_id AND rr.registration_id=pr.id AND rr.role='ingestion:'||pr.plugin_id
- WHERE v.organization=$1 AND v.id=$2 AND (r.desired_version_id=v.id OR r.current_version_id=v.id) AND (NOT v.baseline_ready OR v.enrichment_error=$3 OR EXISTS(SELECT FROM routing_coverage_gaps gap JOIN routing_switch_state st ON st.singleton AND gap.epoch=st.epoch WHERE gap.organization=r.organization AND gap.record_id=r.id AND gap.version_id=v.id)) AND NOT v.quarantined AND NOT r.withdrawn AND NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id)`, org, versionID, content.CodeRebuildRequired).Scan(&job.RecordID, &job.GenerationID, &job.PluginID, &job.RegistrationID, &job.PlanID, &registration.Version, &registration.Endpoint, &registration.ManifestDigest, &registration.Manifest, &settings, &recipe, &provenance, &generationSpaces, &modelSelection)
+ WHERE v.organization=$1 AND v.id=$2 AND (r.desired_version_id=v.id OR r.current_version_id=v.id) AND (NOT v.baseline_ready OR v.enrichment_error=$3 OR NOT EXISTS(
+ SELECT FROM projection_coverage pc WHERE (pc.organization,pc.version_id,pc.generation_id,pc.plugin_id)=(v.organization,v.id,g.id,pr.plugin_id)
+ ) OR EXISTS(SELECT FROM routing_coverage_gaps gap JOIN routing_switch_state st ON st.singleton AND gap.epoch=st.epoch WHERE gap.organization=r.organization AND gap.record_id=r.id AND gap.version_id=v.id)) AND NOT v.quarantined AND NOT r.withdrawn AND NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id)`, org, versionID, content.CodeRebuildRequired).Scan(&job.RecordID, &job.GenerationID, &job.PluginID, &job.RegistrationID, &job.PlanID, &registration.Version, &registration.Endpoint, &registration.ManifestDigest, &registration.Manifest, &settings, &recipe, &provenance, &generationSpaces, &modelSelection)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -155,17 +157,23 @@ func queuePendingServingProjections(ctx context.Context, tx pgx.Tx, previous reg
 	}
 	selected := next.Set.IngestionRouting()
 	routing := content.IngestionRouting{Default: selected.Default, Routes: selected.Routes}
-	rows, err := tx.Query(ctx, `SELECT v.organization,v.id,COALESCE(NULLIF(ar.source_media_type,''),'text/plain') FROM record_versions v JOIN records r ON (r.organization,r.desired_version_id)=(v.organization,v.id) JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot) WHERE NOT v.baseline_ready AND NOT v.quarantined ORDER BY v.organization,v.id`)
+	rows, err := tx.Query(ctx, `SELECT v.organization,v.id,COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),`+companionMediaTypesSQL("ar")+` FROM record_versions v JOIN records r ON (r.organization,r.desired_version_id)=(v.organization,v.id) JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot) WHERE NOT v.baseline_ready AND NOT v.quarantined ORDER BY v.organization,v.id`)
 	if err != nil {
 		return err
 	}
-	type version struct{ org, id, mediaType string }
-	versions, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (v version, err error) { err = r.Scan(&v.org, &v.id, &v.mediaType); return })
+	type version struct {
+		org, id, mediaType string
+		companions         []string
+	}
+	versions, err := pgx.CollectRows(rows, func(r pgx.CollectableRow) (v version, err error) {
+		err = r.Scan(&v.org, &v.id, &v.mediaType, &v.companions)
+		return
+	})
 	if err != nil {
 		return err
 	}
 	for _, v := range versions {
-		if old.For(v.mediaType) == routing.For(v.mediaType) {
+		if old.For(v.mediaType, v.companions...) == routing.For(v.mediaType, v.companions...) {
 			continue
 		}
 		if err = queueServingProjection(ctx, tx, v.org, v.id); err != nil {
@@ -197,7 +205,7 @@ func (s ServingProjectionStore) ServingProjectionDispatched(ctx context.Context,
 func servingProjectionEligible(ctx context.Context, q querier, j content.IngestionEvaluation) (bool, error) {
 	var eligible bool
 	err := q.QueryRow(ctx, `SELECT (r.desired_version_id=v.id OR r.current_version_id=v.id) AND NOT r.withdrawn AND NOT v.quarantined AND NOT EXISTS(SELECT 1 FROM tombstones t WHERE t.organization=r.organization AND t.record_id=r.id)
- AND g.id=$3 AND EXISTS(SELECT 1 FROM jsonb_array_elements(g.spaces) sp WHERE sp->>'owner_plugin_id'=$4 AND sp->>'role'='served' AND sp->>'id'=ANY($5::text[])) AND COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')=$4
+ AND g.id=$3 AND EXISTS(SELECT 1 FROM jsonb_array_elements(g.spaces) sp WHERE sp->>'owner_plugin_id'=$4 AND sp->>'role'='served' AND sp->>'id'=ANY($5::text[])) AND `+routedOwnerSQL("g.ingestion_routing", "ar")+`=$4
  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
  JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("r.organization", "r.corpus_id")+` WHERE v.organization=$1 AND v.id=$2`, j.Organization, j.VersionID, j.GenerationID, j.PluginID, j.Spaces).Scan(&eligible)

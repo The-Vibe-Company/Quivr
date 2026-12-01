@@ -732,8 +732,19 @@ func Run(command string, args ...string) error {
 			case <-time.After(200 * time.Millisecond):
 			}
 		}
+		retained, err := (postgres.ProjectionStore{Pool: pool}).RetainedCollections(ctx, weaviate.InitialCollection)
+		if err != nil {
+			return errors.New("could not list retained projection collections")
+		}
 		for {
-			if err = projection.Bootstrap(ctx, weaviate.InitialCollection); err == nil {
+			err = projection.Bootstrap(ctx, weaviate.InitialCollection)
+			for _, collection := range retained {
+				if err != nil {
+					break
+				}
+				err = projection.EnsureRoutingProperties(ctx, collection)
+			}
+			if err == nil {
 				break
 			}
 			select {

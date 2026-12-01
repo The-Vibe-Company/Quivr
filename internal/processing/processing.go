@@ -120,7 +120,7 @@ func (s Service) route(ctx context.Context, org string, v content.Version) (rout
 	if driver.Plugin != nil {
 		owner := content.PluginOfRecipe(driver.descriptor.Recipe)
 		space := g.ServedFor(owner)
-		sameOwner := g.IngestionRouting != nil && g.IngestionRouting.For(v.SourceMediaType) == owner
+		sameOwner := g.IngestionRouting != nil && g.IngestionRouting.For(v.SourceMediaType, v.CompanionMediaTypes...) == owner
 		if g.IngestionRouting == nil {
 			for _, sp := range g.Spaces {
 				if sp.OwnerPluginID == owner && sp.Role == content.SpaceServed {

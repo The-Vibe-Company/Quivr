@@ -527,13 +527,13 @@ func TestPinnedWorkDrainsTheRegistrationItNames(t *testing.T) {
 	}
 	hash := registration("example.hash_embedder")
 	core := registration("core.ingest")
-	if pinned, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_old", first.Plan); err != nil || pinned != first.Plan {
+	if pinned, _, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_old", first.Plan); err != nil || pinned != first.Plan {
 		t.Fatalf("pinning work to the active plan: %q (%v)", pinned, err)
 	}
 	if err = store.BindIngestionWork(ctx, plugins.WorkIngestion, "org_a", "receipt_old", hash.ID); err != nil {
 		t.Fatalf("binding the old receipt to hash_embedder: %v", err)
 	}
-	if pinned, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_core", first.Plan); err != nil || pinned != first.Plan {
+	if pinned, _, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_core", first.Plan); err != nil || pinned != first.Plan {
 		t.Fatalf("pinning core.ingest work to the active plan: %q (%v)", pinned, err)
 	}
 	if err = store.BindIngestionWork(ctx, plugins.WorkIngestion, "org_a", "receipt_core", core.ID); err != nil {
@@ -551,10 +551,10 @@ func TestPinnedWorkDrainsTheRegistrationItNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if pinned, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_old", second.ID); err != nil || pinned != first.Plan {
+	if pinned, _, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_old", second.ID); err != nil || pinned != first.Plan {
 		t.Fatalf("a retry after the activation is pinned to %q (%v), want its first plan %s", pinned, err, first.Plan)
 	}
-	if pinned, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_new", first.Plan); err != nil || pinned != second.ID {
+	if pinned, _, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_new", first.Plan); err != nil || pinned != second.ID {
 		t.Fatalf("new work is pinned to %q (%v), want the active plan", pinned, err)
 	}
 	if err = store.BindIngestionWork(ctx, plugins.WorkIngestion, "org_a", "receipt_new", next.ID); err != nil {
@@ -650,14 +650,14 @@ func TestRollbackRestoresThePreviousPlan(t *testing.T) {
 	if err = store.RecordCheck(ctx, next.ID, registry.CheckReport{Certified: true, Checks: []registry.CheckResult{}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_on_old", first.Plan); err != nil {
+	if _, _, _, err = store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_on_old", first.Plan); err != nil {
 		t.Fatal(err)
 	}
 	bad, err := service.Activate(ctx, operatorScope, next.ID)
 	if err != nil || bad.PreviousPlanID != first.Plan {
 		t.Fatalf("activation: %+v (%v), want a plan naming %s as previous", bad, err, first.Plan)
 	}
-	if _, _, err = store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_on_bad", bad.ID); err != nil {
+	if _, _, _, err = store.PinWork(ctx, plugins.WorkIngestion, "org_a", "receipt_on_bad", bad.ID); err != nil {
 		t.Fatal(err)
 	}
 
@@ -694,7 +694,7 @@ func TestRollbackRestoresThePreviousPlan(t *testing.T) {
 		t.Fatalf("0.2.0 after the rollback: %s with %d pinned, want draining with the work pinned to it", r.State, r.PinnedWork)
 	}
 	for id, want := range map[string]bool{"receipt_on_bad": true, "receipt_on_old": false} {
-		if _, stopped, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", id, back.ID); err != nil || stopped != want {
+		if _, stopped, _, err := store.PinWork(ctx, plugins.WorkIngestion, "org_a", id, back.ID); err != nil || stopped != want {
 			t.Fatalf("%s stopped: %v (%v), want %v", id, stopped, err, want)
 		}
 		if stopped, err := store.WorkStopped(ctx, plugins.WorkIngestion, "org_a", id); err != nil || stopped != want {
@@ -742,7 +742,7 @@ func TestRetrievalProvidersPersistIndependentLifecycles(t *testing.T) {
 	}
 	old, other := seed.Registrations[0], seed.Registrations[1]
 	const upgradeVersion = "2.0.0"
-	if _, _, err = store.PinWork(ctx, plugins.WorkIngestion, "org_a", "search_provider_work", first.Plan); err != nil {
+	if _, _, _, err = store.PinWork(ctx, plugins.WorkIngestion, "org_a", "search_provider_work", first.Plan); err != nil {
 		t.Fatal(err)
 	}
 	service := registry.Service{Store: store, Reach: func(context.Context, registry.Registration) error { return nil }}

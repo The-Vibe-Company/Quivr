@@ -31,7 +31,7 @@ var _ content.VersionReader = VersionStore{}
 // storedVersionSQL selects a Version's canonical columns, scanned into
 // storedVersionRow.targets, from record_versions v joined by
 // storedVersionJoinsSQL.
-const storedVersionSQL = `v.record_id,v.id,r.corpus_id,t.object_key,t.sha256,t.byte_length,m.object_key,m.sha256,m.byte_length,v.provenance,v.extensions,rc.accepted_at,v.materialized_at,v.segmented_at,v.retrieval_ready_at,v.enriched_at,v.evaluated_at,v.quarantined_at,r.withdrawn_at,COALESCE(ar.source_media_type,'text/plain'),r.record_acl`
+var storedVersionSQL = `v.record_id,v.id,r.corpus_id,t.object_key,t.sha256,t.byte_length,m.object_key,m.sha256,m.byte_length,v.provenance,v.extensions,rc.accepted_at,v.materialized_at,v.segmented_at,v.retrieval_ready_at,v.enriched_at,v.evaluated_at,v.quarantined_at,r.withdrawn_at,COALESCE(ar.source_media_type,'text/plain'),` + companionMediaTypesSQL("ar") + `,r.record_acl`
 
 const storedVersionJoinsSQL = ` JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) JOIN content_blobs t ON (t.organization,t.blob_id)=(v.organization,v.text_blob_id) JOIN content_blobs m ON (m.organization,m.blob_id)=(v.organization,v.manifest_blob_id) LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot) LEFT JOIN ingestion_receipts rc ON rc.organization=v.organization AND rc.record_id=v.record_id AND rc.acceptance_order=v.acceptance_order`
 
@@ -43,7 +43,7 @@ type storedVersionRow struct {
 
 func (r *storedVersionRow) targets() []any {
 	v := &r.v
-	return []any{&v.RecordID, &v.ID, &v.CorpusID, &v.TextBlob.Key, &v.TextBlob.SHA256, &v.TextBlob.Size, &v.ManifestBlob.Key, &v.ManifestBlob.SHA256, &v.ManifestBlob.Size, &r.provenance, &r.extensions, &v.AcceptedAt, &v.Steps.Materialized, &v.Steps.Segmented, &v.Steps.RetrievalReady, &v.Steps.Enriched, &v.Steps.Evaluated, &v.Steps.Quarantined, &v.Steps.Withdrawn, &v.SourceMediaType, &v.RecordACL}
+	return []any{&v.RecordID, &v.ID, &v.CorpusID, &v.TextBlob.Key, &v.TextBlob.SHA256, &v.TextBlob.Size, &v.ManifestBlob.Key, &v.ManifestBlob.SHA256, &v.ManifestBlob.Size, &r.provenance, &r.extensions, &v.AcceptedAt, &v.Steps.Materialized, &v.Steps.Segmented, &v.Steps.RetrievalReady, &v.Steps.Enriched, &v.Steps.Evaluated, &v.Steps.Quarantined, &v.Steps.Withdrawn, &v.SourceMediaType, &v.CompanionMediaTypes, &v.RecordACL}
 }
 
 // decode completes the scanned Version: UTC steps, provenance and extensions.
@@ -243,7 +243,7 @@ func (r keyedRow) Scan(dest ...any) error {
 // Organization in a single statement. Unlike Version it skips the normalized
 // text Blob, availability, processing and diagnostics, which derivation does
 // not read. Versions that are absent or not visible produce no row.
-const canonicalVersionsSQL = `SELECT v.record_id,v.id,r.corpus_id,m.object_key,m.sha256,m.byte_length,v.provenance,v.extensions,rc.accepted_at,v.materialized_at,v.segmented_at,v.retrieval_ready_at,v.enriched_at,v.evaluated_at,v.quarantined_at,r.withdrawn_at,COALESCE(ar.source_media_type,'text/plain'),r.record_acl
+var canonicalVersionsSQL = `SELECT v.record_id,v.id,r.corpus_id,m.object_key,m.sha256,m.byte_length,v.provenance,v.extensions,rc.accepted_at,v.materialized_at,v.segmented_at,v.retrieval_ready_at,v.enriched_at,v.evaluated_at,v.quarantined_at,r.withdrawn_at,COALESCE(ar.source_media_type,'text/plain'),` + companionMediaTypesSQL("ar") + `,r.record_acl
  FROM unnest($2::text[]) AS x(id)
  JOIN record_versions v ON v.organization=$1 AND v.id=x.id
  JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
@@ -274,7 +274,7 @@ func (s VersionStore) CanonicalVersions(ctx context.Context, org string, version
 	for rows.Next() {
 		var v content.StoredVersion
 		var provenance, extensions []byte
-		if err = rows.Scan(&v.RecordID, &v.ID, &v.CorpusID, &v.ManifestBlob.Key, &v.ManifestBlob.SHA256, &v.ManifestBlob.Size, &provenance, &extensions, &v.AcceptedAt, &v.Steps.Materialized, &v.Steps.Segmented, &v.Steps.RetrievalReady, &v.Steps.Enriched, &v.Steps.Evaluated, &v.Steps.Quarantined, &v.Steps.Withdrawn, &v.SourceMediaType, &v.RecordACL); err != nil {
+		if err = rows.Scan(&v.RecordID, &v.ID, &v.CorpusID, &v.ManifestBlob.Key, &v.ManifestBlob.SHA256, &v.ManifestBlob.Size, &provenance, &extensions, &v.AcceptedAt, &v.Steps.Materialized, &v.Steps.Segmented, &v.Steps.RetrievalReady, &v.Steps.Enriched, &v.Steps.Evaluated, &v.Steps.Quarantined, &v.Steps.Withdrawn, &v.SourceMediaType, &v.CompanionMediaTypes, &v.RecordACL); err != nil {
 			return nil, err
 		}
 		v.Steps.Accepted = v.AcceptedAt

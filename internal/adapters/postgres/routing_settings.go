@@ -126,8 +126,12 @@ func materializeRoutingGeneration(ctx context.Context, tx pgx.Tx, id string) err
 // A rollback gap keeps its exact outgoing owner until complete recovery removes
 // the gap. Stored roles describe only generations without routing metadata.
 func effectiveServingSQL(pc, generation string) string {
+	return generationServingSQL(pc, generation, servingCoverageOwnerSQL(generation+".ingestion_routing", "ar", pc, generation+".id"))
+}
+
+func generationServingSQL(pc, generation, owner string) string {
 	record := `(SELECT record_id FROM record_versions WHERE organization=` + pc + `.organization AND id=` + pc + `.version_id)`
-	source := `(SELECT COALESCE(` + generation + `.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),` + generation + `.ingestion_routing->>'default','')
+	source := `(SELECT ` + owner + `
  FROM record_versions rv JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(rv.organization,rv.record_id,rv.slot)
  WHERE rv.organization=` + pc + `.organization AND rv.id=` + pc + `.version_id)`
 	gap := `(SELECT NULLIF(gap.fallback_owner,'') FROM routing_coverage_gaps gap JOIN routing_switch_state st ON st.singleton AND st.epoch=gap.epoch
@@ -158,11 +162,11 @@ func resolvedRoutingSQL(response bool) (columns, joins string) {
 	if !response {
 		gate = `g.coverage_routed AND c.evaluation_plugin='' AND `
 	}
-	columns = `,gap.gap_owner,gap.gap_space,ar.record_id IS NOT NULL AS accepted,ar.title,ar.source_media_type`
+	columns = `,gap.gap_owner,gap.gap_space,ar.record_id IS NOT NULL AS accepted,ar.title,ar.source_media_type,ar.command`
 	joins = `
 LEFT JOIN LATERAL (SELECT gap.fallback_owner AS gap_owner,gap.fallback_space AS gap_space FROM routing_coverage_gaps gap
  WHERE c.evaluation_plugin='' AND ` + gate + `(gap.epoch,gap.organization,gap.record_id)=(gaps.epoch,c.organization,v.record_id) AND gap.version_id=sg.version_id) gap ON true
-LEFT JOIN LATERAL (SELECT ar.organization,ar.record_id,ar.slot,ar.title,ar.source_media_type FROM accepted_revisions ar
+LEFT JOIN LATERAL (SELECT ar.organization,ar.record_id,ar.slot,ar.title,ar.source_media_type,ar.command FROM accepted_revisions ar
  WHERE ` + gate + `(ar.organization,ar.record_id,ar.slot)>=(c.organization,v.record_id,v.slot)
  ORDER BY ar.organization,ar.record_id,ar.slot LIMIT 1) ar ON (ar.organization,ar.record_id,ar.slot)=(c.organization,v.record_id,v.slot)`
 	return columns, joins
@@ -179,11 +183,18 @@ const gapsSQL = `gaps AS MATERIALIZED (
 // resolvedServingSQL is effectiveServingSQL for a row of resolvedRoutingSQL.
 func resolvedServingSQL(pc, generation, row string) string {
 	return servingOwnerSQL(pc, generation, `NULLIF(`+row+`.gap_owner,'')`,
-		`CASE WHEN `+row+`.accepted THEN COALESCE(`+generation+`.ingestion_routing->'routes'->>COALESCE(NULLIF(`+row+`.source_media_type,''),'text/plain'),`+generation+`.ingestion_routing->>'default','') END`)
+		`CASE WHEN `+row+`.accepted THEN `+servingCoverageOwnerSQL(generation+".ingestion_routing", row, pc, generation+".id")+` END`)
 }
 
 func effectiveCoverageSQL(pc string) string {
 	return `EXISTS(SELECT FROM ` + effectiveGenerationsSQL + ` selected_generation WHERE selected_generation.id=` + pc + `.generation_id AND ` + effectiveServingSQL(pc, "selected_generation") + `)`
+}
+
+// Rebuilds must establish the preferred owner's coverage in the target.
+func rebuildCoverageSQL(pc string) string {
+	const generation = "selected_generation"
+	return `EXISTS(SELECT FROM ` + effectiveGenerationsSQL + ` ` + generation + ` WHERE ` + generation + `.id=` + pc + `.generation_id AND ` +
+		generationServingSQL(pc, generation, routedOwnerSQL(generation+".ingestion_routing", "ar")) + `)`
 }
 
 // A retained rollback projection is tied to its original named vector space,

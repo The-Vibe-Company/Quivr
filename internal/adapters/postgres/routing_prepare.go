@@ -223,13 +223,13 @@ func (s RoutingStore) stageRoutingGenerations(ctx context.Context, tx pgx.Tx, w 
 				changedOwners[g.route.Default] = true
 			}
 			for media := range g.route.Routes {
-				if g.route.For(media) != nextRoute.For(media) {
+				if g.route.For(media) != nextRoute.For(media) || g.route.Routes[media] != nextRoute.Routes[media] {
 					changedOwners[nextRoute.For(media)] = true
 					changedOwners[g.route.For(media)] = true
 				}
 			}
 			for media := range nextRoute.Routes {
-				if g.route.For(media) != nextRoute.For(media) {
+				if g.route.For(media) != nextRoute.For(media) || g.route.Routes[media] != nextRoute.Routes[media] {
 					changedOwners[nextRoute.For(media)] = true
 					changedOwners[g.route.For(media)] = true
 				}

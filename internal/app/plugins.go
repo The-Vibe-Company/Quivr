@@ -71,7 +71,7 @@ func resolvePlanByID(ctx context.Context, store registry.Store, id string) (*plu
 
 // WorkStore records the plan each piece of work is pinned to.
 type WorkStore interface {
-	PinWork(ctx context.Context, kind, org, id, plan string) (pinned string, stopped bool, err error)
+	PinWork(ctx context.Context, kind, org, id, plan string) (pinned string, stopped bool, registration string, err error)
 	ReleaseWork(ctx context.Context, kind, org, id string) error
 	CountUnavailable(ctx context.Context, kind, org, id string) (int, error)
 	// WorkStopped reports whether a rollback stopped a piece of work.
@@ -101,7 +101,7 @@ func (p workPins) Pin(ctx context.Context, kind, org, id string) (context.Contex
 	if current == "" {
 		return ctx, nil
 	}
-	plan, stopped, err := p.store.PinWork(ctx, kind, org, id, current)
+	plan, stopped, registration, err := p.store.PinWork(ctx, kind, org, id, current)
 	if err != nil {
 		return ctx, err
 	}
@@ -122,7 +122,7 @@ func (p workPins) Pin(ctx context.Context, kind, org, id string) (context.Contex
 			return store.CountPluginUnavailable(ctx, kind, org, id, registration)
 		}
 	}
-	pinned, err := p.live.Pin(ctx, plugins.Work{BindIngestion: bind, PluginAttempt: pluginAttempt, Kind: kind, Organization: org, ID: id, Plan: plan, Stopped: stopped, StopMarked: marked}, attempt, p.budget)
+	pinned, err := p.live.Pin(ctx, plugins.Work{IngestionRegistration: registration, BindIngestion: bind, PluginAttempt: pluginAttempt, Kind: kind, Organization: org, ID: id, Plan: plan, Stopped: stopped, StopMarked: marked}, attempt, p.budget)
 	if err != nil {
 		slog.Error("the plan this work is pinned to cannot be resolved; it retries", "kind", kind, "work_id", id, "plan", plan, "error", err)
 	}

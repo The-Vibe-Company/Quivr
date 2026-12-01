@@ -231,17 +231,20 @@ func prepareEnrichment(ctx context.Context, tx pgx.Tx, org string, seg content.S
 	var eligible bool
 	var routing []byte
 	var sourceMediaType *string
+	var companions []string
 	guard := `SELECT r.id,r.corpus_id,` + eligibleVersionSQL + `,
  (SELECT ingestion_routing FROM ` + effectiveGenerationsSQL + ` WHERE id=$3),
- (SELECT coalesce(nullif(ar.source_media_type,''),'text/plain') FROM accepted_revisions ar WHERE (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot))
+ CASE WHEN ar.record_id IS NOT NULL THEN COALESCE(NULLIF(ar.source_media_type,''),'text/plain') END,
+ ` + companionMediaTypesSQL("ar") + `
  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
+ LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  WHERE v.organization=$1 AND v.id=$2`
 	args := []any{org, seg.VersionID, g.ID}
 	read := func(fence bool) error {
 		if fence {
-			return readJournal(ctx, tx, org, guard+" FOR UPDATE OF r,v", args, &recordID, &corpusID, &eligible, &routing, &sourceMediaType)
+			return readJournal(ctx, tx, org, guard+" FOR UPDATE OF r,v", args, &recordID, &corpusID, &eligible, &routing, &sourceMediaType, &companions)
 		}
-		return tx.QueryRow(ctx, guard, args...).Scan(&recordID, &corpusID, &eligible, &routing, &sourceMediaType)
+		return tx.QueryRow(ctx, guard, args...).Scan(&recordID, &corpusID, &eligible, &routing, &sourceMediaType, &companions)
 	}
 	if err = lockProjectionRouting(ctx, tx); err != nil {
 		return nil, err
@@ -257,7 +260,7 @@ func prepareEnrichment(ctx context.Context, tx pgx.Tx, org string, seg content.S
 			return nil, err
 		}
 	}
-	ownerPrepared := sourceMediaType != nil && g.IngestionRouting != nil && g.IngestionRouting.For(*sourceMediaType) != "" && g.IngestionRouting.For(*sourceMediaType) != content.PluginOfRecipe(seg.Recipe)
+	ownerPrepared := sourceMediaType != nil && g.IngestionRouting != nil && g.IngestionRouting.For(*sourceMediaType, companions...) != "" && g.IngestionRouting.For(*sourceMediaType, companions...) != content.PluginOfRecipe(seg.Recipe)
 	var stage pgx.Tx
 	if eligible && len(artifacts) > 0 {
 		stage, err = prepareJournal(ctx, tx, func(stage pgx.Tx) error {
@@ -329,7 +332,7 @@ func prepareEnrichment(ctx context.Context, tx pgx.Tx, org string, seg content.S
 		if sourceMediaType == nil {
 			return pgx.ErrNoRows
 		}
-		if g.IngestionRouting != nil && g.IngestionRouting.For(*sourceMediaType) != "" && g.IngestionRouting.For(*sourceMediaType) != content.PluginOfRecipe(seg.Recipe) {
+		if g.IngestionRouting != nil && g.IngestionRouting.For(*sourceMediaType, companions...) != "" && g.IngestionRouting.For(*sourceMediaType, companions...) != content.PluginOfRecipe(seg.Recipe) {
 			var routed bool
 			if err = tx.QueryRow(ctx, `SELECT `+routedGenerationSQL("$1", "$2")+`=$3`, org, corpusID, g.ID).Scan(&routed); err != nil {
 				return err
@@ -342,6 +345,12 @@ func prepareEnrichment(ctx context.Context, tx pgx.Tx, org string, seg content.S
 			}
 			if !ownerPrepared || stage == nil {
 				return ErrGenerationChanged
+			}
+			// A receipt bound before companion routing may have already
+			// published its source baseline. Finish its immutable cut and
+			// queue the companion owner's separate serving projection.
+			if len(companions) > 0 && g.IngestionRouting.For(*sourceMediaType) == content.PluginOfRecipe(seg.Recipe) {
+				return queueServingProjection(ctx, tx, org, seg.VersionID)
 			}
 			return nil
 		}

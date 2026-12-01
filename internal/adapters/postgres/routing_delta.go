@@ -28,10 +28,13 @@ func changedIngestionRouting(current, previous, next content.IngestionRouting) c
 	}
 	for media := range formats {
 		owner := current.For(media)
-		if previous.For(media) != next.For(media) {
+		explicit := current.Routes[media] != ""
+		// An explicit route to the default still prevents companion fallback.
+		if previous.For(media) != next.For(media) || previous.Routes[media] != next.Routes[media] {
 			owner = next.For(media)
+			explicit = next.Routes[media] != ""
 		}
-		if owner == result.Default {
+		if owner == result.Default && !explicit {
 			delete(result.Routes, media)
 		} else {
 			result.Routes[media] = owner

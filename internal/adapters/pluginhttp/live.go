@@ -42,9 +42,9 @@ func (l LiveIngestor) now() Ingestor {
 	return l.bound(l.Live.Set().Ingestion())
 }
 
-// Ingestor returns one pin bound to the work plan and source route.
-func (l LiveIngestor) Ingestor(ctx context.Context, mediaType string) processing.IngestionPlugin {
-	if pin := l.Live.Ingestor(ctx, mediaType); pin != nil {
+// Ingestor returns one pin bound to the work plan and Version route.
+func (l LiveIngestor) Ingestor(ctx context.Context, mediaType string, companions ...string) processing.IngestionPlugin {
+	if pin := l.Live.Ingestor(ctx, mediaType, companions...); pin != nil {
 		return l.bound(pin)
 	}
 	return nil
@@ -68,7 +68,7 @@ func (l LiveIngestor) Owns(space string) bool {
 	return pin != nil
 }
 func (l LiveIngestor) SegmentAndEmbed(ctx context.Context, org, corpusID string, v content.Version, spaces []string) ([]processing.PluginSegment, error) {
-	if owner := l.Ingestor(ctx, v.SourceMediaType); owner != nil {
+	if owner := l.Ingestor(ctx, v.SourceMediaType, v.CompanionMediaTypes...); owner != nil {
 		return owner.SegmentAndEmbed(ctx, org, corpusID, v, spaces)
 	}
 	return nil, ErrUnavailable

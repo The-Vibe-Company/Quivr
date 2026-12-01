@@ -49,12 +49,13 @@ func (s RoutingStore) scanRoutingRecords(ctx context.Context, tx pgx.Tx, w *rout
 func (s RoutingStore) countRoutingRecord(ctx context.Context, tx pgx.Tx, w *routingWork, r routingRecord) error {
 	var corpus, version, generation, media, primary string
 	var oldRoute, nextRoute, spaces []byte
-	err := tx.QueryRow(ctx, `SELECT r.corpus_id,v.id,g.id,COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing,o.ingestion_routing,o.spaces,o.space_id
+	var companions []string
+	err := tx.QueryRow(ctx, `SELECT r.corpus_id,v.id,g.id,COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),`+companionMediaTypesSQL("ar")+`,g.ingestion_routing,o.ingestion_routing,o.spaces,o.space_id
  FROM records r JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id)
  JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("r.organization", "r.corpus_id")+`
  JOIN routing_generation_settings o ON (o.epoch,o.generation_id)=($3,g.id)
- WHERE r.organization=$1 AND r.id=$2 AND `+eligibleVersionPointSQL, r.org, r.id, w.id).Scan(&corpus, &version, &generation, &media, &oldRoute, &nextRoute, &spaces, &primary)
+ WHERE r.organization=$1 AND r.id=$2 AND `+eligibleVersionPointSQL, r.org, r.id, w.id).Scan(&corpus, &version, &generation, &media, &companions, &oldRoute, &nextRoute, &spaces, &primary)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return s.replaceRoutingGap(ctx, tx, w, r, "", "", "", "", 0, "", "")
 	}
@@ -73,7 +74,9 @@ func (s RoutingStore) countRoutingRecord(ctx context.Context, tx pgx.Tx, w *rout
 		}
 	}
 	owner, space := w.settings.Owner, w.command.Target
-	if w.command.Kind == routing.KindPromotion && previous.For(media) != "" && previous.For(media) != owner {
+	previousOwner := previous.For(media, companions...)
+	usesCompanion := previousOwner != previous.For(media)
+	if w.command.Kind == routing.KindPromotion && previousOwner != "" && previousOwner != owner {
 		return s.preserveRoutingGap(ctx, tx, w, r, corpus, version)
 	}
 	if w.command.Kind != routing.KindPromotion {
@@ -83,10 +86,12 @@ func (s RoutingStore) countRoutingRecord(ctx context.Context, tx pgx.Tx, w *rout
 				return err
 			}
 		}
-		if w.settings.NoRoutingChange || w.settings.Routing == nil || previous.For(media) == next.For(media) {
+		owner = next.For(media, companions...)
+		nextUsesCompanion := owner != next.For(media)
+		if w.settings.NoRoutingChange || w.settings.Routing == nil || (previousOwner == owner && (!nextUsesCompanion || usesCompanion)) {
 			return s.preserveRoutingGap(ctx, tx, w, r, corpus, version)
 		}
-		owner = next.For(media)
+		usesCompanion = nextUsesCompanion
 		space = ""
 		for _, sp := range w.settings.Spaces {
 			if sp.OwnerPluginID == owner && sp.Role == content.SpaceServed {
@@ -101,7 +106,7 @@ func (s RoutingStore) countRoutingRecord(ctx context.Context, tx pgx.Tx, w *rout
 	}
 	carries := (content.Generation{SpaceID: primary, Spaces: carried, SpacesProjected: true}).Carries(space)
 	var segmentation string
-	err = tx.QueryRow(ctx, `SELECT segmentation_id FROM projection_coverage WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND plugin_id=$4`, r.org, version, generation, owner).Scan(&segmentation)
+	err = tx.QueryRow(ctx, `SELECT segmentation_id FROM projection_coverage WHERE organization=$1 AND version_id=$2 AND generation_id=$3 AND plugin_id=$4 AND (NOT $5 OR companion_route_projected)`, r.org, version, generation, owner, usesCompanion).Scan(&segmentation)
 	var missing int64
 	if errors.Is(err, pgx.ErrNoRows) && w.command.Kind == routing.KindPromotion {
 		return s.preserveRoutingGap(ctx, tx, w, r, corpus, version)
@@ -122,7 +127,6 @@ func (s RoutingStore) countRoutingRecord(ctx context.Context, tx pgx.Tx, w *rout
 	}
 	fallbackOwner, fallbackSpace := "", ""
 	if w.command.Kind == routing.KindRollback {
-		fallbackOwner = previous.For(media)
 		var inheritedOwner, inheritedSpace string
 		err = tx.QueryRow(ctx, `SELECT fallback_owner,fallback_space FROM routing_coverage_gaps WHERE epoch=$1 AND organization=$2 AND record_id=$3 AND version_id=$4`, w.previousEpoch, r.org, r.id, version).Scan(&inheritedOwner, &inheritedSpace)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -131,11 +135,14 @@ func (s RoutingStore) countRoutingRecord(ctx context.Context, tx pgx.Tx, w *rout
 		if inheritedOwner != "" {
 			return s.replaceRoutingGap(ctx, tx, w, r, corpus, version, owner, space, missing, inheritedOwner, inheritedSpace)
 		}
-		oldG, err := routedGeneration(ctx, tx, r.org, corpus)
-		if err != nil {
+		// Snapshot the outgoing projection actually serving, which can still
+		// be the source owner for a pair published before companion routing.
+		err = tx.QueryRow(ctx, `SELECT pc.plugin_id,`+selectedVectorSpaceSQL("pc", "g")+` FROM projection_coverage pc
+ JOIN `+effectiveGenerationsSQL+` g ON g.id=pc.generation_id
+ WHERE pc.organization=$1 AND pc.version_id=$2 AND pc.generation_id=$3 AND `+effectiveServingSQL("pc", "g"), r.org, version, generation).Scan(&fallbackOwner, &fallbackSpace)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		fallbackSpace = oldG.ServedFor(fallbackOwner)
 	}
 	return s.replaceRoutingGap(ctx, tx, w, r, corpus, version, owner, space, missing, fallbackOwner, fallbackSpace)
 }

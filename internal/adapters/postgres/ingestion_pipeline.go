@@ -19,15 +19,18 @@ var ingestionPipelineGuardSQL = `SELECT r.id,r.corpus_id,coalesce(r.desired_vers
  (SELECT ingestion_routing FROM ` + effectiveGenerationsSQL + ` WHERE id=$3),
  (SELECT space_id FROM ` + effectiveGenerationsSQL + ` WHERE id=$3),
  (SELECT spaces FROM ` + effectiveGenerationsSQL + ` WHERE id=$3),
- (SELECT coalesce(nullif(ar.source_media_type,''),'text/plain') FROM accepted_revisions ar WHERE (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)),
+ CASE WHEN ar.record_id IS NOT NULL THEN COALESCE(NULLIF(ar.source_media_type,''),'text/plain') END,
+ ` + companionMediaTypesSQL("ar") + `,
  EXISTS(SELECT 1 FROM change_events WHERE organization=$1 AND event_id=$5)
  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id)
+ LEFT JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  WHERE v.organization=$1 AND v.id=$2 FOR UPDATE OF r,v`
 
 type ingestionPipelineGuard struct {
 	record, corpus, desired                             string
 	gone, quarantined, ready, eligible, active, emitted bool
 	digest, source                                      *string
+	companions                                          []string
 	routing, spaces                                     []byte
 	primary                                             string
 	receipt                                             string
@@ -60,7 +63,7 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 		if pinned && w.Kind == plugins.WorkIngestion && e.Kind != content.CommitVectors {
 			reads.Queue(currentServingRecipeSQL, group.organization, seg.VersionID, g.ID)
 			if e.Kind == content.CommitPublication {
-				reads.Queue(pinnedOwnerServesSQL, group.organization, seg.VersionID, w.Plan)
+				reads.Queue(pinnedOwnerServesSQL, group.organization, seg.VersionID, w.Plan, w.IngestionRegistration)
 			}
 		}
 		if e.Kind == content.CommitVectors {
@@ -83,7 +86,7 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 		_, g := pipelineProjection(e)
 		guard := &guards[i]
 		guard.serves = true
-		if err := results.QueryRow().Scan(&guard.record, &guard.corpus, &guard.desired, &guard.gone, &guard.quarantined, &guard.ready, &guard.eligible, &guard.active, &guard.digest, &guard.routing, &guard.primary, &guard.spaces, &guard.source, &guard.emitted); err != nil {
+		if err := results.QueryRow().Scan(&guard.record, &guard.corpus, &guard.desired, &guard.gone, &guard.quarantined, &guard.ready, &guard.eligible, &guard.active, &guard.digest, &guard.routing, &guard.primary, &guard.spaces, &guard.source, &guard.companions, &guard.emitted); err != nil {
 			return false, err
 		}
 		if e.Kind == content.CommitPublication {
@@ -131,7 +134,7 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 			}
 		}
 		owner := content.PluginOfRecipe(seg.Recipe)
-		if g.IngestionRouting != nil && g.IngestionRouting.For(*guard.source) != "" && g.IngestionRouting.For(*guard.source) != owner {
+		if g.IngestionRouting != nil && g.IngestionRouting.For(*guard.source, guard.companions...) != "" && g.IngestionRouting.For(*guard.source, guard.companions...) != owner {
 			return false, nil
 		}
 		if guard.recipe != "" && content.PluginOfRecipe(guard.recipe) == owner && guard.recipe != seg.Recipe {
@@ -181,7 +184,7 @@ func (group *journalGroup) pipeline(ctx context.Context, tx pgx.Tx) (bool, error
 				group.records[guard.record] = true
 			}
 		} else {
-			writes.Queue(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING`, group.organization, seg.VersionID, g.ID, seg.ID)
+			writes.Queue(`INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,companion_route_projected) VALUES($1,$2,$3,$4,true) ON CONFLICT DO NOTHING`, group.organization, seg.VersionID, g.ID, seg.ID)
 			writes.Queue(`UPDATE record_versions SET baseline_ready=true,processing='idle',error_code='',retrieval_ready_at=`+firstStep("retrieval_ready_at")+` WHERE organization=$1 AND id=$2`, group.organization, seg.VersionID)
 			if guard.desired == seg.VersionID {
 				writes.Queue(`UPDATE records SET current_version_id=$3 WHERE organization=$1 AND id=$2`, group.organization, guard.record, seg.VersionID)

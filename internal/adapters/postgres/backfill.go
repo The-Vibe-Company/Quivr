@@ -32,9 +32,8 @@ import (
 // route assignment takes precedence over the default assignment; an
 // evaluation assignment is considered independently of the served route.
 //
-// The source media type comes only from accepted_revisions. The empty value is
-// normalized to text/plain, matching the value recorded at acceptance; no
-// normalizer output is consulted.
+// Route selection uses only the accepted source and companions, independently
+// of the normalizer output.
 // Materialize the scoped current Versions before projection joins: immediately
 // after bulk acceptance, stale statistics can otherwise turn those joins into
 // repeated full scans. Push the caller's fixed Version predicate into this CTE
@@ -43,6 +42,7 @@ func backfillScopeSQL(versionPredicate string) string {
 	return `(
 WITH current_versions AS MATERIALIZED (
  SELECT r.id AS record_id,r.namespace,v.id AS version_id,v.organization,
+ ` + planMediaTypeSQL("COALESCE(NULLIF($9,''),(SELECT plan_id FROM active_pipeline_plan))", "ar") + ` AS routing_media_type,
  COALESCE(NULLIF(ar.source_media_type,''),'text/plain') AS source_media_type
  FROM records r
  JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id)
@@ -64,7 +64,7 @@ WITH current_versions AS MATERIALIZED (
      FROM pipeline_plan_roles er
      WHERE er.plan_id=COALESCE(NULLIF($9,''),(SELECT plan_id FROM active_pipeline_plan))
        AND er.registration_id=$8
-       AND er.role='ingestion-evaluation:'||cv.source_media_type||':'||selected_pr.plugin_id
+       AND er.role='ingestion-evaluation:'||cv.routing_media_type||':'||selected_pr.plugin_id
    ) AS evaluation_match
  FROM current_versions cv
  JOIN projection_coverage served_pc ON served_pc.organization=cv.organization AND served_pc.version_id=cv.version_id AND served_pc.generation_id=$3 AND ` + effectiveCoverageSQL("served_pc") + `
@@ -83,14 +83,14 @@ WITH current_versions AS MATERIALIZED (
        FROM pipeline_plan_roles er
        WHERE er.plan_id=COALESCE(NULLIF($9,''),(SELECT plan_id FROM active_pipeline_plan))
          AND er.registration_id=$8
-         AND er.role='ingestion-evaluation:'||cv.source_media_type||':'||selected_pr.plugin_id
+         AND er.role='ingestion-evaluation:'||cv.routing_media_type||':'||selected_pr.plugin_id
      )
      OR EXISTS(
        SELECT 1
      FROM pipeline_plan_roles rr
        WHERE rr.plan_id=COALESCE(NULLIF($9,''),(SELECT plan_id FROM active_pipeline_plan))
          AND rr.registration_id=$8
-         AND rr.role='ingestion-route:'||cv.source_media_type
+         AND rr.role='ingestion-route:'||cv.routing_media_type
          AND served_pc.plugin_id=selected_pr.plugin_id
      )
      OR (
@@ -98,7 +98,7 @@ WITH current_versions AS MATERIALIZED (
          SELECT 1
          FROM pipeline_plan_roles rr
          WHERE rr.plan_id=COALESCE(NULLIF($9,''),(SELECT plan_id FROM active_pipeline_plan))
-           AND rr.role='ingestion-route:'||cv.source_media_type
+           AND rr.role='ingestion-route:'||cv.routing_media_type
        )
        AND served_pc.plugin_id=selected_pr.plugin_id
        AND EXISTS(
@@ -115,7 +115,7 @@ WITH current_versions AS MATERIALIZED (
          SELECT 1
          FROM pipeline_plan_roles rr
          WHERE rr.plan_id=COALESCE(NULLIF($9,''),(SELECT plan_id FROM active_pipeline_plan))
-           AND rr.role='ingestion-route:'||cv.source_media_type
+           AND rr.role='ingestion-route:'||cv.routing_media_type
        )
        AND served_pc.plugin_id=selected_pr.plugin_id
        AND EXISTS(
@@ -905,12 +905,13 @@ JOIN vector_spaces vs ON vs.id=req.space_id AND vs.owner_plugin_id=req.owner_plu
 	}
 
 	// ONE unnest bulk upsert into projection_coverage for all independent items.
-	tag, err := tx.Exec(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role)
-SELECT $1,req.version_id,$2,req.segmentation_id,'evaluation'
+	tag, err := tx.Exec(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role,companion_route_projected)
+SELECT $1,req.version_id,$2,req.segmentation_id,'evaluation',true
 FROM unnest($3::text[],$4::text[]) AS req(version_id,segmentation_id)
 ORDER BY req.version_id
 ON CONFLICT(organization,version_id,generation_id,plugin_id) DO UPDATE
-SET segmentation_id=EXCLUDED.segmentation_id
+SET segmentation_id=EXCLUDED.segmentation_id,
+ companion_route_projected=projection_coverage.companion_route_projected OR projection_coverage.segmentation_id<>EXCLUDED.segmentation_id
 WHERE NOT `+effectiveCoverageSQL("projection_coverage")+` OR projection_coverage.segmentation_id=EXCLUDED.segmentation_id`,
 		org, g.ID, evalVersionIDs, evalSegIDs)
 	if err != nil {

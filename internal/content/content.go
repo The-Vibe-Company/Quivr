@@ -242,16 +242,17 @@ type Record struct {
 }
 type Version struct {
 	RecordACL []string `json:"-"`
-	// SourceMediaType routes ingestion after normalization.
-	SourceMediaType string             `json:"-"`
-	RecordID        string             `json:"record_id"`
-	ID              string             `json:"version_id"`
-	Manifest        Manifest           `json:"manifest"`
-	Extensions      Extensions         `json:"extensions,omitempty"`
-	Provenance      map[string]any     `json:"provenance,omitempty"`
-	Availability    Availability       `json:"availability"`
-	Relations       []ResolvedRelation `json:"relations"`
-	Processing      Processing         `json:"processing"`
+	// Accepted media types route ingestion independently of normalization.
+	SourceMediaType     string             `json:"-"`
+	CompanionMediaTypes []string           `json:"-"`
+	RecordID            string             `json:"record_id"`
+	ID                  string             `json:"version_id"`
+	Manifest            Manifest           `json:"manifest"`
+	Extensions          Extensions         `json:"extensions,omitempty"`
+	Provenance          map[string]any     `json:"provenance,omitempty"`
+	Availability        Availability       `json:"availability"`
+	Relations           []ResolvedRelation `json:"relations"`
+	Processing          Processing         `json:"processing"`
 	// Diagnostics explain a quarantine, a normalizer fallback or a recorded
 	// normalizer conflict.
 	Diagnostics []Diagnostic `json:"diagnostics"`
@@ -334,6 +335,7 @@ func (p *Publication) withMedia(m *NormalizedMedia) {
 type StoredVersion struct {
 	RecordACL              []string
 	SourceMediaType        string
+	CompanionMediaTypes    []string
 	RecordID, ID, CorpusID string
 	AcceptedAt             *time.Time
 	Steps                  Steps
@@ -1354,7 +1356,7 @@ func (s Service) finishVersion(ctx context.Context, scope corpus.Scope, recordID
 // canonicalVersion maps stored metadata and its verified Manifest to a
 // Version, leaving Relations unresolved.
 func canonicalVersion(recordID, id string, stored StoredVersion, manifest Manifest) Version {
-	return Version{RecordACL: stored.RecordACL, SourceMediaType: stored.SourceMediaType, RecordID: recordID, ID: id, AcceptedAt: stored.AcceptedAt, Steps: stored.Steps, Manifest: manifest, Extensions: stored.Extensions, Provenance: stored.Provenance, Availability: stored.Availability, Processing: stored.Processing, Diagnostics: stored.Diagnostics}
+	return Version{RecordACL: stored.RecordACL, SourceMediaType: stored.SourceMediaType, CompanionMediaTypes: stored.CompanionMediaTypes, RecordID: recordID, ID: id, AcceptedAt: stored.AcceptedAt, Steps: stored.Steps, Manifest: manifest, Extensions: stored.Extensions, Provenance: stored.Provenance, Availability: stored.Availability, Processing: stored.Processing, Diagnostics: stored.Diagnostics}
 }
 
 // resolveRelations expands source Relations independently of the immutable

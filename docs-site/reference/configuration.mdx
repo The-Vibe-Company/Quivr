@@ -300,13 +300,15 @@ Each item of `plugins` pins one plugin. [Pin a plugin](/run-quivr/pin) explains 
 
 ## Ingestion routing
 
-Several ingestion plugins can be pinned together. `ingestion` chooses one for each whole Record Version, using the media type of the submitted, verified Blob (`application/pdf`, `text/html`, and so on), or `text/plain` for inline text. Normalization preserves that source type: a PDF converted to text still follows the PDF route. Each selected plugin segments and embeds the Version's text Parts.
+Several ingestion plugins can be pinned together. `ingestion` chooses one for each whole Record Version. Quivr checks for an explicit route for the accepted source media type first. If that type has no route, Quivr checks each accepted companion in command order and uses the first explicit route. If none match, it uses the default.
+
+Inline text uses `text/plain`. Normalization preserves the accepted media types, so a PDF converted to text can still follow the PDF route. The selected plugin segments and embeds the Version's Parts according to the modalities it supports. Rebuild the Corpus or re-ingest existing paired Versions to generate image vectors under a companion route.
 
 | Field | Meaning |
 | --- | --- |
-| `default` | Plugin id for source types without a route. Defaults to `core.ingest` when pinned, or the only ingestion plugin. With several other plugins, name a default. |
-| `routes` | Map of exact source media types to pinned ingestion plugin ids. Invalid targets prevent startup. |
-| `evaluation` | Map of source media types to lists of additional ingestion plugin ids. They fill independent projections after served enrichment succeeds. Targets must be pinned, distinct and different from that format's served plugin. |
+| `default` | Plugin id when neither the source nor any companion has an explicit route. Defaults to `core.ingest` when pinned, or the only ingestion plugin. With several other plugins, name a default. |
+| `routes` | Map of exact source or companion media types to pinned ingestion plugin ids. Invalid targets prevent startup. |
+| `evaluation` | Map of routing media types to lists of additional ingestion plugin ids. When no explicit route matches, evaluation uses the source media type. They fill independent projections after served enrichment succeeds. Targets must be pinned, distinct and different from that format's served plugin. |
 
 Illustrative routing with both plugins pinned:
 

@@ -887,17 +887,21 @@ func (r Rebuilder) deriveDocument(ctx context.Context, org string, target Rebuil
 		// evaluation. Only preserve lexical-only readiness when the served
 		// ingestion owner is unchanged, not merely when its space is carried.
 		currentOwner, targetOwner := "", ""
+		var companionChangesOwner bool
 		if routed.IngestionRouting != nil {
-			currentOwner = routed.IngestionRouting.For(v.SourceMediaType)
+			currentOwner = routed.IngestionRouting.For(v.SourceMediaType, v.CompanionMediaTypes...)
 		}
 		if target.Generation.IngestionRouting != nil {
-			targetOwner = target.Generation.IngestionRouting.For(v.SourceMediaType)
+			targetOwner = target.Generation.IngestionRouting.For(v.SourceMediaType, v.CompanionMediaTypes...)
+			// An older binary could have derived this pair with its source
+			// owner even when the generation already carried the image space.
+			companionChangesOwner = targetOwner != target.Generation.IngestionRouting.For(v.SourceMediaType)
 		}
 		// Before source routing was recorded, the primary served space
 		// identifies the owner. A carried evaluation owner's space must not
 		// be mistaken for that primary space.
 		legacyOwner := routed.IngestionRouting == nil && routed.ServedFor(targetOwner) == routed.SpaceID
-		if currentOwner == targetOwner || legacyOwner {
+		if !companionChangesOwner && (currentOwner == targetOwner || legacyOwner) {
 			req.Current = &routed
 		}
 	}

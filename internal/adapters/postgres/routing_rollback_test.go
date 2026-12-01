@@ -46,7 +46,7 @@ func TestAsyncRoutingRollbackKeepsReadableGapAndRecoversBothVersions(t *testing.
 	}
 	pin := func(receipt content.Receipt) context.Context {
 		t.Helper()
-		if _, _, err := pluginsStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, receipt.ID, oldPlan.ID); err != nil {
+		if _, _, _, err := pluginsStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, receipt.ID, oldPlan.ID); err != nil {
 			t.Fatal(err)
 		}
 		pinned, err := live.Pin(ctx, plugins.Work{Kind: plugins.WorkIngestion, Organization: scope.Organization, ID: receipt.ID, Plan: oldPlan.ID}, nil, 0)

@@ -3,19 +3,20 @@ package plugins
 import (
 	"fmt"
 	"sort"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
 )
 
 // IngestionRouting selects the ingestion plugin for a whole Version. Routes
-// are keyed by the source Blob media type; Evaluation names additional
-// ingestion plugins that build evaluation vectors for that source. The
-// normalized media type does not change either choice.
+// use the source and companion Blob media types. Evaluation names additional
+// plugins for the same routing key.
 type IngestionRouting struct {
 	Default    string              `json:"default,omitempty"`
 	Routes     map[string]string   `json:"routes,omitempty"`
 	Evaluation map[string][]string `json:"evaluation,omitempty"`
 }
 
-// ConfigureIngestion validates and installs the source-media routing and
+// ConfigureIngestion validates and installs the media routing and
 // evaluation selections for the set. An empty default uses core.ingest when
 // pinned, or the only ingestion plugin. A set with several ingestion plugins
 // must name a default explicitly.
@@ -58,7 +59,7 @@ func (s *PinSet) ConfigureIngestion(c IngestionRouting) error {
 	for _, mediaType := range mediaTypes {
 		pluginID := c.Routes[mediaType]
 		if mediaType == "" {
-			return ingestionRoutingError("/ingestion/routes", "a source media type cannot be empty")
+			return ingestionRoutingError("/ingestion/routes", "a route media type cannot be empty")
 		}
 		if _, ok := s.ingestions[pluginID]; !ok {
 			return ingestionRoutingError("/ingestion/routes/"+pointerToken(mediaType), fmt.Sprintf("plugin %q is not a pinned ingestion plugin", pluginID))
@@ -111,32 +112,27 @@ func ingestionRoutingError(path, message string) error {
 	return &PinError{Path: "ingestion", Issues: []Issue{{Code: CodeInvalidPin, Path: path, Message: message}}}
 }
 
-// IngestionFor returns the plugin selected by source media type. An unmapped
-// source uses the configured default.
-func (s *PinSet) IngestionFor(mediaType string) *Pin {
+// IngestionFor returns the plugin for the first explicit route in source
+// and companion order, or the configured default.
+func (s *PinSet) IngestionFor(source string, companions ...string) *Pin {
 	if s == nil {
 		return nil
 	}
-	if mediaType == "" {
-		mediaType = "text/plain"
-	}
-	if id := s.ingestionRouting.Routes[mediaType]; id != "" {
+	routing := content.IngestionRouting{Routes: s.ingestionRouting.Routes}
+	if id := routing.For(source, companions...); id != "" {
 		return s.ingestions[id]
 	}
 	return s.ingestion
 }
 
 // EvaluationFor returns the pinned ingestion plugins selected to build
-// evaluation vectors for a source media type. An empty media type follows the
-// same text/plain default as IngestionFor.
-func (s *PinSet) EvaluationFor(mediaType string) []*Pin {
+// evaluation vectors for the media type selected by IngestionFor's precedence.
+func (s *PinSet) EvaluationFor(source string, companions ...string) []*Pin {
 	if s == nil {
 		return nil
 	}
-	if mediaType == "" {
-		mediaType = "text/plain"
-	}
-	ids := s.ingestionRouting.Evaluation[mediaType]
+	routing := content.IngestionRouting{Routes: s.ingestionRouting.Routes}
+	ids := s.ingestionRouting.Evaluation[routing.MediaType(source, companions...)]
 	if len(ids) == 0 {
 		return nil
 	}
@@ -150,7 +146,7 @@ func (s *PinSet) EvaluationFor(mediaType string) []*Pin {
 }
 
 // ServingIngestion reports whether a pinned ingestion plugin serves the
-// default or at least one explicit source-media route. Evaluation-only
+// default or at least one explicit media route. Evaluation-only
 // plugins return false.
 func (s *PinSet) ServingIngestion(pluginID string) bool {
 	if s == nil || pluginID == "" {

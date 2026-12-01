@@ -154,10 +154,10 @@ func (s RebuildStore) initializeRebuildValidation(ctx context.Context, org, id s
 // Owner compatibility intentionally includes current ineligible versions too,
 // preserving activation's original population independently of gap eligibility.
 var rebuildOwnerGapSQL = `EXISTS(SELECT FROM ` + effectiveGenerationsSQL + ` tg
- JOIN projection_coverage pc ON (pc.organization,pc.version_id,pc.generation_id)=(v.organization,v.id,tg.id) AND ` + effectiveCoverageSQL("pc") + `
+ JOIN projection_coverage pc ON (pc.organization,pc.version_id,pc.generation_id)=(v.organization,v.id,tg.id) AND ` + rebuildCoverageSQL("pc") + `
  JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  WHERE tg.id=$3 AND $4::jsonb->>'default'<>''
- AND pc.plugin_id<>COALESCE(tg.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),tg.ingestion_routing->>'default',''))`
+ AND pc.plugin_id<>` + routedOwnerSQL("tg.ingestion_routing", "ar") + `)`
 
 type rebuildValidationRecord struct {
 	record, version string

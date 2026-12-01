@@ -27,9 +27,9 @@ import (
 // Served coverage is unique; the scalar probe keeps the bounded candidate
 // lookup from hashing every covered Version into an EXISTS subplan.
 var rebuildGapSQL = `r.organization=$1 AND r.corpus_id=$2 AND ` + eligibleVersionSQL + ` AND (
- NOT COALESCE((SELECT true FROM projection_coverage t WHERE t.organization=v.organization AND t.version_id=v.id AND t.generation_id=$3 AND ` + effectiveCoverageSQL("t") + `),false)
+ NOT COALESCE((SELECT true FROM projection_coverage t WHERE t.organization=v.organization AND t.version_id=v.id AND t.generation_id=$3 AND ` + rebuildCoverageSQL("t") + `),false)
  OR EXISTS(SELECT 1 FROM segments sg JOIN LATERAL ` + embeddingCoverageForSegmentSQL("sg.organization", "sg.id") + ` ec ON true
-  JOIN projection_coverage tc ON (tc.organization,tc.version_id,tc.segmentation_id,tc.generation_id)=(sg.organization,sg.version_id,sg.segmentation_id,$3) AND ` + effectiveCoverageSQL("tc") + `
+  JOIN projection_coverage tc ON (tc.organization,tc.version_id,tc.segmentation_id,tc.generation_id)=(sg.organization,sg.version_id,sg.segmentation_id,$3) AND ` + rebuildCoverageSQL("tc") + `
   WHERE sg.organization=v.organization AND sg.version_id=v.id AND ec.generation_id<>$3
    AND ec.generation_id=` + routedGenerationSQL("r.organization", "r.corpus_id") + `
    AND NOT EXISTS(SELECT 1 FROM ` + embeddingCoverageForSegmentSQL("ec.organization", "ec.segment_id") + ` te WHERE te.organization=ec.organization AND te.segment_id=ec.segment_id AND te.generation_id=$3)))`
@@ -336,8 +336,8 @@ func prepareRebuildCoverage(ctx context.Context, tx pgx.Tx, org string, op opera
 	if target.Spaces, err = scanSpaces(spaces); err != nil {
 		return nil, 0, err
 	}
-	rows, err = tx.Query(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
- SELECT $1,k.version_id,$2,k.segmentation_id FROM unnest($3::text[],$4::text[]) k(version_id,segmentation_id) ORDER BY k.version_id
+	rows, err = tx.Query(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,companion_route_projected)
+ SELECT $1,k.version_id,$2,k.segmentation_id,true FROM unnest($3::text[],$4::text[]) k(version_id,segmentation_id) ORDER BY k.version_id
  ON CONFLICT DO NOTHING RETURNING version_id`, org, op.TargetGenerationID, versions, segmentations)
 	if err != nil {
 		return nil, 0, err

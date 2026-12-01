@@ -93,16 +93,16 @@ type PluginDeriver struct {
 	descriptor *IngestionDescriptor
 }
 
-// Routed resolves ingestion by the Version's accepted source media type,
+// Routed resolves ingestion by the Version's accepted media types,
 // and resolves query/backfill work by the vector space's owner.
 type Routed interface {
-	Ingestor(context.Context, string) IngestionPlugin
+	Ingestor(context.Context, string, ...string) IngestionPlugin
 	ForSpace(context.Context, string) IngestionPlugin
 }
 
 func (d PluginDeriver) forVersion(ctx context.Context, v content.Version) PluginDeriver {
 	if r, ok := d.Plugin.(Routed); ok {
-		d.Plugin = r.Ingestor(ctx, v.SourceMediaType)
+		d.Plugin = r.Ingestor(ctx, v.SourceMediaType, v.CompanionMediaTypes...)
 		d.descriptor = nil
 		return d.described()
 	}
@@ -131,12 +131,12 @@ func (d PluginDeriver) failure(err error) error {
 	return &ingestionFailure{plugin: d.Plugin, cause: err}
 }
 
-// Bound resolves one source route (or a backfill target owner) for an entire step.
-func (d PluginDeriver) Bound(ctx context.Context, mediaType string, spaces []string) DerivationDriver {
+// Bound resolves one Version route (or a backfill target owner) for an entire step.
+func (d PluginDeriver) Bound(ctx context.Context, v content.Version, spaces []string) DerivationDriver {
 	if len(spaces) > 0 {
 		return d.forSpace(ctx, spaces[0])
 	}
-	return d.forVersion(ctx, content.Version{SourceMediaType: mediaType})
+	return d.forVersion(ctx, v)
 }
 func (d PluginDeriver) ServedSpace(g content.Generation) string {
 	if d.Plugin == nil {

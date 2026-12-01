@@ -90,8 +90,9 @@ func coverOwnerProjection(ctx context.Context, tx pgx.Tx, org string, g content.
 			return content.ErrConflict
 		}
 	}
-	tag, err := tx.Exec(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role) VALUES($1,$2,$3,$4,'evaluation')
- ON CONFLICT(organization,version_id,generation_id,plugin_id) DO UPDATE SET segmentation_id=EXCLUDED.segmentation_id WHERE `+"NOT "+effectiveCoverageSQL("projection_coverage")+` OR projection_coverage.segmentation_id=EXCLUDED.segmentation_id`, org, seg.VersionID, g.ID, seg.ID)
+	tag, err := tx.Exec(ctx, `INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id,role,companion_route_projected) VALUES($1,$2,$3,$4,'evaluation',true)
+ ON CONFLICT(organization,version_id,generation_id,plugin_id) DO UPDATE SET segmentation_id=EXCLUDED.segmentation_id,
+ companion_route_projected=projection_coverage.companion_route_projected OR projection_coverage.segmentation_id<>EXCLUDED.segmentation_id WHERE `+"NOT "+effectiveCoverageSQL("projection_coverage")+` OR projection_coverage.segmentation_id=EXCLUDED.segmentation_id`, org, seg.VersionID, g.ID, seg.ID)
 	if err != nil {
 		return err
 	}
@@ -184,14 +185,15 @@ func loadGenerationIngestion(ctx context.Context, q interface {
 // owners other than the owner that just served this Corpus. Existing Corpora
 // can retain another serving route after configuration changes. It makes no
 // plugin calls and pins each optional job before the receipt releases.
-const ingestionEvaluationTargetsSQL = `SELECT pr.id,pr.plugin_id,pr.version,pr.endpoint,pr.manifest_digest,pr.manifest,pr.settings FROM pipeline_plan_roles rr
+var ingestionEvaluationTargetsSQL = `SELECT pr.id,pr.plugin_id,pr.version,pr.endpoint,pr.manifest_digest,pr.manifest,pr.settings FROM pipeline_plan_roles rr
  JOIN plugin_registrations pr ON pr.id=rr.registration_id
  JOIN record_versions v ON v.organization=$1 AND v.id=$2
  JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
+ CROSS JOIN LATERAL (SELECT ` + planMediaTypeSQL("COALESCE(NULLIF($3,''),(SELECT plan_id FROM active_pipeline_plan))", "ar") + ` AS media_type) route
  WHERE rr.plan_id=COALESCE(NULLIF($3,''),(SELECT plan_id FROM active_pipeline_plan))
- AND pr.plugin_id<>$4 AND (rr.role='ingestion-evaluation:'||COALESCE(NULLIF(ar.source_media_type,''),'text/plain')||':'||pr.plugin_id
- OR rr.role='ingestion-route:'||COALESCE(NULLIF(ar.source_media_type,''),'text/plain')
- OR (rr.role IN ('ingestion-default','ingestion') AND NOT EXISTS(SELECT 1 FROM pipeline_plan_roles source_route WHERE source_route.plan_id=rr.plan_id AND source_route.role='ingestion-route:'||COALESCE(NULLIF(ar.source_media_type,''),'text/plain'))))
+ AND pr.plugin_id<>$4 AND (rr.role='ingestion-evaluation:'||route.media_type||':'||pr.plugin_id
+ OR rr.role='ingestion-route:'||route.media_type
+ OR (rr.role IN ('ingestion-default','ingestion') AND NOT EXISTS(SELECT 1 FROM pipeline_plan_roles source_route WHERE source_route.plan_id=rr.plan_id AND source_route.role='ingestion-route:'||route.media_type)))
  ORDER BY pr.id`
 
 func queueIngestionEvaluations(ctx context.Context, tx pgx.Tx, org, recordID, versionID, generationID, planID, servingOwner string) error {

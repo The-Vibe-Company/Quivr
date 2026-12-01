@@ -49,7 +49,7 @@ type DerivationResult struct {
 }
 
 type boundDriver interface {
-	Bound(context.Context, string, []string) DerivationDriver
+	Bound(context.Context, content.Version, []string) DerivationDriver
 	ServedSpace(content.Generation) string
 	Serves(context.Context, content.Version, content.Generation) error
 }
@@ -79,7 +79,7 @@ func Derive(ctx context.Context, org string, plugin DerivationDriver, counter De
 		if req.Kind == FillVectors {
 			spaces = req.Spaces
 		}
-		plugin = driver.Bound(ctx, req.Version.SourceMediaType, spaces)
+		plugin = driver.Bound(ctx, req.Version, spaces)
 	}
 	kind := req.Kind
 	var err error

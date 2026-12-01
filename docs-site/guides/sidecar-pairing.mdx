@@ -31,6 +31,15 @@ prefix and `GetObject` on its objects. Only the connector receives it, and it
 reads nothing but this bucket. Normalizers receive engine-signed references to
 the verified Blobs, never the credential.
 
+To index the media file in an image-capable ingestion plugin, add an explicit
+route for its media type. Quivr checks for an explicit route for the
+document first, then uses the first explicitly routed companion in command
+order. If neither matches, Quivr uses the default ingestion plugin.
+See [Ingestion routing](/reference/configuration#ingestion-routing).
+
+After upgrading and configuring the routes, rebuild the Corpus or re-ingest
+existing pairs to generate their image vectors.
+
 ## Configure the connector
 
 Use the [connector creation workflow](/guides/connectors#create-an-instance)

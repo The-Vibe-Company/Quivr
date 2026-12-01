@@ -221,7 +221,7 @@ contributions:
 			}
 			pinWork := func(r content.Receipt, plan string) context.Context {
 				t.Helper()
-				if _, _, err := pluginStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, r.ID, plan); err != nil {
+				if _, _, _, err := pluginStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, r.ID, plan); err != nil {
 					t.Fatal(err)
 				}
 				pinned, err := live.Pin(ctx, plugins.Work{Kind: plugins.WorkIngestion, Organization: scope.Organization, ID: r.ID, Plan: plan}, nil, 3)
@@ -427,7 +427,7 @@ contributions:
 				}
 			}
 			for _, historical := range []content.Receipt{delayedEnrichment, delayedBaseline} {
-				if pinned, _, err := pluginStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, historical.ID, nextPlan.Plan); err != nil || pinned != originalPlan.Plan {
+				if pinned, _, _, err := pluginStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, historical.ID, nextPlan.Plan); err != nil || pinned != originalPlan.Plan {
 					t.Fatalf("historical receipt pin changed during handoff: %q %v", pinned, err)
 				}
 				r, err := store.Receipt(ctx, scope.Organization, historical.ID)
@@ -712,7 +712,7 @@ func TestRebuildSurvivesExecutionManifestUpdate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = pluginStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, op.ID, before.Plan); err != nil {
+	if _, _, _, err = pluginStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, op.ID, before.Plan); err != nil {
 		t.Fatal(err)
 	}
 	work, err := live.Pin(ctx, plugins.Work{Kind: plugins.WorkOperation, Organization: scope.Organization, ID: op.ID, Plan: before.Plan,
@@ -757,7 +757,7 @@ func TestRebuildSurvivesExecutionManifestUpdate(t *testing.T) {
 	if err != nil || !done || outcome.State != operations.StateSucceeded || firstPages.Load() != 1 {
 		t.Fatalf("rebuild must finish without replaying pages: done=%v operation=%+v first_pages=%d err=%v", done, outcome, firstPages.Load(), err)
 	}
-	if pinned, _, err := pluginStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, op.ID, after.Plan); err != nil || pinned != before.Plan {
+	if pinned, _, _, err := pluginStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, op.ID, after.Plan); err != nil || pinned != before.Plan {
 		t.Fatalf("historical work plan changed: %s %v", pinned, err)
 	}
 	ready, err := contents.Version(ctx, scope, receipt.RecordID, receipt.VersionID)

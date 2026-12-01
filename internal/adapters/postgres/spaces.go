@@ -165,7 +165,7 @@ func (s SpaceStore) VectorSpaces(ctx context.Context, org, corpusID string) (con
     (SELECT NULLIF(gap.fallback_owner,'') FROM gaps JOIN routing_coverage_gaps gap
      ON (gap.epoch,gap.organization,gap.record_id)=(gaps.epoch,r.organization,r.id)
      AND gap.version_id=v.id),
-    (SELECT COALESCE(gen.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),gen.ingestion_routing->>'default','')
+    (SELECT `+servingCoverageOwnerSQL("gen.ingestion_routing", "ar", "pc", "gen.id")+`
      FROM accepted_revisions ar
      WHERE (ar.organization,ar.record_id,ar.slot)=(r.organization,r.id,v.slot))
    )

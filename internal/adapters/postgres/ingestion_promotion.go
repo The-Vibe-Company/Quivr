@@ -129,14 +129,20 @@ func applyIngestionRouting(ctx context.Context, tx pgx.Tx, previous registry.Pla
 	}
 	// The route expression uses accepted source media, independent of any
 	// normalizer's output format.
-	const selected = `COALESCE($1::jsonb->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),$1::jsonb->>'default','')`
-	const prior = `COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')`
+	selected := routedOwnerSQL("$1::jsonb", "ar")
+	prior := routedOwnerSQL("g.ingestion_routing", "ar")
+	selectedSource := sourceOwnerSQL("$1::jsonb", "ar")
+	priorSource := sourceOwnerSQL("g.ingestion_routing", "ar")
+	// A retained owner can start relying on companion fields if the source
+	// route changes. Its existing coverage needs the same validation.
+	requiresCoverage := `(` + selected + `<>` + prior + ` OR (` + selected + `<>` + selectedSource + ` AND ` + prior + `=` + priorSource + `))`
 	rows, err = tx.Query(ctx, `SELECT `+selected+`,COALESCE(vs.id,''),count(DISTINCT (v.organization,v.id)) FROM records r JOIN record_versions v ON (v.organization,v.id)=(r.organization,r.current_version_id)
  JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  JOIN `+effectiveGenerationsSQL+` g ON g.id=`+routedGenerationSQL("r.organization", "r.corpus_id")+`
  LEFT JOIN projection_coverage target ON (target.organization,target.version_id,target.generation_id,target.plugin_id)=(v.organization,v.id,g.id,`+selected+`)
+ AND (target.companion_route_projected OR `+selected+`=`+selectedSource+`)
  LEFT JOIN vector_spaces vs ON vs.owner_plugin_id=`+selected+` AND vs.id=ANY($2::text[])
- WHERE `+eligibleVersionSQL+` AND `+selected+`<>`+prior+` AND (target.segmentation_id IS NULL OR vs.id IS NULL OR EXISTS(
+ WHERE `+eligibleVersionSQL+` AND `+requiresCoverage+` AND (target.segmentation_id IS NULL OR vs.id IS NULL OR EXISTS(
  SELECT 1 FROM segments sg WHERE sg.organization=v.organization AND sg.segmentation_id=target.segmentation_id AND (NOT g.spaces @> jsonb_build_array(jsonb_build_object('id',vs.id)) OR NOT EXISTS(SELECT 1 FROM `+embeddingCoverageForSegmentSQL("sg.organization", "sg.id")+` ec WHERE ec.organization=sg.organization AND ec.segment_id=sg.id AND ec.generation_id=g.id AND ec.space_id=vs.id))))
  GROUP BY `+selected+`,vs.id ORDER BY `+selected+`,vs.id`, raw, servingSpaceIDs(next.Spaces))
 	if err != nil {
@@ -192,8 +198,9 @@ func servingSpaceIDs(spaces []content.RegisteredSpace) []string {
 
 // pinnedOwnerServes fences global Version state from work whose source route
 // now belongs to another owner. Such work keeps its original plugin pin.
-var pinnedOwnerServesSQL = `SELECT g.ingestion_routing IS NULL OR COALESCE(g.ingestion_routing->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),g.ingestion_routing->>'default','')=COALESCE(
- (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=$3 AND rr.role='ingestion-route:'||COALESCE(NULLIF(ar.source_media_type,''),'text/plain') LIMIT 1),
+var pinnedOwnerServesSQL = `SELECT g.ingestion_routing IS NULL OR ` + routedOwnerSQL("g.ingestion_routing", "ar") + `=COALESCE(
+ (SELECT pr.plugin_id FROM plugin_registrations pr WHERE pr.id=$4),
+ (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=$3 AND rr.role='ingestion-route:'||` + planMediaTypeSQL("$3", "ar") + ` LIMIT 1),
  (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=$3 AND rr.role IN ('ingestion','ingestion-default') LIMIT 1),'')
  FROM record_versions v JOIN records r ON (r.organization,r.id)=(v.organization,v.record_id) JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(v.organization,v.record_id,v.slot)
  JOIN ` + effectiveGenerationsSQL + ` g ON g.id=` + routedGenerationSQL("r.organization", "r.corpus_id") + ` WHERE v.organization=$1 AND v.id=$2`
@@ -204,7 +211,7 @@ func pinnedOwnerServes(ctx context.Context, tx pgx.Tx, org, versionID string) (b
 		return true, nil
 	}
 	var serves bool
-	err := tx.QueryRow(ctx, pinnedOwnerServesSQL, org, versionID, w.Plan).Scan(&serves)
+	err := tx.QueryRow(ctx, pinnedOwnerServesSQL, org, versionID, w.Plan, w.IngestionRegistration).Scan(&serves)
 	return serves, err
 }
 
@@ -263,8 +270,8 @@ func stopOutgoingIngestion(ctx context.Context, tx pgx.Tx, active registry.Plan,
 	_, err = tx.Exec(ctx, `UPDATE pipeline_plan_work w SET stopped_at=now()
  FROM ingestion_receipts rc JOIN accepted_revisions ar ON (ar.organization,ar.record_id,ar.slot)=(rc.organization,rc.record_id,rc.slot)
  WHERE w.kind='ingestion' AND w.stopped_at IS NULL AND (w.organization,w.work_id)=(rc.organization,rc.id)
- AND COALESCE($1::jsonb->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),$1::jsonb->>'default','')<>COALESCE($2::jsonb->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),$2::jsonb->>'default','')
- AND COALESCE((SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=w.plan_id AND rr.role='ingestion-route:'||COALESCE(NULLIF(ar.source_media_type,''),'text/plain') LIMIT 1),
- (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=w.plan_id AND rr.role IN ('ingestion','ingestion-default') LIMIT 1),'')<>COALESCE($2::jsonb->'routes'->>COALESCE(NULLIF(ar.source_media_type,''),'text/plain'),$2::jsonb->>'default','')`, oldRaw, nextRaw)
+ AND `+routedOwnerSQL("$1::jsonb", "ar")+`<>`+routedOwnerSQL("$2::jsonb", "ar")+`
+ AND COALESCE((SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=w.plan_id AND rr.role='ingestion-route:'||`+planMediaTypeSQL("w.plan_id", "ar")+` LIMIT 1),
+ (SELECT pr.plugin_id FROM pipeline_plan_roles rr JOIN plugin_registrations pr ON pr.id=rr.registration_id WHERE rr.plan_id=w.plan_id AND rr.role IN ('ingestion','ingestion-default') LIMIT 1),'')<>`+routedOwnerSQL("$2::jsonb", "ar")+``, oldRaw, nextRaw)
 	return err
 }

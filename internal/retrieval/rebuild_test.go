@@ -283,7 +283,7 @@ type ownerDeriver struct {
 	owner string
 }
 
-func (d *ownerDeriver) Bound(context.Context, string, []string) processing.DerivationDriver {
+func (d *ownerDeriver) Bound(context.Context, content.Version, []string) processing.DerivationDriver {
 	return d
 }
 func (d *ownerDeriver) ServedSpace(g content.Generation) string { return g.ServedFor(d.owner) }

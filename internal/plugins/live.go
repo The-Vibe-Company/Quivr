@@ -183,8 +183,16 @@ func (l *Live) Pin(ctx context.Context, work Work, attempt func(context.Context)
 	return context.WithValue(ctx, workKey{}, &work), nil
 }
 
-// Ingestor resolves one immutable plan snapshot by accepted source media type.
+// Ingestor resolves one immutable plan snapshot by accepted media types.
 // Keep the returned handle for the whole derivation.
-func (l *Live) Ingestor(ctx context.Context, sourceMediaType string) *Pin {
-	return l.SetFor(ctx).IngestionFor(sourceMediaType)
+func (l *Live) Ingestor(ctx context.Context, sourceMediaType string, companions ...string) *Pin {
+	set := l.SetFor(ctx)
+	if w, ok := WorkOf(ctx); ok && w.live == l && w.Kind == WorkIngestion && w.IngestionRegistration != "" {
+		for _, pin := range set.ingestions {
+			if pin.Registration == w.IngestionRegistration {
+				return pin
+			}
+		}
+	}
+	return set.IngestionFor(sourceMediaType, companions...)
 }

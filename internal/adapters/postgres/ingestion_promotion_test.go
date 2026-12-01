@@ -111,7 +111,7 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 	operator := corpus.Scope{Actions: []string{registry.Action}, Corpora: []string{"*"}}
 	pin := func(receipt content.Receipt) context.Context {
 		t.Helper()
-		if _, _, err := pluginsStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, receipt.ID, oldPlan.ID); err != nil {
+		if _, _, _, err := pluginsStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, receipt.ID, oldPlan.ID); err != nil {
 			t.Fatal(err)
 		}
 		pinned, err := live.Pin(ctx, plugins.Work{Kind: plugins.WorkIngestion, Organization: scope.Organization, ID: receipt.ID, Plan: oldPlan.ID}, nil, 0)
@@ -290,7 +290,7 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = pluginsStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, older.ID, oldPlan.ID); err != nil {
+	if _, _, _, err = pluginsStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, older.ID, oldPlan.ID); err != nil {
 		t.Fatal(err)
 	}
 	olderCtx, err := live.Pin(ctx, plugins.Work{Kind: plugins.WorkOperation, Organization: scope.Organization, ID: older.ID, Plan: oldPlan.ID}, nil, 0)
@@ -464,7 +464,7 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 		}
 	}
 	stoppedReceipt := accept("stop-work", "stop this pending call")
-	if _, _, err = pluginsStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, stoppedReceipt.ID, promoted.ID); err != nil {
+	if _, _, _, err = pluginsStore.PinWork(ctx, plugins.WorkIngestion, scope.Organization, stoppedReceipt.ID, promoted.ID); err != nil {
 		t.Fatal(err)
 	}
 	stopCtx, err := live.Pin(ctx, plugins.Work{Kind: plugins.WorkIngestion, Organization: scope.Organization, ID: stoppedReceipt.ID, Plan: promoted.ID, StopMarked: func(ctx context.Context) bool {
@@ -547,7 +547,7 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = pluginsStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, op.ID, back.ID); err != nil {
+	if _, _, _, err = pluginsStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, op.ID, back.ID); err != nil {
 		t.Fatal(err)
 	}
 	rebuildCtx, err := live.Pin(ctx, plugins.Work{Kind: plugins.WorkOperation, Organization: scope.Organization, ID: op.ID, Plan: back.ID}, nil, 0)
@@ -693,7 +693,7 @@ func TestEvaluationOwnerActivationKeepsSearchableVersions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err = pluginsStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, migration.ID, configured.Plan); err != nil {
+	if _, _, _, err = pluginsStore.PinWork(ctx, plugins.WorkOperation, scope.Organization, migration.ID, configured.Plan); err != nil {
 		t.Fatal(err)
 	}
 	migrationCtx, err := live.Pin(ctx, plugins.Work{Kind: plugins.WorkOperation, Organization: scope.Organization, ID: migration.ID, Plan: configured.Plan}, nil, 0)
