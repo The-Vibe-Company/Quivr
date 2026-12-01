@@ -29,16 +29,21 @@ List the connector kinds the deployment enables. Each kind supplies a schema for
 {/* runnable */}
 ```bash
 curl -fsS "$QUIVR_API_URL/v0/connector-kinds" -H "Authorization: Bearer $QUIVR_API_KEY" \
-  | jq '{rss_available: any(.items[]; .kind == "rss"), credential_deposits, min_interval_seconds}'
+  | jq -e '{rss_available: any(.items[]; .kind == "rss"),
+            credential_deposits, min_interval_seconds}
+           | select(.rss_available and (.min_interval_seconds | type == "number"))'
 ```
 
-{/* output */}
+For example, a deployment with a 30-second minimum and credential deposits enabled prints this.
+
 ```json
-{"rss_available": true, "min_interval_seconds": "{{MIN_INTERVAL}}"}
+{"rss_available": true, "credential_deposits": true, "min_interval_seconds": 30}
 ```
+
+Set `MIN_INTERVAL` to the number your deployment returns.
 
 ```bash
-export MIN_INTERVAL='<the min_interval_seconds above>'
+export MIN_INTERVAL=30
 ```
 
 </Step>
@@ -46,7 +51,13 @@ export MIN_INTERVAL='<the min_interval_seconds above>'
 
 <span id="rss-create-an-instance" />
 
-An instance is one configured connection. Export `FEED_URL` with your RSS or Atom URL. Use one source label (`source_namespace`) per feed in the collection. The example checks every 300 seconds or uses the deployment's minimum from the previous step if it is higher.
+An instance is one configured connection. Replace the placeholder with your RSS or Atom URL before running the creation request.
+
+```bash
+export FEED_URL='<your RSS or Atom feed URL>'
+```
+
+Use one source label (`source_namespace`) per feed in the collection. The example checks every 300 seconds or uses the deployment's minimum from the previous step if it is higher.
 
 ```bash
 interval=$(( MIN_INTERVAL > 300 ? MIN_INTERVAL : 300 ))
@@ -167,7 +178,7 @@ Check `health.diagnostics` for the current `archive`, `member_offset` and `membe
 
 ### Pair media with metadata
 
-Use [Object storage prefix](/plugins/object-storage-prefix) with `sidecars` when metadata arrives in a separate file. Only the connector gets the storage credential. Normalizers get signed references from Quivr to the verified files.
+Use [Object storage prefix](/plugins/object-storage-prefix) with `sidecars` when metadata arrives in a separate file. Only the connector receives the storage credential. Normalizers receive engine-signed references to verified Blobs.
 
 #### Configure the connector
 

@@ -15,7 +15,7 @@ Quivr can match a photo using its caption, a description of the scene, or a simi
 ## Prerequisites
 
 - [A running Quivr](/get-started/launch-quivr) and a collection ID in `CORPUS_ID`. If you need to [create a collection](/guides/add-content#send-an-article-with-a-title), use a key with `corpora:write` and access to all collections.
-- `QUIVR_API_URL` and `QUIVR_API_KEY` with `blobs:write`, `content:write`, `content:read` and `search:query` for the example.
+- Set `QUIVR_API_URL` and `QUIVR_API_KEY`. The key needs `blobs:write` to upload the image, `content:write` to add it to the collection, and `content:read` and `search:query` to find it.
 - A deployment that routes your image media type to [Image metadata](/plugins/image-metadata). For scene and similar-image search, the collection also needs an active vector space that indexes images, served by [EmbeddingGemma 2](/plugins/multimodal-embed) through an image-capable endpoint. The Single Machine text-only encoder cannot run this path. See [Vector model](/operate/vector-model).
 - Bash, `curl`, `jq` and `sha256sum`. Run `command -v curl jq sha256sum` to check them. Have a JPEG named `ferry.jpg` showing a ferry docking. For the caption example, embed a caption with the word “ferry” in the file.
 
@@ -43,12 +43,28 @@ if [ "$(jq -r .state upload.json)" = awaiting_upload ]; then
   curl -fsS -X PUT "$(jq -r .upload_url upload.json)" \
     "${headers[@]}" --data-binary @"$FILE"
 fi
-
-curl -fsS -X POST "$QUIVR_API_URL/v0/uploads/$(jq -r .upload_id upload.json)/confirm" \
-  -H "Authorization: Bearer $QUIVR_API_KEY" | jq '{state, blob_id, error}'
 ```
 
-Repeat the confirmation request if `state` is `verifying`. Proceed only once it returns `verified`, then export the returned `blob_id` as `BLOB_ID`. If the session is rejected or expired, check `error` and upload a corrected file or a fresh export of the image. Sending the same bytes with the same media type reuses the existing session.
+Confirm the upload and poll while verification is in progress. The command exports `BLOB_ID` only after Quivr reports `verified`.
+
+```bash
+upload_id=$(jq -er .upload_id upload.json)
+upload_status='{}'
+for attempt in {1..30}; do
+  upload_status=$(curl -fsS --max-time 10 -X POST \
+    "$QUIVR_API_URL/v0/uploads/$upload_id/confirm" \
+    -H "Authorization: Bearer $QUIVR_API_KEY") || break
+  [ "$(jq -r .state <<< "$upload_status")" = verifying ] || break
+  sleep 1
+done
+
+jq '{state, blob_id, error}' <<< "$upload_status"
+if BLOB_ID=$(jq -er 'select(.state == "verified") | .blob_id | strings' <<< "$upload_status"); then
+  export BLOB_ID
+fi
+```
+
+If verification is still in progress after the last attempt, run this confirmation block again. If the session is rejected or expired, check `error` and upload a corrected file or a fresh export of the image. Sending the same bytes with the same media type reuses the existing session.
 
 </Step>
 <Step title="Add the photo to your collection">
@@ -56,7 +72,7 @@ Repeat the confirmation request if `state` is `verifying`. Proceed only once it 
 Submit a Record that refers to the Blob. The source label and Record Key identify this photo within the collection.
 
 ```bash
-curl -fsS -X POST "$QUIVR_API_URL/v0/records" \
+test -n "${BLOB_ID:-}" && curl -fsS -X POST "$QUIVR_API_URL/v0/records" \
   -H "Authorization: Bearer $QUIVR_API_KEY" -H "Content-Type: application/json" \
   -d @- <<EOF | jq '{receipt_id}'
 {
