@@ -56,19 +56,31 @@ def check_committed_manifest(binary):
                            'with configure examples/embeddinggemma-2.json and set run.command to ["go", "run", "."]')
 
 
-def package(binary, directory, endpoint, format, *, plugin_id=None):
+def package(binary, directory, endpoint, format):
     directory.mkdir(parents=True, exist_ok=True)
     configuration = {'format': format, 'base_url': endpoint + ('/openai/v1' if format == 'openai' else '/providers/cohere/v2'),
                      'auth': 'api-key' if format == 'cohere' else 'bearer', 'model': 'test-model', 'dimensions': 8,
                      'query_prefix': 'query: ', 'document_prefix': 'passage: ', 'title_context_parts': []}
-    if plugin_id is not None:
-        configuration['plugin_id'] = plugin_id
     config = directory / 'configuration.json'
     config.write_text(json.dumps(configuration))
     manifest = directory / 'quivr-plugin.yaml'
     with manifest.open('w') as output:
         subprocess.run([str(binary), 'configure', str(config)], stdout=output, check=True)
     declaration = json.loads(manifest.read_text())
+    space = next(iter(declaration['contributions']['ingestion']['spaces']))
+    return manifest, configuration, space
+
+
+def legacy_package(directory, endpoint):
+    """Use the released text.embed declaration with only its fake URL relocated."""
+    fixture = json.loads((ROOT / 'scripts/fixtures/legacy-text-embed.json').read_text())
+    configuration, declaration = fixture['configuration'], fixture['manifest']
+    url = endpoint + '/providers/cohere/v2'
+    configuration['base_url'] = url
+    declaration['configuration']['schema']['properties']['base_url']['const'] = url
+    directory.mkdir(parents=True, exist_ok=True)
+    manifest = directory / 'quivr-plugin.yaml'
+    manifest.write_text(json.dumps(declaration))
     space = next(iter(declaration['contributions']['ingestion']['spaces']))
     return manifest, configuration, space
 
@@ -107,9 +119,11 @@ def verify(stack):
     legacy_space = ''
     try:
         with signing() as signing_ring, Fake('embedding') as fake:
-            for owner, fmt in [('text.embed', 'cohere'), ('multimodal.embed', 'openai')]:
-                manifest, config, space = package(binary, directory / owner, fake.url, fmt,
-                                                  plugin_id='text.embed' if owner == 'text.embed' else None)
+            for owner in ('text.embed', 'multimodal.embed'):
+                if owner == 'text.embed':
+                    manifest, config, space = legacy_package(directory / owner, fake.url)
+                else:
+                    manifest, config, space = package(binary, directory / owner, fake.url, 'openai')
                 port = ports.allocate()
                 env = {**plugin_environment.inherited(), 'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(port),
                        'QUIVR_PLUGIN_MANIFEST': str(manifest), 'QUIVR_PLUGIN_SIGNING_KEYS': signing_ring, 'EMBED_API_KEY': 'fake-key'}

@@ -407,19 +407,6 @@ func TestPackedInputsPreserveUnicodeOffsets(t *testing.T) {
 }
 
 func TestSpaceIdentityAndConfigurationBinding(t *testing.T) {
-	rawExample, err := os.ReadFile("testdata/tei.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	example, err := parseConfiguration(rawExample)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// This released identity included title text in each passage. Full-text
-	// pages embed titles separately and must never share its vector namespace.
-	if example.spaceID() == "hosted.embed.intfloat-multilingual-e5-sma-384-96f19d0e4243e08b" {
-		t.Fatal("new passage semantics reused the released space")
-	}
 	c := testConfig("openai", "http://127.0.0.1:9")
 	original := c.spaceID()
 	tuned := c

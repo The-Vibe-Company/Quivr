@@ -45,7 +45,7 @@ func TestEmbeddingSpaceRebuild(t *testing.T) {
 		t.Fatalf("rebuild into %s: %v", space, done)
 	}
 	assertEmbeddingRebuildSearch(t, admin, state.Corpus, state.Version, space)
-	spaces, _ := vectorSpaces(t, state.Corpus)
+	spaces, _ := awaitVectorSpaces(t, state.Corpus)
 	if len(spaces) != 1 || spaces[space+"@1"]["role"] != "served" || coverage(spaces[space+"@1"]) != 1 {
 		t.Fatalf("rebuilt Corpus should serve its one segment in %s: %v", space, spaces)
 	}

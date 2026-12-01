@@ -83,28 +83,28 @@ Quivr keeps the instances, schedules, checkpoints, encrypted credentials and hea
 
 | | |
 | --- | --- |
-| What it does | Cuts a Version's text into passages (segments), embeds each one in the vector spaces the plugin owns, and encodes search queries into the same spaces. |
+| What it does | Cuts text into passages, embeds supported Parts in the vector spaces the plugin owns, and encodes search queries into the same spaces. |
 | When Quivr calls it | In the worker for every new Version, and during rebuilds; in the API for every semantic or hybrid search (`embed_query`), and once per space when the API starts, so the first search does not wait for the plugin to load. |
 | Operations | `segment_and_embed`, `embed_query` |
 | SDK | Go or Python |
-| First-party | `core-ingest`: token windows embedded with `multilingual-e5-small` |
+| First-party | `multimodal-embed`: text and image segments in one `google/embeddinggemma-2` space |
 
 ```yaml quivr-plugin.yaml
 id: acme.embedder
 version: 0.1.0
 compatibility:
   engine: ">=0.1.0 <0.3.0"
-  plugin_api: ">=0.8.0 <0.9.0"
+  plugin_api: ">=0.23.0 <0.24.0"
 contributions:
   ingestion:
     spaces:
       acme.embedder.base:
         version: "1"
-        model: acme/multimodal-embed-base
+        model: google/embeddinggemma-2
         dimensions: 768
         metric: cosine
-        indexes: [text]
-        query_modalities: [text]
+        indexes: [text, image]
+        query_modalities: [text, image]
 run:
   command: [go, run, .]
 ```

@@ -274,7 +274,8 @@ def legacy_text_embed_pin(env):
         raise ValueError('QUIVR_LEGACY_TEXT_EMBED_PIN requires QUIVR_DEMO_EMBEDDING=gemma')
     try:
         pin = json.loads(pathlib.Path(path).read_text())
-        if not isinstance(pin, dict) or not pin.get('manifest') or not pin.get('endpoint'):
+        if (not isinstance(pin, dict) or not pin.get('manifest') or not pin.get('endpoint')
+                or not isinstance(pin.get('configuration', {}), dict)):
             raise ValueError()
     except (OSError, ValueError):
         raise ValueError('QUIVR_LEGACY_TEXT_EMBED_PIN must point to a readable plugin pin JSON object') from None
@@ -598,9 +599,11 @@ def engine_signing_environment(env):
         raise ValueError('Invalid engine plugin signing configuration: duplicate JSON member in QUIVR_ENGINE_PLUGIN_KEYS') from None
     except (ValueError, TypeError):
         raise ValueError('Invalid engine plugin signing configuration') from None
-    for connector in [*runtime_connectors(env), *legacy_embed_sidecar(env), *PLUGINS]:
-        plugin_id = connector.get('signing_id')
-        if plugin_id and plugin_id not in keys:
+    plugin_ids = {c['signing_id'] for c in [*runtime_connectors(env), *PLUGINS] if c.get('signing_id')}
+    if legacy_text_embed_pin(env):
+        plugin_ids.add('text.embed')
+    for plugin_id in sorted(plugin_ids):
+        if plugin_id not in keys:
             secret = hmac.new(env['QUIVR_CURSOR_KEY'].encode(),
                               ('quivr-packaged-plugin:' + plugin_id).encode(), hashlib.sha256).digest()
             keys[plugin_id] = {'active': 'packaged', 'keys': [{'id': 'packaged',

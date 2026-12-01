@@ -21,8 +21,10 @@ continues to query that owner until you rebuild the Corpus.
 For the Railway entrypoint, set `QUIVR_DEMO_EMBEDDING=gemma`, `EMBED_URL`
 and `EMBED_API_KEY` on the API and workers. Put the saved `text.embed` pin
 object in a mounted JSON file and set `QUIVR_LEGACY_TEXT_EMBED_PIN` to its
-path on each process. This marks it as a retained owner. The pin contains the manifest path, endpoint and
-configuration. Keep secrets in the process environment.
+path on each process. Mount the saved manifest at the path in the pin's
+`manifest` field on every API, worker and migration container. The pin also
+contains the exact endpoint and configuration. Keep secrets in the process
+environment.
 
 If the saved endpoint is `http://127.0.0.1:9980`, the entrypoint starts
 a compatibility sidecar on that address using the saved manifest. Set
@@ -30,7 +32,8 @@ a compatibility sidecar on that address using the saved manifest. Set
 The new sidecar uses port 9981. The entrypoint otherwise
 uses the old endpoint as supplied and leaves its process under your control.
 Keep the prior `QUIVR_ENGINE_PLUGIN_KEYS` entry for `text.embed` if you
-supplied one. Remove the retired hosted selection variables after saving the
+supplied one. The entrypoint can derive the packaged ring from the same
+cursor key, which the retained encoder must already trust. Remove the retired hosted selection variables after saving the
 old pin and its credentials.
 
 Check the active plan after redeploy. It should show `multimodal.embed` as
@@ -42,14 +45,16 @@ with its old `vector_space_id`.
 
 Follow pagination in `GET /v0/corpora` for each Organization. For every
 Corpus still serving the old space, submit a rebuild with a fresh
-idempotency key. This example uses an operator key with
-`projections:rebuild` and `operations:read`.
+idempotency key in `REBUILD_KEY`. Reuse the key to replay the same request.
+Choose a fresh key after a failed or superseded Operation when you start
+another rebuild. This example uses an operator key with
+`projections:rebuild` and `operations:read`, and `jq`.
 
 ```sh
 curl -fsS -X POST "$QUIVR_API_URL/v0/corpora/$CORPUS_ID/rebuilds" \
   -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"idempotency_key":"multimodal-space-migration"}'
+  -d "$(jq -nc --arg key "$REBUILD_KEY" '{idempotency_key: $key}')"
 ```
 
 Poll `GET /v0/operations/{operation_id}` until the rebuild succeeds. Review

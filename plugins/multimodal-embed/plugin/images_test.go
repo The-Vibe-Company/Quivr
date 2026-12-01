@@ -139,6 +139,7 @@ func TestImageConfigurationKeys(t *testing.T) {
 		`,"enable_images":true,"image_max_edge":63`,
 		`,"enable_images":true,"image_max_edge":1025`,
 		`,"enable_images":"yes"`,
+		`,"enable_images":null`,
 	} {
 		if _, err := parse(t, extra); err == nil {
 			t.Errorf("accepted %s", extra)

@@ -16,8 +16,8 @@ The old `text.embed` ID was in its space IDs. Renaming those spaces in place
 would strand served generations and could bypass segmentation or coverage
 checks. Keep an explicit, unrouted legacy pin available during this release
 so the upgrade within the 2.x release line preserves queries on existing
-generations. Rebuild each Corpus to activate the new space. Remove the
-legacy pin once those rebuilds and dependent work are complete.
+generations. Rebuild each Corpus still using the legacy space. Remove the legacy pin
+once those rebuilds and dependent work are complete.
 
 The plugin uses the existing EmbeddingGemma 2 text and image request formats.
 Deploy a multimodal inference endpoint before enabling the plugin. Keep the

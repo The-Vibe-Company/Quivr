@@ -411,6 +411,19 @@ class CoreEntrypointTest(unittest.TestCase):
                 self.assertEqual(legacy.get('QUIVR_HOSTED_QUERY_URL'),
                                  'http://127.0.0.1:9995/v1' if role == 'api' else None)
 
+            pin['endpoint'] = 'https://legacy-embedding.example.org'
+            pin_path.write_text(json.dumps(pin))
+            remote_signing = core_entrypoint.engine_signing_environment(env)
+            self.assertEqual(json.loads(remote_signing['QUIVR_ENGINE_PLUGIN_KEYS'])['text.embed'], ring)
+            commands = core_entrypoint.sidecar_commands(env, 'api', signing=remote_signing)
+            self.assertNotIn('legacy-text-embed', [name for name, *_ in commands])
+
+            pin['configuration'] = []
+            pin_path.write_text(json.dumps(pin))
+            with self.assertRaisesRegex(ValueError, 'QUIVR_LEGACY_TEXT_EMBED_PIN'):
+                core_entrypoint.build_config(env)
+
+
     def test_gemma_selects_modal_openai_embeddings_with_an_isolated_bearer_secret(self):
         # Deployment mapping owns model identity, prompt bytes and opt-in selection.
         env = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'gemma',

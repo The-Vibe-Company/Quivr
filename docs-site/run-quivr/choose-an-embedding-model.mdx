@@ -15,6 +15,10 @@ You need an ingestion plugin and a reachable model server. A matching tokenizer 
 | Local E5 with `core.ingest` | You want the local stack's CPU example and keep text within your installation. |
 | EmbeddingGemma 2 with `multimodal.embed` | You need text and images in a single vector space. Run the model on your infrastructure or use a hosted instance. |
 
+Image indexing and image queries require a multimodal inference endpoint.
+The bundled private CPU-only deployment sets `enable_images: false` and
+uses a separate text-only space.
+
 The local [Quickstart](/quickstart) runs `intfloat/multilingual-e5-small` through Text Embeddings Inference (TEI). The [core.ingest catalog entry](/run-quivr/catalog#core-ingest) describes its endpoint and tokenizer pin. This is a deployment example; the engine has no built-in model default.
 
 For self-hosted EmbeddingGemma 2, start from [embeddinggemma-2.json](https://github.com/The-Vibe-Company/quivr/blob/main/plugins/multimodal-embed/examples/embeddinggemma-2.json). It declares 768 dimensions, a pinned model revision, document and query templates, a 512-token body budget and a 2,048-token full input window. Supply your endpoint and matching local tokenizer before generating the manifest. The [Modal recipe](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/modal/README.md) is one serving example; provision its account, model access and bearer secret separately. Its GPU capacity and cold starts still need measurement for your workload.

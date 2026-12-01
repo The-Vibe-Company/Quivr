@@ -84,7 +84,7 @@ def _package_with_optional_batch_wait(
     endpoint: str,
     batch_wait_ms: int | None,
 ):
-    manifest, configuration, space = multimodal_embed_plugin.package(binary, directory, endpoint, "cohere")
+    manifest, configuration, space = multimodal_embed_plugin.package(binary, directory, endpoint, "openai")
     if batch_wait_ms is None:
         return manifest, configuration, space
     configuration["batch_wait_ms"] = batch_wait_ms

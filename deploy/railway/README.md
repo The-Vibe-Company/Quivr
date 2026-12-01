@@ -155,10 +155,13 @@ their steps (`GET /v0/admin/documents`), or to register and activate plugins ([S
 api and worker run the core.ingest plugin (`127.0.0.1:9950`, `CONNECTORS` in `core-entrypoint.py`),
 which segments and embeds with TEI; the api alone runs core.retrieve (`127.0.0.1:9960`), which
 ranks every search (THE-779). Neither starts without its plugin. After the first deploy with core.ingest,
-rebuild each earlier Corpus once with the operator key (later ones start on core.ingest):
+rebuild each earlier E5 Corpus once with the operator key. New Corpora use
+the deployment's selected ingestion owner:
 `POST /v0/corpora/{corpus_id}/rebuilds` with an `idempotency_key`, then poll the Operation.
 Until then search works in every mode and new articles are searchable by keyword at once;
-their vectors attach at the rebuild, which re-embeds with the same model, so results hold.
+their vectors attach at rebuild. On deployments still using `core.ingest`,
+that procedure keeps the E5 model. EmbeddingGemma 2 deployments use the
+migration procedure below.
 
 ## EmbeddingGemma 2 on Modal
 

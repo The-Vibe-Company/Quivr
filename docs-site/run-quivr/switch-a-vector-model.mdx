@@ -421,7 +421,8 @@ Compatible redeploys preserve activated serving and evaluation routes; see [Rede
 ## Encode queries on a local CPU
 
 With `multimodal.embed`, you can keep documents
-on the remote service and encode search questions beside the API. The optional
+on the remote service and encode text queries beside the API. Image queries
+still go to the multimodal endpoint configured in `base_url`. The optional
 local text encoder must use the same model revision, dimensions and input prefix.
 Changing where that computation runs leaves the vector space unchanged, so this
 execution change needs no Corpus rebuild or alert migration.

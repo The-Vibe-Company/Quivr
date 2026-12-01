@@ -137,7 +137,7 @@ def check(args):
         if not model.is_file() or hashlib.sha256(model.read_bytes()).hexdigest() != profile['tokenizer_sha256']:
             raise RuntimeError('prepare the pinned E5 tokenizer before hosted image smoke: python3 scripts/prepare_tokenizer.py')
         mounts = [(model, '/smoke/tokenizer.json'),
-                  (ROOT / 'plugins/multimodal-embed/plugin/testdata/tei.json', '/smoke/tei.json'),
+                  (ROOT / 'scripts/eval/embedding_configs/tei.json', '/smoke/tei.json'),
                   (ROOT / 'scripts/hosted_tokenizer_smoke.py', '/smoke/hosted_tokenizer_smoke.py'),
                   (ROOT / 'scripts/image_smoke.py', '/smoke/image_smoke.py')]
         output = docker('run', '--rm', '--network', 'none', '--read-only',

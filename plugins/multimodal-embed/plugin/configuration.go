@@ -131,7 +131,7 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	c := configuration{PluginID: pluginID, SendDimensions: true, Metric: "cosine", Revision: "1", PluginVersion: "1.2.0", MaxTokens: 512, BatchSize: 16, BatchWaitMS: 25, BatchTokens: 8192, RequestTimeoutMS: 4000, CallBudgetMS: 30000, MaxRetries: 2, MaxConcurrentRequests: 4, BodyTokens: 512, MaxChunks: 4, RebalanceTail: true, TailMinFraction: 0.25, TitleSource: "title", DocumentTemplate: "{prefix}{text}", QueryTemplate: "{prefix}{query}"}
 	input := struct {
 		*configuration
-		EnableImages *bool `json:"enable_images"`
+		EnableImages json.RawMessage `json:"enable_images"`
 	}{configuration: &c}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
@@ -142,8 +142,12 @@ func parseConfiguration(raw []byte) (configuration, error) {
 		return c, fmt.Errorf("configuration must be one JSON object")
 	}
 	c.EnableImages = c.PluginID == pluginID && c.Format == "openai"
-	if input.EnableImages != nil {
-		c.EnableImages = *input.EnableImages
+	if len(input.EnableImages) != 0 {
+		var enabled *bool
+		if err := json.Unmarshal(input.EnableImages, &enabled); err != nil || enabled == nil {
+			return c, fmt.Errorf("enable_images must be a boolean")
+		}
+		c.EnableImages = *enabled
 	}
 	if len(c.PluginID) > 40 || !rePluginID.MatchString(c.PluginID) {
 		return c, fmt.Errorf("plugin_id must be a plugin identifier of at most 40 characters")
