@@ -1,4 +1,5 @@
 """Deterministic, GPU-free contract tests for the unified single-H100 inference server."""
+import ast
 import asyncio
 import base64
 import importlib.util
@@ -139,6 +140,61 @@ class OneGpuGuardTest(unittest.TestCase):
             load_entrypoint({'RERANKER_QUANT': 'fp16'})
         module, _ = load_entrypoint({'RERANKER_MODEL': 'Qwen/Qwen3-Reranker-0.6B', 'RERANKER_QUANT': 'fp8'})
         self.assertEqual(module.RERANKER_QUANT, 'fp8')
+
+
+class DeployEnvTest(unittest.TestCase):
+    CORE_OVERRIDES = {
+        'MM_ASPECT_VERIFY': 'on',
+        'MM_ASPECT_TOP_K': '12',
+        'MM_ASPECT_IMAGE_EDGE': '768',
+        'MM_ASPECT_LAMBDA': '0.5',
+        'MM_ASPECT_THETA': '-0.25',
+        'MM_ASPECT_INSTRUCTION': 'Check whether the named entity appears in the photo.',
+        'MM_WEAK_CAPTION_IMAGE_ONLY': 'on',
+        'MM_IMAGE_MAX_EDGE': '320',
+    }
+
+    def test_core_overrides_reach_both_images(self):
+        module, recorded = load_entrypoint(self.CORE_OVERRIDES)
+        (gpu_cls,) = recorded['cls']
+        (gateway,) = recorded['function']
+        for key, value in self.CORE_OVERRIDES.items():
+            with self.subTest(key=key):
+                self.assertEqual(module.DEPLOY_ENV[key], value)
+                self.assertEqual(gpu_cls['image'].env_vars[key], value)
+                self.assertEqual(gateway['image'].env_vars[key], value)
+
+    def test_every_core_env_key_is_forwarded(self):
+        source = ast.parse((HERE / 'inference_h100_core.py').read_text(encoding='utf-8'))
+        # Include literal keys passed through helpers like _env_switch and number as well as
+        # direct reads. AST string constants exclude mentions in comments and longer docstrings.
+        core_keys = {
+            node.value for node in ast.walk(source)
+            if isinstance(node, ast.Constant) and isinstance(node.value, str)
+            and re.fullmatch(r'(?:MM|RERANKER)_[A-Z0-9_]+', node.value)
+        }
+        module, _ = load_entrypoint(self.CORE_OVERRIDES)
+        self.assertEqual(core_keys - module.DEPLOY_ENV.keys(), set(),
+                         'Forward each core env key and exercise it with a valid deploy value')
+
+    def test_invalid_core_overrides_fail_at_import(self):
+        for key, value in {
+            'MM_ASPECT_VERIFY': 'yes',
+            'MM_ASPECT_TOP_K': '33',
+            'MM_ASPECT_IMAGE_EDGE': '255',
+            'MM_ASPECT_LAMBDA': '-1',
+            'MM_ASPECT_THETA': 'nan',
+            'MM_ASPECT_INSTRUCTION': ' ',
+            'MM_WEAK_CAPTION_IMAGE_ONLY': 'yes',
+        }.items():
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                load_entrypoint({key: value})
+
+    def test_unset_core_overrides_leave_core_defaults_in_charge(self):
+        with patch.dict(os.environ, clear=True):
+            module, _ = load_entrypoint()
+        self.assertEqual(module.DEPLOY_ENV['MM_IMAGE_MAX_EDGE'], '512')
+        self.assertFalse((self.CORE_OVERRIDES.keys() - {'MM_IMAGE_MAX_EDGE'}) & module.DEPLOY_ENV.keys())
 
 
 class BucketingTest(unittest.TestCase):
