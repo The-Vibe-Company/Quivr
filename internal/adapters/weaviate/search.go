@@ -107,9 +107,11 @@ func (s *Store) searchRouted(ctx context.Context, routes []retrieval.Route, scop
 		}
 		return rows, err
 	}
+	var offsets [maxTenantSearches]float64
 	centerer := s.activeModalityCenterer(routes, q)
-	// Preserve the shared index ranking for requests that can still use it.
-	if !q.RankAcrossRoutes && !s.UsesRouteRankFusion(routes) && centerer == nil {
+	centered := centerer != nil && centerer.offsets(ctx, s, routes, scope, q, offsets[:len(routes)])
+	// Keep shared ranking while centroids warm.
+	if !q.RankAcrossRoutes && !s.UsesRouteRankFusion(routes) && !centered {
 		return s.searchCollection(ctx, routes, scope, q)
 	}
 	group, work := errgroup.WithContext(ctx)
@@ -137,8 +139,8 @@ func (s *Store) searchRouted(ctx context.Context, routes []retrieval.Route, scop
 	}
 	limit := cmp.Or(q.K, retrieval.CandidateLimit)
 	if comparableSemanticScores(routes, q) {
-		if centerer != nil {
-			centerer.apply(ctx, s, routes, scope, q, results)
+		if centered {
+			applyCentroidOffsets(results, offsets[:len(routes)])
 		}
 		return mergeRouteScores(results, limit), nil
 	}
