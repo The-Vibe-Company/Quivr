@@ -429,6 +429,7 @@ export interface Engine {
     fail?: Set<string>;
     timing?: Record<string, number>;
     failPreview?: boolean;
+    lowConfidence?: boolean;
   };
   /** Sends the next incoming article on the live stream. */
   arrive: () => Article;
@@ -689,6 +690,7 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
         items: listed.slice(start, start + 3).map(exploreItem),
         next_cursor: start + 3 < listed.length ? String(start + 3) : undefined,
         ...(url.searchParams.has("q") && explorer.timing ? { timing: explorer.timing } : {}),
+        ...(url.searchParams.get("modality") === "image" && explorer.lowConfidence ? { low_confidence: true } : {}),
         ...excluded,
       });
     }

@@ -175,6 +175,7 @@ type configuration struct {
 	// Zero-relevance abstention (opt-in: nil disables it).
 	AbstentionLogitFloor *float64 `json:"abstention_logit_floor"`
 	AbstentionCARZFloor  float64  `json:"abstention_carz_floor"`
+	SoftAbstention       bool     `json:"soft_abstention"`
 
 	// Query-focused text surrogates (opt-in).
 	RerankQuerySnippets  bool `json:"rerank_query_snippets"`
@@ -583,11 +584,16 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 
 	var rawVLM map[*recordBundle]float64
 	var fastPage []*recordBundle
+	var softPage *quivrplugin.SearchAnswer
 	if deepRerankActive(req, cfg) {
 		if cfg.RelevanceCutoffFill && req.Limit > 0 {
 			// Fast has no reranker scores for abstention or the relevance floor.
 			// Snapshot the same fused page fast returns before deep reorders it.
 			fastPage = slices.Clone(resultPage(bundles, req.Limit))
+		}
+		if cfg.SoftAbstention && cfg.AbstentionLogitFloor != nil {
+			// Save Stage-1 IDs, scores and explanations before reranking mutates the bundles.
+			softPage = rankTopBundles(bundles, req.Limit)
 		}
 		if cfg.RerankVisualMode == "preserve_rank" {
 			isPinned, textBundles, pinnedCount := partitionPureVisual(bundles)
@@ -635,8 +641,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 						pinned[b] = true
 					}
 				}
-				eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned)
-				return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix), req.Limit), nil
+				return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, pinned, fastPage, softPage), nil
 			}
 		}
 
@@ -661,8 +666,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil)
-	return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix), req.Limit), nil
+	return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder

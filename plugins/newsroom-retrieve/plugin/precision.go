@@ -1,7 +1,6 @@
 package plugin
 
 import (
-	"context"
 	"math"
 	"strings"
 	"unicode"
@@ -232,20 +231,4 @@ func shouldAbstain(bundles []*recordBundle, cfg configuration) bool {
 		}
 	}
 	return true
-}
-
-// finalizeDeepCutoffs applies the zero-relevance abstention and then the
-// calibrated relevance floor to the final ranking.
-func finalizeDeepCutoffs(ctx context.Context, req *quivrplugin.SearchRequest, cfg configuration, bundles []*recordBundle) []*recordBundle {
-	if shouldAbstain(bundles, cfg) {
-		if req != nil && req.Logger() != nil {
-			req.Logger().InfoContext(ctx, "newsroom zero-relevance abstention",
-				"component", "newsroom.retrieve",
-				"candidates", len(bundles),
-				"abstention_logit_floor", *cfg.AbstentionLogitFloor,
-				"abstention_carz_floor", cfg.AbstentionCARZFloor)
-		}
-		return nil
-	}
-	return applyRelevanceCutoff(bundles, cfg)
 }

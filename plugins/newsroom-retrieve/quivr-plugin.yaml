@@ -461,6 +461,10 @@ configuration:
         minimum: -30
         maximum: 30
         description: Opt-in zero-relevance abstention in rerank_score_space. When set and every Record the deep reranker scored falls below it, the search returns no results, unless a photo the text reranker could not judge (a near-captionless photo not scored by the multimodal reranker) has a Stage-1 visual CARZ z-score of at least abstention_carz_floor. It reads the raw reranker scores, independently of the confidence-gated blend and of relevance_cutoff_conf, so a genuine hit scoring above the floor keeps the whole result. Unset disables it.
+      soft_abstention:
+        type: boolean
+        default: false
+        description: On zero-relevance abstention, return the limit-capped fast page with a low-confidence marker on each hit. Requires abstention_logit_floor.
       abstention_carz_floor:
         type: number
         minimum: 0

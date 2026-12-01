@@ -136,7 +136,7 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				limit     int
 				overrides map[string]any
 			}{
-				{"empty", limit, map[string]any{"abstention_logit_floor": 10, "rerank_multimodal_rescue_floor": 2}},
+				{"empty", 4, map[string]any{"abstention_logit_floor": 10, "rerank_multimodal_rescue_floor": 2}},
 				{"short", limit, nil},
 				{"full", 3, nil},
 			} {
@@ -148,11 +148,14 @@ func TestAllKnobsOnComposition(t *testing.T) {
 					options := map[string]any{"relevance_cutoff_fill": true, "relevance_fill_min_prefix": 1}
 					maps.Copy(options, page.overrides)
 					after := run("deep", page.limit, options)
+					options["soft_abstention"] = true
+					soft := run("deep", page.limit, options)
 					switch page.name {
 					case "empty":
 						if len(before.Ranking) != 0 || len(after.Ranking) != 0 {
 							t.Fatalf("fill must honor abstention, off=%v on=%v", rankIDs(before), rankIDs(after))
 						}
+						assertSoftAbstentionPage(t, run("default", page.limit, options), soft, page.limit)
 					case "short":
 						if len(before.Ranking) >= page.limit || !slices.Equal(after.Ranking[:min(len(after.Ranking), len(deepIDs))], before.Ranking) {
 							t.Fatalf("fill must preserve the short deep prefix, off=%v on=%v", rankIDs(before), rankIDs(after))
@@ -166,13 +169,23 @@ func TestAllKnobsOnComposition(t *testing.T) {
 						if !slices.Equal(rankIDs(after), want) {
 							t.Fatalf("filled page = %v, want deep prefix and distinct fast hits %v", rankIDs(after), want)
 						}
+						if !slices.Equal(soft.Ranking, after.Ranking) {
+							t.Fatalf("soft abstention must preserve ordinary fill, got %v, want %v", soft.Ranking, after.Ranking)
+						}
 					case "full":
-						if len(before.Ranking) != page.limit || !slices.Equal(after.Ranking, before.Ranking) {
+						if len(before.Ranking) != page.limit || !slices.Equal(after.Ranking, before.Ranking) || !slices.Equal(soft.Ranking, before.Ranking) {
 							t.Fatalf("fill must leave a full deep page unchanged, off=%v on=%v", rankIDs(before), rankIDs(after))
 						}
 					}
 				})
 			}
+
+			t.Run("pinned-abstention", func(t *testing.T) {
+				options := map[string]any{"soft_abstention": true, "relevance_cutoff_fill": true,
+					"rerank_visual_mode": "preserve_rank", "abstention_logit_floor": 10,
+					"rerank_multimodal_rescue_floor": 2, "abstention_carz_floor": 20}
+				assertSoftAbstentionPage(t, run("default", 4, options), run("deep", 4, options), 4)
+			})
 		})
 	}
 }

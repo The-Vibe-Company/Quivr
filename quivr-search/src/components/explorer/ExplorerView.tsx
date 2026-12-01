@@ -774,6 +774,11 @@ export function ExplorerView({
       empty
     ) : (
       <div data-pending={galleryStatus === "loading" || undefined} className="explorer-rows">
+        {!visual && page?.low_confidence && photos.length > 0 && (
+          <Notice tone="info" title="Aucune correspondance exacte">
+            Voici les images les plus proches.
+          </Notice>
+        )}
         <PhotoGrid
           items={photos}
           label={visual ? "Images similaires" : state.q ? "Images trouvées" : "Galerie d’images"}

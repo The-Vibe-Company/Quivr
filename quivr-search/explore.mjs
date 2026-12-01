@@ -1455,6 +1455,10 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const hits = [...(response.data.items || [])]
       .sort((a, b) => (a.rank ?? 0) - (b.rank ?? 0))
       .filter((hit) => hit?.record_id && !seen.has(hit.record_id) && seen.add(hit.record_id));
+    // A fan-out may merge multiple rankings. Only label a wholly abstained page.
+    const lowConfidence = hits.length > 0 && hits.every(
+      (hit) => typeof hit.explanation === "string" && hit.explanation.endsWith(" [newsroom:low_confidence=abstained]"),
+    );
     // Inline sources are known already; the rest is read in one request.
     for (const hit of hits) if (hit.source?.corpus_id) rememberSource(hit.record_id, hit.source);
     const absent = await prefetch(
@@ -1576,6 +1580,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     const timing = parseServerTiming(response.serverTiming);
     return {
       rows: hydratedRows.filter(Boolean),
+      ...(lowConfidence ? { low_confidence: true } : {}),
       ...(excluded.length ? { excluded_corpora: excluded } : {}),
       retrieval_profile: response.data.retrieval_profile,
       // As many passages as asked: more documents may match.
@@ -1775,6 +1780,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       if (data.excluded_corpora?.length) page.excluded_corpora = data.excluded_corpora;
       if (data.retrieval_profile) page.retrieval_profile = data.retrieval_profile;
       if (data.bounded) page.bounded = true;
+      if (data.low_confidence) page.low_confidence = true;
       if (data.fallback) page.fallback = data.fallback;
       if (data.timing) page.timing = data.timing;
       return page;

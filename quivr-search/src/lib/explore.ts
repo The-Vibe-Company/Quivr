@@ -28,6 +28,8 @@ export interface ExplorePage {
   retrieval_profile?: SearchResponse["retrieval_profile"];
   /** A search that reached its bound: more documents may match. */
   bounded?: boolean;
+  /** Deep search abstained and returned its closest fast hits. */
+  low_confidence?: boolean;
   /** Fallback strategy used when all corpora rejected modality filtering. */
   fallback?: string;
   /** Parsed engine Server-Timing phase durations (ms) for searches, when reported. */
