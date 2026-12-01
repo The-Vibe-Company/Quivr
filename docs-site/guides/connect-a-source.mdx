@@ -44,6 +44,8 @@ export MIN_INTERVAL='<the min_interval_seconds above>'
 </Step>
 <Step title="Create an RSS instance">
 
+<span id="rss-create-an-instance" />
+
 An instance is one configured connection. Export `FEED_URL` with your RSS or Atom URL. Use one source label (`source_namespace`) per feed in the collection. The example checks every 300 seconds or uses the deployment's minimum from the previous step if it is higher.
 
 ```bash
@@ -64,6 +66,8 @@ Export the returned `connector_id` as `CONNECTOR_ID`.
 
 </Step>
 <Step title="Check the run and find the articles">
+
+<span id="watch-its-health" />
 
 The first run is due immediately. Read the instance and check `last_success_at`. If the run fails, `last_error` names the cause.
 
@@ -114,9 +118,17 @@ Repeating the create request with the same key and body returns the original ins
 
 ### Microsoft 365 mail
 
-For a real deployment, pin [Microsoft 365 mail](/plugins/m365-mail) and use kind `m365_mail`. Register an application in Microsoft Entra and scope its `Application Mail.Read` role to the mailboxes you collect using Exchange application RBAC. Verify that a mailbox outside the scope is denied. An additional tenant-wide read grant would bypass the scope.
+For a real deployment, pin [Microsoft 365 mail](/plugins/m365-mail) and use kind `m365_mail`. The local stack points to a fake Microsoft Graph endpoint.
 
-Set `config.tenant_id` to the directory ID, `config.mailbox` to the mailbox's user principal name or object ID, and optionally `config.folder` to the folder to read. Deposit `client_id` with either `client_secret` or `certificate_pem` and `private_key_pem` in `credential.secret`. Set `credential.expires_at` to get an expiry warning. The local stack points to a fake Microsoft Graph endpoint.
+#### Microsoft 365 steps
+
+Register an application in Microsoft Entra and ask your Exchange administrator to scope its `Application Mail.Read` role to the mailboxes you collect. Use Exchange application RBAC to assign the role with a resource scope. Run `Test-ServicePrincipalAuthorization` with the application identity and an in-scope mailbox, then with a mailbox outside the scope. Confirm that the first is in scope and the second is denied. An additional tenant-wide read grant would bypass the scope.
+
+Set `config.tenant_id` to the directory ID, `config.mailbox` to the mailbox's user principal name or object ID, and optionally `config.folder` to the folder to read. Deposit `client_id` with either `client_secret` or `certificate_pem` and `private_key_pem` in `credential.secret`. Set `credential.expires_at` to get an expiry warning.
+
+#### Rotate the secret
+
+Send `PUT /v0/connectors/{connector_id}/credential` with a new `idempotency_key`, the replacement `secret` object and its `expires_at`. The next run uses the new credential. Check the instance's health after it runs.
 
 Use the [connector kind catalog](/reference/api) to check the settings and credential schema before creating an instance.
 
@@ -124,15 +136,61 @@ Use the [connector kind catalog](/reference/api) to check the settings and crede
 
 Pin [X lists](/plugins/x-list) and use kind `x_list` with the list ID in `config.list_id` and your app's `bearer_token` in `credential.secret`. The plugin can withdraw posts it finds deleted or protected during its recent-post recheck window. Withdraw older removals yourself.
 
-For push delivery, the API also needs the plugin pinned and a public URL. Deposit the app's consumer secret alongside the bearer token and set `config.webhook.enabled` to `true`. The instance returns its `webhook_url`. Polling remains available while push delivery catches up. See [Receive and secure pushes](/operate/receive-pushes).
+#### Real-time mode
+
+For push delivery, the API also needs the plugin pinned and a public URL. Deposit the app's consumer secret alongside the bearer token and set `config.webhook.enabled` to `true`. The instance returns its `webhook_url`. In `health.push.state`, `pending` means setup is underway, `active` means deliveries have arrived and `degraded` means polling took over. See [Receive and secure pushes](/operate/receive-pushes).
 
 ### Import archives
 
-Pin [Object storage archive](/plugins/object-storage-archive) and use kind `object_storage_archive`. Set the bucket, region and prefix in `config`, and deposit read-only storage credentials. Use `work_queue: "bulk"` at the request's top level for a historical import. Set the input's media type and check the deployment has a reader for it, such as [NewsML-G2](/plugins/newsml-g2). If you stop temporarily, pause and resume the same instance so it keeps its checkpoint.
+Use [Object storage archive](/plugins/object-storage-archive) to read documents inside ZIP or tar.gz objects.
+
+#### Choose the member identity
+
+The Record Key groups revisions of one document. Quivr keeps the Version with the highest numeric source position current. By default the connector uses the decoded basename as the key and the member's order in the import as its position. If the archive order differs from the revision order, capture the revision number from each path.
+
+For example, configure these patterns for member names such as `urn%3Aexample%3AITEM7-12.xml` and `urn%3Aexample%3AITEM7-3.xml`. The connector URL-decodes the name before matching. Both names produce the key `ITEM7`, and revision 12 stays current.
+
+```json
+{
+  "record_key_pattern": "urn:example:([A-Z0-9]+)-",
+  "source_position_pattern": "-([0-9]+)\\.xml$"
+}
+```
+
+#### Configure and start the source
+
+Use the [instance creation request](#create-an-instance) with kind `object_storage_archive`. Set the bucket, region and prefix in `config` and specify the media type of the files inside the archive. Check that the deployment has a reader for that media type, such as [NewsML-G2](/plugins/newsml-g2). Set `work_queue: "bulk"` at the request's top level for a historical import. Deposit read-only storage credentials in `credential.secret`.
+
+#### Read progress and resume
+
+Check `health.diagnostics` for the current `archive`, `member_offset` and `members_done`. To stop temporarily, pause and resume the same instance so it continues from the last committed checkpoint. Disable the instance when you are done collecting.
 
 ### Pair media with metadata
 
-Use [Object storage prefix](/plugins/object-storage-prefix) with `sidecars` when metadata arrives in a separate file. Set patterns for metadata and media, a reference pattern that extracts the media path, and a `record_key_pattern` that gives the two files the same Record Key. When metadata can arrive first, set a positive `sidecars.wait_seconds` to cover the expected delay. With the default of zero, Quivr ingests the metadata immediately and leaves later media unpaired. Only the connector gets the storage credential. Normalizers get signed references from Quivr to the verified files.
+Use [Object storage prefix](/plugins/object-storage-prefix) with `sidecars` when metadata arrives in a separate file. Only the connector gets the storage credential. Normalizers get signed references from Quivr to the verified files.
+
+#### Configure the connector
+
+Use kind `object_storage_prefix` with your bucket and region. Deposit a credential that can list the prefix and read its objects. This example configuration pairs `feed/binary/abc_hr.jpg` with `feed/2026/01/02/abc-1.xml` when the XML's `remoteContent` points to that JPEG. The regular expression gives both object names the Record Key `abc`.
+
+```json
+{
+  "bucket": "example-photos",
+  "prefix": "feed/",
+  "region": "eu-west-3",
+  "checkpoint_mode": "timestamp",
+  "media_type_by_extension": {".xml": "application/vnd.iptc.g2.newsitem+xml"},
+  "record_key_pattern": "/([^/]+?)(?:_[a-z]+\\.jpg|-[0-9]+\\.xml)$",
+  "sidecars": {
+    "patterns": ["feed/20*/**/*.xml"],
+    "reference_pattern": "<remoteContent[^>]*\\shref=\"([^\"]+)\"",
+    "media_patterns": ["feed/binary/**"],
+    "wait_seconds": 900
+  }
+}
+```
+
+When metadata can arrive first, set a positive `sidecars.wait_seconds` to cover the expected delay. With the default of zero, Quivr ingests the metadata immediately and leaves later media unpaired.
 
 ## Next
 
