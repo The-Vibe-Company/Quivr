@@ -537,6 +537,12 @@ configuration:
         enum: [preserve_rank, rerank_all, skip_rerank]
         default: rerank_all
         description: Deep cross-encoder policy for visual candidates. "preserve_rank" (opt-in) holds pure-visual image candidates at their pre-rerank rank slots while reranking text candidates around them; "rerank_all" reranks visual candidates alongside text within the configured rerank window (rerank_top_k plus any Recall Band); "skip_rerank" skips reranking when scope.modalities is ["image"] (Image-to-Image queries always skip text reranking).
+      rerank_photo_rank_bound:
+        type: integer
+        minimum: 0
+        maximum: 5
+        default: 0
+        description: Maximum displacement from the fused order among records that pass deep relevance cutoffs. Positive values opt in for text-to-image searches scoped to images with rerank_all and a VLM endpoint, and request thumbnails grouped by record in spare request slots.
       rerank_multimodal_endpoint:
         type: string
         format: uri
