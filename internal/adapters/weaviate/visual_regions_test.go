@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"testing"
 
+	"github.com/The-Vibe-Company/quivr/internal/adapters/weaviate"
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
@@ -52,28 +53,48 @@ func TestVisualRegionsFullAndJointOnMultimodalSegments(t *testing.T) {
 		})
 		embeddings = append(embeddings, f.embedding(f.gen, id, vector))
 	}
+	// Other plugins may emit labels containing whitespace and newlines. Those
+	// labels still exclude the segment even when an exact field token is empty.
+	for n, label := range []string{"custom\ncrop", " "} {
+		id := "custom-crop-" + strconv.Itoa(n)
+		seg.Segments = append(seg.Segments, content.Segment{
+			ID: id, PartKey: "image", Derivation: content.SegmentDerivation{
+				Modality: "image", Region: &content.ImageRegion{CoordinateSystem: "normalized_bbox", Width: 0.5, Height: 0.5, Label: label},
+			},
+		})
+		embeddings = append(embeddings, f.embedding(f.gen, id, query))
+	}
 	f.publish(f.gen, seg)
 	if err := f.store.PublishEmbeddings(f.ctx, f.gen, f.org, embeddings); err != nil {
 		t.Fatal(err)
 	}
 
 	leg := fixture.VisualRequest
-	candidates, err := f.store.Search(f.ctx,
-		[]retrieval.Route{{CorpusID: f.corpusID, Generation: f.gen}},
-		corpus.Scope{Organization: f.org, Corpora: []string{"*"}},
-		retrieval.Request{
-			Query: leg.QueryText, Mode: "semantic", Space: f.gen.SpaceID, Vector: query, K: 2,
-			Modalities: leg.Filter.Modalities, RegionLabels: leg.Filter.RegionLabels,
+	httpStore := weaviate.New(f.url, f.apiKey)
+	defer httpStore.Close()
+	for _, transport := range []struct {
+		name  string
+		store *weaviate.Store
+	}{{"GRPC", f.store}, {"GraphQL", httpStore}} {
+		t.Run(transport.name, func(t *testing.T) {
+			candidates, err := transport.store.Search(f.ctx,
+				[]retrieval.Route{{CorpusID: f.corpusID, Generation: f.gen}},
+				corpus.Scope{Organization: f.org, Corpora: []string{"*"}},
+				retrieval.Request{
+					Query: leg.QueryText, Mode: "semantic", Space: f.gen.SpaceID, Vector: query, K: 2,
+					Modalities: leg.Filter.Modalities, RegionLabels: leg.Filter.RegionLabels,
+				})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ids := make([]string, 0, len(candidates))
+			for _, candidate := range candidates {
+				ids = append(ids, candidate.SegmentID)
+			}
+			slices.Sort(ids)
+			if want := []string{"segment-1", "segment-6"}; !slices.Equal(ids, want) {
+				t.Fatalf("visual leg returned %v, want %v (whole frame and joint)", ids, want)
+			}
 		})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ids := make([]string, 0, len(candidates))
-	for _, candidate := range candidates {
-		ids = append(ids, candidate.SegmentID)
-	}
-	slices.Sort(ids)
-	if want := []string{"segment-1", "segment-6"}; !slices.Equal(ids, want) {
-		t.Fatalf("visual leg returned %v, want %v (whole frame and joint)", ids, want)
 	}
 }

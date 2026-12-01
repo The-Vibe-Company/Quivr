@@ -9,7 +9,7 @@ The HTTP routes a plugin serves, with every field of their JSON bodies, the erro
 
 ## Plugin API versions
 
-Latest Plugin API: `0.26.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3.1`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`, `0.10.0`, `0.11.0`, `0.12.0`, `0.13.0`, `0.14.0`, `0.15.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`, `0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`, `0.24.0`, `0.25.0`, `0.26.0`.
+Latest Plugin API: `0.27.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3.1`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`, `0.10.0`, `0.11.0`, `0.12.0`, `0.13.0`, `0.14.0`, `0.15.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`, `0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`, `0.24.0`, `0.25.0`, `0.26.0`, `0.27.0`.
 
 | Feature | Since |
 | --- | --- |
@@ -48,6 +48,7 @@ Latest Plugin API: `0.26.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3
 | embed_query target modalities of a text query from a modality-filtered candidate request | `0.24.0` |
 | Common metadata persons: the people shown in the media, on plugin output and retrieval candidates | `0.25.0` |
 | Companion attachments beside a connector's source attachment, published as Blob Parts of the normalized Version | `0.26.0` |
+| Select unlabeled segments in retrieval candidate region filters | `0.27.0` |
 
 ## Trace context
 
@@ -629,7 +630,7 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `served[].request.filter` | object | no | Narrows the search's scope for this request; it never widens it. |
 | `served[].request.filter.source_namespaces` | array of string | no | Keep only Records from these Source Namespaces, each one the search's scope admits. 1 to 50 items. |
 | `served[].request.filter.modalities` | array of `SegmentModality` (plugin-manifest.schema.json) | no | Since Plugin API 0.23. Keep only segments of these modalities, each one the search's scope admits. 1 to 4 items. |
-| `served[].request.filter.region_labels` | array of string | no | Since Plugin API 0.24. Keep only segments whose image region label is one of these; segments without a label are dropped. 1 to 32 items. |
+| `served[].request.filter.region_labels` | array of string | no | Since Plugin API 0.24. Keep only segments whose image region label is one of these; use an empty string to include segments without a label (since Plugin API 0.27). 1 to 32 items. |
 | `served[].request.filter.exclude_region_labels` | array of string | no | Since Plugin API 0.24. Drop segments whose image region label is one of these; segments without a label, including those projected before region labels, are kept. A visual leg names localized crop labels here to rank whole images without crops crowding them out. 1 to 32 items. |
 | `served[].request.group_by` | `record` | no | record keeps the best candidate of each Record. |
 | `served[].request.include_lead` | boolean | no | Since Plugin API 0.21. When true, attach the record's opening lead passage (ordinal 0) to served candidates whose passage_ordinal is greater than 0. Default `false`. |
