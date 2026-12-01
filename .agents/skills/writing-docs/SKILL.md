@@ -34,7 +34,7 @@ The navigation lives in `docs-site/docs.json`. This table mirrors it; a pull req
 | Guides | Add content, search, connect a source, set up alerts, follow changes, search images, connect an AI agent | Integrators working with a running engine |
 | Plugins | First-party plugins and the jobs they do | Readers choosing a plugin for their deployment |
 | Operate | Install, deploy, secure and upgrade Quivr, manage plugins, configure search profiles and the vector model, scale, measure search, troubleshoot and receive pushes | Operators running a deployment |
-| Build a plugin | Overview, first plugin, contributions, testing and publishing | Plugin authors |
+| Build a plugin | Overview, first plugin, contributions, testing and publishing, and plugin author guides | Plugin authors |
 | Reference | Configuration, CLI, MCP, plugin manifest and protocol, HTTP API and endpoints, compatibility and known limits | Anyone looking up an exact fact |
 
 Name the page's reader from step 1. Put plugin author tasks under Build a plugin and deployment tasks under Operate.

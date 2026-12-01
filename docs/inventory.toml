@@ -140,6 +140,7 @@ excluded = [
 "deploy/infrastructure.md" = 170
 "deploy/modal/README.md" = 160
 "conformance/README.md" = 125
+"docs-site/operate/install.mdx" = 135
 "docs/eval-private-working.md" = 90
 "docs/search-campaigns.md" = 172
 "docs/search-campaign-reporting.md" = 138
@@ -183,5 +184,3 @@ excluded = [
 "docs/agents/oss-embeddings.md" = 85
 
 "docs/agents/migrations.md" = 78
-
-"docs-site/operate/install.mdx" = 135

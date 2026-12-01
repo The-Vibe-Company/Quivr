@@ -1,6 +1,6 @@
 ---
 title: "Manage plugins"
-description: "Replace a plugin while Quivr runs, check the new one before it serves, and roll back if needed."
+description: "Pin, upgrade and roll back plugins, configure alert fields, and migrate or retire alert evaluations."
 keywords: ["plugin registry", "activate", "rollback", "pipeline plan", "plugins:admin", "upgrade", "zero downtime"]
 ---
 
@@ -11,6 +11,8 @@ For a first installation through configuration, use [Pin a plugin](#pin-a-plugin
 **On this page**
 
 - [Steps](#steps): register the new version, let Quivr check it, activate it, and stop the old one once it drains. [Roll back](#roll-back) if it misbehaves.
+- [Pin a plugin](#pin-a-plugin) in startup configuration.
+- [Configure alert fields](#configure-alert-fields) and [retire evaluations](#retire-alert-evaluations).
 - [Plugin lifecycle](#plugin-lifecycle) and [work pinned to a version](#work-finishes-on-the-version-it-started-with): when an old version may stop.
 - Other cases: [change a chunking or embedding recipe](#change-a-chunking-or-embedding-recipe), [redeploy a configured build](#redeploy-a-configured-build), [promote an evaluation plugin](#promote-an-evaluation-plugin), [alert rules](#upgrade-an-alert-rule) and [vector spaces](#fill-a-new-vector-space).
 - Background: [restarts](#restarts-during-an-upgrade), [the configuration and the plan](#the-configuration-and-the-plan), and [limits](#limits).
@@ -397,7 +399,7 @@ An operator key with the `plugins:admin` action reads what the deployment regist
 curl -s "$QUIVR_API_URL/v0/admin/plugins" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY"
 ```
 
-Each registration shows the plugin's id, version, endpoint, manifest digest, the roles it serves and its state. `GET /v0/admin/plugins/plan` shows the active Pipeline Plan: which plugin serves each media type, alert rule, connector kind, ingestion and retrieval. Then exercise the plugin: ingest a file of a routed type, create an instance of a new connector kind, or run a search. To change plugins later without a restart, see [Upgrade or switch a plugin](/operate/manage-plugins).
+Each registration shows the plugin's id, version, endpoint, manifest digest, the roles it serves and its state. `GET /v0/admin/plugins/plan` shows the active Pipeline Plan: which plugin serves each media type, alert rule, connector kind, ingestion and retrieval. Then exercise the plugin: ingest a file of a routed type, create an instance of a new connector kind, or run a search. To change plugins later without a restart, see [register and activate a new version](#steps).
 
 ### Pinning troubleshooting
 

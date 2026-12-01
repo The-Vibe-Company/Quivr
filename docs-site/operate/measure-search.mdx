@@ -50,7 +50,7 @@ for each known public set; all others default to private. The optional lineage
 JSON supplies `machine`, `plugin_digest` and full `config` settings absent from
 older reports. Direct bakeoff files use `log-direct <file> --experiment <name>`.
 Private rows follow the [separate credential rules](#restrict-private-query-scores).
-Both `--compare-to` sides import; `lineage.baseline` supplies the baseline's own settings.
+If the report was produced with `make eval` using the runner’s `--compare-to` option, both sides are imported. `lineage.baseline` supplies the baseline’s settings.
 
 ## Check the leaderboard
 
@@ -263,7 +263,7 @@ Only confirmed results passing quality, no-loss, latency and price gates, with
 synced evidence and acknowledged cleanup, open a settings PR for human review.
 Without configuration, `confirmation_available` is false and promotion stays pending.
 The engine smoke command cannot qualify a candidate.
-[Record and compare measurements](/operate/measure-search).
+[Record and compare measurements](#log-and-compare).
 
 ## Run local load tests
 
@@ -399,5 +399,5 @@ predict paid model latency, relevance or performance across several machines.
 
 ### Load test next
 
-- [Record search measurements](/operate/measure-search) to measure relevance.
+- [Record search measurements](#log-and-compare) to measure relevance.
 - [Deploy and configure Quivr](/operate/deploy) to prepare your own deployment.

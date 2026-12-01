@@ -121,7 +121,7 @@ The operator who runs Quivr:
 
 ## Keyword alerts
 
-A keyword alert fires when a new article matches a query such as `"harbour strike" AND (ferry OR port) NOT football`. Quivr records each catch as a Match with the words that matched, and sends it to your webhook. The first-party `alerts` plugin decides the matches. [How alerts work](/guides/alerts) explains the objects this page creates.
+A keyword alert fires when a new article matches a query such as `"harbour strike" AND (ferry OR port) NOT football`. Quivr records each catch as a Match with the words that matched, and sends it to your webhook. The first-party `alerts` plugin decides the matches. [The parts of an alert](#the-parts-of-an-alert) explains the objects this example creates.
 
 ### Keyword alert prerequisites
 
@@ -305,7 +305,10 @@ This Python function takes the headers as a dictionary with lower-case names. It
 import base64, binascii, hashlib, hmac, time
 
 def verify(secret: str, headers: dict, body: bytes, tolerance: int = 300) -> bool:
-    key = base64.b64decode(secret.removeprefix("whsec_"))
+    try:
+        key = base64.b64decode(secret.removeprefix("whsec_"), validate=True)
+    except (binascii.Error, ValueError):
+        return False
     msg_id = headers.get("webhook-id", "")
     ts = headers.get("webhook-timestamp", "")
     if not msg_id or not (ts.isascii() and ts.isdigit()):
@@ -333,9 +336,9 @@ Answer `401` when it returns `False`. That answer is permanent, so Quivr stops r
 
 Delivery is at least once: a webhook can arrive twice, for example when your answer is lost on the way back. A retry sends the same `webhook-id`, which is the body's `event_id`, and the same body. Each event, follow-ups included, has its own id. Store the ids you have handled for at least the retry window, 24 hours by default, and answer 2xx without acting again when one comes back. Record an id only after you have acted on the event, so a crash before then gets the webhook again.
 
-<Accordion title="A complete receiver in Python">
+<Accordion title="A local receiver example in Python">
 
-This receiver uses only the standard library. It verifies each webhook with the `verify` function above, acts on each event once, and acknowledges with `204`. It was run by hand with signed test requests: a valid one, a repeat and a forged one. Quivr refuses loopback and private addresses by default, so put the receiver behind the public URL of the destination the operator configured. Keep the handled ids in your database rather than in memory, so they survive a restart, and give them a unique constraint if two copies can arrive at the same time.
+This receiver uses only the standard library. It verifies each webhook with the `verify` function above, ignores repeats during the same process, and acknowledges with `204`. The in-memory set resets when this example restarts. It was run by hand with signed test requests: a valid one, a repeat and a forged one. Quivr refuses loopback and private addresses by default, so put the receiver behind the public URL of the destination the operator configured. Keep the handled ids in your database rather than in memory, so they survive a restart, and give them a unique constraint if two copies can arrive at the same time.
 
 ```python
 import json, os

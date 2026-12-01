@@ -1,9 +1,9 @@
 ---
 title: "Vector model"
-description: "Deploy EmbeddingGemma 2 and prepare collections for text and image search."
+description: "Manage vector spaces, check backfill coverage, and move meaning alerts."
 ---
 
-Quivr standardizes on EmbeddingGemma 2 (`google/embeddinggemma-2`). This page will cover configuring the model, enabling images, and checking vector coverage before switching search to a rebuilt index. See the [multimodal embedding plugin](https://github.com/The-Vibe-Company/quivr/tree/main/plugins/multimodal-embed) for configuration.
+Quivr standardizes on EmbeddingGemma 2 (`google/embeddinggemma-2`). Use the [multimodal embedding plugin](/plugins/multimodal-embed) to configure inference and image support. The procedures below cover tuning, backfilling a vector space, and moving meaning alerts after a switch.
 
 ## Know which changes need a rebuild
 
@@ -125,10 +125,10 @@ After the promotion Operation succeeds, [move meaning alerts](#move-meaning-aler
 
 ```bash
 curl -s "$QUIVR_API_URL/v0/corpora/$CORPUS_ID/vector-spaces" -H "Authorization: Bearer $QUIVR_API_KEY" \
-  | jq '{segments, spaces: [.items[] | {vector_space_id, role, covered: .coverage.segments}]}'
+  | jq '{spaces: [.items[] | {vector_space_id, role, coverage: (.coverage | {segments, total_segments, unknown: (.unknown // false), age_ms})}]}'
 ```
 
-The new space is `served` and covers every segment produced by its owner. Semantic hits name it in `vector_space_id`.
+For the new space, confirm `role` is `served` and `coverage.unknown` is false. A fresh snapshot should show `segments` equal to `total_segments`, the number of segments produced by that space’s owner. Check the snapshot age in `age_ms` and confirm semantic hits name the new space in `vector_space_id`.
 
 ### Fill and promote another plugin
 
@@ -166,7 +166,7 @@ A Saved Query stores an alert definition; each immutable Saved Query Version fix
 
 ### Meaning alert migration prerequisites
 
-- Search has just switched vector space: you [activated another ingestion plugin](/operate/vector-model), [promoted another space](#fill-a-vector-space) of the same plugin, or rolled either back.
+- Search has just switched vector space: you [activated another ingestion plugin](/operate/manage-plugins#promote-an-evaluation-plugin), [promoted another space](#fill-a-vector-space) of the same plugin, or rolled either back.
 - `curl` and `jq` (`curl --version`, `jq --version`), your API address in `QUIVR_API_URL`, and a key with `monitoring:read` and `monitoring:write` in `QUIVR_ALERT_KEY`.
 - A label unique to this migration in `MIGRATION_ID`, such as the new space id followed by today's date. The requests use it only to build idempotency keys, so a later switch back to a space you used before still gets fresh keys.
 - Your application's inventory of alerts that use `meaning_check: vectors`. The API cannot list Saved Queries.
