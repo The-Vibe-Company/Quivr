@@ -1,11 +1,11 @@
 # Recipes by diagram type
 
 These are validated rules for recurring types, not templates: read `composition.md` first, compose for your content,
-and use a recipe's rules when your diagram is of that type. Every example takes `--out` and `--style corporate|editorial|sketch|playful|night|mono` (see `references/styles.md`), and
+and use a recipe's rules when your diagram is of that type. Every example takes `--out` and `--style signature|corporate|editorial|sketch|playful|whiteboard|night|mono` (see `references/styles.md`), and
 uses the tokens of `references/design-principles.md` through `assets/palettes.py`.
 
 Contents: flow · swimlanes and tracks · architecture · layered stack · timeline / roadmap · before / after · hub
-(concept map) · poster with key figures · illustrated explainer · dense process map · lifecycle around a core.
+(concept map) · poster with key figures · illustrated explainer · flashcards · dense process map · agent / system map · cycle around a core.
 
 | Recipe | Example | Width |
 |---|---|---|

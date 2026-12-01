@@ -5,6 +5,8 @@ description: Design beautiful, art-directed Excalidraw diagrams that explain any
 
 # Design beautiful Excalidraw diagrams
 
+Quivr vendors v0.8.0 from `The-Vibe-Company/vibe` at `2917b0e` and preserves the supplied [MIT copyright notice](LICENSE).
+
 A beautiful diagram is understood in three seconds and rewards three minutes: a claim, one hero that carries it, a calm path through the rest, a person's voice pointing at what matters, and nothing that fights for attention. Agents already know how to draw boxes; this skill brings the taste — decisions taken before any coordinate and held to the end. By default it imposes them; the user can always ask for something else.
 
 Work in a short loop: **brief → compose → generate → lint → render → look → judge → refine.** Every diagram goes through a real render before you call it done.

@@ -9,10 +9,10 @@ Run the generator and read stderr. Fix every `OVERFLOW` and `OUT CHIP TOO WIDE` 
 ## 2. Lint
 
 ```bash
-python scripts/lint_scene.py diagram.excalidraw            # errors + default warnings, exit 1 on any error
-python scripts/lint_scene.py diagram.excalidraw --strict   # final polish pass: adds near-miss, rhythm, padding, touch
-python scripts/lint_scene.py diagram.excalidraw --taste    # art direction: hero, type scale, claim, format minimum, margins, dead bands, hues
-python scripts/lint_scene.py diagram.excalidraw --json      # machine-readable, same content
+python3 .agents/skills/design-excalidraw-tools/scripts/lint_scene.py diagram.excalidraw            # errors + default warnings, exit 1 on any error
+python3 .agents/skills/design-excalidraw-tools/scripts/lint_scene.py diagram.excalidraw --strict   # final polish pass: adds near-miss, rhythm, padding, touch
+python3 .agents/skills/design-excalidraw-tools/scripts/lint_scene.py diagram.excalidraw --taste    # art direction: hero, type scale, claim, format minimum, margins, dead bands, hues
+python3 .agents/skills/design-excalidraw-tools/scripts/lint_scene.py diagram.excalidraw --json      # machine-readable, same content
 ```
 
 Zero errors is the bar. Warnings are triaged: fix, or keep with a reason you can say in one sentence. Every geometry finding ends with a `crop x,y,w,h` hint in scene coordinates; feed it to the renderer's `--crop` to see the spot (step 4).

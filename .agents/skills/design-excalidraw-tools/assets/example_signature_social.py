@@ -111,7 +111,7 @@ key = S.arrow(LOOP_R, boxes[4][1] - g, LOOP_R, hy + hh + g, P.ACCENT, 5)        
 note = G.hand(S, (LOOP_L + LOOP_R) / 2, boxes[0][1] + 8, "\u201cshipped\u201d\nis not\nthe end", T + 2,
               P.ACCENT, align="center")
 sx, sy = note["x"] + note["width"] * 0.7, note["y"] - 10
-tx, ty = LOOP_R - 12, hy + hh + 34
+tx, ty = LOOP_R - 4, hy + hh + 34
 G.bezier(S, [(sx, sy), (sx + 6, ty + 4), (tx - 80, ty - 6), (tx, ty)], P.ACCENT, 2)
 
 G.whisper(S, F, "Illustrative loop")

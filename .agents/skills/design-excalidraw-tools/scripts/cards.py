@@ -15,6 +15,9 @@ rendering (hand-drawn in sketch and playful).
 Every helper takes the scene S and absolute coordinates, returns the y under what it drew, and warns on stderr
 (OVERFLOW ...) when text does not fit its width or a card's content runs into its footer.
 """
+from pathlib import Path
+import shlex
+
 import excalikit as K
 from excalikit import Palette as P, text_size, warn, FONT_CLEAN, FONT_HAND, FONT_DISPLAY, FONT_SANS
 import doodles as D
@@ -153,6 +156,8 @@ def numbered(S, x, y, w, items, size=17, gap=12, disc=None):
     for i, (lead, rest) in enumerate(items, 1):
         lead_s = lead + (":" if rest and not lead.endswith(":") else "")
         lw = text_size(lead_s + " ", size, lf)[0]
+        if lw > tw:
+            warn(f"OVERFLOW in numbered list: '{lead_s}' needs {lw:.0f}px, has {tw:.0f}px")
         lines = wrap(rest, size, bf, tw, first_width=tw - lw) if rest else []
         cy = y + size * LH / 2
         S.ellipse(x, cy - d / 2, d, d, disc or P.INK, disc or P.INK, 1)
@@ -243,8 +248,10 @@ def cta(S, cx, y, s, size=24, color=None):
 def export_commands(n, deck_path, y=0, x0=0, prefix="card"):
     """Shell lines that export each card of the deck to its own 1200 x 1500 PNG."""
     out = []
+    renderer = Path(__file__).resolve().with_name("render_scene.mjs")
     for i in range(n):
         x, yy = card_xy(i, y, x0)
-        out.append(f"node scripts/render_scene.mjs --in {deck_path} --out {prefix}-{i}.png "
+        out.append(f"node {shlex.quote(str(renderer))} --in {shlex.quote(str(deck_path))} "
+                   f"--out {shlex.quote(f'{prefix}-{i}.png')} "
                    f"--crop {x},{yy},{CARD_W},{CARD_H} --scale {EXPORT_SCALE} --padding 0")
     return out

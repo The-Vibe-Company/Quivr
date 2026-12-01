@@ -203,7 +203,7 @@ matters; at most two semantic hues more (bad, good, wait, open), each with one m
 coloured header. Category families (cat1, cat2) only when the diagram really has two kinds of thing. Rule: if you
 cannot say what a colour means in three words, it is grey.
 
-**pastel** (playful). One tint per step or per family, from `palettes.tints()`, cycling in a fixed order. Here
+**pastel** (playful and whiteboard). One tint per step or per family, from `palettes.tints()`, cycling in a fixed order. Here
 colour paces the reading and codes nothing, so there is **no legend** for the tints and no tint is "better" than
 another. The accent stays reserved for one element (the takeaway line, the underline). Rule: pastel only where the
 order of steps is the structure (explainers, a row of cards, a hub's families); never on statuses or owners.

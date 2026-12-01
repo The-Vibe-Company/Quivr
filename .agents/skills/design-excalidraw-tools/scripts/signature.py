@@ -108,7 +108,7 @@ def setup(fmt="slide", style="signature", palette=None, mood=None):
     _state["palette"] = pal["_style"]["palette"]
     _state["mood"] = mood if (mood and style == "signature") else None
     doodles.MARKER = MARK.get(_state["palette"])        # drawings highlight with the diagram's highlighter
-    doodles.HIGHLIGHT = doodles.MARKER or doodles.HIGHLIGHT
+    doodles.set_mood(pal["_style"]["mood"])
     F = Frame(fmt)
     _state["frame"] = F
     if F.min_text >= 28:                                # phone formats: big body text stays in the body font

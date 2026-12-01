@@ -88,7 +88,7 @@ def wipe(cl, scene):
         try:
             cl.call("edit_scene_content", {"sceneId": scene, "delete": part})
         except RuntimeError as err:
-            if "ound" not in str(err):          # "Bound arrow …" : stale bindings left by an earlier edit
+            if "bound arrow" not in str(err).lower():          # "Bound arrow …" : stale bindings left by an earlier edit
                 raise
             patches = [{"id": x, "boundElements": [], "containerId": None} for x in part]
             cl.call("edit_scene_content", {"sceneId": scene, "update": json.dumps(patches)})

@@ -2,7 +2,7 @@
 
 Message: the assistant does not answer from memory; it reads the right passages first and shows where it found them.
 Audience: non-technical readers of a blog post, glancing for ten seconds, maybe reading for thirty.
-Composition: centred title with a hand underline; a row of equal cards, each with a number badge straddling its
+Composition: title aligned by the selected style, with a hand underline; a row of equal cards, each with a number badge straddling its
 top-left corner, a drawing in the icon zone, a two-line title and a short example line; arched arrows between cards;
 the takeaway in the accent colour under the row; a quiet note that the example is made up.
 Colour: follows the style's mood. sober (sketch, corporate, editorial, night): neutral cards, the answer card in the
