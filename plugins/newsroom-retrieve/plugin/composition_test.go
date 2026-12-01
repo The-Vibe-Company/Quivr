@@ -49,7 +49,7 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				compositionPhoto(4, .48, "Market stalls."),
 			}
 			bm25Near := near
-			bm25Near.Score = 7
+			bm25Near.SegmentID, bm25Near.Score = "T000-lex", 7
 			// The primary BM25 leg covers three of the four query terms.
 			bm25Near.Text = "A portrait of Lena Varga."
 			legs := [][]quivrplugin.Candidate{{near, far, junk}, {denseViewOnly}, {lexOnly, bm25Near}, {viewOnly}, photos}
@@ -112,6 +112,7 @@ func TestAllKnobsOnComposition(t *testing.T) {
 			}
 
 			t.Run("pinned", func(t *testing.T) {
+				callsBefore := mm.calls()
 				pinned := run("deep", limit, map[string]any{"rerank_visual_mode": "preserve_rank"})
 				for _, id := range []string{"P002", "P004"} {
 					if hit := compositionHit(t, pinned, id); !strings.Contains(hit.Explanation, "visual=preserved") {
@@ -121,8 +122,12 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				if slices.Contains(rankIDs(pinned), "T002") {
 					t.Fatalf("pinning must still apply the cutoff to scored junk, got %v", rankIDs(pinned))
 				}
-				if docs := compositionVLMPhotos(t, mm.bodies[mm.calls()-1]); len(docs) == 0 || len(docs) >= len(photos) {
-					t.Fatalf("pinning must still send eligible captioned photos to VLM, got flags by photo %v", docs)
+				if got := mm.calls() - callsBefore; got != 1 {
+					t.Fatalf("expected one VLM call for the captioned photos, got %d", got)
+				}
+				want := map[int]bool{0: false, 3: false}
+				if got := compositionVLMPhotos(t, mm.bodies[callsBefore]); !maps.Equal(got, want) {
+					t.Fatalf("pinned search VLM flags by photo = %v, want %v", got, want)
 				}
 			})
 
@@ -284,7 +289,11 @@ func compositionVLMPhotos(t *testing.T, body map[string]any) map[int]bool {
 		if err != nil || len(image) == 0 {
 			t.Fatalf("invalid VLM thumbnail: %v", err)
 		}
-		weakByPhoto[int(image[len(image)-1])] = doc["weak_caption"] == true
+		index := int(image[len(image)-1])
+		if _, seen := weakByPhoto[index]; seen {
+			t.Fatalf("photo %d was sent to the VLM twice", index)
+		}
+		weakByPhoto[index] = doc["weak_caption"] == true
 	}
 	return weakByPhoto
 }

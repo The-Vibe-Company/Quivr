@@ -430,7 +430,8 @@ func TestVisualReservePromotesPureVisualPhotosIntoWindowAndVLM(t *testing.T) {
 	}
 }
 
-func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
+// The successful skip is covered through Search in TestAllKnobsOnComposition.
+func TestConditionalVLMSkipVetoes(t *testing.T) {
 	req := deepReq("harbour cranes", "image")
 	r := retriever{client: newRerankHTTPClient()}
 
@@ -481,7 +482,7 @@ func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
 		})
 	}
 
-	// Case 2: Low top-3 caption margin (< 4.5) -> VLM runs.
+	// Low top-three caption margins require VLM.
 	t.Run("runs_vlm_when_top3_below_margin", func(t *testing.T) {
 		tei := newTEI(t, func(_ string, idx int) float64 {
 			if idx < 2 {
@@ -506,7 +507,7 @@ func TestConditionalVLMSkipAndDisagreeGuard(t *testing.T) {
 		}
 	})
 
-	// Case 3: Top-3 captions are >= 4.5, BUT a reserved pure-visual candidate
+	// Top-3 captions are >= 4.5, BUT a reserved pure-visual candidate
 	// has a generic caption (text score -2.0) -> disagreement forces VLM to run!
 	t.Run("runs_vlm_when_reserved_pure_visual_disagrees", func(t *testing.T) {
 		tei := newTEI(t, func(doc string, _ int) float64 {
