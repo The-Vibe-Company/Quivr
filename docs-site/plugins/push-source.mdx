@@ -146,7 +146,7 @@ def receive(request: ReceiveRequest) -> ConnectorReceiveResponse:
 
 ## Push checks
 
-An IP allowlist restricts sender addresses; a rate bucket limits how quickly an instance admits requests. An idempotency key names one delivery: bearer routes (`quivr_key` and `instance_token`) may reuse its cached answer, while signed POSTs reserve fingerprints to refuse replay. The operator configures these policies in [Receive and secure pushes](/run-quivr/receive-pushes).
+An IP allowlist restricts sender addresses; a rate bucket limits how quickly an instance admits requests. An idempotency key names one delivery: bearer routes (`quivr_key` and `instance_token`) may reuse its cached answer, while signed POSTs reserve fingerprints to refuse replay. The operator configures these policies in [Receive and secure pushes](/operate/receive-pushes).
 
 Quivr runs freshness and replay before schema validation, then IP and rate admission; only your plugin verifies the provider's cryptographic signature.
 
@@ -175,23 +175,23 @@ flowchart TD
 7. Quivr validates and ingests accepted POST items, records acceptance, then caches bearer answers or keeps successful signed reservations. Failed signed processing releases its reservation when cleanup succeeds.
 8. Quivr commits the attempt's audit and counters before replying with Receipts, a challenge answer or a refusal. Cached answers follow this audit step too.
 
-Each failed check stops later checks. Existing-instance refusals are audited too. Successful signed POSTs retain their reservation for the window, including accepted empty deliveries. Refusals and failed processing release it within the request deadline; cleanup failure or an expired deadline leaves it until expiry. GET signature routes skip the POST guard and response cache, so an admitted challenge reaches the plugin every time. See [retry behaviour](/run-quivr/receive-pushes#how-retries-behave) for examples and limits.
+Each failed check stops later checks. Existing-instance refusals are audited too. Successful signed POSTs retain their reservation for the window, including accepted empty deliveries. Refusals and failed processing release it within the request deadline; cleanup failure or an expired deadline leaves it until expiry. GET signature routes skip the POST guard and response cache, so an admitted challenge reaches the plugin every time. See [retry behaviour](/operate/receive-pushes#how-retries-behave) for examples and limits.
 
 For a kind with signature routes, the legacy webhook address aliases only its declared signature `receive` path, with the same protections and audit. The X plugin supports this alias; its old address is scheduled for removal in engine 1.0.0. Other legacy webhooks keep their plugin-owned authentication.
 
 ## Check it worked
 
-Certify the generated handler, then [pin it](/run-quivr/pin) or [register and activate it](/run-quivr/upgrade-a-plugin). The local stack already runs the sample in `plugins/push-source`; [the offline push example](/run-quivr/receive-pushes#steps) exercises that sample. To exercise your generated plugin, run `quivr plugin dev --port 9940 incoming-records` from the checkout, replace the sample's pin with its absolute manifest path and an endpoint reachable by Quivr, then restart Quivr. Follow the same instance and push steps with your declared kind and route. Add provider-specific fixtures for valid signatures, invalid signatures and challenges before deploying a signed handler.
+Certify the generated handler, then [pin it](/operate/manage-plugins#pin-a-plugin) or [register and activate it](/operate/manage-plugins). The local stack already runs the sample in `plugins/push-source`; [the offline push example](/operate/receive-pushes#steps) exercises that sample. To exercise your generated plugin, run `quivr plugin dev --port 9940 incoming-records` from the checkout, replace the sample's pin with its absolute manifest path and an endpoint reachable by Quivr, then restart Quivr. Follow the same instance and push steps with your declared kind and route. Add provider-specific fixtures for valid signatures, invalid signatures and challenges before deploying a signed handler.
 
 ## Clean up
 
-The generated `incoming-records` directory is local to your checkout. Remove it when you no longer need the example. [Revoke issued tokens](/run-quivr/receive-pushes#manage-tokens) and [disable any deployed example instance](/guides/connectors#disable-an-instance).
+The generated `incoming-records` directory is local to your checkout. Remove it when you no longer need the example. [Revoke issued tokens](/operate/receive-pushes#manage-tokens) and [disable any deployed example instance](/guides/connect-a-source#disable-an-instance).
 
 ## Next
 
 <span id="create-a-collection-and-source-instance" />
 <span id="issue-a-token-and-push" />
 
-- [Receive and secure pushes](/run-quivr/receive-pushes) for token lifecycle, limits, retries and audit.
+- [Receive and secure pushes](/operate/receive-pushes) for token lifecycle, limits, retries and audit.
 - [Write a connector](/plugins/write-a-connector) for scheduled collection and attachments.
 - [Plugin protocol](/reference/plugin-protocol#connector) for the exact request and response fields.
