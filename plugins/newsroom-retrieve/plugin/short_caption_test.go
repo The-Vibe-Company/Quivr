@@ -253,7 +253,7 @@ func TestVisualRegionsFilterT2ILegsOnlyAndLeavesI2IUntouched(t *testing.T) {
 				a, _ := json.Marshal(after[i])
 				if after[i].QueryBlobID == "" && after[i].Filter != nil && len(after[i].Filter.ExcludeRegionLabels) == 0 && len(after[i].Filter.RegionLabels) > 0 {
 					t2i++
-					if !reflect.DeepEqual(after[i].Filter, &quivrplugin.CandidateFilter{Modalities: []string{"image"}, RegionLabels: []string{"joint", "visual_full"}}) {
+					if !reflect.DeepEqual(after[i].Filter, &quivrplugin.CandidateFilter{Modalities: []string{"image"}, RegionLabels: []string{"joint", "visual_full", ""}}) {
 						t.Fatalf("T2I leg filter = %+v", after[i].Filter)
 					}
 					if !reflect.DeepEqual(before[i].Filter, textToImageFilter()) {
@@ -779,7 +779,7 @@ func TestAllKnobsOnComposition(t *testing.T) {
 					served.Candidates = textCands
 				case legVisualDense:
 					served.Candidates = visCands
-					if !reflect.DeepEqual(s.Req.Filter.RegionLabels, []string{"joint", "visual_full"}) {
+					if !reflect.DeepEqual(s.Req.Filter.RegionLabels, []string{"joint", "visual_full", ""}) {
 						t.Fatalf("visual leg filter = %+v", s.Req.Filter)
 					}
 				}

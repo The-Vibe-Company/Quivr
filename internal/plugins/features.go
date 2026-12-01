@@ -41,6 +41,7 @@ const (
 	FeatureQueryTargetModalities          Feature = "query_target_modalities"
 	FeatureDepictedPersons                Feature = "depicted_persons"
 	FeatureCompanionAttachments           Feature = "companion_attachments"
+	FeatureUnlabeledRegionFilter          Feature = "unlabeled_region_filter"
 )
 
 // FeatureDefinition records the public history and manifest admission rules.
@@ -88,6 +89,7 @@ var featureTable = []FeatureDefinition{
 	{FeatureQueryTargetModalities, "0.24.0", "embed_query target modalities of a text query from a modality-filtered candidate request", "", ""},
 	{FeatureDepictedPersons, "0.25.0", "Common metadata persons: the people shown in the media, on plugin output and retrieval candidates", "", ""},
 	{FeatureCompanionAttachments, "0.26.0", "Companion attachments beside a connector's source attachment, published as Blob Parts of the normalized Version", "", ""},
+	{FeatureUnlabeledRegionFilter, "0.27.0", "Select unlabeled segments in retrieval candidate region filters", "", ""},
 }
 
 // FeatureTable returns the introduction history, oldest first.

@@ -116,9 +116,9 @@ func TestRetrievalProfileAliases(t *testing.T) {
 	}
 }
 
-// CheckSearchOutput enforces Plugin API 0.21 gates for k > 100 and include_lead
-// so older plugins cannot opt into 0.21 wire features without declaring 0.21.
-func TestCheckSearchOutputPluginAPI021Gates(t *testing.T) {
+// CheckSearchOutput admits versioned candidate options only when the plugin
+// declares support for their wire semantics.
+func TestCheckSearchOutputPluginAPIGates(t *testing.T) {
 	req := plugins.SearchRequest{Round: 1, Limit: 10}
 	manifest := func(apiRange string, maxCand int) *plugins.Manifest {
 		return &plugins.Manifest{
@@ -148,6 +148,9 @@ func TestCheckSearchOutputPluginAPI021Gates(t *testing.T) {
 		{name: "0.20 rejects include_lead", apiRange: ">=0.20.0 <0.21.0", maxCand: 50, body: `{"requests":[{"primitive":"bm25","query_text":"harbour","k":10,"include_lead":true}]}`, wantCode: plugins.CodeIncompatiblePluginAPI},
 		{name: "wide range rejects include_lead", apiRange: ">=0.7.0 <0.22.0", maxCand: 50, body: `{"requests":[{"primitive":"bm25","query_text":"harbour","k":10,"include_lead":true}]}`, wantCode: plugins.CodeIncompatiblePluginAPI},
 		{name: "k above 400 fails schema", apiRange: ">=0.21.0 <0.22.0", maxCand: 400, body: `{"requests":[{"primitive":"bm25","query_text":"harbour","k":401}]}`, wantCode: plugins.CodeSchema},
+		{name: "0.27 accepts unlabeled region", apiRange: ">=0.27.0 <0.28.0", maxCand: 50, body: `{"requests":[{"primitive":"bm25","query_text":"harbour","k":10,"filter":{"region_labels":["joint",""]}}]}`},
+		{name: "0.26 rejects unlabeled region", apiRange: ">=0.26.0 <0.27.0", maxCand: 50, body: `{"requests":[{"primitive":"bm25","query_text":"harbour","k":10,"filter":{"region_labels":["joint",""]}}]}`, wantCode: plugins.CodeIncompatiblePluginAPI},
+		{name: "0.26 still accepts named region", apiRange: ">=0.26.0 <0.27.0", maxCand: 50, body: `{"requests":[{"primitive":"bm25","query_text":"harbour","k":10,"filter":{"region_labels":["joint"]}}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			issues := plugins.CheckSearchOutput([]byte(tc.body), req, manifest(tc.apiRange, tc.maxCand))

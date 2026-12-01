@@ -476,10 +476,9 @@
               "uniqueItems": true,
               "items": {
                 "type": "string",
-                "minLength": 1,
                 "maxLength": 128
               },
-              "description": "Since Plugin API 0.24. Keep only segments whose image region label is one of these; segments without a label are dropped."
+              "description": "Since Plugin API 0.24. Keep only segments whose image region label is one of these; use an empty string to include segments without a label (since Plugin API 0.27)."
             },
             "exclude_region_labels": {
               "type": "array",
@@ -973,10 +972,9 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "minLength": 1,
             "maxLength": 128
           },
-          "description": "Since Plugin API 0.24. Keep only segments whose image region label is one of these; segments without a label are dropped."
+          "description": "Since Plugin API 0.24. Keep only segments whose image region label is one of these; use an empty string to include segments without a label (since Plugin API 0.27)."
         },
         "exclude_region_labels": {
           "type": "array",

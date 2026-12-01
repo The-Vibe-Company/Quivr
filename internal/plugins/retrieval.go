@@ -219,7 +219,8 @@ type CandidateFilter struct {
 	Modalities []string `json:"modalities,omitempty"`
 	// RegionLabels keeps segments with one of these image region labels;
 	// ExcludeRegionLabels drops them and keeps unlabelled segments (Plugin
-	// API 0.24).
+	// API 0.24). An empty string in RegionLabels selects segments without
+	// a label (Plugin API 0.27).
 	RegionLabels        []string `json:"region_labels,omitempty"`
 	ExcludeRegionLabels []string `json:"exclude_region_labels,omitempty"`
 }
@@ -763,6 +764,10 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 		if c.Filter != nil && (len(c.Filter.RegionLabels) > 0 || len(c.Filter.ExcludeRegionLabels) > 0) && !m.SupportsRegionFilters() {
 			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/filter",
 				Message: fmt.Sprintf("region_labels and exclude_region_labels require a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureRegionFilters))})
+		}
+		if c.Filter != nil && slices.Contains(c.Filter.RegionLabels, "") && !m.strictlySpeaks(FeatureUnlabeledRegionFilter) {
+			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/filter/region_labels",
+				Message: fmt.Sprintf("an empty region label requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureUnlabeledRegionFilter))})
 		}
 		if c.KeywordMatch != nil && !m.SupportsKeywordMatch() {
 			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/keyword_match",
