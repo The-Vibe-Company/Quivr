@@ -1,0 +1,1 @@
+The Quivr engine calls five plugin kinds for sources, formats, embedding, search, and alerts.

@@ -1,9 +1,43 @@
 ---
 title: "Plugin system"
-description: "See which jobs Quivr delegates to plugins and where those jobs fit."
+description: "See how Quivr uses separate services to collect, read, embed, search, and check content."
+keywords: ["plugins", "connectors", "embedding", "retrieval", "alert rules"]
 ---
 
-Quivr does the bookkeeping that must work the same for everyone: storing, versioning, access, scheduling and retries. It asks **plugins** for the decisions that depend on your content: how to read a file, how to cut text and compute vectors, how to rank results, whether a document matches an alert, and how to collect a source. A plugin is a small web service; Quivr ships one for each job, and you can replace them or [write your own](/build/overview).
+A plugin is a separate web service that Quivr calls over HTTP to do a job, such as reading a PDF. Quivr keeps the documents and their versions, checks access, and schedules work.
 
+<Card title="Browse the first-party plugin catalog" icon="puzzle-piece" href="/plugins/index">
+  See the plugins Quivr ships, what they do, and which ones your deployment enables.
+</Card>
 
-[Manage plugins](/operate/manage-plugins) covers adding plugins to a deployment.
+## Five plugin jobs
+
+For meaning search, Quivr compares vectors, lists of numbers that represent the content and your query.
+
+| Job | What Quivr asks for |
+| --- | --- |
+| [Sources](/plugins/index#sources) (connectors) | Collect items from a source, such as a feed, or interpret updates the source pushes. |
+| [Formats](/plugins/index#formats) (normalizers) | Read a file format and return named pieces, such as the text of each PDF page. |
+| [Embedding](/plugins/index#embedding) (ingestion) | Cut content into searchable passages and produce vectors for meaning search. Quivr uses EmbeddingGemma 2 (`google/embeddinggemma-2`). |
+| [Search](/plugins/index#search) (retrieval) | Decide which candidates to request and how to rank them before Quivr returns results. |
+| [Alerts](/plugins/index#alerts) (subscription rules) | Decide if a new document version meets an alert's rule and explain the match. |
+
+Quivr stays at the center while separate services handle the five jobs.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/overview-plugin-jobs.png" alt="The Quivr engine calls five plugin kinds for sources, formats, embedding, search, and alerts." />
+  <img className="hidden dark:block" src="/images/diagrams/overview-plugin-jobs-dark.png" alt="The Quivr engine calls five plugin kinds for sources, formats, embedding, search, and alerts." />
+</Frame>
+
+## Pins and versions
+
+The operator runs the plugin and tells Quivr which address to call. A **pin** is an entry in Quivr’s startup configuration with the plugin's manifest, service address, and job settings. The manifest describes the jobs the plugin can do and identifies the build by name and version. For example, the operator can route PDF files to a PDF reader.
+
+For a running deployment, the operator can register a build, let Quivr check it, and activate it. Work that started on an earlier version can still need that version. An existing alert can also keep its rule version until the alert is moved to the new one. The operator can stop the old version once the registry lists it as inactive.
+
+Adding a feed connector or changing how search results are ranked uses the same engine. A change to how vectors are made can also require preparing existing documents for search before switching over.
+
+## Next
+
+- [Pin a plugin](/operate/manage-plugins#pin-a-plugin) for startup or read [Manage plugins](/operate/manage-plugins) for activation and upgrades.
+- [Build a plugin](/build/overview) explains the contract for your own service.

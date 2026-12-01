@@ -1,0 +1,1 @@
+Text becomes searchable by keyword first, then by meaning once its vectors are indexed.
