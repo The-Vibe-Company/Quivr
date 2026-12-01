@@ -150,6 +150,7 @@ type configuration struct {
 	RerankMultimodalAgreeMargin  float64 `json:"rerank_multimodal_agree_margin"`
 	RerankMultimodalRescueFloor  float64 `json:"rerank_multimodal_rescue_floor"`
 	RerankMultimodalSkip4BMargin float64 `json:"rerank_multimodal_skip_4b_margin"`
+	RerankProgressiveSkipVLText  bool    `json:"rerank_progressive_skip_vl_text"`
 	// Opt-in VLM request extensions (default false: the request body is
 	// byte-identical for endpoints that reject unknown keys).
 	RerankMultimodalWeakCaption bool `json:"rerank_multimodal_weak_caption"`
@@ -1759,11 +1760,12 @@ func (r retriever) applyDeepRerankWithState(
 	partialReason := ""
 	if tier == cascadeTierFull && cfg.RerankDepthPolicy != depthPolicyFixed {
 		var pr progressiveResult
-		pr, err = r.scoreProgressive(callCtx, req, cfg, opts, bundles[:topK], bundles, maxDocChars, tier, reservedSet)
+		pr, err = r.scoreProgressive(callCtx, req, cfg, opts, bundles[:topK], bundles, maxDocChars, tier, reservedSet, mmPhotos, mmCh)
 		head, tail, all = pr.head, pr.tail, pr.scores
 		bs, tailOffset, bandN, bandGated = pr.bs, pr.tailOffset, pr.bandN, pr.bandGated
 		partialReason = pr.partialReason
-		meta.DocsSent, meta.Requests = pr.docsSent, pr.requests
+		meta.DocsSent, meta.Requests, meta.TextSkipped = pr.docsSent, pr.requests, pr.textSkipped
+		mmRes = pr.mm
 		meta.HeadDocs, meta.BandDocs, meta.BandGatedByLimit = len(head), bandN, bandGated
 		meta.PartialReason = partialReason
 	} else {
