@@ -87,3 +87,12 @@ Use 320 px for speed or the 512 px default for more captionless detail. The supp
 On one H100 80 GB (torch 2.8, torchao 0.13), compiled 4B BF16 took 70.6 ms at K=20 (0 NaNs, Spearman 0.9998).
 The bakeoff recorded 13.0 GB with all three models loaded. Budget about 16–19 GB for the full runtime.
 Keep EmbeddingGemma 2 and VL-2B in BF16. Text reranker FP8 uses `PerTensor` W8A8. `PerRow` produces NaNs.
+
+For a research deployment with only the embedder and VL reranker, set `RERANKER_MODEL=off` and
+leave `RERANKER_FUNNEL` empty. This skips the text reranker image artifacts, loading and warmup.
+Health reports `{"model": "off", "revision": null}` for the text reranker. The authenticated
+`/rerank` and `/v1/classify` routes return HTTP 503 with code `reranker_disabled`.
+
+Deploy the new server on a separate research endpoint first. Check health and route retrieval
+clients to the enabled VL route before shifting any traffic. Keep legacy text rerank and
+classification clients on an endpoint that serves the text model until those clients are migrated.

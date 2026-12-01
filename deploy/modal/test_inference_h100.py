@@ -12,7 +12,7 @@ import struct
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -65,6 +65,11 @@ def load_entrypoint(env=None):
     class FakeImage:
         def __init__(self):
             self.env_vars = {}
+            self.cached_models = []
+
+        def run_function(self, _function, *, args):
+            self.cached_models.append(args[0])
+            return self
 
         def env(self, mapping):
             self.env_vars.update(mapping)
@@ -153,6 +158,15 @@ class DeployEnvTest(unittest.TestCase):
         'MM_WEAK_CAPTION_IMAGE_ONLY': 'on',
         'MM_IMAGE_MAX_EDGE': '320',
     }
+
+    def test_text_off_caches_only_the_embedder_and_enabled_vl(self):
+        vl = 'Qwen/Qwen3-VL-Reranker-2B'
+        with patch.dict(os.environ, clear=True):
+            _, recorded = load_entrypoint({'RERANKER_MODEL': 'off', 'MM_RERANKER_MODEL': vl})
+        self.assertEqual(recorded['cls'][0]['image'].cached_models, [emb.MODEL, vl])
+        self.assertEqual(recorded['function'][0]['image'].env_vars['RERANKER_MODEL'], 'off')
+        with self.assertRaisesRegex(ValueError, 'requires an enabled RERANKER_MODEL'):
+            load_entrypoint({'RERANKER_MODEL': 'off', 'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-0.6B:10:2'})
 
     def test_core_overrides_reach_both_images(self):
         module, recorded = load_entrypoint(self.CORE_OVERRIDES)
@@ -625,9 +639,9 @@ class FakeBackend:
 
 class AppTestCase(unittest.IsolatedAsyncioTestCase):
     async def call(self, path, body=None, *, method='POST', backend=None, token=f'Bearer {TOKEN}', raw=None,
-                   headers=()):
+                   headers=(), **models):
         backend = backend or FakeBackend()
-        app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev')
+        app = core.create_app(TOKEN, backend, **({'reranker_model': RERANKER, 'reranker_revision': 'rev'} | models))
         messages = []
         payload = json.dumps(body).encode() if raw is None else raw
 
@@ -1066,6 +1080,18 @@ class GatewayTest(AppTestCase):
         self.assertEqual(backend.calls, [])
         status, _, _, _ = await self.json_call('/missing', {})
         self.assertEqual(status, 404)
+
+    async def test_text_off_health_and_routes_never_dispatch_to_gpu(self):
+        models = {'reranker_model': 'off', 'reranker_revision': None,
+                  'mm_reranker_model': 'Qwen/Qwen3-VL-Reranker-2B'}
+        status, body, _, backend = await self.json_call('/health', method='GET', **models)
+        self.assertEqual(status, 200)
+        self.assertEqual(body['reranker'], {'model': 'off', 'revision': None})
+        self.assertEqual(body['mm_reranker']['model'], models['mm_reranker_model'])
+        for path in ('/rerank', '/v1/classify'):
+            status, body, _, _ = await self.json_call(path, backend=backend, raw=b'', **models)
+            self.assertEqual((status, body['error']['code']), (503, 'reranker_disabled'))
+        self.assertEqual(backend.calls, [])
 
     def test_token_must_be_printable_ascii(self):
         for token in ('', 'has space', 'tab\t'):
@@ -1746,6 +1772,30 @@ class EmbedderLoadTest(unittest.TestCase):
         self.assertEqual(calls, [(('/models/embedder',), {
             'device': 'cuda', 'local_files_only': True, 'config_kwargs': {'audio_config': None},
             'model_kwargs': {'dtype': 'bfloat16'}, 'processor_kwargs': {'backend': 'torchvision'}})])
+
+    def test_text_off_skips_the_text_model_and_its_warmup(self):
+        env = {'RERANKER_MODEL': 'off', 'RERANKER_COMPILE': '1',
+               'MM_RERANKER_MODEL': 'Qwen/Qwen3-VL-Reranker-2B'}
+        with patch.dict(os.environ, clear=True):
+            module, _ = load_entrypoint(env)
+        embedder = Mock()
+        model_card = Mock(return_value=types.SimpleNamespace(data=types.SimpleNamespace(license=module.EMBEDDER[2])))
+        fakes = {
+            'torch': types.SimpleNamespace(bfloat16='bfloat16', set_float32_matmul_precision=Mock()),
+            'huggingface_hub': types.SimpleNamespace(ModelCard=types.SimpleNamespace(load=model_card)),
+            'sentence_transformers': types.SimpleNamespace(SentenceTransformer=Mock(return_value=embedder)),
+        }
+        inference = module.Inference()
+        with patch.dict(sys.modules, fakes), patch.object(inference, '_load_text_reranker') as load_text, \
+                patch.object(inference, '_load_mm_reranker') as load_mm, \
+                patch.object(inference, '_init_preprocess_worker'):
+            inference.load()
+        inference.gpu_thread.shutdown()
+        model_card.assert_called_once_with('/models/embedder/README.md')
+        load_text.assert_not_called()
+        load_mm.assert_called_once_with()
+        self.assertIs(inference.embedder, embedder)
+        self.assertIsNone(inference.reranker)
 
 
 class _CausalVarlenAttentionModel:

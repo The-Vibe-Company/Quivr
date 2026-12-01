@@ -1737,7 +1737,8 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
     With `mm_reranker_model` set it also provides `async rerank_multimodal(request)`; otherwise
     POST /v1/rerank-multimodal answers 503 `multimodal_reranker_disabled` and every other route
     behaves exactly as without it. `mm_weak_caption_image_only` defaults to
-    MM_WEAK_CAPTION_IMAGE_ONLY, read once here.
+    MM_WEAK_CAPTION_IMAGE_ONLY, read once here. With `reranker_model='off'`, POST /rerank
+    and POST /v1/classify answer 503 `reranker_disabled`.
     """
     if not token or any(not '!' <= c <= '~' for c in token):
         raise ValueError('INFERENCE_API_KEY must be a nonempty printable ASCII bearer token without spaces')
@@ -1793,6 +1794,9 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             if mm_reranker_model is not None:
                 health['mm_reranker'] = {'model': mm_reranker_model, 'revision': mm_reranker_revision}
             await reply(200, health)
+            return
+        if reranker_model == 'off' and path in ('/rerank', '/v1/classify'):
+            await error(503, 'reranker_disabled')
             return
         if path == MM_RERANK_ROUTE and mm_reranker_model is None:
             await error(503, 'multimodal_reranker_disabled')

@@ -43,7 +43,7 @@ arrival still goes first and preprocesses inline, never waiting for the held sli
 design targets that have NOT been measured on a live H100; confirm them at rollout.
 
 Settings (environment at deploy time): INFERENCE_MIN_CONTAINERS (default 1),
-INFERENCE_MAX_CONTAINERS (default 1, never above 1), RERANKER_MODEL (Qwen3-Reranker-4B or 0.6B),
+INFERENCE_MAX_CONTAINERS (default 1, never above 1), RERANKER_MODEL (Qwen3-Reranker-4B, 0.6B, or off),
 RERANKER_ATTN ("sdpa" default, "fa2" for FlashAttention-2, or "fa3" for FlashAttention-3; fa2/fa3
 enable padding-free 1-row varlen packing via cu_seqlens + position_ids resets when prefix-KV does
 not dominate, and automatically keep Wave-1 prefix-KV when shared prefixes save >= 35% of tokens),
@@ -96,9 +96,10 @@ RERANKER_ATTN_IMPLEMENTATIONS = {
     'fa3': 'flash_attention_3',
 }
 RERANKER_MODEL = os.environ.get('RERANKER_MODEL', 'Qwen/Qwen3-Reranker-4B')
-if RERANKER_MODEL not in RERANKERS:
-    raise ValueError('RERANKER_MODEL must be Qwen/Qwen3-Reranker-4B or Qwen/Qwen3-Reranker-0.6B')
-RERANKER_REVISION, RERANKER_LICENSE, RERANKER_MAX_TOKENS = RERANKERS[RERANKER_MODEL]
+RERANKER_ENABLED = RERANKER_MODEL != 'off'
+if RERANKER_ENABLED and RERANKER_MODEL not in RERANKERS:
+    raise ValueError('RERANKER_MODEL must be off, Qwen/Qwen3-Reranker-4B, or Qwen/Qwen3-Reranker-0.6B')
+RERANKER_REVISION, RERANKER_LICENSE, RERANKER_MAX_TOKENS = RERANKERS.get(RERANKER_MODEL, (None, None, 0))
 RERANKER_QUANT = os.environ.get('RERANKER_QUANT', 'bf16')
 if RERANKER_QUANT not in ('bf16', 'fp8'):
     raise ValueError('RERANKER_QUANT must be bf16 or fp8')
@@ -112,6 +113,8 @@ RERANKER_COMPILE_ENABLED = RERANKER_COMPILE == '1'
 RERANKER_FUNNEL_RAW = os.environ.get('RERANKER_FUNNEL', '')
 RERANKER_FUNNEL = funnel.parse_funnel_config(
     RERANKER_FUNNEL_RAW, primary_model=RERANKER_MODEL, allowed_models=RERANKERS)
+if not RERANKER_ENABLED and RERANKER_FUNNEL is not None:
+    raise ValueError('RERANKER_FUNNEL requires an enabled RERANKER_MODEL')
 # Opt-in multimodal (photo + caption) reranker, co-located on the same single H100. "off" loads nothing
 # and keeps every existing route byte-identical; POST /v1/rerank-multimodal then answers 503.
 MM_RERANKERS = {
@@ -183,11 +186,11 @@ _gpu_image = (modal.Image.debian_slim(python_version='3.12')
               .pip_install('torch==2.8.0', 'torchvision==0.23.0', index_url='https://download.pytorch.org/whl/cu126')
               .pip_install('sentence-transformers==6.1.0', 'transformers==5.19.0',
                            'sentencepiece==0.2.1', 'pillow==13.0.0'))
-if RERANKER_QUANT == 'fp8':
+if RERANKER_ENABLED and RERANKER_QUANT == 'fp8':
     _gpu_image = _gpu_image.pip_install('torchao==0.13.0')
-if RERANKER_ATTN == 'fa2':
+if RERANKER_ENABLED and RERANKER_ATTN == 'fa2':
     _gpu_image = _gpu_image.pip_install('flash-attn==2.8.3', extra_options='--no-build-isolation')
-elif RERANKER_ATTN == 'fa3':
+elif RERANKER_ENABLED and RERANKER_ATTN == 'fa3':
     _gpu_image = _gpu_image.pip_install('kernels==0.10.2', 'flash-attn-3',
                                         index_url='https://download.pytorch.org/whl/cu126',
                                         extra_index_url='https://pypi.org/simple')
@@ -196,9 +199,11 @@ gpu_image = (
     .env({'HF_HOME': '/opt/huggingface', 'HF_HUB_DISABLE_TELEMETRY': '1', 'TOKENIZERS_PARALLELISM': 'false'})
     .run_function(cache_model, args=(EMBEDDER[0], EMBEDDER[1], EMBEDDER[2], '/models/embedder',
                                      ['*.bin', '*.h5', '*.msgpack', '*.ot', 'onnx/*']))
-    .run_function(cache_model, args=(RERANKER_MODEL, RERANKER_REVISION, RERANKER_LICENSE, '/models/reranker',
-                                     None, ['README.md', '*.json', '*.txt', '*.model', '*.safetensors']))
-    )
+)
+if RERANKER_ENABLED:
+    gpu_image = gpu_image.run_function(
+        cache_model, args=(RERANKER_MODEL, RERANKER_REVISION, RERANKER_LICENSE, '/models/reranker',
+                           None, ['README.md', '*.json', '*.txt', '*.model', '*.safetensors']))
 if RERANKER_FUNNEL is not None:
     gpu_image = gpu_image.run_function(
         cache_model, args=(RERANKER_FUNNEL.model, RERANKER_FUNNEL.revision, RERANKER_FUNNEL.license_id,
@@ -597,10 +602,11 @@ class Inference:
         import torch
         from huggingface_hub import ModelCard
         from sentence_transformers import SentenceTransformer
-        from transformers import AutoModelForCausalLM, AutoTokenizer
-        from reranker_api import QWEN_PREFIX, QWEN_SUFFIX
 
-        for directory, license_id in (('/models/embedder', EMBEDDER[2]), ('/models/reranker', RERANKER_LICENSE)):
+        model_cards = [('/models/embedder', EMBEDDER[2])]
+        if RERANKER_ENABLED:
+            model_cards.append(('/models/reranker', RERANKER_LICENSE))
+        for directory, license_id in model_cards:
             if ModelCard.load(f'{directory}/README.md').data.license != license_id:
                 raise ValueError('baked model card licence does not match the expected licence')
         # The embedder is BF16 only: cosine fidelity against the BF16 reference must stay >= 0.9999.
@@ -612,6 +618,27 @@ class Inference:
                                             processor_kwargs={'backend': 'torchvision'})
         self.embedder.to(dtype=torch.bfloat16)
         torch.set_float32_matmul_precision('high')
+        self.reranker = None
+        if RERANKER_ENABLED:
+            self._load_text_reranker()
+        self.funnel_reranker = self.funnel_tokenizer = None
+        self.funnel_prefix = self.funnel_suffix = self.funnel_label_ids = None
+        self._funnel_metrics = None
+        if RERANKER_FUNNEL is not None:
+            self._load_funnel_reranker()
+        self.mm_reranker = self.mm_processor = None
+        if MM_RERANKER_ENABLED:
+            self._load_mm_reranker()
+        self.embed_tokenizer = getattr(self.embedder, 'tokenizer', None)
+        self.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
+        self._init_preprocess_worker()
+        self.frontend = None
+
+    def _load_text_reranker(self):
+        import torch
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+        from reranker_api import QWEN_PREFIX, QWEN_SUFFIX
+
         self.tokenizer = AutoTokenizer.from_pretrained('/models/reranker', local_files_only=True,
                                                        trust_remote_code=False)
         self.tokenizer.padding_side = 'left'
@@ -645,18 +672,6 @@ class Inference:
             pad_id = getattr(self.tokenizer, 'pad_token_id', None)
             _warmup_reranker(self.reranker, attn_mode=RERANKER_ATTN, max_tokens=RERANKER_MAX_TOKENS,
                              pad_token_id=0 if pad_id is None else pad_id)
-        self.funnel_reranker = self.funnel_tokenizer = None
-        self.funnel_prefix = self.funnel_suffix = self.funnel_label_ids = None
-        self._funnel_metrics = None
-        if RERANKER_FUNNEL is not None:
-            self._load_funnel_reranker()
-        self.mm_reranker = self.mm_processor = None
-        if MM_RERANKER_ENABLED:
-            self._load_mm_reranker()
-        self.embed_tokenizer = getattr(self.embedder, 'tokenizer', None)
-        self.gpu_thread = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix='cuda')
-        self._init_preprocess_worker()
-        self.frontend = None
 
     def _load_funnel_reranker(self):
         """Co-load the compact Stage-1 funnel reranker (e.g. Qwen3-Reranker-0.6B, ~1.2 GB bf16)."""
