@@ -16,10 +16,13 @@ Look up Quivr's terms as you follow the tour or use the API. The linked pages sh
 | **Source Namespace and Record Key** | The source name and the document's identity there, such as a feed name and an article URL. Together with the Corpus, they tell Quivr [which document you are sending](/guides/add-content). |
 | **Record Version** | One edition of a document. A [correction](/overview/how-quivr-works#corrections-and-withdrawals) can create a new version. |
 | **Part** | A named piece of a version, such as its title, body, or a PDF page. Quivr uses parts to prepare [searchable passages](/overview/how-quivr-works#the-path-of-a-document). |
+| **Record Version Manifest** | The [description of one version](/overview/how-quivr-works#the-path-of-a-document), including its parts, files, and where they came from. |
 | **Blob** | The verified bytes of a stored file, such as a PDF [you upload](/guides/add-content). |
+| **Idempotency key** | A value you send so that [retrying the same request](/guides/add-content) returns the original result. |
 | **Ingestion Receipt** | What Quivr returns when it accepts a submission. Use it to [track processing](/get-started/first-search). |
 | **Connector Instance** | A [configured source](/guides/connect-a-source), such as a feed URL, with a collection for its items. |
-| **Withdrawal** | Taking a document out of [ordinary search and alert checks](/overview/how-quivr-works#corrections-and-withdrawals). |
+| **Quarantine** | A version is held out of search when processing fails in a way that needs [operator attention](/operate/troubleshoot). |
+| **Withdrawal** | Permanently removing a document from [search and future alert matches](/overview/how-quivr-works#corrections-and-withdrawals). Readers with access can still open its versions. |
 
 ## Search
 
@@ -31,7 +34,7 @@ Look up Quivr's terms as you follow the tour or use the API. The linked pages sh
 | **Segment** | A passage that [search can return](/overview/how-quivr-works#the-path-of-a-document). |
 | **Vector** | A list of numbers that lets Quivr [compare content by meaning](/overview/how-quivr-works#keyword-search-and-meaning-search). |
 | **Vector Space** | A set of comparable vectors produced using the same [model and settings](/operate/vector-model). |
-| **Retrieval Profile** | A named [search strategy](/operate/search-profiles) that controls how matches are found and ranked. |
+| **Retrieval Profile** | A named [search strategy](/operate/search-profiles) that specifies how to find and rank matches within a time and cost budget. |
 
 ## Alerts and changes
 
@@ -41,6 +44,7 @@ Look up Quivr's terms as you follow the tour or use the API. The linked pages sh
 | **Subscription** | An [alert](/guides/alerts) that uses a saved query and a rule to check new content. |
 | **Match** | A recorded [alert decision](/overview/how-quivr-works#alerts-on-new-content) that a document version meets the rule, with the reason. |
 | **Destination** | A configured address for [sending alert notifications](/guides/alerts). |
+| **Delivery** | The attempts to send a [match notification](/guides/alerts) to one destination. |
 | **Webhook** | An HTTP request Quivr sends to tell your app about [a match](/guides/alerts). |
 | **Change feed and cursor** | The [ordered stream of changes](/guides/follow-changes) and the position your app can use to resume reading it. |
 
@@ -50,5 +54,13 @@ Look up Quivr's terms as you follow the tour or use the API. The linked pages sh
 | --- | --- |
 | **Plugin** | A service Quivr calls for [one or more jobs](/overview/plugin-system), such as reading a file or ranking results. |
 | **Normalizer** | A [format plugin](/plugins/index#formats) that reads a file and returns its pieces. |
-| **Manifest** | The [file describing a plugin](/reference/plugin-manifest), its version, and the jobs it can do. |
+| **Plugin manifest** | The [file describing a plugin](/reference/plugin-manifest), its version, and the jobs it can do. |
 | **Pin** | A [startup configuration entry](/operate/manage-plugins) that tells Quivr about a plugin build and where to call it. |
+
+## Operations
+
+| Term | Meaning |
+| --- | --- |
+| **Operation** | A long-running task that you can track, such as a [backfill](/operate/vector-model). |
+| **Backfill** | Preparing [vectors for documents you already have](/operate/vector-model). |
+| **Contract Runner** | The tool that [checks whether a plugin follows the plugin protocol](/build/test-and-publish). |

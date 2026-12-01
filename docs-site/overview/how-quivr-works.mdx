@@ -21,7 +21,7 @@ Quivr turns the parts of the notice into passages readers can find.
 
 ## Keyword search and meaning search
 
-Once Quivr indexes the notice's text passages, a keyword search for “ferry” can find it. Quivr computes **vectors** in a later step. These lists of numbers let Quivr compare a query and a passage by meaning. When the vectors are ready, a query like “boat service disruption” can find a notice about suspended sailings.
+Once Quivr indexes the notice's text passages, a keyword search for “ferry” can find it. The ingestion plugin computes **vectors** in a later step. These lists of numbers let Quivr compare a query and a passage by meaning. When the vectors are ready, a query like “boat service disruption” can find a notice about suspended sailings.
 
 Text can appear in keyword search while its vectors are still being prepared.
 
@@ -38,7 +38,7 @@ When the rule finds a match, Quivr records it with a reason. A configured destin
 
 ## Corrections and withdrawals
 
-If the source updates the ferry notice, the same document can get a new version. Search uses the new version when it becomes searchable. Earlier versions remain in the document's history. If you withdraw the notice, it leaves ordinary search and alert checks.
+If the source updates the ferry notice, the same document can get a new version. Search uses the new version when it becomes searchable. Earlier versions remain in the document's history. A withdrawal immediately and permanently removes the notice from search and future alert matches. Readers with access can still open its history.
 
 A correction adds a version to the same document, and a withdrawal takes the document out of search.
 
