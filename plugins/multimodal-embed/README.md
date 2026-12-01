@@ -48,8 +48,9 @@ cover the offline image, resource settings, parity CLI and rollback.
 
 ## Images
 
-The default OpenAI-compatible configuration indexes image Blob Parts and
-supports image queries. The private CPU-only deployment sets
+The OpenAI-compatible configuration for `multimodal.embed` indexes image
+Blob Parts and supports image queries by default. For a custom `plugin_id`,
+set `"enable_images": true` to get the same capabilities. The private CPU-only deployment sets
 `"enable_images": false` because its document endpoint accepts only text.
 That setting declares a separate text-only space.
 

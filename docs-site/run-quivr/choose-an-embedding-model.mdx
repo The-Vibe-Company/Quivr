@@ -68,7 +68,7 @@ The `multimodal.embed` manifest declares these execution-only settings:
 
 - `max_concurrent_requests`, `batch_size` and `max_batch_tokens`;
 - `request_timeout_ms`, `call_budget_ms` and `batch_wait_ms`;
-- `max_retries` and `tokenizer_processes`.
+- `max_retries`, `tokenizer_processes` and `encoding_format`.
 
 An added execution key such as `tokenizer_processes` preserves the ingestion recipe when the old registration did not describe that key as semantic. The plugin id, version, semantic settings and enabled spaces must stay unchanged. If the old schema uses composition, references or wildcard constraints, the engine may be unable to prove equivalence; see [Upgrade a plugin](/run-quivr/upgrade-a-plugin#tune-embedding-throughput).
 

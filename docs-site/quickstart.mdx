@@ -18,7 +18,9 @@ You need Linux on x86_64, or macOS on Apple Silicon (M1 or later). Check each to
 | `jq`, `curl`, `git` | `jq --version` | any recent version |
 
 The local exercise uses the bundled text stack. To search text and images
-together in your deployment, [install multimodal.embed with EmbeddingGemma 2](/run-quivr/catalog#multimodal-embed).
+together, [pin multimodal.embed](/run-quivr/catalog#multimodal-embed) with
+EmbeddingGemma 2 and set it as the ingestion default. For existing Corpora,
+[follow the rebuild procedure](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/railway/hosted-embeddings.md).
 
 The first start downloads the pinned container images and the embedding model, about 1 GB. On a Mac, Docker Desktop runs the embedding server under its x86_64 emulation, because that image is published for x86_64 only.
 

@@ -25,8 +25,10 @@ const (
 	maxMultimodalIOBias  = 30
 )
 
-// visualRegionLabels maps the accepted visual_regions values onto indexed
-// labels. Corner crop labels serve Image->Image only.
+// visualRegionLabels maps the accepted visual_regions values onto the
+// whole-image region labels image ingestion writes (plugins/text-embed). The
+// visual_crop_* corners are not accepted: Text->Image scoring ignores them
+// (filterNonCropVisualCandidates) and they serve Image->Image only.
 var visualRegionLabels = map[string]string{
 	"full":        "visual_full",
 	"visual_full": "visual_full",

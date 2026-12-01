@@ -20,7 +20,7 @@ The configuration fragments below are examples, not deployment runs. Merge them 
 
 ### 1. Finish model changes before importing
 
-[Choose an embedding model](/run-quivr/choose-an-embedding-model) and pin its exact configuration first. Replacing a served `multimodal.embed` configuration with a different vector-space identity requires a Corpus rebuild. Until the replacement activates, new documents can become searchable by keywords while their vector enrichment reports `rebuild_required`; their vectors serve after the rebuild and subsequent processing complete.
+[Choose an embedding model](/run-quivr/choose-an-embedding-model) and pin its exact configuration first. Replacing the served owner or its configuration requires a Corpus rebuild when the vector-space identity changes. Until the replacement activates, new documents can become searchable by keywords while their vector enrichment reports `rebuild_required`; their vectors serve after the rebuild and subsequent processing complete.
 
 For a plugin that adds a new evaluation space with compatible stored cuts, use [backfill and space promotion](/run-quivr/backfill-a-vector-space) instead. Complete the applicable [model-switch procedure](/run-quivr/switch-a-vector-model), wait for rebuild activation or backfill and promotion, and verify vector coverage and semantic search. Plan this before a large import: model preparation and importing together consume the same provider, storage and indexing capacity. Keep previous registrations reachable while their pinned work drains.
 

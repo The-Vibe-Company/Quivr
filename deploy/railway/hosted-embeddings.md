@@ -38,8 +38,10 @@ old pin and its credentials.
 
 Check the active plan after redeploy. It should show `multimodal.embed` as
 `ingestion-default` and no ingestion routes or evaluation roles for
-`text.embed`. A semantic search in an old Corpus should still return hits
-with its old `vector_space_id`.
+`text.embed`. On an affected Corpus, check that `vector-spaces` lists the old
+served space. Search for a Version with vectors in that space and confirm the
+hits still carry its old `vector_space_id`. Use a query with a known result
+when the old Corpus has partial vector coverage.
 
 ## Rebuild each Corpus
 
@@ -59,10 +61,14 @@ curl -fsS -X POST "$QUIVR_API_URL/v0/corpora/$CORPUS_ID/rebuilds" \
 
 Poll `GET /v0/operations/{operation_id}` until the rebuild succeeds. Review
 failures and quarantined Versions. Read `GET /v0/corpora/{corpus_id}/vector-spaces`
-and check that the served space belongs to `multimodal.embed` and covers all
-eligible current Versions. Search that Corpus in semantic mode and confirm
-the new space in the hits. Corpora already serving the same multimodal space
-can keep their existing generation.
+and wait for coverage from the rebuilt generation. Check that
+`coverage_unknown` is absent or false, and that `coverage_age_ms` is present
+and no greater than the time since you observed the rebuild succeed.
+Check that the space owned by `multimodal.embed` has `role: served` and
+lists `text` in `query_modalities`. Its `coverage.segments` should equal
+`coverage.total_segments`, and `coverage.versions_covered` should include
+every eligible current Version. Search in semantic mode and confirm the new
+space in the hits. Corpora already serving that space can keep their generation.
 
 ## Remove the old pin
 
