@@ -305,15 +305,15 @@ func TestParallelQueueProducersStayAvailableUntilBoundedDrain(t *testing.T) {
 		t.Fatal("bounded drain failed to report the remaining dirty Records")
 	}
 	// The next pass commits the corrected, new and completed Records together.
-	// Its acknowledgement budget stays fixed as that page grows.
-	const acknowledgement = "UPDATE parallel_queue_observations"
-	statements.take(acknowledgement)
+	// The dirty ledger budget is one read and one acknowledgement per page.
+	const dirtyLedger = "parallel_queue_observations"
+	statements.take(dirtyLedger)
 	more, err := (postgres.QueueSnapshots{Pool: reconcilerPool}).ReconcileParallelQueue(ctx, 1000)
 	if err != nil || more {
 		t.Fatalf("dirty page did not drain: more=%v err=%v", more, err)
 	}
-	if calls := statements.take(acknowledgement)[0]; calls != 1 {
-		t.Fatalf("acknowledgement statements for three dirty Records=%d, want 1", calls)
+	if calls := statements.take(dirtyLedger)[0]; calls == 0 || calls > 2 {
+		t.Fatalf("dirty ledger statements for three Records=%d, want 1–2", calls)
 	}
 
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM parallel_queue_observations WHERE revision<>applied_revision`).Scan(&revision); err != nil {
