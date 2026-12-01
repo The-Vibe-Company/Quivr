@@ -1,0 +1,3 @@
+Flow diagram showing how to read changes, update your copy and save a cursor to resume later.
+
+Read changes. Update your copy. Resume here next time.

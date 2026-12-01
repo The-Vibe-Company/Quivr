@@ -1,0 +1,3 @@
+Flow diagram showing how an agent searches Quivr with your key and quotes a passage in its answer.
+
+Ask your agent. Search Quivr. Quote the source.

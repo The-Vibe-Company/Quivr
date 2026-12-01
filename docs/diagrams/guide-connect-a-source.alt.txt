@@ -1,0 +1,3 @@
+Flow diagram showing how to connect a feed and find new articles after the feed runs.
+
+Choose a source. Connect the feed on a schedule. Find new items after the feed runs.

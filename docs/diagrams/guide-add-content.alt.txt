@@ -1,0 +1,3 @@
+Flow diagram showing how to send an article, check its receipt and find it once it is ready.
+
+Send an article. Check the receipt. Search the collection.

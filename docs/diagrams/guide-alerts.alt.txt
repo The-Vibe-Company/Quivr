@@ -1,0 +1,3 @@
+Flow diagram showing how a saved alert finds a match after a new article is ready.
+
+Save a query and turn on the alert. When a new article is ready and matches, read the evidence.

@@ -1,0 +1,3 @@
+Flow diagram showing how to add a photo and search by caption, scene description or a similar image.
+
+Upload a photo and add it to a collection. Find it by caption, scene description or a similar image.

@@ -1,15 +1,29 @@
 ---
 title: "Add content"
-description: "Send articles to Quivr: text with a title, corrections, batches, files and withdrawals."
-keywords: ["ingest", "records", "batch", "upload", "correction", "withdraw", "idempotency"]
+description: "Put text and files in a collection and check when you can search them."
 ---
 
-Every way of adding content goes through the same path: you submit a command, Quivr stores it and answers with an Ingestion Receipt, then processes it in the background. This page shows each kind of command. The requests are replayed against a running Quivr by the repository's CI.
+Add an article or file to a Quivr collection and check when it is ready to search.
+
+A receipt lets you follow an article from submission to search.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/guide-add-content.png" alt="Flow diagram showing how to send an article, check its receipt and find it once it is ready." />
+  <img className="hidden dark:block" src="/images/diagrams/guide-add-content-dark.png" alt="Flow diagram showing how to send an article, check its receipt and find it once it is ready." />
+</Frame>
 
 ## Prerequisites
 
-- A running Quivr and, in your shell, `QUIVR_API_URL` and a `QUIVR_API_KEY` with `corpora:write`, `content:write`, `content:read`, `blobs:write` and `search:query`. With the local stack, `eval "$(make -s env)"` sets them ([Launch Quivr](/get-started/launch-quivr)).
-- A Corpus to write to:
+- [A running Quivr](/get-started/launch-quivr). Set `QUIVR_API_URL` and `QUIVR_API_KEY` in your shell. For the local stack, run `eval "$(make -s env)"`.
+- A key with `corpora:write`, `content:write`, `content:read` and `blobs:write` for this walkthrough. Creating a collection requires access to all collections.
+- Bash, `curl`, `jq` and `sha256sum`. Run `command -v curl jq sha256sum` to check the tools.
+
+## Send an article with a title
+
+<Steps>
+<Step title="Create a collection">
+
+Quivr calls a collection a Corpus. Create one named Press and export the returned `corpus_id` as `CORPUS_ID`.
 
 {/* runnable */}
 ```bash
@@ -23,12 +37,13 @@ curl -s -X POST "$QUIVR_API_URL/v0/corpora" -H "Authorization: Bearer $QUIVR_API
 ```
 
 ```bash
-export CORPUS_ID=<the corpus_id above>
+export CORPUS_ID='<the corpus_id above>'
 ```
 
-## Send an article with a title
+</Step>
+<Step title="Send the article">
 
-Plain text becomes one `body` Part. To give an article a title, which search weighs more than the body, send a Manifest with a `title` Part and a `body` Part:
+A document in Quivr is a Record. It has a stable identity made from the collection, a source label (`namespace`) and a name within that source (`record_key`). Send the ferry timetable with a title and body. Quivr calls these named pieces Parts. The request returns a receipt, which you export as `RECEIPT_ID`.
 
 {/* runnable */}
 ```bash
@@ -52,17 +67,19 @@ EOF
 ```
 
 ```bash
-export RECEIPT_ID=<the receipt_id above>
+export RECEIPT_ID='<the receipt_id above>'
 ```
 
-The Record is identified by its Corpus, its Source Namespace (`namespace`) and its Record Key. `source_revision` is optional: the source's own version label. When you send it, Quivr uses it to tell corrections from duplicates; without it, the content itself decides.
+</Step>
+<Step title="Wait for the article to be searchable">
 
-Read the Receipt to know when the article is searchable:
+Repeat this request until `searchable` is true. Stop if the receipt resolves with an error, the Version is quarantined or processing is blocked. Use the receipt diagnostics to find the cause. The same checks apply to the correction and file examples below. Keep `RECORD_ID` and `VERSION_ID` from the response. A Version is the article's text at a particular revision.
 
 {/* runnable retry */}
 ```bash
 curl -s "$QUIVR_API_URL/v0/ingestion-receipts/$RECEIPT_ID" -H "Authorization: Bearer $QUIVR_API_KEY" \
-  | jq '{state, outcome, record_id, version_id, searchable: .availability.searchable}'
+  | jq '{state, outcome, record_id, version_id, searchable: .availability.searchable,
+         availability_state: .availability.state, processing_state: .processing.state, diagnostics}'
 ```
 
 {/* output */}
@@ -71,19 +88,13 @@ curl -s "$QUIVR_API_URL/v0/ingestion-receipts/$RECEIPT_ID" -H "Authorization: Be
 ```
 
 ```bash
-export RECORD_ID=<the record_id above> VERSION_ID=<the version_id above>
+export RECORD_ID='<the record_id above>' VERSION_ID='<the version_id above>'
 ```
 
-| `outcome` | Meaning |
-| --- | --- |
-| `created` | A new Version was created. |
-| `duplicate` | This content is already a Version of the Record; nothing new was created. |
-| `withdrawal_applied` | The command was a withdrawal and the Record is withdrawn. |
-| `conflict` | The command contradicts what Quivr has, for example a known `source_revision` with other content, or a submission for a withdrawn Record. |
+</Step>
+<Step title="Correct the timetable">
 
-## Correct an article
-
-Send new content for the same Record Key. It becomes a new Version of the same Record:
+Send the updated timetable with the same document identity and a new request key. Use `source_revision` to identify the revision at your source. Export the new receipt ID, then wait for the correction to become searchable.
 
 {/* runnable */}
 ```bash
@@ -107,13 +118,14 @@ EOF
 ```
 
 ```bash
-export CORRECTION_RECEIPT_ID=<the receipt_id above>
+export CORRECTION_RECEIPT_ID='<the receipt_id above>'
 ```
 
 {/* runnable retry */}
 ```bash
 curl -s "$QUIVR_API_URL/v0/ingestion-receipts/$CORRECTION_RECEIPT_ID" -H "Authorization: Bearer $QUIVR_API_KEY" \
-  | jq '{outcome, record_id, searchable: .availability.searchable}'
+  | jq '{state, outcome, record_id, searchable: .availability.searchable,
+         availability_state: .availability.state, processing_state: .processing.state, diagnostics}'
 ```
 
 {/* output */}
@@ -121,7 +133,7 @@ curl -s "$QUIVR_API_URL/v0/ingestion-receipts/$CORRECTION_RECEIPT_ID" -H "Author
 {"outcome": "created", "record_id": "{{RECORD_ID}}", "searchable": true}
 ```
 
-Search now returns the corrected text only. The first Version stays readable, marked as no longer current:
+Read the original Version to confirm it is no longer current.
 
 {/* runnable retry */}
 ```bash
@@ -134,11 +146,18 @@ curl -s "$QUIVR_API_URL/v0/records/$RECORD_ID/versions/$VERSION_ID" -H "Authoriz
 {"version_id": "{{VERSION_ID}}", "is_current": false}
 ```
 
-If a correction may arrive out of order, send `source_position`, a number that grows with each revision at the source, such as a sequence number or a timestamp in digits. An older position never replaces a newer Version.
+</Step>
+</Steps>
+
+## What happened
+
+Quivr accepted the write before it indexed the article. Once the correction was ready, the same Record pointed to a new Version. Earlier Versions remain readable by ID. Retrying an identical write with the same `idempotency_key` returns its original receipt. Using that key for a different request returns a conflict.
+
+Plain text is enough for a single body. Explicit Parts let [Core ingestion](/plugins/core-ingest) tell the title from the body. If your source can send revisions out of order, supply an increasing `source_position` so a late older revision cannot replace a newer one.
 
 ## Send many articles at once
 
-`POST /v0/records/batch` takes up to 100 commands, 10 MiB in total and 1 MiB each. Each entry gets its own Receipt or its own error, in order, so one invalid entry does not block the others:
+Each entry in a batch gets its own receipt or error. This batch adds two articles and shows how an invalid third entry is reported.
 
 {/* runnable */}
 ```bash
@@ -164,11 +183,9 @@ EOF
 ]}
 ```
 
-After a timeout, send the same batch again: every entry keeps its idempotency key, so you get the same Receipts and no duplicate.
-
 ## Upload a file
 
-Files go through an upload session. You declare the size, SHA-256 and media type, send the bytes to the URL Quivr returns, and confirm; Quivr reads the bytes back and checks them before they become a Blob. The same request again returns the same session, so the bytes are sent only while it is `awaiting_upload`.
+Start an upload session with the file's size, SHA-256 and media type. Send the bytes to the returned URL while the session awaits upload, then confirm. Quivr verifies the bytes and returns a Blob ID for the stored file. Repeat the confirmation request while its state is `verifying`. Export `BLOB_ID` only after the session is `verified`.
 
 {/* runnable retry */}
 ```bash
@@ -189,10 +206,10 @@ curl -s -X POST "$QUIVR_API_URL/v0/uploads/$(jq -r .upload_id upload.json)/confi
 ```
 
 ```bash
-export BLOB_ID=<the blob_id above>
+export BLOB_ID='<the blob_id above>'
 ```
 
-Then ingest the Blob by reference:
+Submit a Record that refers to that Blob and export the receipt ID.
 
 {/* runnable */}
 ```bash
@@ -208,14 +225,33 @@ EOF
 
 {/* output */}
 ```json
-{"receipt_id": "..."}
+{"receipt_id": "{{FILE_RECEIPT_ID}}"}
 ```
 
-Quivr reads `text/*` files itself. Other media types need a normalizer plugin routed for them: the local stack routes `application/pdf` to the first-party `pdf-text` plugin, which makes one Part per page. Upload a PDF the same way with `"media_type": "application/pdf"`. A media type with no route is refused with `422 unverified_blob`. An upload URL expires after 15 minutes, and a file is at most 1 GiB.
+```bash
+export FILE_RECEIPT_ID='<the receipt_id above>'
+```
+
+Read the receipt until the file is searchable. Check its outcome, availability, processing state and diagnostics if it stops progressing.
+
+{/* runnable retry */}
+```bash
+curl -fsS "$QUIVR_API_URL/v0/ingestion-receipts/$FILE_RECEIPT_ID" \
+  -H "Authorization: Bearer $QUIVR_API_KEY" \
+  | jq '{state, outcome, searchable: .availability.searchable,
+         availability_state: .availability.state, processing_state: .processing.state, diagnostics}'
+```
+
+{/* output */}
+```json
+{"searchable": true}
+```
+
+Quivr reads `text/*` directly. For PDFs, use a deployment that routes `application/pdf` to [PDF text](/plugins/pdf-text). For photos, follow [Search images](/guides/search-images).
 
 ## Withdraw an article
 
-A withdrawal removes a Record from search and alerts at once, and permanently: a later submission for the same Record Key is a `conflict`. Its history stays readable.
+Withdraw the roadworks article from the batch. Export the new receipt ID and wait for `withdrawal_applied`. Withdrawal removes the Record from search and leaves its history readable. Use a new Record Key if you need to publish it again.
 
 {/* runnable */}
 ```bash
@@ -235,7 +271,7 @@ EOF
 ```
 
 ```bash
-export WITHDRAWAL_RECEIPT_ID=<the receipt_id above>
+export WITHDRAWAL_RECEIPT_ID='<the receipt_id above>'
 ```
 
 {/* runnable retry */}
@@ -251,38 +287,15 @@ curl -s "$QUIVR_API_URL/v0/ingestion-receipts/$WITHDRAWAL_RECEIPT_ID" -H "Author
 
 ## Limits
 
-| Limit | Value |
-| --- | --- |
-| One command | 1 MiB |
-| One batch | 100 commands, 10 MiB |
-| One uploaded file | 1 GiB |
-| Text indexed per Version (first-party ingestion) | 256 KiB, 64 `title` and `body` Parts |
-
-A Version over the indexing limits, or with no title or body text, is stored and readable, but not searchable: its Receipt shows `ingestion_refused`, and the Version's diagnostic says which limit, or that it has no text to index.
+A request is at most 1 MiB. A batch is at most 100 commands and 10 MiB total. A file upload is at most 1 GiB and its upload URL expires after 15 minutes. First-party text ingestion indexes at most 256 KiB and 64 title and body Parts per Version.
 
 ## If you can't find it
 
-First check that the search covers the right collection and that your API key can read it. Then read the article's Receipt: its `processing` progress, its `availability` readiness and its `diagnostics`, which explain failures.
+Check the collection and your key's access. Read the receipt's `processing`, `availability` and `diagnostics`. A pending write needs time. A quarantined Version needs the cause fixed and [reprocessing](/operate/troubleshoot). While a correction is pending, search may still show the earlier Version.
 
-| What you see | What it means |
-| --- | --- |
-| `state: pending` | The article is queued or being read. A file's extraction can still be running. |
-| In `availability`: `searchable: false` | Word search is not ready for this Version yet, or it is no longer the current one. Check `processing` and `diagnostics`. |
-| In `processing`: `state: retrying` | A step is retrying. The diagnostics tell an outage from a file reader's bounded retries. |
-| In `processing`: `phase: enrichment`, with `state` `queued`, `running`, `retrying` or `blocked` | Meaning search is pending or stopped. Word search stays available. |
-| In `availability`: `state: quarantined`, with a diagnostic | On hold. An operator fixes the cause and [reprocesses it](/operate/troubleshoot). |
-| Search returns the old text | The correction is still processing or quarantined; the earlier Version stays current until it is ready. |
-| HTTP `409` on a write | The `idempotency_key` was reused for a different request, or the article was withdrawn. |
-
-Sending a quarantined article again with the same key returns its Receipt; it does not restart processing.
+The sample stays in the Press collection. Reusing the example request keys returns the original receipts. Use a new collection and new keys for a clean run.
 
 ## Next
 
-<CardGroup cols={2}>
-<Card title="Search" icon="search" href="/guides/search">
-Find what you added, by keyword or by meaning.
-</Card>
-<Card title="Collect from a source" icon="rss" href="/guides/connect-a-source">
-Let Quivr pull articles from feeds and mailboxes on a schedule.
-</Card>
-</CardGroup>
+- [Search your collection](/guides/search) by keyword or meaning.
+- [Connect a source](/guides/connect-a-source) to collect articles on a schedule.
