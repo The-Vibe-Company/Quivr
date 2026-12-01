@@ -44,6 +44,10 @@ configuration:
         type: boolean
         default: true
         description: Strip generic multilingual stopwords and French elisions before querying BM25.
+      photo_bm25_translation_endpoint:
+        type: string
+        default: ""
+        description: Opt-in HTTP endpoint for an additional English BM25 leg on image-only searches with a text query. Dense and rerank keep the original query.
       fusion:
         type: string
         enum: [convex, dbsf, rrf, zscore, asinh_rrf]

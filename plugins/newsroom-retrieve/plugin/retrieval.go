@@ -40,6 +40,7 @@ type extraLeg struct {
 	Name   string
 	Weight float64
 	Cands  []quivrplugin.Candidate
+	Query  string // Alternate lexical query, when the leg uses its own coverage.
 }
 
 type configuration struct {
@@ -47,6 +48,7 @@ type configuration struct {
 	LexicalK                      int     `json:"lexical_k"`
 	IncludeLead                   *bool   `json:"include_lead"`
 	CleanLexicalQuery             bool    `json:"clean_lexical_query"`
+	PhotoBM25TranslationEndpoint  string  `json:"photo_bm25_translation_endpoint"`
 	Fusion                        string  `json:"fusion"`
 	RRFK                          float64 `json:"rrf_k"`
 	DenseWeight                   float64 `json:"dense_weight"`
@@ -357,6 +359,12 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_endpoint must be an absolute HTTP(S) URL without embedded credentials or fragment")
 		}
 	}
+	if cfg.PhotoBM25TranslationEndpoint != "" {
+		u, err := url.Parse(cfg.PhotoBM25TranslationEndpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "photo_bm25_translation_endpoint must be an absolute HTTP(S) URL without embedded credentials or fragment")
+		}
+	}
 	if err := validateMultimodal(&cfg); err != nil {
 		return cfg, err
 	}
@@ -496,10 +504,22 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		if err != nil {
 			return nil, err
 		}
+		if native, ok := photoTranslationLeg(req, cfg, len(reqs), lastRequest(reqs)); ok {
+			if translated := r.translatePhotoQuery(ctx, req, cfg, native.QueryText); translated != "" {
+				native.QueryText = translated
+				reqs = append(reqs, native)
+			}
+		}
 		return quivrplugin.Ask(reqs...), nil
 	}
 
 	specs, _ := round1Specs(req, cfg)
+	var native quivrplugin.CandidateRequest
+	if len(specs) > 0 {
+		native = specs[len(specs)-1].Req
+	}
+	translationSpec, allowTranslation := photoTranslationLeg(req, cfg, len(specs), native)
+	var translated extraLeg
 	var denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate
 	extraByName := map[string]*extraLeg{}
 	addExtra := func(name string, weight float64, cands []quivrplugin.Candidate) {
@@ -517,6 +537,14 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	for _, s := range req.Served {
 		if s.Round != 1 {
 			continue
+		}
+		if allowTranslation && s.RequestIndex == len(specs) {
+			text := strings.TrimSpace(s.Request.QueryText)
+			translationSpec.QueryText = text
+			if text != "" && !strings.EqualFold(text, strings.TrimSpace(native.QueryText)) && requestMatchesSpec(s.Request, translationSpec) {
+				translated = extraLeg{Name: legLexTranslated, Cands: s.Candidates, Query: text}
+				continue
+			}
 		}
 		name := ""
 		if s.RequestIndex >= 0 && s.RequestIndex < len(specs) && requestMatchesSpec(s.Request, specs[s.RequestIndex].Req) {
@@ -568,6 +596,16 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		if el, ok := extraByName[name]; ok {
 			extras = append(extras, *el)
 		}
+	}
+
+	if len(translated.Cands) > 0 {
+		translated.Weight = cfg.LexicalWeight
+		if len(lexicalFull) > 0 {
+			// Keep the total BM25 weight and favor the English caption match.
+			translated.Weight *= 0.75
+			cfg.LexicalWeight -= translated.Weight
+		}
+		extras = append(extras, translated)
 	}
 
 	bundles, denseForQPP, pureVisual := fuseAndScoreWithVisualDetailed(req, cfg, denseUngrouped, visualDense, lexicalFull, extras)
@@ -1248,6 +1286,7 @@ func fuseAndScoreWithVisualDetailed(
 
 	// Secondary query-view legs (question-stripped dense & BM25).
 	extraStats := make([]legStats, len(extras))
+	extraWeights := make([]float64, len(extras))
 	extraModStats := make([]map[string]modalityBucket, len(extras))
 	extraModKeys := make([][]string, len(extras))
 	extraModHits := make([]map[string]map[string]legHit, len(extras))
@@ -1255,6 +1294,13 @@ func fuseAndScoreWithVisualDetailed(
 		fromDense := el.Name == legDenseView
 		records := dedupByRecord(el.Cands)
 		extraStats[li] = computeLegStats(records)
+		extraWeights[li] = el.Weight
+		switch el.Name {
+		case legLexView:
+			extraWeights[li] *= lexScale
+		case legLexTranslated:
+			extraWeights[li] *= cfg.lexicalCoverageScale(el.Query, records)
+		}
 		for i, c := range records {
 			b := getBundle(c, fromDense)
 			if b.Extra == nil {
@@ -1381,11 +1427,7 @@ func fuseAndScoreWithVisualDetailed(
 						fused += el.Weight * bestCal
 					}
 				} else {
-					w := el.Weight
-					if el.Name == legLexView {
-						w *= lexScale
-					}
-					fused += w * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.fusionSpec(b.effectiveModality()))
+					fused += extraWeights[li] * normalizeLegScore(h.Score, h.Rank, extraStats[li], cfg.fusionSpec(b.effectiveModality()))
 				}
 				legs++
 			}
