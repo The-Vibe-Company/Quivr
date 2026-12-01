@@ -53,7 +53,7 @@ Use the same collection, query and mode from the [search guide](/guides/search).
 | --- | --- |
 | [Jev reranker](/plugins/jev-rerank) | Paid TypeSafe Jev service over Core search's hybrid results. |
 | [HTTP reranker](/plugins/http-rerank) | A scoring model you choose, behind a TEI- or Cohere-compatible endpoint. |
-| [Newsroom search](/plugins/newsroom-retrieve) | Built into the `deep` profile. Scores article excerpts and photo descriptions via your endpoint. |
+| [Newsroom search](/plugins/newsroom-retrieve) | Built into `deep`. With a configured endpoint, scores shortlisted article excerpts and eligible photo descriptions. |
 
 ## Settings
 
@@ -65,7 +65,7 @@ The plugin reorders the shortlisted passages using the service's scores. The def
 
 ## Limits and troubleshooting
 
-The service must return one indexed score per passage. Check the full URL, protocol and credentials if results stay in base order. By default, Quivr keeps the base ranking on a scoring error or timeout. Set `fallback_on_error` to `false` if callers should receive a retryable search error instead.
+The service must return one indexed score per passage. Check the full URL, protocol and credentials if results stay in base order. By default, Quivr keeps the base ranking on a scoring error or timeout. Set `fallback_on_error` to `false` to make the plugin return a retryable `reranker_unavailable` error. Quivr can still return results from the deployment’s default profile when engine-level profile fallback applies.
 
 ## Related plugins
 

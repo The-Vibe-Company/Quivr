@@ -49,7 +49,7 @@ Start with the [search guide](/guides/search). Use a hybrid query such as `ferry
 | --- | --- |
 | [Jev reranker](/plugins/jev-rerank) | Paid TypeSafe Jev service over Core search's hybrid results. |
 | [HTTP reranker](/plugins/http-rerank) | A scoring model you choose, behind a TEI- or Cohere-compatible endpoint. |
-| [Newsroom search](/plugins/newsroom-retrieve) | Built into the `deep` profile. Scores article excerpts and photo descriptions via your endpoint. |
+| [Newsroom search](/plugins/newsroom-retrieve) | Built into `deep`. With a configured endpoint, scores shortlisted article excerpts and eligible photo descriptions. |
 
 ## Settings
 
@@ -63,7 +63,7 @@ You get ranked documents with the passages or photos that matched. In `deep`, th
 
 ## Limits and troubleshooting
 
-Without `rerank_endpoint`, `deep` returns the first ranking. Image-to-image searches skip text reranking. If photo search misses images with little caption text, check which vector space serves the collection and whether it indexes images.
+Without `rerank_endpoint`, `deep` returns the first ranking. Image-to-image searches skip text reranking. Set `rerank_visual_mode` to `skip_rerank` to skip it for photo-only searches too. If photo search misses images with little caption text, check which vector space serves the collection and whether it indexes images.
 
 ## Related plugins
 
