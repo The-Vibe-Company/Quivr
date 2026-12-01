@@ -45,7 +45,7 @@ Check the API and worker [readiness probes](/operate/deploy#check-that-it-is-rea
 
 If both versions support the data written so far, application rollback can use the previous image, configuration and pins while leaving the additive changes in place. Rebuilding into a newer index format, enabling features that older writers can't support, or applying destructive migrations can close this window. Recovery after an incompatible change requires a forward fix or restoring the coordinated backup.
 
-If the release calls for `quivr migrate --contract`, first retire the previous instances and review every deferred change. Confirm that the current application works both before and after those changes. The command applies all pending contracts and closes the application rollback window.
+If the release calls for `quivr migrate --contract`, review every deferred change and confirm that the current application works both before and after those changes. Drain and stop every previous API and worker and wait for their in-flight work to finish before applying the contracts. The command applies all pending contracts and closes the application rollback window.
 
 ## Initialize document totals
 
@@ -61,7 +61,7 @@ For an upgrade from before the parallel journal was introduced, first run a vers
 
 To return to legacy numbering, retire every writer that predates the two-mode release and run `quivr journal legacy --writers-drained`. A timeout leaves the previous mode active. Use `quivr journal status` to confirm the result.
 
-After a logical restore to a new PostgreSQL cluster, run `quivr journal restored --writers-drained` before restarting any writer. Clients with expired snapshot cursors then restart from the catalog. See the [journal command reference](/reference/cli#quivr-journal).
+For a logical restore to a new PostgreSQL cluster, stop every Quivr API and worker before restoring. Keep them stopped until `quivr journal restored --writers-drained` succeeds against the restored database. Clients with expired snapshot cursors then restart from the catalog. See the [journal command reference](/reference/cli#quivr-journal).
 
 ## Reset a dedicated installation
 
