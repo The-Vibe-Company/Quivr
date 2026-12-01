@@ -124,15 +124,16 @@ type attachedPair struct {
 // the bytes a document attached recently, when a waiting document names it,
 // or for every media file when ingest_lone_media is false: a lone item would
 // only be an older Version of the pair. When a document attached other
-// bytes under that key, repair is that pair, to pair the new bytes again.
+// bytes under that key, repair is that pair, to pair the new bytes again;
+// the caller forgets it once the listing is consumed.
 func (p *pairing) loneMedia(key, etag string) (skip bool, repair *attachedPair) {
 	if !p.c.isMedia(key) {
 		return false, nil
 	}
-	for i, a := range p.cp.Attached {
+	for _, a := range p.cp.Attached {
 		if a.Media == key {
-			p.cp.Attached = append(p.cp.Attached[:i:i], p.cp.Attached[i+1:]...)
 			if a.ETag == etag {
+				p.forget(key)
 				return true, nil
 			}
 			return false, &a
@@ -147,6 +148,12 @@ func (p *pairing) loneMedia(key, etag string) (skip bool, repair *attachedPair) 
 		}
 	}
 	return false, nil
+}
+
+// forget drops the attached entry of a media file once its listing is
+// consumed.
+func (p *pairing) forget(key string) {
+	p.cp.Attached = slices.DeleteFunc(p.cp.Attached, func(a attachedPair) bool { return a.Media == key })
 }
 
 func (p *pairing) skipsAllLoneMedia() bool {

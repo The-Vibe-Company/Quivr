@@ -320,13 +320,18 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 			continue
 		}
 		reserve := int64(0)
-		if c.isDocument(obj.Key) {
-			// Room for the media file the document may attach.
+		if c.isDocument(obj.Key) || repair != nil {
+			// Room for the media file the document may attach, or for the
+			// document a media file pairs with again.
 			reserve = c.MaxObjectBytes
 		}
 		if len(page.Items) > 0 && cached+obj.Size+reserve > maxPageBytes {
 			cut = "page_bytes"
 			break
+		}
+		if repair != nil {
+			// This page consumes the listing; a cut page would not.
+			pairs.forget(obj.Key)
 		}
 		data, contentType, err := store.get(ctx, obj.Key, obj.ETag, c.MaxObjectBytes)
 		if err != nil {
