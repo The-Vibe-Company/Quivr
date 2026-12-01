@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.14.0](https://github.com/The-Vibe-Company/quivr/compare/v2.13.0...v2.14.0) (2026-12-01)
+
+
+### Features
+
+* **ingestion:** attach a referenced media file to its metadata sidecar ([#4223](https://github.com/The-Vibe-Company/quivr/issues/4223)) ([50d15b5](https://github.com/The-Vibe-Company/quivr/commit/50d15b5a2c0ebdd6069c1584d8dbe79bc83c15ee))
+
+
+### Bug Fixes
+
+* **postgres:** concurrent identical Corpus creation returns the same Corpus ([#4220](https://github.com/The-Vibe-Company/quivr/issues/4220)) ([b012fe2](https://github.com/The-Vibe-Company/quivr/commit/b012fe2de3f89109b2b70e69258e696acbd08bc0))
+
 ## [2.13.0](https://github.com/The-Vibe-Company/quivr/compare/v2.12.0...v2.13.0) (2026-12-01)
 
 
