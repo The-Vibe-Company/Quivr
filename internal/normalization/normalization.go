@@ -241,6 +241,19 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 			manifest.Parts[i].Content.BlobSHA256 = input.Blob.SHA256
 		}
 	}
+	// Companions (ADR 0011): one Blob Part each, with the media facts of the
+	// normalizer their own media type routes to.
+	keys := make(map[string]bool, len(manifest.Parts))
+	for _, p := range manifest.Parts {
+		keys[p.Key] = true
+	}
+	companions, stop, err := s.companions(ctx, inv, keys)
+	if stop {
+		return err
+	}
+	for _, c := range companions {
+		manifest.Parts = append(manifest.Parts, c.part)
+	}
 	manifest.Kind = "manifest"
 	raw, err := json.Marshal(manifest)
 	if err != nil {
@@ -258,7 +271,7 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 		defer close(manifestStored)
 		blob, blobErr = s.Content.Blobs.Put(ctx, org, raw)
 	}()
-	media, mediaErr := s.storeMedia(ctx, org, pin, response)
+	media, mediaErr := s.storeMedia(ctx, org, pin, response, companions)
 	<-manifestStored
 	if blobErr != nil {
 		return s.retry(ctx, org, receiptID, "blob_verification_unavailable", blobErr)
@@ -289,21 +302,34 @@ func (s Service) normalize(ctx context.Context, org, receiptID string, published
 // checksum, media type and dimensions. Only the engine ever writes them.
 // They are written concurrently, each into its own index, so the recorded
 // order is the response's whatever order the writes finish in.
-func (s Service) storeMedia(ctx context.Context, org string, pin *plugins.Pin, r plugins.NormalizerResponse) (*content.NormalizedMedia, error) {
+func (s Service) storeMedia(ctx context.Context, org string, pin *plugins.Pin, r plugins.NormalizerResponse, companions []companionOutput) (*content.NormalizedMedia, error) {
 	media := &content.NormalizedMedia{Parts: r.PartMedia}
-	producer := pin.Manifest.ID + "@" + pin.Manifest.Version
-	if len(r.Derivatives) > 0 {
-		derivatives := make([]content.Derivative, len(r.Derivatives))
-		errs := make([]error, len(r.Derivatives))
+	type produced struct {
+		plugins.NormalizerDerivative
+		producer string
+	}
+	var all []produced
+	for _, d := range r.Derivatives {
+		all = append(all, produced{d, pin.Manifest.ID + "@" + pin.Manifest.Version})
+	}
+	for _, c := range companions {
+		media.Parts = append(media.Parts, c.facts...)
+		for _, d := range c.derivatives {
+			all = append(all, produced{d, c.producer})
+		}
+	}
+	if len(all) > 0 {
+		derivatives := make([]content.Derivative, len(all))
+		errs := make([]error, len(all))
 		var wg sync.WaitGroup
-		for i, d := range r.Derivatives {
+		for i, d := range all {
 			wg.Go(func() {
 				blob, err := s.Content.Blobs.Put(ctx, org, d.Data)
 				if err == nil && (blob.SHA256 != d.SHA256 || blob.Size != int64(len(d.Data))) {
 					err = fmt.Errorf("stored derivative differs from its verified bytes: %w", content.ErrArtifactCorrupt)
 				}
 				errs[i] = err
-				derivatives[i] = content.Derivative{PartKey: d.PartKey, Kind: d.Kind, Variant: d.Variant, MediaType: d.MediaType, Width: d.Width, Height: d.Height, Blob: blob, Producer: producer}
+				derivatives[i] = content.Derivative{PartKey: d.PartKey, Kind: d.Kind, Variant: d.Variant, MediaType: d.MediaType, Width: d.Width, Height: d.Height, Blob: blob, Producer: d.producer}
 			})
 		}
 		wg.Wait()
@@ -318,6 +344,151 @@ func (s Service) storeMedia(ctx context.Context, org string, pin *plugins.Pin, r
 		return nil, nil
 	}
 	return media, nil
+}
+
+// companionOutput is what a Version publishes for one companion Blob: its
+// Blob Part and the media facts and derivatives of that Part.
+type companionOutput struct {
+	part        content.Part
+	facts       []content.BlobPartFacts
+	derivatives []plugins.NormalizerDerivative
+	producer    string
+}
+
+// companions builds the output of every companion of the invocation's
+// Version (ADR 0011). The source normalizer describes the Record; each
+// companion is published as a Blob Part, with only the media facts (Blob
+// Part facts and derivatives) of the normalizer its own media type routes
+// to. keys are the Part keys already taken. stop is true when the
+// invocation must end with err: a retry, or a recorded failure.
+func (s Service) companions(ctx context.Context, inv invocation, keys map[string]bool) (out []companionOutput, stop bool, err error) {
+	for _, p := range inv.work.Command.Companions {
+		if keys[p.Key] {
+			return nil, true, s.fail(ctx, inv, CodeInvalidOutput, fmt.Sprintf("the normalizer returned Part %q, which is the key of a companion Blob", p.Key), false)
+		}
+		keys[p.Key] = true
+		input, err := s.Content.BlobSource.VerifiedBlob(ctx, inv.org, p.Content.BlobID)
+		if errors.Is(err, content.ErrUnverifiedBlob) || (err == nil && (input.Blob.SHA256 != p.Content.BlobSHA256 || input.MediaType != p.Content.MediaType)) {
+			return nil, true, s.fail(ctx, inv, CodeInputUnverified, fmt.Sprintf("The companion Blob %q is no longer the verified accepted input.", p.Key), false)
+		}
+		if err != nil {
+			return nil, true, s.retry(ctx, inv.org, inv.receiptID, "blob_verification_unavailable", err)
+		}
+		c := companionOutput{part: content.Part{Key: p.Key, Role: content.CompanionRole,
+			Content: content.Text{Kind: "blob", BlobID: input.ID, MediaType: input.MediaType, BlobSHA256: input.Blob.SHA256}}}
+		if stop, err := s.companionMedia(ctx, inv, input, &c); stop {
+			return nil, true, err
+		}
+		out = append(out, c)
+	}
+	return out, false, nil
+}
+
+// companionMedia asks the normalizer routed for a companion's media type for
+// the media facts of its Blob and records them on c under the companion's
+// key, with the role its Blob Part declares. Without a route, or when that
+// normalizer refuses the Blob, returns invalid output, exhausts its retry
+// budget or left the plan, the companion is published without media facts.
+// An outage retries, and each retryable error or timeout counts against the
+// Version's retry budget like the source normalizer's.
+func (s Service) companionMedia(ctx context.Context, inv invocation, input content.VerifiedBlob, c *companionOutput) (bool, error) {
+	if s.Pin == nil {
+		return false, nil
+	}
+	pin, _, routed := s.Pin.Normalizer(ctx, input.MediaType)
+	if !routed {
+		return false, nil
+	}
+	skip := func(code, message string) (bool, error) {
+		slog.Warn("companion published without media facts", "code", code, "message", message, "receipt_id", inv.receiptID, "version_id", inv.work.VersionID, "companion", c.part.Key, "plugin_id", pin.Manifest.ID)
+		return false, nil
+	}
+	counted := func(code, message string) (bool, error) {
+		attempts, err := s.Store.CountAttempt(ctx, inv.org, inv.work.VersionID, code, inv.provenance.InvocationID)
+		if err != nil {
+			return true, s.retry(ctx, inv.org, inv.receiptID, "normalization_store_unavailable", err)
+		}
+		if attempts < inv.budget {
+			return true, s.retry(ctx, inv.org, inv.receiptID, codeRetrying, fmt.Errorf("attempt %d of %d: %s", attempts, inv.budget, message))
+		}
+		return skip(code, message)
+	}
+	unavailable := func(err error) (bool, error) {
+		reason, countErr := plugins.Unavailable(ctx, pin, Contribution)
+		switch {
+		case countErr != nil:
+			return true, s.retry(ctx, inv.org, inv.receiptID, "normalization_store_unavailable", countErr)
+		case reason != nil:
+			return skip(reason.Code, reason.Message)
+		}
+		return true, s.retry(ctx, inv.org, inv.receiptID, codeUnavailable, err)
+	}
+	if err := s.Plugin.CheckDiscovery(ctx, pin); err != nil {
+		return unavailable(err)
+	}
+	timeout := plugins.InvocationTimeout(pin, "normalize")
+	signed, expires, err := s.Signer.PresignGet(ctx, input.Blob.Key, timeout+referenceMargin)
+	if err != nil {
+		return true, s.retry(ctx, inv.org, inv.receiptID, "blob_reference_unavailable", err)
+	}
+	provenance := content.Normalization{PluginID: pin.Manifest.ID, PluginVersion: pin.Manifest.Version, PluginAPI: pin.PluginAPI(), Contribution: Contribution, InvocationID: plugins.InvocationID(),
+		IdempotencyKey: plugins.NormalizerKey(pin.Generation(), Contribution, inv.org, inv.work.VersionID, input.Blob.SHA256), InputSHA256: input.Blob.SHA256}
+	request, err := buildRequest(inv.work, input, provenance, signed, expires, pin.Configuration)
+	if err != nil {
+		return skip(CodeRequestInvalid, err.Error())
+	}
+	var outage error
+	oc := plugins.OutputContext{Manifest: &pin.Manifest, Input: plugins.InputBlob{BlobID: input.ID, MediaType: input.MediaType, SHA256: input.Blob.SHA256},
+		VerifyBlob: func(ctx context.Context, id string) (plugins.VerifiedBlob, error) {
+			v, err := s.Content.BlobSource.VerifiedBlob(ctx, inv.org, id)
+			if err != nil && !errors.Is(err, content.ErrUnverifiedBlob) {
+				outage = err
+			}
+			return plugins.VerifiedBlob{ID: v.ID, MediaType: v.MediaType, SHA256: v.Blob.SHA256}, err
+		}}
+	response, err := s.Plugin.Normalize(ctx, pin, request, oc)
+	if outage != nil {
+		return true, s.retry(ctx, inv.org, inv.receiptID, "blob_verification_unavailable", outage)
+	}
+	var declared *plugins.PluginError
+	var invalid *plugins.InvalidOutput
+	switch {
+	case errors.As(err, &declared) && declared.Retryable:
+		return counted(CodeRetriesExhausted, fmt.Sprintf("The companion normalizer kept answering the retryable error %s: %s", declared.Code, declared.Message))
+	case errors.As(err, &declared):
+		return skip(CodeFailed, declared.Code+": "+declared.Message)
+	case errors.As(err, &invalid):
+		return skip(CodeInvalidOutput, invalid.Error())
+	case errors.Is(err, plugins.ErrCallDeadline):
+		return counted(CodeTimeout, fmt.Sprintf("The companion normalizer did not answer within %s.", timeout))
+	case err != nil:
+		return unavailable(err)
+	}
+	// The output was checked to reference only its input Blob: the first
+	// Blob Part is the companion. Only its facts and derivatives are kept.
+	for _, p := range response.Manifest.Parts {
+		if p.Content.Kind != "blob" {
+			continue
+		}
+		if p.Role != "" && p.Role != "source" {
+			c.part.Role = p.Role
+		}
+		for _, f := range response.PartMedia {
+			if f.PartKey == p.Key {
+				f.PartKey = c.part.Key
+				c.facts = append(c.facts, f)
+			}
+		}
+		for _, d := range response.Derivatives {
+			if d.PartKey == p.Key {
+				d.PartKey = c.part.Key
+				c.derivatives = append(c.derivatives, d)
+			}
+		}
+		c.producer = pin.Manifest.ID + "@" + pin.Manifest.Version
+		break
+	}
+	return false, nil
 }
 
 // sameMedia compares two outputs' media by their JSON, absent and empty
@@ -404,6 +575,13 @@ func (s Service) fail(ctx context.Context, inv invocation, code, message string,
 		m, err := s.Content.BuiltinManifest(ctx, inv.org, inv.work.Command.Content)
 		switch {
 		case err == nil:
+			// The built-in path describes no Companion: publish each one
+			// that is still verified bare.
+			companions, err := s.Content.StillVerifiedCompanions(ctx, inv.org, inv.work.Command.Companions)
+			if err != nil {
+				return s.retry(ctx, inv.org, inv.receiptID, "blob_verification_unavailable", err)
+			}
+			m.Parts = append(m.Parts, companions...)
 			raw, err := json.Marshal(m)
 			if err != nil {
 				return err

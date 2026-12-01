@@ -40,6 +40,10 @@ _Avoid_: Untracked generated file
 Immutable stored bytes whose identity and deduplication scope never cross an organization boundary; one blob may be referenced by multiple parts without sharing their provenance or business context.
 _Avoid_: File when referring to stored content
 
+**Companion Blob**:
+A verified blob submitted beside the source blob of a routed record version, such as the media file a metadata document describes. It is part of the version's identity and published as a blob part after the source normalizer's parts, with only the media facts of its own route ([ADR 0011](docs/adr/0011-companion-blobs-are-published-beside-the-normalized-manifest.md)).
+_Avoid_: Sidecar (the metadata document), attachment once accepted
+
 **Upload Session**:
 A short-lived, organization-scoped grant to transfer exact bytes to storage, carrying the expected size, checksum and media type. It yields a reusable Blob identity only after read-after-write verification; a session or its transfer URL is not itself content or a durable Blob identity.
 _Avoid_: Transfer URL as Blob identity

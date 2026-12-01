@@ -234,6 +234,15 @@ type Extension struct {
 	Data          map[string]any `json:"data"`
 }
 
+// CompanionRole is the role of an attachment that follows the source
+// attachment of raw input (Plugin API 0.26.0): a media file published as a
+// Blob Part of the Version its source normalizes into, such as the photo a
+// metadata document describes.
+const CompanionRole = "companion"
+
+// MaxCompanions bounds the companion attachments of one raw input item.
+const MaxCompanions = 4
+
 // Attachment is a binary Part whose bytes the core asks for later, only when
 // the item is not already accepted (Plugin API 0.4: declare
 // contributions.connector.attachments and implement AttachmentSource). Ref

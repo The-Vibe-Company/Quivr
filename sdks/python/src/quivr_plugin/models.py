@@ -74,7 +74,7 @@ class NormalizationProvenanceFallback(Model):
 
 @dataclass(kw_only=True)
 class NormalizationProvenance(Model):
-    "Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob."
+    "Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob, followed by its Companion Blobs (ADR 0011)."
 
     plugin_id: str
     plugin_version: str
@@ -685,7 +685,7 @@ class ConnectorFetchRequest(Model):
 
 @dataclass(kw_only=True)
 class ConnectorManifestContent(Model):
-    "Connector Manifest content. Since Plugin API 0.15, text parts may be absent or empty for raw Blob input: exactly one attachment with key and role source, no parent_key or Part extensions, and no relations. The engine submits the verified Blob for normalization. With text parts, attachments supply ordinary binary Manifest Parts."
+    "Connector Manifest content. Since Plugin API 0.15, text parts may be absent or empty for raw Blob input: exactly one source attachment (key and role source), then since Plugin API 0.26 up to 4 companion attachments, none with a parent_key or Part extensions, and no relations. The engine submits the verified Blob for normalization. With text parts, attachments supply ordinary binary Manifest Parts."
 
     kind: Literal["manifest"] = "manifest"
     parts: list[Part] | None = None

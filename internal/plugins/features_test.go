@@ -37,6 +37,7 @@ func TestPluginAPIFeatureIntroductions(t *testing.T) {
 		{plugins.FeatureDeepCandidatePools, "0.20.0", "0.21.0"},
 		{plugins.FeatureRichRetrievalCandidates, "0.20.0", "0.21.0"},
 		{plugins.FeatureDepictedPersons, "0.24.0", "0.25.0"},
+		{plugins.FeatureCompanionAttachments, "0.25.0", "0.26.0"},
 	} {
 		t.Run(string(tc.feature), func(t *testing.T) {
 			if got := plugins.FeatureSince(tc.feature); got != tc.since {

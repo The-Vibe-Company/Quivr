@@ -1,9 +1,11 @@
 id: connector.object_storage_prefix
-version: 1.0.0
+version: 1.1.0
 description: Streams individual objects under an S3-compatible prefix through upload grants with resumable key or timestamp checkpoints.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
-  plugin_api: ">=0.19.0 <0.21.0"
+  # sidecars pairs a document with its media file through companion
+  # attachments (Plugin API 0.26.0).
+  plugin_api: ">=0.26.0 <0.27.0"
 contributions:
   connector:
     kinds:
@@ -87,6 +89,52 @@ contributions:
             concurrency: {type: integer, minimum: 1, maximum: 32, default: 1, title: Concurrent submissions}
             max_object_bytes: {type: integer, minimum: 1, maximum: 26214400, default: 26214400, title: Maximum object size in bytes}
             skip_oversized: {type: boolean, default: true, title: Skip empty or oversized objects}
+            sidecars:
+              type: object
+              additionalProperties: false
+              required: [patterns, reference_pattern, media_patterns]
+              title: Sidecar pairing
+              description: Pairs a metadata document with the media file of the same bucket it names, as one Record whose Version has the document's description and the media file as a Blob Part.
+              properties:
+                patterns:
+                  type: array
+                  minItems: 1
+                  maxItems: 32
+                  items: {type: string, minLength: 1, maxLength: 512}
+                  title: Document patterns
+                  description: Slash-aware globs of the metadata documents.
+                reference_pattern:
+                  type: string
+                  minLength: 1
+                  maxLength: 2048
+                  title: Reference capture
+                  description: Go regular expression with exactly one capture group, matched against the document bytes, that captures each reference to a media file (a relative path, s3://bucket/key or an http(s) URL of the bucket).
+                media_patterns:
+                  type: array
+                  minItems: 1
+                  maxItems: 32
+                  items: {type: string, minLength: 1, maxLength: 512}
+                  title: Media patterns
+                  description: Slash-aware globs of the objects a document may attach. They must also match object_patterns.
+                reference_hosts:
+                  type: array
+                  maxItems: 16
+                  uniqueItems: true
+                  items: {type: string, minLength: 1, maxLength: 255, pattern: "^[A-Za-z0-9.-]+(:[0-9]+)?$"}
+                  title: Reference hosts
+                  description: Optional host names that serve this bucket's keys at the URL path, such as a custom domain. They are never contacted.
+                wait_seconds:
+                  type: integer
+                  minimum: 0
+                  maximum: 604800
+                  default: 0
+                  title: Wait for the media file (seconds)
+                  description: How long a document whose media file is not in the bucket yet waits for it before it is ingested alone; 0 does not wait.
+                ingest_lone_media:
+                  type: boolean
+                  default: true
+                  title: Ingest media files without a document
+                  description: false ingests media files only through a document that names them, for sources where every media file has one, such as a backfill in key order.
         credential_schema:
           type: object
           additionalProperties: false
@@ -100,6 +148,9 @@ contributions:
     timeout_ms: 120000
     limits:
       max_items: 1000
+      # Sidecar pairing keeps waiting documents and recently attached media
+      # keys in the checkpoint.
+      max_checkpoint_bytes: 131072
       max_response_bytes: 16777216
     attachments:
       max_bytes: 26214400

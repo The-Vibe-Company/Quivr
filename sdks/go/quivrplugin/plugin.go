@@ -753,6 +753,25 @@ func (p *Plugin) serveFetch(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(body)
 }
 
+// rawInputProblem judges attachment-only input: the source attachment first,
+// then at most MaxCompanions companion attachments with their own keys.
+func rawInputProblem(item Item) string {
+	at := item.Attachments[0]
+	shaped := len(item.Content.Relations) == 0 && at.Key == "source" && at.Role == "source" && len(item.Attachments) <= 1+MaxCompanions
+	keys := map[string]bool{"source": true}
+	for i, a := range item.Attachments {
+		shaped = shaped && a.ParentKey == "" && len(a.Extensions) == 0
+		if i > 0 {
+			shaped = shaped && a.Role == CompanionRole && !keys[a.Key]
+			keys[a.Key] = true
+		}
+	}
+	if !shaped {
+		return fmt.Sprintf("attachment-only input requires one attachment with key and role source first, then at most %d attachments with role companion and their own keys, no parent or Part extensions, and no relations", MaxCompanions)
+	}
+	return ""
+}
+
 // encodePage encodes a page and checks it the way the engine will: the
 // response schema, max_items, the response size and the checkpoint and
 // diagnostics bounds. It returns a problem description when the page is
@@ -774,9 +793,11 @@ func (p *Plugin) encodePage(page *Page) ([]byte, string) {
 			if len(item.Attachments) == 0 {
 				return nil, "a connector Manifest needs at least one Part or attachment"
 			}
-			at := item.Attachments[0]
-			if len(item.Attachments) != 1 || len(item.Content.Relations) != 0 || at.Key != "source" || at.Role != "source" || at.ParentKey != "" || len(at.Extensions) != 0 {
-				return nil, "attachment-only input requires exactly one attachment with key and role source, no parent or Part extensions, and no relations"
+			if problem := rawInputProblem(item); problem != "" {
+				return nil, problem
+			}
+			if len(item.Attachments) > 1 && !resolveAPIFeatures(p.m.pluginAPI).speaks("companion_attachments") {
+				return nil, "companion attachments require Plugin API " + FeatureSince["companion_attachments"]
 			}
 			if !resolveAPIFeatures(p.m.pluginAPI).speaks("connector_attachment_only") {
 				return nil, "attachment-only Manifests require Plugin API " + FeatureSince["connector_attachment_only"]

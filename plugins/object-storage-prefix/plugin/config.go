@@ -40,6 +40,7 @@ type prefixConfig struct {
 	Concurrency           int               `json:"concurrency"`
 	MaxObjectBytes        int64             `json:"max_object_bytes"`
 	SkipOversized         *bool             `json:"skip_oversized"`
+	Sidecars              *sidecarConfig    `json:"sidecars"`
 
 	includes  []*regexp.Regexp
 	excludes  []*regexp.Regexp
@@ -180,6 +181,11 @@ func decodeConfig(raw json.RawMessage) (prefixConfig, error) {
 		}
 		*row.dest = re
 	}
+	if c.Sidecars != nil {
+		if err := c.Sidecars.compile(); err != nil {
+			return c, err
+		}
+	}
 	return c, nil
 }
 
@@ -236,7 +242,12 @@ func (c prefixConfig) allowsMediaType(mt string) bool {
 	return c.allowedMT[mt]
 }
 
+// identity is the Record Key and Source Position of an object.
 func (c prefixConfig) identity(key string, ordinal int64) (string, string, error) {
+	return c.identityWith(key, ordinal, c.posRe)
+}
+
+func (c prefixConfig) identityWith(key string, ordinal int64, posRe *regexp.Regexp) (string, string, error) {
 	if !utf8.ValidString(key) || strings.ContainsRune(key, 0) {
 		return "", "", quivrplugin.SourceError("invalid_object_key", "object key must be valid UTF-8 without NUL")
 	}
@@ -251,7 +262,7 @@ func (c prefixConfig) identity(key string, ordinal int64) (string, string, error
 	for _, row := range []struct {
 		re  *regexp.Regexp
 		out *string
-	}{{c.keyRe, &recordKey}, {c.posRe, &pos}} {
+	}{{c.keyRe, &recordKey}, {posRe, &pos}} {
 		if row.re != nil {
 			m := row.re.FindStringSubmatch(key)
 			if len(m) != 2 || m[1] == "" {
@@ -260,7 +271,11 @@ func (c prefixConfig) identity(key string, ordinal int64) (string, string, error
 			*row.out = m[1]
 		}
 	}
-	if recordKey == "" || len(recordKey) > maxKeyBytes || len(pos) > 256 || !decimal.MatchString(pos) {
+	maxPos := 256
+	if c.Sidecars != nil {
+		maxPos = maxLonePositionDigits
+	}
+	if recordKey == "" || len(recordKey) > maxKeyBytes || len(pos) > maxPos || !decimal.MatchString(pos) {
 		return "", "", quivrplugin.SourceError("invalid_object_identity", "record key or numeric source position is invalid")
 	}
 	return recordKey, pos, nil

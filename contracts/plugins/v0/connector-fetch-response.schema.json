@@ -97,7 +97,7 @@
               "$ref": "#/$defs/ConnectorManifestContent"
             }
           ],
-          "description": "Text or a Manifest. A connector Manifest carries no Blob Parts: binary Parts are attachments. Since Plugin API 0.15, absent or empty text parts submit the verified Blob for normalization only with exactly one attachment whose key and role are source, no parent_key or Part extensions, and no relations."
+          "description": "Text or a Manifest. A connector Manifest carries no Blob Parts: binary Parts are attachments. Since Plugin API 0.15, absent or empty text parts submit the verified Blob for normalization only with exactly one source attachment (key and role source), no parent_key or Part extensions, and no relations. Since Plugin API 0.26, up to 4 companion attachments (role companion, their own keys) may follow it; the normalized Version publishes each as a Blob Part (ADR 0011)."
         },
         "extensions": {
           "$ref": "../../shared/v0/manifest.schema.json#/$defs/Extensions",
@@ -236,7 +236,7 @@
       "required": [
         "kind"
       ],
-      "description": "Connector Manifest content. Since Plugin API 0.15, text parts may be absent or empty for raw Blob input: exactly one attachment with key and role source, no parent_key or Part extensions, and no relations. The engine submits the verified Blob for normalization. With text parts, attachments supply ordinary binary Manifest Parts."
+      "description": "Connector Manifest content. Since Plugin API 0.15, text parts may be absent or empty for raw Blob input: exactly one source attachment (key and role source), then since Plugin API 0.26 up to 4 companion attachments, none with a parent_key or Part extensions, and no relations. The engine submits the verified Blob for normalization. With text parts, attachments supply ordinary binary Manifest Parts."
     }
   }
 }

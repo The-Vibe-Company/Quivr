@@ -2624,6 +2624,28 @@
       "description": "Attachment-only Manifests need Plugin API 0.15."
     },
     {
+      "file": "responses/connector/attachment-only-companion.json",
+      "schema": "connector-fetch-response.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "request": "requests/connector/fetch.json",
+      "manifest": "manifests/valid/connector-companions.yaml",
+      "description": "A companion attachment follows the source attachment of raw input on Plugin API 0.26."
+    },
+    {
+      "file": "responses/connector/attachment-only-companion.json",
+      "schema": "connector-fetch-response.schema.json",
+      "valid": false,
+      "schema_valid": true,
+      "errors": [
+        "companions_unsupported"
+      ],
+      "request": "requests/connector/fetch.json",
+      "manifest": "manifests/valid/connector-concurrency.yaml",
+      "description": "Companion attachments need Plugin API 0.26."
+    },
+    {
       "file": "responses/connector/empty-manifest.json",
       "schema": "connector-fetch-response.schema.json",
       "valid": false,

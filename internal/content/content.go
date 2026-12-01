@@ -126,16 +126,61 @@ type Command struct {
 	ConnectorInstanceID string `json:"-"`
 	// SourceMediaType is engine-owned acceptance metadata, stored apart from
 	// the canonical command so existing receipt replays keep their identity.
-	SourceMediaType string         `json:"-"`
-	ACL             []string       `json:"record_acl,omitempty"`
-	Key             string         `json:"idempotency_key"`
-	Source          Source         `json:"source"`
-	Revision        string         `json:"source_revision,omitempty"`
-	Position        string         `json:"source_position,omitempty"`
-	Content         Text           `json:"content"`
-	Manifest        *Manifest      `json:"manifest,omitempty"`
-	Extensions      Extensions     `json:"extensions,omitempty"`
-	Provenance      map[string]any `json:"provenance,omitempty"`
+	SourceMediaType string    `json:"-"`
+	ACL             []string  `json:"record_acl,omitempty"`
+	Key             string    `json:"idempotency_key"`
+	Source          Source    `json:"source"`
+	Revision        string    `json:"source_revision,omitempty"`
+	Position        string    `json:"source_position,omitempty"`
+	Content         Text      `json:"content"`
+	Manifest        *Manifest `json:"manifest,omitempty"`
+	// Companions are verified Blobs submitted beside the source Blob of a
+	// routed blob command, such as the media file a metadata document
+	// describes (ADR 0011). They are part of the Version identity, and the
+	// normalized Manifest publishes each as a Blob Part.
+	Companions []Part         `json:"companions,omitempty"`
+	Extensions Extensions     `json:"extensions,omitempty"`
+	Provenance map[string]any `json:"provenance,omitempty"`
+}
+
+// CompanionRole is the role of an attachment submitted beside the single
+// source attachment of raw connector input (Plugin API 0.26.0).
+const CompanionRole = "companion"
+
+// MaxCompanions bounds the companions of one source Blob.
+const MaxCompanions = 4
+
+// RawInputAttachment is the shape of one attachment of raw connector input.
+type RawInputAttachment struct {
+	Key, Role, ParentKey string
+	Extensions           bool
+}
+
+// CheckRawInput judges the attachments of attachment-only connector input:
+// the source attachment (key and role source) first, then, when companions
+// are allowed, at most MaxCompanions attachments with role companion and
+// distinct keys. None has a parent or Part extensions.
+func CheckRawInput(attachments []RawInputAttachment, companions bool) error {
+	if len(attachments) == 0 || attachments[0].Key != "source" || attachments[0].Role != "source" {
+		return violation(ErrUnsupported, "attachment-only input starts with one attachment with key and role source")
+	}
+	if !companions && len(attachments) > 1 {
+		return violation(ErrUnsupported, "attachment-only input requires exactly one source attachment; companion attachments need Plugin API 0.26.0")
+	}
+	if len(attachments) > 1+MaxCompanions {
+		return violation(ErrUnsupported, "attachment-only input carries at most %d companion attachments", MaxCompanions)
+	}
+	seen := map[string]bool{}
+	for i, at := range attachments {
+		if at.ParentKey != "" || at.Extensions {
+			return violation(ErrUnsupported, "attachment %q of attachment-only input has a parent or Part extensions", at.Key)
+		}
+		if i > 0 && (at.Role != CompanionRole || at.Key == "" || at.Key == "source" || seen[at.Key]) {
+			return violation(ErrUnsupported, "attachment %d of attachment-only input must have role companion and its own key", i)
+		}
+		seen[at.Key] = true
+	}
+	return nil
 }
 
 // Withdrawal is an absorbing command that fences a Record identity. It shares
@@ -442,6 +487,9 @@ func (s Service) accept(ctx context.Context, scope corpus.Scope, c Command, reve
 	}
 	switch c.Content.Kind {
 	case "text":
+		if len(c.Companions) > 0 {
+			return Receipt{}, ErrUnsupported
+		}
 		// Inline text cannot assert Blob provenance; only verified references may.
 		if ids, ok := c.Provenance["source_blob_ids"].([]any); ok && len(ids) > 0 {
 			return Receipt{}, ErrUnsupported
@@ -457,9 +505,22 @@ func (s Service) accept(ctx context.Context, scope corpus.Scope, c Command, reve
 			if c.Provenance == nil {
 				c.Provenance = map[string]any{}
 			}
-			c.Provenance["source_blob_ids"] = []any{c.Content.BlobID}
+			ids := []any{c.Content.BlobID}
+			companions, err := s.verifyCompanions(ctx, scope.Organization, c.Companions)
+			if err != nil {
+				return Receipt{}, err
+			}
+			for _, p := range companions {
+				ids = append(ids, p.Content.BlobID)
+			}
+			c.Companions = companions
+			c.Provenance["source_blob_ids"] = ids
 			c.Content = Text{Kind: "blob", BlobID: c.Content.BlobID, MediaType: c.Content.MediaType, BlobSHA256: checksum}
 			break
+		}
+		if len(c.Companions) > 0 {
+			// Only a normalizer publishes companions; the built-in text path has none.
+			return Receipt{}, ErrUnsupported
 		}
 		verified, err := s.resolveBlob(ctx, scope.Organization, c.Content)
 		if err != nil {
@@ -473,6 +534,9 @@ func (s Service) accept(ctx context.Context, scope corpus.Scope, c Command, reve
 	case "manifest":
 		if c.Manifest == nil {
 			return Receipt{}, ErrInvalid
+		}
+		if len(c.Companions) > 0 {
+			return Receipt{}, ErrUnsupported
 		}
 		if err := s.validateManifest(ctx, scope.Organization, c.Manifest); err != nil {
 			return Receipt{}, err
@@ -705,6 +769,50 @@ func (s Service) validateSourceBlobIDs(ctx context.Context, org string, provenan
 		}
 	}
 	return nil
+}
+
+// verifyCompanions checks the companions of a routed blob command: at most
+// MaxCompanions Blob Parts with role companion, distinct keys other than
+// source, and verified same-Organization Blobs whose checksums it records.
+func (s Service) verifyCompanions(ctx context.Context, org string, companions []Part) ([]Part, error) {
+	if len(companions) == 0 {
+		return nil, nil
+	}
+	if len(companions) > MaxCompanions {
+		return nil, ErrUnsupported
+	}
+	out := make([]Part, len(companions))
+	seen := map[string]bool{"source": true}
+	for i, p := range companions {
+		if p.Key == "" || seen[p.Key] || p.Role != CompanionRole || p.ParentKey != "" || len(p.Extensions) > 0 || p.Content.Kind != "blob" {
+			return nil, ErrInvalid
+		}
+		seen[p.Key] = true
+		checksum, err := s.verifyPartBlob(ctx, org, p.Content)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = Part{Key: p.Key, Role: CompanionRole, Content: Text{Kind: "blob", BlobID: p.Content.BlobID, MediaType: p.Content.MediaType, BlobSHA256: checksum}}
+	}
+	return out, nil
+}
+
+// StillVerifiedCompanions returns the companions that are still the verified
+// Blobs accepted with them, for a path that publishes them without a
+// normalizer. An outage is an error; an unverified companion is left out.
+func (s Service) StillVerifiedCompanions(ctx context.Context, org string, companions []Part) ([]Part, error) {
+	var out []Part
+	for _, p := range companions {
+		checksum, err := s.verifyPartBlob(ctx, org, p.Content)
+		if errors.Is(err, ErrUnverifiedBlob) || err == nil && checksum != p.Content.BlobSHA256 {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, p)
+	}
+	return out, nil
 }
 
 // verifyPartBlob preserves a verified same-Organization Blob reference without
@@ -1280,7 +1388,8 @@ func (s Service) resolveRelations(ctx context.Context, scope corpus.Scope, relat
 // while publication uses the durable normalizer output instead.
 func ManifestFor(c Command) Manifest {
 	if c.Content.Kind == "blob" {
-		return Manifest{Kind: "manifest", Parts: []Part{{Key: "source", Role: "source", Content: c.Content}}}
+		// Companions are submitted input too: they belong to the identity.
+		return Manifest{Kind: "manifest", Parts: append([]Part{{Key: "source", Role: "source", Content: c.Content}}, c.Companions...)}
 	}
 	if c.Manifest != nil {
 		m := *c.Manifest
@@ -1722,6 +1831,12 @@ func (s Service) routedManifest(ctx context.Context, work *Work) (Manifest, *Nor
 	if BuiltinRefusal(err) {
 		return ManifestFor(c), nil, &Diagnostic{Code: CodeNormalizerUnrouted, Message: fmt.Sprintf("No normalizer route handles %q any more and the built-in text path cannot read this Blob.", c.Content.MediaType)}, nil
 	}
+	if err != nil {
+		return m, nil, nil, err
+	}
+	// The built-in path describes no Companion: each is published bare.
+	companions, err := s.StillVerifiedCompanions(ctx, work.Organization, c.Companions)
+	m.Parts = append(m.Parts, companions...)
 	return m, nil, nil, err
 }
 

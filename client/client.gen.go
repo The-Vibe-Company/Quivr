@@ -2647,7 +2647,7 @@ type MonitoringReferences struct {
 	SubscriptionVersionId string             `json:"subscription_version_id"`
 }
 
-// NormalizationProvenance Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob.
+// NormalizationProvenance Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob, followed by its Companion Blobs (ADR 0011).
 type NormalizationProvenance struct {
 	Contribution NormalizationProvenanceContribution `json:"contribution"`
 
@@ -2958,7 +2958,7 @@ type ProjectionRebuildResult struct {
 
 // Provenance defines model for Provenance.
 type Provenance struct {
-	// Normalization Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob.
+	// Normalization Engine-owned record of the external normalizer invocation whose output a Record Version publishes. Present only on read; a submission that sets it is rejected. producer and producer_version keep naming the acquirer, and source_blob_ids keeps the input Blob, followed by its Companion Blobs (ADR 0011).
 	Normalization   *NormalizationProvenance `json:"normalization,omitempty"`
 	Producer        *string                  `json:"producer,omitempty"`
 	ProducerVersion *string                  `json:"producer_version,omitempty"`
