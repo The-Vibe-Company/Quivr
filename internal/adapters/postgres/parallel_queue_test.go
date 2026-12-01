@@ -312,8 +312,8 @@ func TestParallelQueueProducersStayAvailableUntilBoundedDrain(t *testing.T) {
 	if err != nil || more {
 		t.Fatalf("dirty page did not drain: more=%v err=%v", more, err)
 	}
-	if calls := statements.take(dirtyLedger)[0]; calls == 0 || calls > 2 {
-		t.Fatalf("dirty ledger statements for three Records=%d, want 1–2", calls)
+	if calls := statements.take(dirtyLedger)[0]; calls != 2 {
+		t.Fatalf("dirty ledger statements for three Records=%d, want 2", calls)
 	}
 
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM parallel_queue_observations WHERE revision<>applied_revision`).Scan(&revision); err != nil {

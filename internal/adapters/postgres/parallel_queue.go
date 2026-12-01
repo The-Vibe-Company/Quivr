@@ -228,7 +228,7 @@ func reconcileParallelQueueRecords(ctx context.Context, tx pgx.Tx, dirty []paral
 	}
 	batch := &pgx.Batch{}
 	if len(metricKeys) > 0 {
-		batch.Queue(forceParallelQueueSQL(reconcileQueueMetricKeysSQL), parallelQueueMetricArgs(metricKeys)...)
+		batch.Queue(forceParallelQueueSQL(reconcileQueueMetricKeysSQL), queueMetricArgs(metricKeys)...)
 	}
 	queueCorpusRecordObservations(batch, orgs, records)
 
@@ -339,15 +339,4 @@ func collectParallelQueueMetricKeys(ctx context.Context, tx pgx.Tx, organization
 		keys = append(keys, key)
 	}
 	return keys, rows.Err()
-}
-
-func parallelQueueMetricArgs(keys []queueMetricKey) []any {
-	sources := make([]string, len(keys))
-	orgs := make([]string, len(keys))
-	ids := make([]string, len(keys))
-	sequences := make([]int64, len(keys))
-	for i, key := range keys {
-		sources[i], orgs[i], ids[i], sequences[i] = key.source, key.org, key.id, key.sequence
-	}
-	return []any{sources, orgs, ids, sequences}
 }

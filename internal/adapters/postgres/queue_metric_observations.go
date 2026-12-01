@@ -305,14 +305,7 @@ func observeQueueMetricKeysForced(ctx context.Context, tx pgx.Tx, keys []queueMe
 		return nil
 	}
 	batch := &pgx.Batch{}
-	sources := make([]string, len(keys))
-	orgs := make([]string, len(keys))
-	ids := make([]string, len(keys))
-	sequences := make([]int64, len(keys))
-	for i, key := range keys {
-		sources[i], orgs[i], ids[i], sequences[i] = key.source, key.org, key.id, key.sequence
-	}
-	args := []any{sources, orgs, ids, sequences}
+	args := queueMetricArgs(keys)
 	batch.Queue(forceParallelQueueSQL(seedQueueMetricStripesSQL), args...)
 	batch.Queue(forceParallelQueueSQL(lockQueueMetricStripesSQL), args...)
 	batch.Queue(forceParallelQueueSQL(reconcileQueueMetricKeysSQL), args...)
@@ -327,19 +320,20 @@ func queueMetricObservations(batch *pgx.Batch, keys []queueMetricKey) {
 	if len(keys) == 0 {
 		return
 	}
+	args := queueMetricArgs(keys)
+	batch.Queue(seedQueueMetricStripesSQL, args...)
+	batch.Queue(lockQueueMetricStripesSQL, args...)
+	batch.Queue(reconcileQueueMetricKeysSQL, args...)
+	batch.Queue(markParallelQueueMetricKeysSQL, args...)
+}
+
+func queueMetricArgs(keys []queueMetricKey) []any {
 	sources := make([]string, len(keys))
 	orgs := make([]string, len(keys))
 	ids := make([]string, len(keys))
 	sequences := make([]int64, len(keys))
 	for i, key := range keys {
-		sources[i] = key.source
-		orgs[i] = key.org
-		ids[i] = key.id
-		sequences[i] = key.sequence
+		sources[i], orgs[i], ids[i], sequences[i] = key.source, key.org, key.id, key.sequence
 	}
-	args := []any{sources, orgs, ids, sequences}
-	batch.Queue(seedQueueMetricStripesSQL, args...)
-	batch.Queue(lockQueueMetricStripesSQL, args...)
-	batch.Queue(reconcileQueueMetricKeysSQL, args...)
-	batch.Queue(markParallelQueueMetricKeysSQL, args...)
+	return []any{sources, orgs, ids, sequences}
 }
