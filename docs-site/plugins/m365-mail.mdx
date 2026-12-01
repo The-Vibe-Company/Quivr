@@ -24,7 +24,8 @@ Collect messages and attachments from one folder in a Microsoft 365 mailbox, inc
 
 - Ask a tenant admin for the directory ID and a Microsoft Entra app registration with app-only `Mail.Read` access to the target mailbox. Follow the [Microsoft 365 setup guide](/guides/connect-a-source#microsoft-365-steps) to scope access in Exchange Online.
 - Get the application client ID and either a client secret or a certificate and its RSA private key. Register the public certificate on the Entra app.
-- Have a collection (a Corpus in the API), a key with `connectors:read` and `connectors:write` for it, and a Quivr deployment configured to store source credentials.
+- Have a collection (a Corpus in the API) and an API key with `connectors:read`, `connectors:write`, `content:read` and `search:query` for it.
+- Set `credential_key` in your Quivr deployment so it can store the application credential.
 
 ## Enable it
 

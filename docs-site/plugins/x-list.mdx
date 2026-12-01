@@ -24,7 +24,8 @@ Collect posts from one X list. Start with scheduled checks, or enable webhook de
 
 - Get the list's numeric ID and an X API bearer token with access to it.
 - For webhooks, you also need the X app's consumer secret, access to X Filtered Stream webhooks, and a public Quivr URL reachable by X.
-- Have a collection (a Corpus in the API) and a key with `connectors:read` and `connectors:write` for it.
+- Have a collection (a Corpus in the API) and an API key with `connectors:read`, `connectors:write`, `content:read` and `search:query` for it.
+- Set `credential_key` in your Quivr deployment so it can store the X credential.
 
 ## Enable it
 
@@ -57,12 +58,13 @@ To switch an existing polling instance, [disable it](/guides/connect-a-source#di
 
 ## What it produces
 
-A post becomes a record with searchable text and metadata such as author, date and post URL when available. An edit updates the same record. The plugin periodically rechecks recent posts and withdraws a tracked post when X reports that it was deleted or made private.
+A post becomes a record with searchable text and metadata such as author, date and post URL when available. An edit creates a new version of the same record. The plugin periodically rechecks recent posts and withdraws a tracked post when X reports that it was deleted or made private.
 
 ## Limits and troubleshooting
 
 | Symptom | What to check |
 | --- | --- |
+| `503 credentials_unavailable` at setup | Configure the deployment's `credential_key` before depositing the X credential. |
 | `unauthorized` on the first poll | Check the bearer token. Depositing it does not test access to X. |
 | `invalid_config` with a backfill | Check the timestamp against the seven-day limit. |
 | A deleted post remains | Rechecks cover up to 2,000 tracked posts within the configured window, which defaults to 24 hours. |

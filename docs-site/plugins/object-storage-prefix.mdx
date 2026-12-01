@@ -24,7 +24,8 @@ Collect individual files under a prefix in an S3-compatible bucket. The plugin c
 
 - Have a bucket, its signing region and a prefix (the start of an object key, such as `feed/`).
 - Deposit an instance credential with `access_key_id` and `secret_access_key`. Include `session_token` for temporary credentials. Give it permission to list the prefix and read its objects. The plugin does not read ambient AWS credentials.
-- Choose a collection (a Corpus in the API) and make sure Quivr can read the file formats you want to collect.
+- Choose a collection (a Corpus in the API) and make sure Quivr can read the file formats you want to collect. Use an API key with `connectors:read`, `connectors:write`, `content:read` and `search:query` for the collection.
+- Set `credential_key` in your Quivr deployment so it can store the storage credential.
 
 Only this source plugin uses the storage credential to read the bucket. Plugins that read file formats receive temporary Quivr-signed links to the verified files.
 
