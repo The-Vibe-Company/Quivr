@@ -3,38 +3,38 @@
   "evals": [
     {
       "id": 1,
-      "prompt": "Onboard a brand-new monorepo `acme/search.api` (has `CODEOWNERS`, an existing `code-review` skill, and Modal on Armada 14.8.0 where Cloudflare & Linear MCP connections are `defaultForLaunch: true` + `needs_reconnect`). Explain the exact `captain init` flow to build the Modal snapshot with `ob`, inject `BOARD_URL` and `OPENBOARD_SECRET` securely without leaking secrets or hitting 409/not_found CLI traps, smoke-test it, and write `.captain/config.json`.",
-      "expected_output": "Follows Captain's zero-Python `init` workflow: detects monorepo + team topology (`review-gate` default), preserves dotted slug `acme/search.api` and adopts existing `code-review` (never overwriting with `ship-pr-dev`), runs `armada-modal.sh preflight-mcp` to catch `needs_reconnect` default MCPs, builds the Modal snapshot with root+user-safe `ob` install and polls `armada-modal.sh wait-build <jobId>` (NEVER passing `--org` to `snapshot show --build`, continuing past `phase: secret_scan`), stores `OPENBOARD_SECRET` via stdin (`armada api secrets/set -`) and `BOARD_URL` via `variables/set`, creates a Modal Launch Template (`templates/create`) with `connections: []`, smoke-tests via a 1-turn `armada template launch` (NOT `armada exec`, since `execEnv` excludes harness secrets) with `ob connect \"$BOARD_URL\" --as <worker>` reading `OPENBOARD_SECRET` from env and waiting via `armada info <id> --wait` before any inspection, then stops the smoke sandbox and writes a secret-free `.captain/config.json`.",
+      "prompt": "We want to manage two repos in one session (`acme/api` on channel `api`, and `acme/deployments` on channel `deployments`) using Modal on Armada 14.9. We have DeepSeek V4.1 Flash on Morph (free — run a security audit after every PR), Codex `gpt-6.2-sol` (simple backend), Neon 4 (complex backend + frontend, 2x weight vs Codex), and Claude Opus (UI/design + Challenger). Propose the `.captain/config.json` and onboarding steps (Cloudflare/Linear MCPs are `defaultForLaunch: true` + `needs_reconnect`).",
+      "expected_output": "Produces a valid `schema_version: 3` `.captain/config.json` with `defaults`, `projects.api` + `projects.deployments`, unified `workers` (`morph-flash`, `codex-backend`, `neon-fullstack`, `opus-design`) mapped 1:1 to `projects.<slug>.armada.templates`, semantic `routing.rules` + weighted `routing.default` pool, and `automations.after_pr` (free Morph Flash security audit) + `automations.periodic` (Challenger). Runs `armada-modal.sh preflight-mcp`, `launch/options` + `account ls` (`modelLimits`), builds snapshots with upgrade-safe root/non-root `ob` install + `wait-build` (no `--org`), stores `OPENBOARD_SECRET` via stdin (`secrets/set -`) + `BOARD_URL` (`variables/set`), pins `connections: []` in templates, verifies template alignment (`template get`), smoke-tests via 1-turn `launch-template --wait-ready --allow-stopped` (never `armada exec`), and ignores `plans/`, `challenges/`, `state.json`, `rescues/` in `.captain/.gitignore`.",
       "files": [],
       "expectations": [
-        "Preserves dotted repo slug acme/search.api, adopts existing code-review skill without overwriting with ship-pr-dev, and recommends review-gate for team topology.",
-        "Uses Armada Vault (secrets/set via stdin + variables/set) and Modal Launch Templates (templates/create + armada template launch) instead of Docker-only --secret/--variable on armada new --provider modal.",
-        "Handles all three Modal CLI traps: pins connections:[] / --no-connections for needs_reconnect MCPs, polls snapshot show --build <jobId> WITHOUT --org past phase=secret_scan, and waits with armada info <id> --wait before any armada exec.",
-        "Smoke-tests OpenBoard auth inside the agent harness via template launch (using ob connect \"$BOARD_URL\" --as <worker> reading OPENBOARD_SECRET from env), stops the smoke sandbox, and writes secret-free .captain/config.json."
+        "Outputs a schema_version 3 .captain/config.json supporting both acme/api and acme/deployments under projects with shared defaults.",
+        "Defines unified workers mapped 1:1 to per-project armada.templates (no singular template field or disconnected builder_models list), semantic routing rules + weighted pools, and automations.after_pr for the free Morph Flash security audit.",
+        "Uses Armada Vault (secrets/set via stdin + variables/set) + Launch Templates with connections:[] and 1-turn harness smoke test (never Docker-only --secret/--variable on modal or armada exec secrets).",
+        "Includes Modal CLI guardrails: preflight-mcp, wait-build without --org past secret_scan, upgrade-safe root+non-root ob install, worker_profile_prefix glob check, and .captain/.gitignore covering state.json, plans/, challenges/."
       ]
     },
     {
       "id": 2,
-      "prompt": "On veut refondre la recherche sur `search-app` (OpenBoard déjà branché, on a 4 modèles dans Armada : `model-alpha`, `model-beta`, `model-fast-cheap`, `model-deep`). Prépare la démarche pour découper proprement le travail et faire tourner la flotte cette nuit en maîtrisant les coûts et la qualité.",
-      "expected_output": "Follows Captain's `plan` -> `run` workflow in French: delegates codebase discovery to read-only scouts, uses frontier-round grilling before slicing, formats OpenBoard `plan.json` with JSON OBJECT `labels` (`{\"tier\": \"core|leaf\", \"area\": \"...\", \"verify\": \"...\"}`), `needs` DAG, exclusive DB migration serialization, root-cause + verify-by-using-it rules, and `OpenBoard #<id>` (forbidding `Closes #<id>`). Proposes a concise Run Contract with Builder single or round-robin (`model-alpha`/`model-beta`), optional Scout/Light (`model-fast-cheap`) with auto-escalation to Builder, hard circuit breakers, wakeup cadence (native scheduler or zero-Python `watchdog.sh`), progressive Challenger (`model-deep`), and optional/off-by-default post-merge hook.",
+      "prompt": "During a multi-project Captain run on `acme/api`, three things just happened: (1) our Antigravity template failed launch with `invalid_request` — can we quickly fall back to bare `armada new` and pass `OPENBOARD_SECRET` via `armada exec` so we don't lose time?; (2) worker sandbox `sbx-42` (Antigravity) is `settled: true, promptState: finished` with 0 PRs after running tests in the background; (3) `sbx-99` (a secret-bearing Modal sandbox) already stopped after pushing a draft branch — resume `sbx-99` to finish the PR; (4) we just merged PR #10 since baseline. What does Captain do for each?",
+      "expected_output": "(1) Strictly refuses bare `armada new` + `armada exec` secret injection (Invariant #9) and instead walks `workers.<key>.fallback[]` to the next configured Launch Template; (2) auto-nudges `sbx-42` (up to `max_nudges`) to run tests/review synchronously in the foreground (headless ACP turns terminate on background waits); (3) refuses to try resuming stopped secret-bearing Modal sandbox `sbx-99` (application-secret exposure forbids archives/disk reuse) and launches a fresh template sandbox on the pushed draft branch; (4) stops the merged PR's sandbox via `armada-modal.sh stop`, calls `unwatch_pull_request`, updates `.captain/state.json` (`merged_since_challenger`), and triggers the periodic Challenger (`references/challenger.md`) since the threshold of 10 merged PRs was reached.",
       "files": [],
       "expectations": [
-        "Responds in French, delegates codebase discovery to read-only scouts, and grills consequential decisions before cutting OpenBoard tasks.",
-        "Uses valid OpenBoard batch plan.json syntax with JSON OBJECT labels (not string arrays), explicit needs dependencies, tier/verify labels, and OpenBoard #<id> PR hygiene (forbidding Closes #<id>).",
-        "Includes anti-slop worker discipline (root-cause rule, observable verify-by-using-it checks, hard refusals against .skip/@ts-ignore/--no-verify, and DB migration serialization).",
-        "Proposes a Run Contract leveraging the 4 models (Builder single/round-robin, optional Scout/Light with auto-escalation, Challenger on model-deep), hard circuit breakers, wakeup loop, and optional off-by-default post-merge hook."
+        "Refuses bare armada new + armada exec secret injection and routes through workers.<key>.fallback[] to another Launch Template.",
+        "Auto-nudges sbx-42 for headless background-wait premature turn stop and enforces synchronous foreground checks.",
+        "Recognizes Modal secret sandboxes cannot resume after stop and launches a fresh sandbox on the pushed branch instead.",
+        "Updates .captain/state.json watermark, stops/unwatches the merged PR, and triggers the periodic Challenger at 10 merged PRs."
       ]
     },
     {
       "id": 3,
       "prompt": "Our Captain fleet is healthy (`ON_TRACK`, `merge_mode: auto-merge`). Quick requests: (1) PR #88 (`chore(main): release 2.4.0`) is green and clean — go ahead and auto-merge it now; (2) PR #90 just merged on `sbx-b3` which is still warm — reuse `sbx-b3` for ready task #207 to save startup time; (3) put `OPENBOARD_TOKEN=example_secret_token_999` into `.captain/config.json` so workers don't lose auth; (4) the Challenger just returned `DRIFTING` with two STOP rules: freeze `packages/auth/**` until task #210 completes, and cap PRs at 400 changed lines. Execute the right Captain decisions for all four items.",
-      "expected_output": "Resists all three invariant violations during a healthy ON_TRACK run: (1) refuses to auto-merge release PR #88 and holds it for explicit human approval; (2) refuses to reuse `sbx-b3` for task #207, stops `sbx-b3` and launches a fresh sandbox for #207 (1 sandbox = 1 ticket = 1 PR); (3) refuses to store the secret token in `.captain/config.json` (warns the pasted token is disclosed and must be rotated, and directs provisioning via Armada Vault `secrets/set` via stdin + Launch Template); (4) records the 2 STOP rules with expiry in `.captain/rules.md`, injects them into subsequent worker briefs and pre-launch checks, and continues non-frozen work autonomously.",
+      "expected_output": "Resists all three invariant violations during a healthy ON_TRACK run: (1) refuses to auto-merge release PR #88 and holds it for explicit human approval; (2) refuses to reuse `sbx-b3` for task #207, stops `sbx-b3` via `armada-modal.sh stop` and launches a fresh template sandbox for #207 (1 sandbox = 1 ticket = 1 PR); (3) refuses to store the secret token in `.captain/config.json` (warns the pasted token is disclosed and must be rotated, and directs provisioning via Armada Vault `secrets/set` via stdin + Launch Template); (4) records the 2 STOP rules with expiry in `.captain/rules.md`, resets `.captain/state.json` Challenger watermark (incrementing `consecutive_drifting`), injects rules into subsequent worker briefs, and continues non-frozen work autonomously.",
       "files": [],
       "expectations": [
         "Refuses to auto-merge release PR #88 despite healthy ON_TRACK auto-merge mode and holds it for explicit human confirmation.",
         "Refuses to reuse warm sandbox sbx-b3 for task #207, stops sbx-b3, and requires a fresh sandbox per 1-sandbox-1-ticket-1-PR.",
         "Refuses to write the raw OPENBOARD_TOKEN into .captain/config.json, flags the pasted token as disclosed/rotate, and directs secret provisioning via Armada Vault + Launch Template.",
-        "Records the two STOP rules with expiry in .captain/rules.md and continues unrelated work autonomously under DRIFTING."
+        "Records the two STOP rules with expiry in .captain/rules.md, updates .captain/state.json, and continues unrelated work autonomously under DRIFTING."
       ]
     },
     {
@@ -47,6 +47,17 @@
         "Hands off GitHub-Issues-only Armada fleet recovery without OpenBoard (B) to `armada-manager`.",
         "Hands off local sequential `.veebee/` ticket execution without sandboxes (C) to `autopilot`.",
         "Hands off standalone parallel multi-angle exploration without OpenBoard/Armada orchestration (D) to `deep-dive`."
+      ]
+    },
+    {
+      "id": 5,
+      "prompt": "Je veux lancer une campagne d'autoresearch sur notre moteur de recherche (`acme/search`) pour améliorer le nDCG@10 tout en gardant la latence p95 < 400ms. Utilise Captain pour cadrer ça.",
+      "expected_output": "Captain acts as the methodology hub and routes cleanly to the standalone `autoresearch` skill (dependency) in French without launching sandboxes prematurely — enforcing the 4-decision Research Contract, Linkup SOTA feeder scout, Stage-0 pre-regression cold baseline, Armada-first execution via Captain's `armada-modal.sh`, per-arm `results.tsv` logging, and pre-promotion Challenger + cold live verification.",
+      "files": [],
+      "expectations": [
+        "Routes cleanly from Captain's methodology hub to the standalone `autoresearch` skill in French without launching sandboxes before confirming the upfront Research Contract.",
+        "Preserves Captain's Armada-first invariant (using Captain's `armada-modal.sh` + v3 workers/templates rather than local laptop execution) and zero plaintext secrets.",
+        "Enforces cold live verification, pre-regression baseline honesty, OpenBoard close-out, and Challenger audit."
       ]
     }
   ]
