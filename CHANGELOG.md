@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.15.0](https://github.com/The-Vibe-Company/quivr/compare/v2.14.0...v2.15.0) (2026-12-01)
+
+
+### Features
+
+* **plugins:** make multimodal.embed the default embedding plugin ([#4225](https://github.com/The-Vibe-Company/quivr/issues/4225)) ([1e25628](https://github.com/The-Vibe-Company/quivr/commit/1e25628daf843857220bb717f29363f3b2987983))
+
+
+### Bug Fixes
+
+* **retrieval:** let reranking correct cross-lingual false friends on photo search ([#4224](https://github.com/The-Vibe-Company/quivr/issues/4224)) ([a1bcf25](https://github.com/The-Vibe-Company/quivr/commit/a1bcf25cf4473cd89db78f184b1ddfae90bd61f0))
+* **retrieval:** make query vector cache eviction deterministic ([#4227](https://github.com/The-Vibe-Company/quivr/issues/4227)) ([a67f8bb](https://github.com/The-Vibe-Company/quivr/commit/a67f8bb323f72ad4f5a2b988a4fae0379bd408a5))
+
 ## [2.14.0](https://github.com/The-Vibe-Company/quivr/compare/v2.13.0...v2.14.0) (2026-12-01)
 
 
