@@ -143,7 +143,7 @@ class PagesTest(unittest.TestCase):
 
     def test_the_repository_guides_are_readable(self):
         # Authoring errors surface in make test on any platform, before the Linux-only replay.
-        self.assertIn('docs-site/quickstart.mdx', guides.pages())
+        self.assertIn('docs-site/get-started/first-search.mdx', guides.pages())
 
     def test_a_site_page_marks_its_blocks_with_mdx_comments(self):
         mdx = page("{/* runnable retry */}", "'''bash", 'printf \'{"id": "a"}\'', "'''", '',

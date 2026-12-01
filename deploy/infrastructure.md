@@ -1,7 +1,7 @@
 # Shared infrastructure settings
 
 `deploy/infrastructure.json` is the source of truth for portable Compose and Railway settings. It contains no credentials or deployment selectors.
-`small` is the conservative default. `large` is an unbenchmarked starting point for object-heavy imports. For a separate index VM, follow [Run the vector index on a dedicated host](../docs-site/run-quivr/dedicated-vector-host.mdx). Use `python3 deploy/vector-host/azure.py --reconcile` with the existing host's deployment arguments to apply the current declaration. Adapter `check --vector-host [SSH_TARGET]` compares the running image, version and settings against the checkout's resolved declaration. Without a reachable observer, external settings are unknown. Reset refuses external or unverifiable endpoints before mutations.
+`small` is the conservative default. `large` is an unbenchmarked starting point for object-heavy imports. For a separate index VM, follow [Run the vector index on a dedicated host](../docs-site/operate/scale.mdx#run-the-vector-index-on-a-dedicated-host). Use `python3 deploy/vector-host/azure.py --reconcile` with the existing host's deployment arguments to apply the current declaration. Adapter `check --vector-host [SSH_TARGET]` compares the running image, version and settings against the checkout's resolved declaration. Without a reachable observer, external settings are unknown. Reset refuses external or unverifiable endpoints before mutations.
 
 ## Profiles
 
@@ -24,7 +24,7 @@ may let object writes precede vector visibility, and memtable memory multiplies 
 
 `GOMEMLIMIT` is a soft Go runtime budget, not an RSS cap. The large profile leaves about 47 GB outside its 16 GiB runtime target for file cache and other memory. Size total RAM for index data on disk + compressed vector cache and graph + runtime/import/rebuild headroom. Recheck this budget as data grows; 64 GB is a starting allocation, not a capacity guarantee. Keep RQ-8, schema disabled and the `none` vectorizer.
 
-The engine defaults RQ-8 to `rescore_limit: -1` and applies it to existing RQ-8 indexes in place. Full-precision rescoring, object fetches, and BM25 benefit from file-cache residency and storage IOPS. Prefer SSD/NVMe or provisioned random-read throughput. To disable RQ-8 rescoring, drain the old engine processes and start their replacements with `rescore_limit: 0`. See [cold-index sizing](../docs-site/run-quivr/scale-quivr.mdx#cold-index-search).
+The engine defaults RQ-8 to `rescore_limit: -1` and applies it to existing RQ-8 indexes in place. Full-precision rescoring, object fetches, and BM25 benefit from file-cache residency and storage IOPS. Prefer SSD/NVMe or provisioned random-read throughput. To disable RQ-8 rescoring, drain the old engine processes and start their replacements with `rescore_limit: 0`. See [cold-index sizing](../docs-site/operate/scale.mdx#cold-index-search).
 
 ## Declared settings
 
@@ -111,7 +111,7 @@ large), initialize monitoring, then check the active deployment:
 
 `preview` shows each service's numeric provider caps from `project.subscriptionPlanLimit.containers.memoryBytes` (bytes) and `cpu` (vCPU), separately from its configured override. `maxMemoryDescription` / `maxCpuDescription` are upgrade ceilings, not enforceable caps. Informational `provider_volume` rows show `volumeIopsLimit` (operations/s) and `volumeBpsLimit` (bytes/s) when available. `apply` checks all selected services before any variable, resource or source write. An exceeded or unknown memory/CPU cap refuses the whole apply with a service/cap diagnostic; preview reports the same refusal in `errors` with a nonzero exit. Later provider writes are not transactional.
 
-The example commands below assume a reported 32 GB cap: save this neutral override outside version control as `.scratch/provider-limits.json`. To discover your cap first, run preview without `--overrides`; adjust the example to your installation before applying. Override CPU or other services too if their declarations exceed the caps. Keeping the 16 GiB Go target at 32 GB reduces file-cache headroom; see [cold-index sizing](../docs-site/run-quivr/scale-quivr.mdx#cold-index-search):
+The example commands below assume a reported 32 GB cap: save this neutral override outside version control as `.scratch/provider-limits.json`. To discover your cap first, run preview without `--overrides`; adjust the example to your installation before applying. Override CPU or other services too if their declarations exceed the caps. Keeping the 16 GiB Go target at 32 GB reduces file-cache headroom; see [cold-index sizing](../docs-site/operate/scale.mdx#cold-index-search):
 
 ```json
 {"services":{"weaviate":{"deploy":{"resources":{"limits":{"memory":"32000000000"}}}}}}

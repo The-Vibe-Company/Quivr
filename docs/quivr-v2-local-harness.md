@@ -598,7 +598,7 @@ Every stack also pins two alert-rule plugins through the configuration's
 
 | Plugin | Subscriptions pin | Log |
 | --- | --- | --- |
-| The alerts plugin [`plugins/alerts`](../plugins/alerts/README.md) (keyword and described alerts), installed into `.scratch/plugin-sdk/venv` ([keyword](https://docs.quivr.thevibecompany.co/guides/keyword-alerts) and [described](https://docs.quivr.thevibecompany.co/guides/described-alerts) guides) | `{"plugin_id": "alerts", "version": "0.2.0"}` | `.scratch/<project>/alerts-plugin.log` |
+| The alerts plugin [`plugins/alerts`](../plugins/alerts/README.md) (keyword and described alerts), installed into `.scratch/plugin-sdk/venv` ([keyword](https://docs.quivr.thevibecompany.co/guides/alerts#keyword-alerts) and [described](https://docs.quivr.thevibecompany.co/guides/alerts#meaning-alerts) guides) | `{"plugin_id": "alerts", "version": "0.2.0"}` | `.scratch/<project>/alerts-plugin.log` |
 | The `quivr plugin init --kind subscription` template, scaffolded once as `alert-rules` in `.scratch/<project>/subscription-plugin` | `{"plugin_id": "alert-rules", "version": "0.1.0"}` | `.scratch/<project>/subscription-plugin.log` |
 
 `QUIVR_ALERTS=off make dev` leaves the keyword alerts plugin unpinned, and

@@ -6,7 +6,7 @@ keywords: ["QUIVR_CONFIG", "configuration", "keys", "destinations", "plugins", "
 
 `quivr api`, `quivr worker` and `quivr migrate` read one JSON file, whose path is in the `QUIVR_CONFIG` environment variable. Give every process the same file, except for addresses such as `probe_listen` and the queues each worker serves. `make dev` writes one for the local stack; this page lists every field. `make docs` fails when a field of the engine's configuration is missing here.
 
-In the [release image](/run-quivr/deploy#run-the-image), mount the file read-only and make it readable by UID/GID `10001`. Set `listen` and `probe_listen` to `0.0.0.0` addresses to use published container ports. `QUIVR_CONFIG` selects a file; the dedicated bindings below can supply credentials and override selected fields. The image declares `/tmp` for temporary files; a configured `log_directory` also needs a writable mount.
+In the [release image](/operate/deploy#run-the-image), mount the file read-only and make it readable by UID/GID `10001`. Set `listen` and `probe_listen` to `0.0.0.0` addresses to use published container ports. `QUIVR_CONFIG` selects a file; the dedicated bindings below can supply credentials and override selected fields. The image declares `/tmp` for temporary files; a configured `log_directory` also needs a writable mount.
 
 ## Secret bindings
 
@@ -34,7 +34,7 @@ Required fields can come from a secret binding where listed above. Existing inli
 | --- | --- | --- |
 | `worker` | no | Queues and processing slots per worker process. See [Worker queues](#worker-queues). |
 | `queue_observation` | no | Shared backlog refresh pacing. `queue_observation.refresh_interval` is a Go duration from `1s` to `60s`, default `15s`. Use the same value in every API and worker process. |
-| `corpus_stats` | no | `bootstrap_enabled` (`corpus_stats.bootstrap_enabled`) is a boolean, default `false`. Enable resumable initialization of historical document totals only after every previous API and worker has stopped; see [Initialize document totals](/run-quivr/upgrade-quivr#initialize-document-totals). |
+| `corpus_stats` | no | `bootstrap_enabled` (`corpus_stats.bootstrap_enabled`) is a boolean, default `false`. Enable resumable initialization of historical document totals only after every previous API and worker has stopped; see [Initialize document totals](/operate/upgrade#initialize-document-totals). |
 | `database_url` | yes | PostgreSQL connection URL, such as `postgres://quivr:…@db:5432/quivr?sslmode=verify-full` |
 | `postgres` | no | Connection pool sizing and transaction lifetime per process. See [PostgreSQL connections](#postgresql-connections). |
 | `cursor_key` | yes | A secret of at least 32 bytes that signs change-feed cursors. Keep it stable. |
@@ -112,7 +112,7 @@ or later. Restart processes after changing it. A timeout closes the database
 session; retry an ambiguous command with its original idempotency key. Parallel
 change publication normally waits at most the longest limit across replicas plus
 two 100 ms publisher polls. Other clients and prepared transactions can hold its
-horizon longer; inspect [journal status](/run-quivr/upgrade-quivr#enable-parallel-imports).
+horizon longer; inspect [journal status](/operate/upgrade#enable-parallel-imports).
 
 Set PostgreSQL's server `max_connections` so usable connections cover the sum of
 pool sizes across **all replicas**, other clients and deployment headroom.
@@ -158,7 +158,7 @@ Successful sensitive commands and their entries commit together. Refused command
 
 ## Logs and shutdown
 
-Engine processes write one JSON event per line to stdout. `ts` is an RFC 3339 timestamp in UTC, ending in `Z`, regardless of the host timezone. Every event includes `ts`, `level`, `msg`, `service`, `version`, `instance`, `environment`, `trace_id` and `span_id` (empty outside a trace); events within an HTTP request also include `request_id`. `service` distinguishes `quivr.api`, `quivr.worker` and `quivr.migrate`. `version` reports the distribution release, independent of API `v0` and plugin engine compatibility `0.2.0`. The startup event also includes the commit as `revision`, `api_version` and `plugin_engine_version`; [Check that it is ready](/run-quivr/deploy#check-that-it-is-ready) lists the HTTP and metric version checks. Debug events are hidden at the default `info` level. Nonempty environment overrides take precedence over the JSON file; unknown levels, malformed durations and nonpositive grace periods refuse startup.
+Engine processes write one JSON event per line to stdout. `ts` is an RFC 3339 timestamp in UTC, ending in `Z`, regardless of the host timezone. Every event includes `ts`, `level`, `msg`, `service`, `version`, `instance`, `environment`, `trace_id` and `span_id` (empty outside a trace); events within an HTTP request also include `request_id`. `service` distinguishes `quivr.api`, `quivr.worker` and `quivr.migrate`. `version` reports the distribution release, independent of API `v0` and plugin engine compatibility `0.2.0`. The startup event also includes the commit as `revision`, `api_version` and `plugin_engine_version`; [Check that it is ready](/operate/deploy#check-that-it-is-ready) lists the HTTP and metric version checks. Debug events are hidden at the default `info` level. Nonempty environment overrides take precedence over the JSON file; unknown levels, malformed durations and nonpositive grace periods refuse startup.
 
 Each completed public or probe HTTP request writes an access event with `route`, `method`, `status`, `duration_ms`, `response_size` (bytes written), `client_ip`, `api_key_id`, `error_code` and `request_id`. Routes are registered templates, with `unmatched` for unknown paths. For public requests, client IP follows the trusted proxy policy in `connector_push.trusted_proxy_cidrs`; otherwise it is the socket peer. Probe requests use the socket peer. The key ID is a 128-bit SHA-256 fingerprint of a bearer token present in the configured `keys`; it is empty for instance tokens and requests without a configured API key. No bearer token, request body, query string or arbitrary request path is logged.
 
@@ -192,7 +192,7 @@ Export runs asynchronously. A collector outage does not stop requests; the SDK's
 
 ## Outbound TLS
 
-`tls` configures `temporal`, `weaviate`, `postgres`, `s3` and `plugins` independently. All enabled TLS verifies the server certificate and name, using system roots by default, and requires TLS 1.2 or newer. There is no insecure verification mode or fallback to plaintext. [Run Quivr behind TLS](/run-quivr/tls) covers platform termination of incoming HTTPS; the engine's API and probe listeners serve plain HTTP.
+`tls` configures `temporal`, `weaviate`, `postgres`, `s3` and `plugins` independently. All enabled TLS verifies the server certificate and name, using system roots by default, and requires TLS 1.2 or newer. There is no insecure verification mode or fallback to plaintext. [Run Quivr behind TLS](/operate/install#run-quivr-behind-tls) covers platform termination of incoming HTTPS; the engine's API and probe listeners serve plain HTTP.
 
 Each dependency accepts these optional fields:
 
@@ -287,7 +287,7 @@ Composite multipart checksums, assembled from individual part checksums, also us
 
 ## Plugin pins
 
-Each item of `plugins` pins one plugin. [Pin a plugin](/run-quivr/pin) explains how to use them.
+Each item of `plugins` pins one plugin. [Pin a plugin](/operate/manage-plugins#pin-a-plugin) explains how to use them.
 
 | Field | Meaning |
 | --- | --- |
@@ -317,7 +317,7 @@ Illustrative routing with both plugins pinned:
 
 A plugin listed only for evaluation keeps its own segmentation and vector coverage. Evaluation work runs on separate activity capacity; a refusal, timeout or outage is recorded in the Version's diagnostics with the plugin id and never changes served readiness.
 
-Each serving plugin owns its distinct vector spaces and serves one of them. Search uses the spaces whose owners have served projections in the requested Corpora. A plugin serving another source format does not encode an ordinary query for a Corpus where its projections are evaluation-only. Routes, defaults and evaluation selections are stored in immutable Pipeline Plans; work keeps the plan it started with during activation and rollback. Backfill an evaluation owner's primary space on past Versions before [activating it as served](/run-quivr/upgrade-a-plugin#promote-an-evaluation-plugin). Activation and rollback require complete coverage of each returning owner's own segments; the former projection stays available for rollback. Embedding image, audio or video Parts is a separate capability.
+Each serving plugin owns its distinct vector spaces and serves one of them. Search uses the spaces whose owners have served projections in the requested Corpora. A plugin serving another source format does not encode an ordinary query for a Corpus where its projections are evaluation-only. Routes, defaults and evaluation selections are stored in immutable Pipeline Plans; work keeps the plan it started with during activation and rollback. Backfill an evaluation owner's primary space on past Versions before [activating it as served](/operate/manage-plugins#promote-an-evaluation-plugin). Activation and rollback require complete coverage of each returning owner's own segments; the former projection stays available for rollback. Embedding image, audio or video Parts is a separate capability.
 
 To measure an evaluation projection, send `evaluation_plugin` and `evaluation_space` together in `/v0/search`. The space must belong to that plugin and be carried by every requested Corpus. Omitted fields follow served routing. `GET /v0/corpora/{corpus_id}/vector-spaces` reports each owner's `total_segments` and fully covered `versions_covered`; different owners may cut the same documents differently.
 
@@ -325,7 +325,7 @@ The search protocol carries at most 16 enabled vector spaces, counting served an
 
 ## Search profiles
 
-`retrieval.coverage_refresh` is a positive Go duration, default `10s`, between background coverage refresh attempts after the previous count finishes. Shorter intervals update informational counts sooner and perform more database work. At most one count runs per process, with a one-minute bound. See [Search profiles](/run-quivr/search-profiles) for unknown and stale coverage.
+`retrieval.coverage_refresh` is a positive Go duration, default `10s`, between background coverage refresh attempts after the previous count finishes. Shorter intervals update informational counts sooner and perform more database work. At most one count runs per process, with a one-minute bound. See [Search profiles](/operate/search-profiles) for unknown and stale coverage.
 
 `retrieval.hydration_blob_cache_bytes` bounds the API's in-memory content-addressed LRU cache for immutable canonical text blobs during hydration, in bytes. Omitting it selects the `64 MiB` (`67108864`) default; `0` disables caching; values above `1 GiB` (`1073741824`) or negative values refuse startup. `QUIVR_HYDRATION_BLOB_CACHE_BYTES` overrides this setting from the environment. Cached bytes never bypass PostgreSQL authorization, current-version, quarantine, or Tombstone checks.
 
@@ -344,7 +344,7 @@ This illustrative configuration selects profiles from two installed retrieval pl
 }
 ```
 
-A deployment with one retrieval plugin and no map keeps its existing short names. Several retrieval plugins require an explicit map. Searches also accept full names directly. `GET /v0/search/profiles` lists every installed profile, its `full_name`, provider and `aliases`, including profiles without short names. Activating a new version replaces only that plugin; the map must still resolve in the new plan. [Search profiles](/run-quivr/search-profiles) explains short and full names with pictures.
+A deployment with one retrieval plugin and no map keeps its existing short names. Several retrieval plugins require an explicit map. Searches also accept full names directly. `GET /v0/search/profiles` lists every installed profile, its `full_name`, provider and `aliases`, including profiles without short names. Activating a new version replaces only that plugin; the map must still resolve in the new plan. [Search profiles](/operate/search-profiles) explains short and full names with pictures.
 
 ## Search index compression
 
@@ -463,7 +463,7 @@ cancellation cannot activate the target.
 
 ## Backfill
 
-`backfill` tunes [backfills](/run-quivr/backfill-a-vector-space). Every field is optional.
+`backfill` tunes [backfills](/operate/vector-model#fill-a-vector-space). Every field is optional.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
@@ -521,10 +521,10 @@ Each process has its own capacity. Multiple processes may serve the same queue: 
 
 Direct submissions and pushes use live. Scheduled connector acquisition defaults to live; set an instance's `work_queue` to `bulk` when creating an archive-scale source. The class is recorded on each run and accepted document, including serving publication and optional ingestion evaluation. Rebuilds, backfills and quarantine reprocessing use bulk. `backfill.rate` still paces background batches.
 
-The operator endpoint `GET /v0/admin/queues` requires a dedicated API key with only `queues:read` and `corpora: ["*"]`, distinct from API and operator keys. It reports installation-wide backlog from PostgreSQL, including accepted documents before publication and remaining rebuild, backfill and quarantine work. Processing stages deduplicate documents per queue. Rebuild and backfill waiting counts are estimates: the operation's scope minus covered/completed, skipped or quarantined versions and active operation attempts, clamped at zero. Their overlap with each other or other bulk stages can be counted more than once. Backfills use their [accepted estimate](/run-quivr/backfill-a-vector-space) until processing records the scope counter; rebuilds capture current eligible scope once in the background. Later corrections, withdrawals and coverage changes can make this scope differ from the current document set until the operation ends. These values are an autoscaling signal.
+The operator endpoint `GET /v0/admin/queues` requires a dedicated API key with only `queues:read` and `corpora: ["*"]`, distinct from API and operator keys. It reports installation-wide backlog from PostgreSQL, including accepted documents before publication and remaining rebuild, backfill and quarantine work. Processing stages deduplicate documents per queue. Rebuild and backfill waiting counts are estimates: the operation's scope minus covered/completed, skipped or quarantined versions and active operation attempts, clamped at zero. Their overlap with each other or other bulk stages can be counted more than once. Backfills use their [accepted estimate](/operate/vector-model#fill-a-vector-space) until processing records the scope counter; rebuilds capture current eligible scope once in the background. Later corrections, withdrawals and coverage changes can make this scope differ from the current document set until the operation ends. These values are an autoscaling signal.
 
 `waiting` excludes active execution leases within each term; `in_progress` counts distinct documents with live attempts, whose leases expire within 15 seconds after a dead process. Completed attempt rows are removed; expired abandoned rows are pruned in bounded batches. Paused and terminal operations and alert retries scheduled in the future are excluded. Withdrawn documents leave the processing-stage counts; an operation's estimated scope may retain them. `oldest_waiting_age_seconds` is zero when no document waits; an estimated operation term uses its creation time.
 
 API and worker processes refresh one shared PostgreSQL snapshot under an advisory lock. `queue_observation.refresh_interval` defaults to `15s` and accepts `1s`–`60s`. The interval starts after successful publication, so a slow query does not trigger an immediate repeat. Readers reuse the snapshot between publications. Failures preserve the last good observation and log once per outage. Retry delays start at the configured interval and double up to the greater of 15 seconds and that interval; at intervals of 15 seconds or longer, retries use the configured interval. Refreshes have a 30-second budget. Only a rebuild's initial scope count scans its corpus; later operation observations read scope/progress counters. API requests and metrics scrapes read two snapshot rows. A missing snapshot, one older than two refresh intervals (at least one minute), or unavailable storage makes the queue API return 503 instead of a false zero. Metrics omit unavailable queue series while preserving other metric families; configure the scaler to fail on an empty result. Oldest waiting age advances from the query's observation cutoff between publications.
 
-API and worker probe addresses export these Prometheus gauges with `queue="live"` or `queue="bulk"`: `quivr_queue_waiting_documents`, `quivr_queue_in_progress_documents`, `quivr_queue_oldest_waiting_age_seconds`. OpenTelemetry exports the same observations when enabled. Every process reads the same installation-wide snapshot; aggregate replicas with `max`, not `sum`. Keep probe addresses private. See [Scale workers on backlog](/run-quivr/deploy#scale-workers-on-backlog) to scale workers with KEDA, `quivr-autoscaler` or by hand.
+API and worker probe addresses export these Prometheus gauges with `queue="live"` or `queue="bulk"`: `quivr_queue_waiting_documents`, `quivr_queue_in_progress_documents`, `quivr_queue_oldest_waiting_age_seconds`. OpenTelemetry exports the same observations when enabled. Every process reads the same installation-wide snapshot; aggregate replicas with `max`, not `sum`. Keep probe addresses private. See [Scale workers on backlog](/operate/deploy#scale-workers-on-backlog) to scale workers with KEDA, `quivr-autoscaler` or by hand.

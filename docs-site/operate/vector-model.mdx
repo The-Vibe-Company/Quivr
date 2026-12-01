@@ -1,0 +1,248 @@
+---
+title: "Vector model"
+description: "Manage vector spaces, check backfill coverage, and move meaning alerts."
+---
+
+Quivr standardizes on EmbeddingGemma 2 (`google/embeddinggemma-2`). Use the [multimodal embedding plugin](/plugins/multimodal-embed) to configure inference and image support. The procedures below cover tuning, backfilling a vector space, and moving meaning alerts after a switch.
+
+## Know which changes need a rebuild
+
+A vector space is the coordinate system for one model's vectors. A segmentation recipe defines how the plugin cuts and prepares text. Existing collections of documents (Corpora) keep their served search generation until a rebuild prepares and activates its replacement.
+
+When replacing the served `multimodal.embed` configuration, changes fall into these groups:
+
+| Change | Effect on existing Corpora |
+| --- | --- |
+| Model, dimensions, metric, wire format, model revision or input templates | Changes vector-space identity; rebuild before serving the new vectors. |
+| Tokenizer, packing, title context, tail options or tokens per chunk | Changes the segmentation recipe; rebuild existing documents. |
+| Plugin version | Changes the recipe, even if only execution settings differ. |
+| Declared execution settings, with the same plugin id and version | Preserves the recipe and space; no rebuild for these settings alone. |
+| Search index compression | Applies to new Corpora; rebuild existing Corpora to change their index. |
+
+## Tune execution without changing the model
+
+The `multimodal.embed` manifest declares these execution-only settings:
+
+- `max_concurrent_requests`, `batch_size` and `max_batch_tokens`;
+- `request_timeout_ms`, `call_budget_ms` and `batch_wait_ms`;
+- `max_retries`, `tokenizer_processes` and `encoding_format`.
+
+An added execution key such as `tokenizer_processes` preserves the ingestion recipe when the old registration did not describe that key as semantic. The plugin id, version, semantic settings and enabled spaces must stay unchanged. If the old schema uses composition, references or wildcard constraints, the engine may be unable to prove equivalence; see [Upgrade a plugin](/operate/manage-plugins#tune-embedding-throughput).
+
+Regenerate the manifest from the exact configuration, certify it and install a new immutable registration. Proven-equivalent execution updates can replace the process at the same endpoint: pinned ingestion, rebuilds and queries use the active build while retaining their original recipe and work identity. For a semantic change, keep the old process and exact manifest reachable until its registration is `inactive`, or cancel its pinned work before retiring it.
+
+Endpoint and authentication changes are not in this execution-only list: they change the recipe and need a rebuild for existing Corpora, even if the vector-space id stays the same. Follow the [plugin configuration and upgrade procedure](https://github.com/The-Vibe-Company/quivr/blob/main/plugins/multimodal-embed/README.md#tune-throughput-without-rebuilding).
+
+Worker replicas, engine worker slots and provider concurrency are separate controls. Plan them together with the server's throughput; [Run a large import](/operate/scale#run-a-large-import) explains their combined load. [Scale Quivr](/operate/scale) explains the capacity model, tokenizer memory and overload checks.
+
+## Fill a vector space
+
+A new vector space can enter as an evaluation space of your ingestion plugin. Documents ingested from then on get vectors in it, but the ones you already have do not. A backfill fills that space for a Corpus's past documents, at low priority, and a promotion then makes search use it. You can also backfill a second plugin selected in `ingestion.evaluation`; it creates its own segments from each document's canonical Parts. See [Configuration](/reference/configuration#ingestion-routing) for the selection and [Upgrade or switch a plugin](/operate/manage-plugins#promote-an-evaluation-plugin) for promotion.
+
+### Backfill prerequisites
+
+- A version of your ingestion plugin whose manifest declares the new space, activated with it as `evaluation` and the current one as `served` (see [Upgrade or switch a plugin](/operate/manage-plugins)). The existing segments must be compatible with the evaluation space.
+- A key of the Organization that owns the Corpus with the actions `plugins:admin`, `operations:read` (to follow the backfill) and `operations:write` (to pause, resume or cancel it), in `QUIVR_OPERATOR_KEY`, and the Corpus id in `CORPUS_ID`.
+- Optional: an `input_price` on the new space in the manifest (`usd_per_million_tokens`), so the estimate shows a cost. Without it the cost is unknown.
+
+### Backfill steps
+
+<Steps>
+<Step title="Estimate it">
+
+A dry run is required. It counts the documents to fill and estimates how long it takes and what it costs:
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/admin/backfills" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  -H "Content-Type: application/json" -d @- <<EOF | jq
+{"idempotency_key": "large-model-2026", "corpus_id": "$CORPUS_ID", "dry_run": true}
+EOF
+```
+
+```json
+{"registration_id": "plugin_registration_…", "spaces": ["acme.embedder.large@1"], "versions": 12000, "segments": 48000,
+ "input_tokens": 9600000, "estimated_seconds": 6000, "duration_basis": "rate", "estimated_cost_usd": 0.2, "confirmation_required": true}
+```
+
+`registration_id` selects any ingestion registration in the active plan; omit it to use the default ingestion plugin. `spaces` defaults to that plugin's evaluation spaces; name them in `spaces` to choose. For a second plugin, documents of the source formats assigned to it in the pinned plan are in scope, including documents without that plugin's segments. Existing segments of that owner are reused. Name its primary space explicitly when preparing an owner switch. If the owner has no segments yet, the dry run estimates segments and tokens from the current served projection; completion counters use the new owner's actual cuts. To fill only part of the Corpus, add `accepted_after` or `accepted_before`: the time Quivr accepted each document. `estimated_seconds` uses the deployment's `backfill.rate`, or the recent throughput when it is slower (`duration_basis`).
+
+</Step>
+<Step title="Start it">
+
+Send the same body with `dry_run` set to `false`. When `confirmation_required` is `true`, because the cost exceeds `backfill.max_cost_without_confirmation`, add `"confirm_cost": true`:
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/admin/backfills" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  -H "Content-Type: application/json" -d @- <<EOF | jq '{operation_id, state}'
+{"idempotency_key": "large-model-2026", "corpus_id": "$CORPUS_ID", "dry_run": false, "confirm_cost": true}
+EOF
+```
+
+```json
+{"operation_id": "operation_…", "state": "queued"}
+```
+
+The answer is an Operation, Quivr's record of a long-running administrative task. The same key and body return the same Operation. Keep its id:
+
+```bash
+export OPERATION_ID=<the operation_id above>
+```
+
+</Step>
+<Step title="Follow it">
+
+```bash
+curl -s "$QUIVR_API_URL/v0/operations/$OPERATION_ID" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  | jq '{state, counters, checkpoint: .backfill.checkpoint}'
+```
+
+`counters` shows `versions_in_scope`, `versions_done`, `versions_skipped` and `segments`. One backfill of a Corpus runs at a time: another one is refused with `409 backfill_in_progress` until it ends. Pause, resume or cancel it with `POST /v0/operations/{id}/pause`, `/resume` or `/cancel`, each with an `idempotency_key` body. A paused or restarted backfill continues after its `checkpoint` and never fills a document twice.
+
+</Step>
+<Step title="Promote the space">
+
+When the Operation is `succeeded`, make search use the new space:
+
+```bash
+curl -s -X POST "$QUIVR_API_URL/v0/admin/spaces/acme.embedder.large@1/promote" -H "Authorization: Bearer $QUIVR_OPERATOR_KEY" \
+  -H "Content-Type: application/json" -d '{}' | jq
+```
+
+```json
+{"operation_id": "operation_…", "kind": "vector_space_promotion", "state": "queued", "counters": {}, "errors": [], "admin": {"target": "acme.embedder.large@1"}}
+```
+
+The promotion returns `202 Accepted` and an Operation with a `Location` header. Read `GET /v0/operations/{operation_id}` with `plugins:admin` until it succeeds or fails. Imports continue during the coverage check. On success, `admin.served_space_id` names the selected space and `admin.previous_space_id` names the one it replaced.
+
+A promotion applies to this space's owner across the deployment. Other plugins keep their served spaces. Its Operation fails with `coverage_incomplete` while some Corpus has current documents segmented by this owner without a vector in the space: backfill those Corpora first. `{"force": true}` promotes anyway, and the documents without a vector drop out of semantic results until a backfill fills them.
+
+After the promotion Operation succeeds, [move meaning alerts](#move-meaning-alerts) to the new space: alerts that match by vector meaning return `not_ready` until you do.
+
+</Step>
+</Steps>
+
+### Backfill check it worked
+
+```bash
+curl -s "$QUIVR_API_URL/v0/corpora/$CORPUS_ID/vector-spaces" -H "Authorization: Bearer $QUIVR_API_KEY" \
+  | jq '{spaces: [.items[] | {vector_space_id, role, coverage: (.coverage | {segments, total_segments, unknown: (.unknown // false), age_ms})}]}'
+```
+
+For the new space, confirm `role` is `served` and `coverage.unknown` is false. A fresh snapshot should show `segments` equal to `total_segments`, the number of segments produced by that space’s owner. Check the snapshot age in `age_ms` and confirm semantic hits name the new space in `vector_space_id`.
+
+### Fill and promote another plugin
+
+To change which plugin produces segments and vectors for a format, first fill its space, then [promote the evaluation plugin](/operate/manage-plugins#promote-an-evaluation-plugin).
+
+### Go back to the previous space
+
+Promote the former space the same way. It stayed an evaluation space and kept its vectors, so search uses it again after the promotion Operation succeeds. Then [move meaning alerts](#after-a-rollback) back to it. A promotion survives restarts, activations and rollbacks while the ingestion plugin enables both spaces. Once a plugin version stops declaring one of them, its own `spaces` settings decide again.
+
+### How a backfill runs
+
+- It runs on its own worker queue, with at most `backfill.concurrency` Versions in flight per step (default four), paced at `backfill.rate` Versions per second (see [Configuration](/reference/configuration#backfill)), so live ingestion keeps its capacity.
+- It is pinned to the Pipeline Plan active when it started, like other work, and fails with `pinned_plugin_unavailable` or `pinned_plan_stopped` rather than moving to another plugin version.
+- On its first step, the Corpus's search index starts carrying the new space, so documents ingested from then on get their vectors from live ingestion. The backfill fills only the documents that already had theirs.
+- It creates no new Version and no content event in the change feed. Documents outside its window are not touched.
+- If this plugin already has stored segments, a document it now cuts differently is skipped and counted as `skipped_segmentation_differs`: rebuild the Corpus to re-cut it (see [Write an ingestion plugin](/plugins/write-an-ingestion-plugin)). A refusal by the plugin is counted as `skipped_ingestion_refused`, and a document the plugin cannot embed within its deadline as `skipped_plugin_deadline`. Rerun the backfill to try skipped documents again.
+
+### Backfill troubleshooting
+
+| Answer | Cause | Fix |
+| --- | --- | --- |
+| `409 dry_run_required` | No dry run with this key and body | Send it with `"dry_run": true` first |
+| `409 cost_confirmation_required` | The estimate exceeds `backfill.max_cost_without_confirmation` | Add `"confirm_cost": true` |
+| `409 idempotency_conflict` | The key was used with another scope | Use a new key |
+| `409 backfill_in_progress` | Another backfill of the Corpus has not finished | Wait for it, or cancel it |
+| `409 registration_not_active` | `registration_id` is not an ingestion member of the active plan | Omit it, or activate that registration |
+| `409 rebuild_required` | The Corpus's index predates named vector spaces | Rebuild the Corpus first |
+| `422 invalid_backfill` | A space the plugin does not declare or the deployment does not enable, or an empty window | Check `spaces` and the window |
+
+## Move meaning alerts
+
+After search switches to another vector space, re-create each alert that matches by vector meaning, so its query vectors are in the same space as the documents' vectors.
+
+A Saved Query stores an alert definition; each immutable Saved Query Version fixes its query vectors. A Subscription pins one such Version and the evaluator that judges documents. Switching search does not re-encode those vectors or move those pins. Vectors from different spaces cannot be compared.
+
+### Meaning alert migration prerequisites
+
+- Search has just switched vector space: you [activated another ingestion plugin](/operate/manage-plugins#promote-an-evaluation-plugin), [promoted another space](#fill-a-vector-space) of the same plugin, or rolled either back.
+- `curl` and `jq` (`curl --version`, `jq --version`), your API address in `QUIVR_API_URL`, and a key with `monitoring:read` and `monitoring:write` in `QUIVR_ALERT_KEY`.
+- A label unique to this migration in `MIGRATION_ID`, such as the new space id followed by today's date. The requests use it only to build idempotency keys, so a later switch back to a space you used before still gets fresh keys.
+- Your application's inventory of alerts that use `meaning_check: vectors`. The API cannot list Saved Queries.
+
+<Warning>
+Migrate immediately after the switch. Until you do, these alerts return `not_ready` because the document and query vectors are in different spaces. Quivr records that result as final: it does not automatically re-check those documents when you migrate. A new Subscription Version takes effect from its commit, so documents accepted between the switch and migration can miss alerts permanently. The same gap opens after rollback; migrate immediately then too.
+</Warning>
+
+### Meaning alert migration steps
+
+<Steps>
+<Step title="Create a new Saved Query Version">
+
+For every Saved Query using `meaning_check: vectors` in the affected Corpora, create a new Version **after** search switched space. Set `SAVED_QUERY_ID` to its id from your application's alert inventory. Preserve its definition:
+
+```bash
+curl -fsS "$QUIVR_API_URL/v0/saved-queries/$SAVED_QUERY_ID" \
+  -H "Authorization: Bearer $QUIVR_ALERT_KEY" \
+  | jq --arg key "model-switch-$SAVED_QUERY_ID-$MIGRATION_ID" \
+    '{idempotency_key:$key, definition:.current_version.definition}' > query-version.json
+curl -fsS -X POST "$QUIVR_API_URL/v0/saved-queries/$SAVED_QUERY_ID/versions" \
+  -H "Authorization: Bearer $QUIVR_ALERT_KEY" -H "Content-Type: application/json" \
+  -d @query-version.json | jq '{saved_query_id, version_id}'
+```
+
+Save its returned `version_id` as `QUERY_VERSION_ID`.
+
+</Step>
+<Step title="Move each Subscription to it">
+
+For each Subscription of this Saved Query, set `SUBSCRIPTION_ID` and create a new Version, retaining its evaluator settings and optional destination:
+
+```bash
+curl -fsS "$QUIVR_API_URL/v0/subscriptions/$SUBSCRIPTION_ID" \
+  -H "Authorization: Bearer $QUIVR_ALERT_KEY" \
+  | jq --arg key "model-switch-$SUBSCRIPTION_ID-$QUERY_VERSION_ID" \
+       --arg query "$QUERY_VERSION_ID" \
+    '.current_version as $version |
+      {idempotency_key:$key, saved_query_version_id:$query, evaluator:$version.evaluator}
+      + ($version | if has("destination_id") then {destination_id} else {} end)' \
+    > subscription-version.json
+curl -fsS -X POST "$QUIVR_API_URL/v0/subscriptions/$SUBSCRIPTION_ID/versions" \
+  -H "Authorization: Bearer $QUIVR_ALERT_KEY" -H "Content-Type: application/json" \
+  -d @subscription-version.json | jq '{subscription_id, saved_query_version_id}'
+```
+
+The query Version must still be that Saved Query's current Version. Finish its Subscription migrations before creating another query Version. Replaying the same key and body returns the same Version; a changed body conflicts. Subscription edits preserve enabled state and affect future changes from their commit, without replaying past documents or rewriting existing Matches.
+
+Use your application’s inventory to include disabled Subscriptions before re-enabling them. The [Subscription API](/reference/api) requires an owner filter and lists only enabled, non-deleted items; follow all pages for each owner and list global Subscriptions separately with `owner=none`. Gather Saved Query ids from those lists or your inventory.
+
+</Step>
+<Step title="Recalibrate the threshold">
+
+Similarity scores from different vector spaces are not comparable, so the copied threshold may now catch too much or too little. Tune it on your own examples; [Meaning alerts](/guides/alerts#use-the-local-meaning-check) explains vector matching and its threshold. To apply a new value, repeat the previous step with a new idempotency key in `subscription-version.json` and the value in its `evaluator.configuration.threshold`, between 0.2 and 0.95.
+
+</Step>
+</Steps>
+
+### Meaning alert migration check it worked
+
+Read each migrated Subscription and check that `current_version.saved_query_version_id` is the new query Version:
+
+```bash
+curl -fsS "$QUIVR_API_URL/v0/subscriptions/$SUBSCRIPTION_ID" \
+  -H "Authorization: Bearer $QUIVR_ALERT_KEY" | jq '.current_version.saved_query_version_id'
+```
+
+### After a rollback
+
+The migrations do not reverse themselves. Immediately after a rollback, set a new `MIGRATION_ID` and repeat these steps.
+
+### Meaning alert migration clean up
+
+Delete the local `query-version.json` and `subscription-version.json` files. Stored alert Versions and Matches remain readable.
+
+### Meaning alert migration next
+
+- [Check vector coverage](#backfill-check-it-worked) to finish checking the switch.
+- [Upgrade an alert rule](/operate/manage-plugins#upgrade-an-alert-rule) to move alerts to a new version of the alerts plugin, a separate task.

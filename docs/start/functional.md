@@ -7,7 +7,7 @@ What Quivr does, how to run it, and how to send it content to search and monitor
 
 - [Security policy](../../SECURITY.md): report vulnerabilities privately and verify release inventories
 - [Public HTTP transport contract](../../contracts/http/v0/README.md): how the HTTP API contract is organised and checked
-- [docs-site/run-quivr/scale-quivr.mdx](../../docs-site/run-quivr/scale-quivr.mdx): capacity budgets, import lessons and incident checks for operators
+- [docs-site/operate/scale.mdx](../../docs-site/operate/scale.mdx): capacity budgets, import lessons and incident checks for operators
 
 ## Guides
 
@@ -18,8 +18,7 @@ What Quivr does, how to run it, and how to send it content to search and monitor
 - [Railway evaluation demo](../../deploy/railway/README.md): run a hosted single-node evaluation demo
 - [Scale bulk workers on Railway](../../deploy/railway/autoscaler/README.md): scale Railway bulk workers from queue backlog
 - [Rebuild Corpora from text.embed to multimodal.embed](../../deploy/railway/hosted-embeddings.md): rebuild a Corpus into the multimodal embedding space
-- [docs-site/run-quivr/dedicated-vector-host.mdx](../../docs-site/run-quivr/dedicated-vector-host.mdx): provision an authenticated index VM and rebuild it from stored content
-- [docs-site/run-quivr/single-machine.mdx](../../docs-site/run-quivr/single-machine.mdx): run a complete CPU evaluation stack from one Compose release bundle
+- [docs-site/operate/install.mdx](../../docs-site/operate/install.mdx): run a complete CPU evaluation stack from one Compose release bundle
 - [Quivr Search demo (THE-663)](../../quivr-search/README.md): the demo web app: search, sources, live feed and the admin view
 
 ## Reference

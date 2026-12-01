@@ -198,23 +198,23 @@ CERTIFIED: the engine can safely invoke this plugin (17 passed, 0 failed, 1 skip
 
 ## Check it worked
 
-[Pin the plugin](/run-quivr/pin) in your deployment, then look for the new kind:
+[Pin the plugin](/operate/manage-plugins#pin-a-plugin) in your deployment, then look for the new kind:
 
 ```bash
 curl -s "$QUIVR_API_URL/v0/connector-kinds" -H "Authorization: Bearer $QUIVR_API_KEY" | jq '[.items[].kind]'
 ```
 
-`folder_notes` is listed next to the other kinds. Create an instance as for any kind, with `"kind": "folder_notes"` and `"config": {"path": "/srv/notes"}`: see [Collect from a source](/guides/connectors).
+`folder_notes` is listed next to the other kinds. Create an instance as for any kind, with `"kind": "folder_notes"` and `"config": {"path": "/srv/notes"}`: see [Collect from a source](/guides/connect-a-source).
 
-To add the plugin to a deployment that is already running, register it with its `fixtures/` folder instead of pinning it: Quivr runs the same checks, and you activate it without a restart. See [Upgrade or switch a plugin](/run-quivr/upgrade-a-plugin).
+To add the plugin to a deployment that is already running, register it with its `fixtures/` folder instead of pinning it: Quivr runs the same checks, and you activate it without a restart. See [Upgrade or switch a plugin](/operate/manage-plugins).
 
 ## Receive data through a Quivr key
 
-[Write a push source](/plugins/push-source#choose-authentication) to declare a `quivr_key` route and implement its handler. [Operate the instance](/run-quivr/receive-pushes) for admission, retries and audit.
+[Write a push source](/plugins/push-source#choose-authentication) to declare a `quivr_key` route and implement its handler. [Operate the instance](/operate/receive-pushes) for admission, retries and audit.
 
 ## Receive data through an instance token
 
-[Write a push source](/plugins/push-source#choose-authentication) to declare an `instance_token` route. [Manage tokens](/run-quivr/receive-pushes#manage-tokens) for issuance, rotation and revocation.
+[Write a push source](/plugins/push-source#choose-authentication) to declare an `instance_token` route. [Manage tokens](/operate/receive-pushes#manage-tokens) for issuance, rotation and revocation.
 
 ## Go further
 

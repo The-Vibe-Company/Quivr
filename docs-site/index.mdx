@@ -1,12 +1,12 @@
 ---
-title: "Introduction"
+title: "Product tour"
 description: "What Quivr is, what goes in and what comes out, who runs what, and a tour of the demo."
 keywords: ["overview", "what is quivr", "search engine", "monitoring", "demo", "architecture"]
 ---
 
 Quivr is an open-source engine for content that keeps arriving: news, feeds, mailboxes, posts. It stores incoming documents, processes them in the background so you can search them, and tells you when a new document matches a topic you follow. Your application talks to it over an HTTP API.
 
-Quivr is an engine, not a finished product: it has no screens or user accounts of its own. You build what your users see, such as a newsroom tool, a media monitoring service or a research assistant, and Quivr collects, searches and watches the content underneath. A small demo app, toured [below](#tour-the-demo), shows what you can build on it.
+You build the application your users see, such as a newsroom tool, a media monitoring service or a research assistant. Quivr collects the content and powers search and alerts. A small demo app, toured [below](#tour-the-demo), shows what you can build on it.
 
 ## Quivr at a glance
 
@@ -42,7 +42,7 @@ Take one news article: _Harbour strike halts the ferry_, with the line "The harb
 | Let an AI agent answer "what happened to the ferry?" | The same passage, which the agent quotes with its source |
 | Receive a correction of the article from the feed | A new version, searchable in place of the old one. The old one stays readable, and the alert sends a follow-up saying whether the new text still matches |
 
-The requests behind each row are in [Add content](/guides/add-content), [Search](/guides/search) and [Keyword alerts](/guides/keyword-alerts).
+The requests behind each row are in [Add content](/guides/add-content), [Search](/guides/search) and [Keyword alerts](/guides/alerts#keyword-alerts).
 
 ## What you can do today
 
@@ -63,7 +63,7 @@ Add a file format, a source, a way to prepare text for meaning search or rank re
 
 ## What Quivr promises
 
-Quivr confirms a document only once it has stored it, so an outage delays processing but never loses what it confirmed. Every write can be retried safely, a correction never overwrites history, and every search result is checked against stored content and your access. [How Quivr works](/how-quivr-works) explains these promises and the parts behind them.
+Quivr confirms a document only once it has stored it, so an outage delays processing but never loses what it confirmed. Every write can be retried safely, a correction never overwrites history, and every search result is checked against stored content and your access. [How Quivr works](/overview/how-quivr-works) explains these promises and the parts behind them.
 
 ## Who runs what
 
@@ -81,7 +81,7 @@ By default, Quivr itself sends document text nowhere outside your installation: 
 ## What you need
 
 - **To see it:** nothing. The [tour](#tour-the-demo) below shows the demo app.
-- **To run it on your machine:** Linux on x86_64 or an Apple Silicon Mac, Docker, Go, Python, a few command-line tools and about 1 GB of downloads. The [Quickstart](/quickstart) takes about fifteen minutes.
+- **To run it on your machine:** Linux on x86_64 or an Apple Silicon Mac, Docker, Go, Python, a few command-line tools and about 1 GB of downloads. The [Get started guide](/get-started/launch-quivr) walks through the setup.
 - **To build on it:** a running Quivr and an API key from its operator. A key belongs to one organization, can be limited to some collections, and carries only the permissions your application needs, such as `content:write` to add documents, and `content:read` with `search:query` to search them.
 
 ## Tour the demo
@@ -104,24 +104,20 @@ The repository includes a demo web app: a small monitoring dashboard built only 
   <img src="/images/demo-admin.png" alt="The demo's admin view: a summary saying documents become searchable in under a second, and a table of recent documents with the time spent at each processing step." />
 </Frame>
 
-To run it yourself, follow the [Quickstart](/quickstart) prerequisites, install Node 22 or later, then run `make demo` from the repository and open `http://127.0.0.1:5183`. The [demo's README](https://github.com/The-Vibe-Company/quivr/tree/main/quivr-search) explains each tab.
+To run it yourself, follow the [Launch Quivr](/get-started/launch-quivr) prerequisites, install Node 22 or later, then run `make demo` from the repository and open `http://127.0.0.1:5183`. The [demo's README](https://github.com/The-Vibe-Company/quivr/tree/main/quivr-search) explains each tab.
 
 The pictured feeds and alerts are example data, and your local demo starts empty. To try it, [add a news site](https://github.com/The-Vibe-Company/quivr/tree/main/quivr-search#sources) in the Sources tab, or paste a document with **Ajouter du texte** (add a text), then [set an alert](https://github.com/The-Vibe-Company/quivr/tree/main/quivr-search#alertes).
-
-## What it does not do yet
-
-Quivr searches text only: it does not search images, audio or video, and it does not read text inside images, so scanned documents stay unsearchable (there is no OCR). It has no user accounts or quotas of its own; those belong to your application. [Known limits](/reference/known-limits) lists the rest, and [Versions and compatibility](/reference/compatibility) says what stays stable across 2.x releases.
 
 ## Next steps
 
 <CardGroup cols={3}>
-<Card title="Quickstart" icon="rocket" href="/quickstart">
-Run Quivr locally and search your first article.
+<Card title="Launch Quivr" icon="rocket" href="/get-started/launch-quivr">
+Start Quivr locally, then search your first article.
 </Card>
-<Card title="Core concepts" icon="book-open" href="/concepts">
-The few ideas you need to use the API.
+<Card title="Glossary" icon="book-open" href="/overview/glossary">
+Look up the terms used in the API.
 </Card>
-<Card title="How Quivr works" icon="gears" href="/how-quivr-works">
+<Card title="How Quivr works" icon="gears" href="/overview/how-quivr-works">
 The parts inside Quivr, the path of a document and what Quivr promises.
 </Card>
 </CardGroup>

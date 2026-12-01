@@ -40,7 +40,7 @@ created by the Quivr team.
 - **Let AI agents use it.** `quivr mcp` lets an agent search Quivr and quote what it
   finds, with the source of every passage.
 - **Use your own database.** Quivr runs with a non-superuser login on
-  [DBA-managed PostgreSQL 17](https://docs.quivr.thevibecompany.co/run-quivr/deploy#use-dba-managed-postgresql).
+  [DBA-managed PostgreSQL 17](https://docs.quivr.thevibecompany.co/operate/deploy#use-dba-managed-postgresql).
 
 Self-hosted processes accept credentials from dedicated environment variables or mounted
 files. [Secret bindings](https://docs.quivr.thevibecompany.co/reference/configuration#secret-bindings)
@@ -59,7 +59,7 @@ flowchart LR
 
 Quivr confirms a document only once it is stored, then processes it in the background:
 an outage delays processing but never loses what was confirmed. The search index can
-always be rebuilt from storage. [How Quivr works](https://docs.quivr.thevibecompany.co/how-quivr-works)
+always be rebuilt from storage. [How Quivr works](https://docs.quivr.thevibecompany.co/overview/how-quivr-works)
 explains the parts and the guarantees.
 
 ## Try it
@@ -74,13 +74,13 @@ make dev                 # start Quivr and its dependencies in Docker
 eval "$(make -s env)"    # point this shell at the API, with a local key
 ```
 
-Then follow the [Quickstart](https://docs.quivr.thevibecompany.co/quickstart): create a
+Then follow the [Run your first search](https://docs.quivr.thevibecompany.co/get-started/first-search): create a
 collection, add an article, find it by keyword and by meaning, and get alerted on a
 topic, in about fifteen minutes. `make demo` adds a web app on top, at
 http://127.0.0.1:5183 ([`quivr-search/`](quivr-search/README.md)).
 
 To install Quivr on a server from published images, without a checkout, see
-[Run Quivr on one machine](https://docs.quivr.thevibecompany.co/run-quivr/single-machine).
+[Run Quivr on one machine](https://docs.quivr.thevibecompany.co/operate/install).
 
 ## Documentation
 
@@ -88,11 +88,11 @@ Everything is on [docs.quivr.thevibecompany.co](https://docs.quivr.thevibecompan
 
 | If you want to… | Start with |
 | --- | --- |
-| Understand Quivr | [Introduction](https://docs.quivr.thevibecompany.co/), then [Core concepts](https://docs.quivr.thevibecompany.co/concepts) |
-| Build an application on it | [Quickstart](https://docs.quivr.thevibecompany.co/quickstart), then the guides under *Use Quivr* |
-| Install and operate it | [Operate a Quivr deployment](https://docs.quivr.thevibecompany.co/run-quivr/overview) |
-| Write a plugin | [How plugins work](https://docs.quivr.thevibecompany.co/plugins/overview), then [Build your first plugin](https://docs.quivr.thevibecompany.co/plugins/first-plugin) |
-| Look up an endpoint, command or setting | [Reference](https://docs.quivr.thevibecompany.co/api-reference/overview) |
+| Understand Quivr | [Product tour](https://docs.quivr.thevibecompany.co/), then [How Quivr works](https://docs.quivr.thevibecompany.co/overview/how-quivr-works) |
+| Build an application on it | [Run your first search](https://docs.quivr.thevibecompany.co/get-started/first-search), then the guides under *Guides* |
+| Install and operate it | [Install Quivr](https://docs.quivr.thevibecompany.co/operate/install) |
+| Write a plugin | [Build a plugin](https://docs.quivr.thevibecompany.co/build/overview), then [Build your first plugin](https://docs.quivr.thevibecompany.co/build/first-plugin) |
+| Look up an endpoint, command or setting | [Reference](https://docs.quivr.thevibecompany.co/reference/api) |
 
 The site's source is [`docs-site/`](docs-site/). Documentation for people changing this
 repository is listed on [the contributor start page](docs/start/contributor.md).

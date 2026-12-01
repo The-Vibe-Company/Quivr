@@ -18,8 +18,8 @@ and offers these alert kinds:
   a description, with an explicit `meaning_check: "vectors"`, `"jev"` or `"classifier"`.
 
 People writing alerts should start with the guides:
-[keyword alerts](https://docs.quivr.thevibecompany.co/guides/keyword-alerts) and
-[described alerts](https://docs.quivr.thevibecompany.co/guides/described-alerts). This README is the reference.
+[keyword alerts](https://docs.quivr.thevibecompany.co/guides/alerts#keyword-alerts) and
+[described alerts](https://docs.quivr.thevibecompany.co/guides/alerts#meaning-alerts). This README is the reference.
 
 ## Expression
 

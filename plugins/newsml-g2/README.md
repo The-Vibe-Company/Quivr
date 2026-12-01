@@ -29,7 +29,7 @@ python3 -m unittest discover -s plugins/newsml-g2/tests
 Certification prints `CERTIFIED`. `sample.json`, `message.json`, `multi-item.json`, `oversized-header.json` and `photo.json` are synthetic MIT-licensed fixtures.
 
 Run `python3 -m newsml_g2` as a separate service with required routes for both types;
-[Pin a plugin](https://docs.quivr.thevibecompany.co/run-quivr/pin) explains installation.
+[Pin a plugin](https://docs.quivr.thevibecompany.co/operate/manage-plugins#pin-a-plugin) explains installation.
 The plugin does not fetch catalog URLs, media references or provider links.
 
 ## Source identity
@@ -102,5 +102,5 @@ searchable text and the original source Blob stay intact.
 
 Text or responses over their declared budgets are refused (`text_too_large`,
 `manifest_too_large`). The ingestion plugin may apply a smaller segment budget.
-See [diagnostics and reprocessing](https://docs.quivr.thevibecompany.co/run-quivr/reprocess-quarantined-versions)
+See [diagnostics and reprocessing](https://docs.quivr.thevibecompany.co/operate/troubleshoot)
 for inspecting failures and processing them again after a fix.

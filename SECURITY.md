@@ -22,6 +22,6 @@ fix with the reporter; no response-time guarantee is offered.
 Each image published by the release security workflow has an SPDX JSON inventory
 (SBOM) attached to its digest as a signed cosign attestation and uploaded to its
 [GitHub release](https://github.com/The-Vibe-Company/quivr/releases).
-[Security of Quivr releases](https://docs.quivr.thevibecompany.co/run-quivr/security)
+[Security of Quivr releases](https://docs.quivr.thevibecompany.co/operate/security)
 explains how to locate and verify them, what scans run, and their limits.
 Older releases may predate these inventories; choose a release with SBOM assets.

@@ -51,7 +51,7 @@ class SiteRepo(Repo):
     def __init__(self, tmp):
         super().__init__(tmp, INVENTORY)
         self.write('docs/reference/cli.md', '# Command-line reference\n\n> Generated from `x`. Do not edit.\n\nSee [MCP](mcp.md) '
-                   'and [the Quickstart](https://docs.quivr.thevibecompany.co/quickstart), built from [the table](../../scripts/tool.py).\n')
+                   'and [Run your first search](https://docs.quivr.thevibecompany.co/get-started/first-search), built from [the table](../../scripts/tool.py).\n')
         self.write('docs/reference/mcp.md', '# MCP reference\n\nTools.\n')
         self.write('contracts/http/v0/openapi.yaml', 'openapi: 3.1.0\n')
         self.write('contracts/http/v0/bundle.py', BUNDLE)
@@ -69,10 +69,10 @@ class SiteRepo(Repo):
         self.write('contracts/plugins/v0/error.schema.json', json.dumps(
             {'description': 'Body of every error.', 'type': 'object', 'properties': {'code': {'type': 'string'}}}))
         self.write('internal/app/run.go', CONFIG_GO)
-        self.write('docs-site/index.mdx', '---\ntitle: "Home"\n---\n\nStart with the [Quickstart](/quickstart).\n')
-        self.write('docs-site/quickstart.mdx', '---\ntitle: "Quickstart"\n---\n\nBack [home](/).\n')
+        self.write('docs-site/index.mdx', '---\ntitle: "Home"\n---\n\nStart with [Run your first search](/get-started/first-search).\n')
+        self.write('docs-site/get-started/first-search.mdx', '---\ntitle: "Run your first search"\n---\n\nBack [home](/).\n')
         self.write('docs-site/reference/configuration.mdx', '| `database_url` | … |\n| `listen` | … |\n')
-        self.navigation(['index', 'quickstart', 'reference/configuration', 'reference/cli', 'reference/mcp',
+        self.navigation(['index', 'get-started/first-search', 'reference/configuration', 'reference/cli', 'reference/mcp',
                          'reference/plugin-manifest', 'reference/plugin-protocol'])
 
     def navigation(self, pages):
@@ -101,7 +101,7 @@ class Site(unittest.TestCase):
             site.write(tmp)
             repo.write('docs-site/orphan.mdx', '---\ntitle: "Orphan"\n---\n\nSee [the guide](/guides/missing#step) '
                        'and\n\n```\n[not a link](/nowhere)\n```\n')
-            repo.navigation(['index', 'quickstart', 'gone', 'reference/configuration', 'reference/cli', 'reference/mcp',
+            repo.navigation(['index', 'get-started/first-search', 'gone', 'reference/configuration', 'reference/cli', 'reference/mcp',
                              'reference/plugin-manifest', 'reference/plugin-protocol'])
             repo.write('docs-site/reference/configuration.mdx', '| `database_url` | … |\n')
             self.assertEqual(repo.rules(), [
@@ -120,7 +120,7 @@ class Site(unittest.TestCase):
             manifest = (out / 'reference/plugin-manifest.mdx').read_text()
             protocol = (out / 'reference/plugin-protocol.mdx').read_text()
             spec = (out / 'openapi.yaml').read_text()
-        self.assertIn('See [MCP](/reference/mcp) and [the Quickstart](/quickstart), built from the table (`scripts/tool.py`).', cli)
+        self.assertIn('See [MCP](/reference/mcp) and [Run your first search](/get-started/first-search), built from the table (`scripts/tool.py`).', cli)
         self.assertNotIn('Do not edit.', cli.split('*/}', 1)[1])  # the contributor notice stays in the repository
         self.assertIn('| `contributions.normalizer.media_types` | array of string | yes | Accepted media types. 1 to 32 items. |', manifest)
         self.assertIn('| `contributions.normalizer.timeout_ms` | integer | no | 1000 to 300000. Default `30000`. |', manifest)

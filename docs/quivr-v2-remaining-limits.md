@@ -147,4 +147,4 @@ stay visible. Remove a limit in the pull request that lifts it.
   compatibility matrix yet. Historical migrations flagged in `migrations/legacy.json`
   retain their original risks. Additive DDL can briefly delay writes while locks
   are held. Contract execution closes the application rollback window; there are
-  no down migrations. See the [upgrade guide](https://docs.quivr.thevibecompany.co/run-quivr/upgrade-quivr).
+  no down migrations. See the [upgrade guide](https://docs.quivr.thevibecompany.co/operate/upgrade).

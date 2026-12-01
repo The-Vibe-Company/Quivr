@@ -4,7 +4,7 @@ description: "Write a plugin that makes CSV files searchable row by row, certify
 keywords: ["tutorial", "normalizer", "python sdk", "quivr plugin init", "quivr plugin test"]
 ---
 
-You will write a normalizer: a plugin that turns a file into the text Parts Quivr indexes. Yours reads CSV files and makes each row a Part, so a search hit says which row it came from. You start from an empty folder, certify the plugin with `quivr plugin test`, then run it in the local Quivr from the [Quickstart](/quickstart) and search a CSV file through it. It takes about twenty minutes.
+You will write a normalizer: a plugin that turns a file into the text Parts Quivr indexes. Yours reads CSV files and makes each row a Part, so a search hit says which row it came from. You start from an empty folder, certify the plugin with `quivr plugin test`, then run it in the local stack from [Launch Quivr](/get-started/launch-quivr) and search a CSV file through it. It takes about twenty minutes.
 
 ## Before you start
 
@@ -276,7 +276,7 @@ fields and how clients use them across sources.
 A certified normalizer that Quivr calls for every CSV file, and a Record whose rows are searchable one by one. If your plugin is down, Quivr keeps the file and retries until it is back; if it raises a `TerminalError`, Quivr quarantines that Version and shows your error code in its `diagnostics`.
 
 <CardGroup cols={2}>
-<Card title="Pin a plugin" icon="pin" href="/run-quivr/pin">
+<Card title="Pin a plugin" icon="pin" href="/operate/manage-plugins#pin-a-plugin">
 Pin your plugin in a real deployment's configuration.
 </Card>
 <Card title="Plugin types" icon="shapes" href="/plugins/types">

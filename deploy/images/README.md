@@ -74,6 +74,6 @@ lock is not defined yet. Runtime images contain no compiler or package installer
 The runtime smoke script also serves as a local check for a built image.
 
 Operator pulling, configuration and signature commands live in
-[Deploy and configure Quivr](https://docs.quivr.thevibecompany.co/run-quivr/deploy).
-[Release security](https://docs.quivr.thevibecompany.co/run-quivr/security) covers SBOM verification,
+[Deploy and configure Quivr](https://docs.quivr.thevibecompany.co/operate/deploy).
+[Release security](https://docs.quivr.thevibecompany.co/operate/security) covers SBOM verification,
 nightly scans and private reporting. The Railway image switch is separate.

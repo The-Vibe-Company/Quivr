@@ -27,7 +27,7 @@ A plugin declares which Plugin API versions it supports in its manifest (`compat
 
 ## Upgrading
 
-Upgrades between 2.x releases keep your data in place: run the new `quivr migrate`, then roll the worker and the API, as [Upgrade Quivr](/run-quivr/upgrade-quivr) describes. Read each release's notes first; they name any extra step.
+Upgrades between 2.x releases keep your data in place: run the new `quivr migrate`, then roll the worker and the API, as [Upgrade Quivr](/operate/upgrade) describes. Read each release's notes first; they name any extra step.
 
 Pre-releases (`2.0.0-alpha.N`) are not covered. To move from an alpha to 2.0.0, start a fresh installation, or export your documents from the old one and send them again to the new one.
 
@@ -37,10 +37,10 @@ Everything documented on this site is stable within 2.x, except the features bel
 
 | Experimental feature | Page |
 | --- | --- |
-| Search measurements, load tests and search campaigns | [Record search measurements](/run-quivr/record-search-measurements), [Run local load tests](/run-quivr/run-local-load-tests), [Run a search campaign](/run-quivr/run-search-campaign) |
-| Re-ranking deep searches with Jev | [Re-rank deep searches with Jev](/run-quivr/rerank-with-jev) |
-| Meaning alerts judged by Jev | [Use the external classifier](/guides/described-alerts#use-the-external-classifier) |
-| The vector index on a dedicated host | [Run the vector index on a dedicated host](/run-quivr/dedicated-vector-host) |
-| The `quivr-autoscaler` binary | [The quivr-autoscaler binary](/run-quivr/deploy#the-quivr-autoscaler-binary) |
+| Search measurements, load tests and search campaigns | [Record search measurements](/operate/measure-search), [Run local load tests](/operate/measure-search#run-local-load-tests), [Run a search campaign](/operate/measure-search#run-a-search-campaign) |
+| Re-ranking deep searches with Jev | [Re-rank deep searches with Jev](/operate/search-profiles#re-rank-with-jev) |
+| Meaning alerts judged by Jev | [Use the external classifier](/guides/alerts#use-the-external-classifier) |
+| The vector index on a dedicated host | [Run the vector index on a dedicated host](/operate/scale#run-the-vector-index-on-a-dedicated-host) |
+| The `quivr-autoscaler` binary | [The quivr-autoscaler binary](/operate/deploy#the-quivr-autoscaler-binary) |
 
 [Known limits](/reference/known-limits) lists what Quivr 2.0 does not do yet.

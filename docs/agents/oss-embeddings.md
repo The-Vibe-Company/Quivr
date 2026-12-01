@@ -1,6 +1,6 @@
 # Measure open-source embeddings
 
-Compare embedding models on public samples with `oss_bakeoff.py` and its `direct_bakeoff.py` runner; operators can start with [Choose an embedding model](../../docs-site/run-quivr/choose-an-embedding-model.mdx).
+Compare embedding models on public samples with `oss_bakeoff.py` and its `direct_bakeoff.py` runner. For deployment and coverage checks, see [Vector model](../../docs-site/operate/vector-model.mdx).
 Python 3.12+ and the requirements below install the Modal CLI; paid runs need operator authentication.
 The coordinator dispatches paid runs; CI uses offline fixtures only.
 

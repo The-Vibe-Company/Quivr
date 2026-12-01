@@ -734,7 +734,7 @@ def check(root):
                 target = match.group(1) or match.group(2)
                 if not _resolves(out, target):
                     problems.append((f'{SITE}/{page}.mdx', 'site-link', f'line {number}: {target} is not a page or '
-                                     'file of the site', 'link to an existing page, such as /quickstart'))
+                                     'file of the site', 'link to an existing page, such as /get-started/first-search'))
     documented = (out / CONFIGURATION_PAGE).read_text(encoding='utf-8') if (out / CONFIGURATION_PAGE).is_file() else None
     if documented is not None:
         for file, struct, key in configuration_keys(root):

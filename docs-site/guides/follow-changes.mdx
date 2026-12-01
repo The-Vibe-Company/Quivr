@@ -42,7 +42,7 @@ In words:
 
 ## Prerequisites
 
-- A running Quivr, and `QUIVR_API_URL` and `QUIVR_API_KEY` in your shell. With the local stack, `eval "$(make -s env)"` sets them ([Quickstart](/quickstart)).
+- A running Quivr, and `QUIVR_API_URL` and `QUIVR_API_KEY` in your shell. With the local stack, `eval "$(make -s env)"` sets them ([Launch Quivr](/get-started/launch-quivr)).
 - To follow an existing collection, a key with `changes:read`, `content:read` and access to that collection. Running this page also needs `corpora:write`, `content:write` and access to all collections, to create a collection and an article.
 - `curl`, `jq` and `sed`: `command -v curl jq sed` prints a path for each.
 
@@ -101,7 +101,7 @@ export START_CURSOR=<the next_cursor above>
 
 Save this cursor before anything else. It excludes changes already committed when you started, even when publication is lagging, and keeps writes that were still in flight. Starting now skips the documents already in the collection: to follow an existing collection, take this cursor first, build your initial copy from the catalog as in [Build or rebuild your copy](#build-or-rebuild-your-copy), then follow changes from this cursor. A cursor belongs to one collection, so an app that follows several keeps one cursor for each.
 
-Parallel imports publish a complete safe prefix. On a healthy database, publication takes at most the longest configured database transaction limit (30 seconds by default) plus two 100 ms publisher polls. Outside long-running or prepared transactions, or database unavailability, can delay it. A reader waits at its cursor until publication is safe; it never skips a late lower position. Operators can inspect [publication status](/run-quivr/upgrade-quivr#enable-parallel-imports).
+Parallel imports publish a complete safe prefix. On a healthy database, publication takes at most the longest configured database transaction limit (30 seconds by default) plus two 100 ms publisher polls. Outside long-running or prepared transactions, or database unavailability, can delay it. A reader waits at its cursor until publication is safe; it never skips a late lower position. Operators can inspect [publication status](/operate/upgrade#enable-parallel-imports).
 
 ## Read what changed
 
@@ -322,7 +322,7 @@ jq -s '{documents: [.[] | {record_id, withdrawn}]}' catalog.jsonl
 
 Then read the current Version of each document, as in [Update your copy](#update-your-copy). A catalog page cursor is not a change cursor: each is refused where the other is expected. The listing is not a snapshot taken at one instant; step 3 brings the copy up to date.
 
-A rebuild restores the current state of your documents, not the notices you missed. For alerts, `GET /v0/matches?subscription_id=…` lists first matches and corrections that still match ([keyword alerts](/guides/keyword-alerts#read-what-matched)); `match.no_longer_matches` and `match.withdrawn` store no Match, so those missed notices are gone. The [catalog reference](https://docs.quivr.thevibecompany.co/api-reference/records/list-records) lists every parameter.
+A rebuild restores the current state of your documents, not the notices you missed. For alerts, `GET /v0/matches?subscription_id=…` lists first matches and corrections that still match ([keyword alerts](/guides/alerts#read-what-matched)); `match.no_longer_matches` and `match.withdrawn` store no Match, so those missed notices are gone. The [catalog reference](https://docs.quivr.thevibecompany.co/api-reference/records/list-records) lists every parameter.
 
 ### List by acceptance time
 
@@ -402,7 +402,7 @@ options returns `409 cursor_scope_changed`; malformed cursors return
 independent `observed_at` times and can change under writes. Check `complete`
 before treating missing history as final: `complete: false` and `approximate: true`
 mark partial historical initialization. Operators enable it after upgrading all
-writers, following [Initialize document totals](/run-quivr/upgrade-quivr#initialize-document-totals).
+writers, following [Initialize document totals](/operate/upgrade#initialize-document-totals).
 
 ## What the notices mean
 
@@ -490,10 +490,10 @@ Following the feed creates nothing in Quivr. The collection and the withdrawn ar
 ## Next
 
 <CardGroup cols={2}>
-<Card title="Keyword alerts" icon="bell" href="/guides/keyword-alerts">
+<Card title="Keyword alerts" icon="bell" href="/guides/alerts#keyword-alerts">
 Get notified when a new article matches a query, by webhook or through the feed.
 </Card>
-<Card title="Core concepts" icon="book-open" href="/concepts">
+<Card title="How Quivr works" icon="book-open" href="/overview/how-quivr-works">
 What the stages behind each notice mean: acceptance, word search, meaning search.
 </Card>
 </CardGroup>
