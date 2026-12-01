@@ -618,11 +618,15 @@ func fillShortDeepResults(eligible, fastPage []*recordBundle, limit, minPrefix i
 	for _, b := range eligible {
 		seen[b] = true
 	}
+	// Deep scores on the fast-page records may differ from their fast order.
+	// Keep the appended scores at or below the previous hit's score.
+	ceiling := eligible[len(eligible)-1].FinalScore
 	for _, b := range fastPage {
 		if seen[b] {
 			continue
 		}
-		b.FinalScore = min(b.FinalScore, eligible[len(eligible)-1].FinalScore)
+		ceiling = min(b.FinalScore, ceiling)
+		b.FinalScore = ceiling
 		appendExplanationTag(b, "cutoff_fill")
 		eligible = append(eligible, b)
 		if len(eligible) == limit {

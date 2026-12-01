@@ -443,18 +443,22 @@ func TestDeepCutoffFillUsesOnlyReturnedFastPage(t *testing.T) {
 	winner := &recordBundle{RecordID: "deep-hit", FinalScore: 2}
 	shared := &recordBundle{RecordID: "shared-hit", FinalScore: 1}
 	fastOnly := &recordBundle{RecordID: "fast-hit", FinalScore: 0.5}
+	nextFast := &recordBundle{RecordID: "next-fast-hit", FinalScore: 3}
 	fastCut := &recordBundle{RecordID: "fast-cut", FinalScore: 0.25}
-	fused := []*recordBundle{shared, fastOnly, fastCut}
+	fused := []*recordBundle{shared, fastOnly, nextFast, fastCut}
 
 	// A short fast page can include a shared hit and still contribute its
 	// remaining hit alongside a record that only deep kept.
-	got := fillShortDeepResults([]*recordBundle{winner, shared}, resultPage(fused, 2), 4, 0)
-	if !slices.Equal(got, []*recordBundle{winner, shared, fastOnly}) {
+	got := fillShortDeepResults([]*recordBundle{winner, shared}, resultPage(fused, 3), 5, 0)
+	if !slices.Equal(got, []*recordBundle{winner, shared, fastOnly, nextFast}) {
 		ids := make([]string, 0, len(got))
 		for _, b := range got {
 			ids = append(ids, b.RecordID)
 		}
-		t.Fatalf("expected [deep-hit shared-hit fast-hit] without fast-cut, got %v", ids)
+		t.Fatalf("expected [deep-hit shared-hit fast-hit next-fast-hit] without fast-cut, got %v", ids)
+	}
+	if got[3].FinalScore != got[2].FinalScore {
+		t.Fatalf("a filled hit with higher deep score must be clamped to its predecessor: got %v after %v", got[3].FinalScore, got[2].FinalScore)
 	}
 }
 
