@@ -53,7 +53,9 @@ const lockQueueMetricStripesSQL = `
 const reconcileQueueMetricKeysSQL = `
  WITH mode AS MATERIALIZED (SELECT ` + parallelJournalSQL + ` AS parallel),
  keys AS MATERIALIZED (SELECT k.source,k.org,k.work_id,k.sequence FROM (` + queueMetricKeyArraysSQL + `) k CROSS JOIN mode WHERE NOT mode.parallel),
- desired AS MATERIALIZED (
+ ` + reconcileQueueMetricMembershipSQL
+
+const reconcileQueueMetricMembershipSQL = `desired AS MATERIALIZED (
   SELECT k.source,k.org,k.work_id,k.sequence,r.record_id,r.accepted_at AS admitted_at,false AS erroring
   FROM keys k
   JOIN LATERAL (
@@ -268,12 +270,11 @@ const markParallelQueueMetricKeysSQL = `WITH keys AS MATERIALIZED (` + queueMetr
   FROM keys k JOIN queue_metric_items i ON (i.source,i.organization,i.work_id,i.sequence)=(k.source,k.org,k.work_id,k.sequence)
  )
  INSERT INTO parallel_queue_observations(organization,record_id,revision,changed_at,dirty_since)
- SELECT DISTINCT organization,record_id,1,clock_timestamp(),clock_timestamp() FROM records
- WHERE record_id<>'' AND ` + parallelJournalSQL + `
- ON CONFLICT(organization,record_id) DO UPDATE SET
- revision=parallel_queue_observations.revision+1,changed_at=EXCLUDED.changed_at,
- dirty_since=CASE WHEN parallel_queue_observations.revision=parallel_queue_observations.applied_revision
- THEN EXCLUDED.dirty_since ELSE parallel_queue_observations.dirty_since END`
+ SELECT organization,record_id,1,clock_timestamp(),clock_timestamp()
+ FROM (SELECT DISTINCT organization,record_id FROM records WHERE record_id<>'') keys
+ WHERE ` + parallelJournalSQL + `
+ ORDER BY organization,record_id
+` + upsertParallelQueueRevisionSQL
 
 func queueRecordMetricObservations(batch *pgx.Batch, organizations, records []string, force bool) {
 	for _, sql := range queueRecordMetricObservationSQL {

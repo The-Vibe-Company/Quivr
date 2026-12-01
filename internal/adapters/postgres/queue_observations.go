@@ -61,11 +61,14 @@ var queueRecordCanonicalObservationSQL = []string{
 // table is only active after the deployment-wide parallel journal cutover;
 // legacy writers retain their synchronous aggregate observations.
 const markParallelQueueRecordsSQL = `INSERT INTO parallel_queue_observations(organization,record_id,revision,changed_at,dirty_since)
- SELECT DISTINCT organization,record_id,1,clock_timestamp(),clock_timestamp()
- FROM unnest($1::text[],$2::text[]) keys(organization,record_id)
+ SELECT organization,record_id,1,clock_timestamp(),clock_timestamp()
+ FROM (` + queueObservationKeysSQL + `) keys
  WHERE ` + parallelJournalSQL + `
- ON CONFLICT(organization,record_id) DO UPDATE SET
-	revision=parallel_queue_observations.revision+1,changed_at=EXCLUDED.changed_at,
+ ORDER BY organization,record_id
+` + upsertParallelQueueRevisionSQL
+
+const upsertParallelQueueRevisionSQL = ` ON CONFLICT(organization,record_id) DO UPDATE SET
+ revision=parallel_queue_observations.revision+1,changed_at=EXCLUDED.changed_at,
  dirty_since=CASE WHEN parallel_queue_observations.revision=parallel_queue_observations.applied_revision
  THEN EXCLUDED.dirty_since ELSE parallel_queue_observations.dirty_since END`
 

@@ -213,45 +213,48 @@ func reconcileParallelQueueRecords(ctx context.Context, tx pgx.Tx, dirty []paral
 		return err
 	}
 
-	// Aggregate stripes are held before this batch takes queue_enrichment or
-	// corpus observation locks. Every subsequent statement has a fresh READ
-	// COMMITTED snapshot after any producer waiting on canonical state commits.
-	canonical := &pgx.Batch{}
-	queueRecordCanonicalObservations(canonical, orgs, records, true)
-	if err := tx.SendBatch(ctx, canonical).Close(); err != nil {
-		return err
-	}
+	// Keep these as separate statements in one exchange. The observation reads
+	// need fresh READ COMMITTED snapshots after the aggregate locks, and each
+	// statement sees the preceding updates before the revision is acknowledged.
+	batch := &pgx.Batch{}
+	queueRecordCanonicalObservations(batch, orgs, records, true)
+	batch.Queue(forceParallelQueueSQL(queueRecordObservationSQL[2]), orgs, records)
+	batch.Queue(reconcileParallelQueueMetricsSQL, orgs, records)
+	queueCorpusRecordObservations(batch, orgs, records)
 
-	backlog := &pgx.Batch{}
-	backlog.Queue(forceParallelQueueSQL(queueRecordObservationSQL[2]), orgs, records)
-	if err := tx.SendBatch(ctx, backlog).Close(); err != nil {
-		return err
-	}
-
-	metricKeys, err := collectParallelQueueMetricKeys(ctx, tx, orgs, records)
-	if err != nil {
-		return err
-	}
-	if len(metricKeys) > 0 {
-		metric := &pgx.Batch{}
-		metric.Queue(forceParallelQueueSQL(reconcileQueueMetricKeysSQL), parallelQueueMetricArgs(metricKeys)...)
-		if err = tx.SendBatch(ctx, metric).Close(); err != nil {
-			return err
-		}
-	}
-
-	derived := &pgx.Batch{}
-	queueCorpusRecordObservations(derived, orgs, records)
+	ackOrgs := make([]string, 0, len(dirty))
+	ackRecords := make([]string, 0, len(dirty))
+	revisions := make([]int64, 0, len(dirty))
 	for _, item := range dirty {
-		if item.revision <= 0 {
-			continue
+		if item.revision > 0 {
+			ackOrgs = append(ackOrgs, item.organization)
+			ackRecords = append(ackRecords, item.record)
+			revisions = append(revisions, item.revision)
 		}
-		derived.Queue(`UPDATE parallel_queue_observations
- SET applied_revision=$3
- WHERE organization=$1 AND record_id=$2 AND revision=$3 AND applied_revision<=$3`, item.organization, item.record, item.revision)
 	}
-	return tx.SendBatch(ctx, derived).Close()
+	if len(revisions) > 0 {
+		batch.Queue(acknowledgeParallelQueueRecordsSQL, ackOrgs, ackRecords, revisions)
+	}
+	return tx.SendBatch(ctx, batch).Close()
 }
+
+// Lock only the still-matching dirty revisions, in the same key order as
+// producers. A revision advanced during reconciliation is left for the next
+// pass. The ctid lookup bounds the update to the selected observation rows.
+const acknowledgeParallelQueueRecordsSQL = `WITH targets AS MATERIALIZED (
+ SELECT organization,record_id,revision FROM unnest($1::text[],$2::text[],$3::bigint[]) k(organization,record_id,revision)
+ ORDER BY organization,record_id OFFSET 0
+)
+UPDATE parallel_queue_observations SET applied_revision=revision
+ WHERE ctid=ANY(ARRAY(
+  SELECT d.ctid FROM targets k
+  JOIN LATERAL (
+   SELECT ctid FROM parallel_queue_observations d
+   WHERE (d.organization,d.record_id,d.revision)=(k.organization,k.record_id,k.revision)
+     AND d.applied_revision<d.revision
+   LIMIT 1 FOR UPDATE
+  ) d ON true
+ ))`
 
 func lockParallelQueueAggregates(ctx context.Context, tx pgx.Tx, organizations []string) error {
 	if _, err := tx.Exec(ctx, `INSERT INTO queue_backlog_totals(stripe,queue)
@@ -290,10 +293,9 @@ func lockParallelQueueAggregates(ctx context.Context, tx pgx.Tx, organizations [
 
 // Only pending receipts/intents can enter the metric, and prior memberships
 // supply the keys to remove. The partial indexes avoid walking terminal history.
-func collectParallelQueueMetricKeys(ctx context.Context, tx pgx.Tx, organizations, records []string) ([]queueMetricKey, error) {
-	rows, err := tx.Query(ctx, `WITH targets AS MATERIALIZED (
+const reconcileParallelQueueMetricsSQL = `WITH targets AS MATERIALIZED (
  SELECT DISTINCT organization,record_id FROM unnest($1::text[],$2::text[]) keys(organization,record_id)
-), keys AS (
+), candidate_keys AS (
  SELECT 'ingestion'::text AS source,r.organization,r.id AS work_id,0::bigint AS sequence
  FROM targets t JOIN ingestion_receipts r ON (r.organization,r.record_id)=(t.organization,t.record_id) AND r.state='pending'
  UNION ALL
@@ -310,31 +312,6 @@ func collectParallelQueueMetricKeys(ctx context.Context, tx pgx.Tx, organization
   SELECT source,organization,work_id,sequence FROM queue_metric_items
   WHERE (source,organization,record_id)=(sources.source,t.organization,t.record_id) OFFSET 0
  ) i ON true
-)
- SELECT DISTINCT source,organization,work_id,sequence FROM keys
- ORDER BY source,organization,work_id,sequence`, organizations, records)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	keys := make([]queueMetricKey, 0)
-	for rows.Next() {
-		var key queueMetricKey
-		if err = rows.Scan(&key.source, &key.org, &key.id, &key.sequence); err != nil {
-			return nil, err
-		}
-		keys = append(keys, key)
-	}
-	return keys, rows.Err()
-}
-
-func parallelQueueMetricArgs(keys []queueMetricKey) []any {
-	sources := make([]string, len(keys))
-	orgs := make([]string, len(keys))
-	ids := make([]string, len(keys))
-	sequences := make([]int64, len(keys))
-	for i, key := range keys {
-		sources[i], orgs[i], ids[i], sequences[i] = key.source, key.org, key.id, key.sequence
-	}
-	return []any{sources, orgs, ids, sequences}
-}
+), keys AS MATERIALIZED (
+ SELECT DISTINCT source,organization AS org,work_id,sequence FROM candidate_keys
+ ), ` + reconcileQueueMetricMembershipSQL

@@ -204,6 +204,8 @@ func TestParallelQueueProducersStayAvailableUntilBoundedDrain(t *testing.T) {
 	}
 	const reconcilerApplication = "parallel-queue-reconciler"
 	reconcilerConfig.ConnConfig.RuntimeParams["application_name"] = reconcilerApplication
+	statements := &rebuildStatements{}
+	reconcilerConfig.ConnConfig.Tracer = statements
 	reconcilerPool, err := pgxpool.NewWithConfig(ctx, reconcilerConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -299,11 +301,19 @@ func TestParallelQueueProducersStayAvailableUntilBoundedDrain(t *testing.T) {
 	if result.err != nil {
 		t.Fatal(result.err)
 	}
-	for result.more {
-		result.more, result.err = (postgres.QueueSnapshots{Pool: pool}).ReconcileParallelQueue(ctx, 1000)
-		if result.err != nil {
-			t.Fatal(result.err)
-		}
+	if !result.more {
+		t.Fatal("bounded drain failed to report the remaining dirty Records")
+	}
+	// The next pass commits the corrected, new and completed Records together.
+	// Its acknowledgement budget stays fixed as that page grows.
+	const acknowledgement = "UPDATE parallel_queue_observations"
+	statements.take(acknowledgement)
+	more, err := (postgres.QueueSnapshots{Pool: reconcilerPool}).ReconcileParallelQueue(ctx, 1000)
+	if err != nil || more {
+		t.Fatalf("dirty page did not drain: more=%v err=%v", more, err)
+	}
+	if calls := statements.take(acknowledgement)[0]; calls != 1 {
+		t.Fatalf("acknowledgement statements for three dirty Records=%d, want 1", calls)
 	}
 
 	if err = pool.QueryRow(ctx, `SELECT count(*) FROM parallel_queue_observations WHERE revision<>applied_revision`).Scan(&revision); err != nil {
