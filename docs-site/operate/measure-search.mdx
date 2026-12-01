@@ -24,10 +24,17 @@ For example, with your measurement files, tracking credentials, and `scipy` inst
 scripts/eval/results log baseline.json
 ```
 
-Set `BASELINE_RESULT_KEY` to the returned `result_key`. Log the candidate with a baseline reference, then set `CANDIDATE_RESULT_KEY` from its receipt:
+Copy the baseline receipt’s `result_key` into the assignment before logging the candidate:
 
 ```sh
+BASELINE_RESULT_KEY='<result_key from the baseline receipt>'
 scripts/eval/results log candidate.json --baseline "$BASELINE_RESULT_KEY"
+```
+
+Copy the candidate receipt’s `result_key` before comparing:
+
+```sh
+CANDIDATE_RESULT_KEY='<result_key from the candidate receipt>'
 scripts/eval/results compare "$CANDIDATE_RESULT_KEY" "$BASELINE_RESULT_KEY"
 ```
 

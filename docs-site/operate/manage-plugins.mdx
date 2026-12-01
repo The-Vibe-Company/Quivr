@@ -9,7 +9,7 @@ A [pin](/overview/glossary) is an entry in the startup configuration. A registra
 
 ## Pin a plugin
 
-From your [deployment](/operate/deploy), put the exact `quivr-plugin.yaml` where each Quivr process can read it. Run the matching build at an address the API and workers can reach. If the plugin reads or writes files, it must also be able to reach the file store. Keep plugin secrets in the plugin process environment.
+From your [deployment](/operate/deploy), put the exact `quivr-plugin.yaml` where each Quivr process can read it. Run the matching build at an address the API and workers can reach. If the plugin reads or writes files, it must also be able to reach the file store. For Core retrieval, configure [signed requests](/reference/plugin-protocol#signed-engine-requests). Set the engine’s `QUIVR_ENGINE_PLUGIN_KEYS` map and give the plugin its matching ring through `QUIVR_PLUGIN_SIGNING_KEYS`. Keep both in environment secrets.
 
 Add the entry to the `plugins` array in the JSON file named by `QUIVR_CONFIG`. For example, merge this pin for [Core retrieval](/plugins/core-retrieve) into your existing file and replace the address with the running plugin's address.
 
@@ -60,7 +60,7 @@ Check `GET /v0/admin/stats/plugins?window=1h` for errors and latency. For ingest
 
 A job keeps the plan it started with. A replaced registration can read `draining` while those jobs or alerts still depend on it. Check `GET /v0/admin/plugins` and retire the process once the registration is `inactive`. Keep its build and address available if you may need a rollback.
 
-For ingestion already tied to a replaced build, deterministic incompatibility or repeated invocation deadlines can exhaust `pinned_plugin_attempts`. Discovery and transport outages retry without spending that budget. See [plugin settings](/reference/configuration) and [troubleshooting](/operate/troubleshoot).
+For live imports tied to a replaced build, incompatible plugins and repeated invocation deadlines can exhaust `pinned_plugin_attempts`. Live import discovery and transport outages keep retrying. Background operations tied to an older plan can spend the same budget when a plugin that has left the active plan is unavailable. See [plugin settings](/reference/configuration) and [troubleshooting](/operate/troubleshoot).
 
 ## Roll back
 
