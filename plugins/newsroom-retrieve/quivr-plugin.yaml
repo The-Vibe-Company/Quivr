@@ -628,6 +628,10 @@ configuration:
         type: boolean
         default: false
         description: Opt-in weak_caption hint on VLM documents (false keeps the request body byte-identical; endpoints older than the hint reject the key). When true and captions are sent (rerank_multimodal_send_caption), a photo whose caption is under 80 runes (or absent) and whose title, caption, place, country, subjects, tags and author share no content word with the query (or, with rerank_multimodal_short_cap_io_runes, whose caption has at most that many runes) is flagged and the request opts in with weak_caption_image_only, so an endpoint whose MM_WEAK_CAPTION_IMAGE_ONLY ceiling allows it scores the photo on its pixels alone (mode image_only). Deploy the endpoint first.
+      rerank_photo_constraint_verification:
+        type: boolean
+        default: false
+        description: Keep the lead and contiguous query context in long text-reranker photo captions. For queries with at least three distinct content terms, score subject and descriptive constraints separately on up to eight photo candidates and use weak visual evidence to reduce their text scores.
       rerank_multimodal_aspects:
         type: boolean
         default: false

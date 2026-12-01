@@ -17,11 +17,16 @@ type surrogateOpts struct {
 	// metaHeader adds a compact [DATE] / [LOCATION] / [TOPICS] line from
 	// CommonMetadata after the title of text Records.
 	metaHeader bool
+	// photoContext keeps the lead and contiguous query context in long captions.
+	photoContext bool
 }
 
 func newSurrogateOpts(cfg configuration, query string) surrogateOpts {
-	o := surrogateOpts{snippets: cfg.RerankQuerySnippets, metaHeader: cfg.RerankMetadataHeader}
-	if o.snippets {
+	o := surrogateOpts{
+		snippets: cfg.RerankQuerySnippets, metaHeader: cfg.RerankMetadataHeader,
+		photoContext: cfg.RerankPhotoConstraintVerification,
+	}
+	if o.snippets || o.photoContext {
 		o.aspects = queryAspects(query)
 	}
 	return o
@@ -32,14 +37,21 @@ func (o surrogateOpts) enabled() bool { return o.snippets || o.metaHeader }
 // rerankDoc builds the reranker document of b like buildRerankDoc, applying
 // the enabled text refinements. Photo Records always use the photo surrogate.
 func (o surrogateOpts) rerankDoc(b *recordBundle, maxChars, photoMaxChars int, lead bool) string {
-	if !o.enabled() {
+	if !o.enabled() && !o.photoContext {
 		return buildRerankDoc(b, maxChars, photoMaxChars, lead)
 	}
 	if photoMaxChars <= 0 || photoMaxChars > maxChars {
 		photoMaxChars = maxChars
 	}
-	if photo, ok := buildPhotoSurrogate(b, photoMaxChars); ok {
+	var photoAspects []string
+	if o.photoContext {
+		photoAspects = o.aspects
+	}
+	if photo, ok := buildPhotoSurrogateWithContext(b, photoMaxChars, photoAspects); ok {
 		return photo
+	}
+	if !o.enabled() {
+		return buildRerankDoc(b, maxChars, photoMaxChars, lead)
 	}
 	if !b.HasBestSeg || maxChars <= 0 {
 		return ""
