@@ -47,6 +47,7 @@ type configuration struct {
 	LexicalK                      int     `json:"lexical_k"`
 	IncludeLead                   *bool   `json:"include_lead"`
 	CleanLexicalQuery             bool    `json:"clean_lexical_query"`
+	PhotoQueryRoutingEndpoint     string  `json:"photo_query_routing_endpoint"`
 	Fusion                        string  `json:"fusion"`
 	RRFK                          float64 `json:"rrf_k"`
 	DenseWeight                   float64 `json:"dense_weight"`
@@ -354,6 +355,12 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_endpoint must be an absolute HTTP(S) URL without embedded credentials or fragment")
 		}
 	}
+	if cfg.PhotoQueryRoutingEndpoint != "" {
+		u, err := url.Parse(cfg.PhotoQueryRoutingEndpoint)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "photo_query_routing_endpoint must be an absolute HTTP(S) URL without embedded credentials or fragment")
+		}
+	}
 	if err := validateMultimodal(&cfg); err != nil {
 		return cfg, err
 	}
@@ -493,10 +500,22 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		if err != nil {
 			return nil, err
 		}
+		if native, ok := photoTranslationLeg(req, cfg, len(reqs), lastRequest(reqs)); ok {
+			if translated := r.translatePhotoQuery(ctx, req, cfg, native.QueryText); translated != "" {
+				native.QueryText = translated
+				reqs = append(reqs, native)
+			}
+		}
 		return quivrplugin.Ask(reqs...), nil
 	}
 
 	specs, _ := round1Specs(req, cfg)
+	var native quivrplugin.CandidateRequest
+	if len(specs) > 0 {
+		native = specs[len(specs)-1].Req
+	}
+	translatedSpec, translationAllowed := photoTranslationLeg(req, cfg, len(specs), native)
+	var translatedLexical []quivrplugin.Candidate
 	var denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate
 	extraByName := map[string]*extraLeg{}
 	addExtra := func(name string, weight float64, cands []quivrplugin.Candidate) {
@@ -514,6 +533,13 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	for _, s := range req.Served {
 		if s.Round != 1 {
 			continue
+		}
+		if translationAllowed && s.RequestIndex == len(specs) && !strings.EqualFold(strings.TrimSpace(s.Request.QueryText), strings.TrimSpace(native.QueryText)) {
+			translatedSpec.QueryText = s.Request.QueryText
+			if strings.TrimSpace(translatedSpec.QueryText) != "" && requestMatchesSpec(s.Request, translatedSpec) {
+				translatedLexical = s.Candidates
+				continue
+			}
 		}
 		name := ""
 		if s.RequestIndex >= 0 && s.RequestIndex < len(specs) && requestMatchesSpec(s.Request, specs[s.RequestIndex].Req) {
@@ -560,8 +586,21 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		return rankTopBundles(bundles, req.Limit), nil
 	}
 
+	if photoRoutingEnabled(req, cfg) {
+		if len(visualDense) > 0 && (len(lexicalFull) > 0 || len(translatedLexical) > 0) {
+			cfg.routePhotoQuery(req.Query.Text)
+		}
+		if len(translatedLexical) > 0 && cfg.LexicalWeight > 0 {
+			translatedWeight := cfg.LexicalWeight
+			if len(lexicalFull) > 0 {
+				translatedWeight *= 0.75
+				cfg.LexicalWeight -= translatedWeight
+			}
+			addExtra(legLexTranslated, translatedWeight, translatedLexical)
+		}
+	}
 	extras := make([]extraLeg, 0, len(extraByName))
-	for _, name := range []string{legDenseView, legLexView} {
+	for _, name := range []string{legDenseView, legLexView, legLexTranslated} {
 		if el, ok := extraByName[name]; ok {
 			extras = append(extras, *el)
 		}
