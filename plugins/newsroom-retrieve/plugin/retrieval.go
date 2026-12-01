@@ -432,8 +432,8 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if cfg.RerankMultimodalDepthPolicy == "" {
 		cfg.RerankMultimodalDepthPolicy = multimodalDepthFixed
 	}
-	if cfg.RerankMultimodalDepthPolicy != multimodalDepthFixed && cfg.RerankMultimodalDepthPolicy != multimodalDepthDisagreement {
-		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_depth_policy must be \"fixed\" or \"disagreement\"")
+	if cfg.RerankMultimodalDepthPolicy != multimodalDepthFixed && cfg.RerankMultimodalDepthPolicy != multimodalDepthDisagreement && cfg.RerankMultimodalDepthPolicy != multimodalDepthProtectedAgreement {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_depth_policy must be \"fixed\", \"disagreement\", or \"protected_agreement\"")
 	}
 	if cfg.RerankMultimodalTopKMin < 1 || cfg.RerankMultimodalTopKMin > quivrplugin.MaxCandidateThumbnails {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", fmt.Sprintf("rerank_multimodal_top_k_min must be between 1 and %d", quivrplugin.MaxCandidateThumbnails))

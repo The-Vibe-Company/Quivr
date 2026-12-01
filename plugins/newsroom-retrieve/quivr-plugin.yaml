@@ -570,9 +570,9 @@ configuration:
         description: Send each photo's caption surrogate (the same text the text reranker sees) with its thumbnail; false scores the pixels alone.
       rerank_multimodal_depth_policy:
         type: string
-        enum: [fixed, disagreement]
+        enum: [fixed, disagreement, protected_agreement]
         default: fixed
-        description: Opt-in multimodal VLM depth routing policy. "fixed" sends up to rerank_multimodal_top_k photos inside the depth policy's reachable scored set. "disagreement" skips the VLM when fewer than 2 photos are in the scored set, and lowers the VLM cap to rerank_multimodal_top_k_min when the visual-leg and text/caption-leg top-10 Jaccard reaches rerank_multimodal_agree_jaccard and the visual top-1 z-margin reaches rerank_multimodal_agree_margin.
+        description: Opt-in multimodal VLM depth routing policy. "fixed" sends up to rerank_multimodal_top_k photos inside the depth policy's reachable scored set. "disagreement" skips the VLM when fewer than 2 photos are in the scored set, and lowers the VLM cap to rerank_multimodal_top_k_min when the visual-leg and text/caption-leg top-10 Jaccard reaches rerank_multimodal_agree_jaccard and the visual top-1 z-margin reaches rerank_multimodal_agree_margin. "protected_agreement" selects up to 8 or 12 from the fixed batch when strong overlap and visual margin agree on a caption-rich photo-only page of at most 10 results. It retains all visual reserves.
       rerank_multimodal_top_k_min:
         type: integer
         minimum: 1

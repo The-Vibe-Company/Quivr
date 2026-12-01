@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	multimodalDepthFixed        = "fixed"
-	multimodalDepthDisagreement = "disagreement"
+	multimodalDepthFixed              = "fixed"
+	multimodalDepthDisagreement       = "disagreement"
+	multimodalDepthProtectedAgreement = "protected_agreement"
 
 	defaultRerankMultimodalTopKMin       = 8
 	defaultRerankMultimodalAgreeJaccard  = 0.6
@@ -396,7 +397,51 @@ func selectMultimodalPhotos(
 			}
 		}
 	}
+	if cfg.RerankMultimodalDepthPolicy == multimodalDepthProtectedAgreement {
+		return protectedAgreementPhotos(req, cfg, out, pureVisual, reserved)
+	}
 	return out
+}
+
+// protectedAgreementPhotos narrows the fixed-policy batch only when its photo
+// head has strong independent lexical and visual support.
+func protectedAgreementPhotos(req *quivrplugin.SearchRequest, cfg configuration, photos []*recordBundle, pureVisual map[*recordBundle]float64, reserved map[*recordBundle]bool) []*recordBundle {
+	if !isImageOnlyScope(req.Scope.Modalities) || req.Limit <= 0 || req.Limit > 10 || len(photos) < 12 || !cfg.multimodalSendCaption() {
+		return photos
+	}
+	for _, photo := range photos[:10] {
+		if photoCaptionRunes(photo) < 140 {
+			return photos
+		}
+	}
+	agreement, margin := multimodalDisagreementSignals(photos, pureVisual)
+	if agreement < .50 || margin < 1.0 {
+		return photos
+	}
+	depth := 12
+	if agreement >= .80 && margin >= 1.5 {
+		depth = 8
+	}
+	// Keep every visual reserve and fill remaining slots in parent order.
+	available := depth
+	for _, photo := range photos {
+		if reserved[photo] {
+			available--
+		}
+	}
+	if available < 0 {
+		return photos
+	}
+	selected := make([]*recordBundle, 0, depth)
+	for _, photo := range photos {
+		if reserved[photo] {
+			selected = append(selected, photo)
+		} else if available > 0 {
+			selected = append(selected, photo)
+			available--
+		}
+	}
+	return selected
 }
 
 // shouldSkipMultimodal implements the opt-in conditional VLM skip
