@@ -181,6 +181,38 @@ func TestEntityGatePenalizesGenericOnlyMatches(t *testing.T) {
 	}
 }
 
+func TestEntityGateSkipLowercase(t *testing.T) {
+	head := []*recordBundle{
+		photoWithCaption("a", "A blue delivery truck by the harbour."),
+		photoWithCaption("b", "A red delivery truck by the harbour."),
+		photoWithCaption("c", "A red bicycle by the harbour."),
+	}
+	for _, mode := range []string{"single", "multi"} {
+		t.Run(mode, func(t *testing.T) {
+			base := fmt.Sprintf(`{"entity_gate_mode":%q,"entity_gate_strength":1,"entity_gate_proximity":0.35`, mode)
+			legacy, err := readConfig(json.RawMessage(base + "}"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			optIn, err := readConfig(json.RawMessage(base + `,"entity_gate_skip_lowercase":true}`))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := legacy.entityGate("red truck", head); len(got) == 0 {
+				t.Fatal("omitting the knob must retain the legacy gate")
+			}
+			if got := optIn.entityGate("red truck", head); got != nil {
+				t.Fatalf("lowercase query got penalties %v", got)
+			}
+			// A capitalized term still goes through the configured gate.
+			got := optIn.entityGate("Red truck", head)
+			if len(got) != len(head) || got[0] == 0 || got[1] != 0 {
+				t.Fatalf("capitalized query got penalties %v", got)
+			}
+		})
+	}
+}
+
 func scored(id string, s float64) *recordBundle {
 	return &recordBundle{RecordID: id, BestSeg: quivrplugin.Candidate{SegmentID: id}, HasBestSeg: true, RerankScore: s, HasRerankScore: true}
 }

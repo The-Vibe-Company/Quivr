@@ -232,6 +232,9 @@ func bundleEvidenceText(b *recordBundle) string {
 // entityGate returns the configured entity gate penalties of the reranked
 // head (nil when the gate does not apply).
 func (c configuration) entityGate(query string, head []*recordBundle) []float64 {
+	if c.EntityGateSkipLowercase && strings.IndexFunc(query, unicode.IsUpper) < 0 {
+		return nil
+	}
 	if c.EntityGateMode == entityGateMulti {
 		return multiEntityGatePenalties(query, head, c.EntityGateStrength, c.EntityGateProximity)
 	}

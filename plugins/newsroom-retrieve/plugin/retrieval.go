@@ -190,8 +190,9 @@ type configuration struct {
 	CARZJointSigma          float64 `json:"carz_joint_sigma"`
 
 	// Entity gate variant and phrase proximity (opt-in beyond "single").
-	EntityGateMode      string  `json:"entity_gate_mode"`
-	EntityGateProximity float64 `json:"entity_gate_proximity"`
+	EntityGateMode          string  `json:"entity_gate_mode"`
+	EntityGateProximity     float64 `json:"entity_gate_proximity"`
+	EntityGateSkipLowercase bool    `json:"entity_gate_skip_lowercase"`
 
 	// Pre-rerank near-duplicate folding (opt-in: 0 disables it).
 	NearDupJaccard float64 `json:"near_dup_jaccard"`
