@@ -111,8 +111,8 @@ def setup(fmt="slide", style="signature", palette=None, mood=None):
     doodles.set_mood(pal["_style"]["mood"])
     F = Frame(fmt)
     _state["frame"] = F
-    if F.min_text >= 28:                                # phone formats: big body text stays in the body font
-        K.STYLE["title_min"] = 44
+    # In phone formats the larger body text still uses the body font.
+    K.STYLE["title_min"] = 44 if F.min_text >= 28 else 28
     page = S.rect(0, 0, F.W, F.H, pal["canvas"], "transparent", 1, rounded=False)
     page["roughness"] = 0
     page["customData"] = {"decor": "page", "format": fmt, "margin": F.m, "min_text": F.min_text}

@@ -36,7 +36,7 @@ def canonicalize(scene):
     # Text metrics and curves can differ at the last float digits across Python versions.
     data = json.loads(scene.read_text(encoding="utf-8"),
                       parse_float=lambda value: round(float(value), 8) or 0.0)
-    scene.write_text(json.dumps(data, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+    scene.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
 
 
 def render_hashes(generators, scenes, images):

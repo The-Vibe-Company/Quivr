@@ -24,16 +24,19 @@ composition · arrows · density · styles · beauty checklist.
 
 ## Spacing scale
 
-Use the `palettes.SPACE` scale for ordinary layout. The kit has separate geometry tokens for arrow clearance
-(`ARROW_GAP` 6) and corner radius (`RADIUS` 12). See Arrows for lane-specific spacing.
+Use the `palettes.SPACE` scale for ordinary layout. The table also includes the geometry values used by the kit.
 
 | Token | px | Use |
 |---|---|---|
 | xs | 4 | chip text inset vertically, hairline nudges |
+| `ARROW_GAP` | 6 | arrow end to box edge |
 | s | 8 | arrow end to box edge, label to the line it annotates, stacked lines in a box |
+| `RADIUS` | 12 | default corner radius |
 | m | 16 | inner padding of cards and tiles, gap between chips |
 | l | 24 | inner padding of zones and bands, gap between rows of a list, gap between equal tiles |
-| xl | 32 | gap between two sections stacked closely (zones → strip), lane padding |
+| xl | 32 | gap between two sections stacked closely (zones → strip) |
+| lane side padding | 36 | clear space before an arrow enters the lane |
+| lane card clearance | 40 | clear space above and below cards in a lane |
 | 2xl | 48 | gap between columns without labels on the arrows, footer above the last block |
 | 3xl | 64 | gap between major sections, gap after the header block |
 | 4xl | 96 | gap between columns whose arrows carry two-line labels; centre gap of a before / after |
@@ -184,7 +187,7 @@ Run it on the render, not on the code. Every box must be ticked before delivery.
 - [ ] Header block at 0 / 56 / ~148; footer line 40 below the last block, legend left, provenance right.
 - [ ] Every edge sits on the grid; same-role boxes share a size; gaps are equal and bigger than paddings.
 - [ ] No box is more than half empty; no connector runs across the canvas where it could be read as a divider.
-- [ ] Use the type scale above, including 56 px for a hero figure. Keep all text at 12 px or above.
+- [ ] Use the type scale above. It includes 24 px for a big node, 28 px for a tile figure and 56 px for a hero figure.
 - [ ] Neutrals + one accent + at most two semantic hues; each colour named once (legend or coloured header).
 - [ ] Text contrast passes (lint `contrast`); no grey lighter than the palette's `grey`.
 - [ ] Strokes 1 / 2 / 3 used as specified; one radius; solid fills.

@@ -83,7 +83,7 @@
       "ref": "2917b0e",
       "license": "MIT",
       "modified": "v0.8.0 without the gallery or evals. Quivr uses required .alt.txt, pinned local rendering and fixes from integration review. The supplied MIT notice is preserved.",
-      "computedHash": "6ac160ee664892c7cf7a8d287d99ccafce00ee64357963e28d344514de888736"
+      "computedHash": "ad4875acddded31fa5331ebc516a48d9ccd169f83b927b252a9a90c99a7317c9"
     },
     "diagnosing-bugs": {
       "source": "mattpocock/skills",

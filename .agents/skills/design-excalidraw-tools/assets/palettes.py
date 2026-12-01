@@ -319,7 +319,7 @@ def setup(args_hand=False, palette=None, style=None):
     excalikit.RADIUS = spec["radius"]
     base = {"font": None, "title_font": None, "label_font": None, "title": 36, "sub": 20, "align": "left",
             "rule": False, "sw": None, "sw_key": None, "outline": None, "zone_fill": "solid", "curved": False,
-            "shadow": False, "tints": None, "title_min": 28}
+            "shadow": False, "tints": None}
     if spec.get("mood") == "pastel":
         base["tints"] = [f for f, _ in TINTS.get(spec["palette"], TINTS["playful"])]
     excalikit.set_style(dict(base, **spec))
