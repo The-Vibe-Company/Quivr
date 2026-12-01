@@ -94,8 +94,13 @@ func corpusProjectionRoute(ctx context.Context, db querier, org, id string) (col
 
 func createCorpus(ctx context.Context, db querier, org, id, key, name string, canonical, retrieval []byte) (c corpus.Corpus, conflict, created bool, err error) {
 	var stored, config []byte
+	// The id derives from the request key, so the primary key and the request
+	// key are the same identity: arbitrate on every unique index. With only
+	// (organization,request_key) as arbiter, a concurrent identical request can
+	// pass that check before its competitor's entry exists, then fail on the
+	// competitor's primary-key entry once it commits.
 	err = db.QueryRow(ctx, `INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval) VALUES($1,$2,$3,$4,$5,$6)
- ON CONFLICT(organization,request_key) DO NOTHING RETURNING id,name,retrieval,canonical_request,archived`, org, id, key, canonical, name, retrieval).Scan(&c.ID, &c.Name, &config, &stored, &c.Archived)
+ ON CONFLICT DO NOTHING RETURNING id,name,retrieval,canonical_request,archived`, org, id, key, canonical, name, retrieval).Scan(&c.ID, &c.Name, &config, &stored, &c.Archived)
 	created = err == nil
 	if errors.Is(err, pgx.ErrNoRows) {
 		err = db.QueryRow(ctx, `SELECT id,name,retrieval,canonical_request,archived FROM corpora WHERE organization=$1 AND request_key=$2 FOR UPDATE`, org, key).Scan(&c.ID, &c.Name, &config, &stored, &c.Archived)
