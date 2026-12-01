@@ -15,7 +15,7 @@ Read the new release notes for compatibility, required backfills and any deferre
 
 Take a coordinated backup of PostgreSQL, object storage, the search index and the configuration, including secrets. Back up Temporal persistence as part of the same recovery point. Protect the backup and test restoring it before starting the upgrade.
 
-For the single-machine bundle, stop all services with `docker compose --profile demo stop` before taking host snapshots. Save the four named volumes (PostgreSQL, SeaweedFS, Weaviate and model cache) and keep `.env`, `compose.yaml` and `release.json` together. Restore under the original project and volume names.
+For the single-machine bundle, stop all services with `docker compose --profile demo stop` before taking host snapshots. Save the four named volumes (PostgreSQL, SeaweedFS, Weaviate and model cache) and keep `.env`, `compose.yaml` and `release.json` together. For a SQLite-backed Temporal bundle, also snapshot its `<project>-temporal-data` volume if present. The new PostgreSQL databases start fresh. Restore backups under the original project and volume names.
 
 ## Upgrade a Compose bundle
 
@@ -42,6 +42,15 @@ Use this sequence for a deployment that can run overlapping instances. A rolling
 ## Check it worked
 
 Check the API and worker [readiness probes](/operate/deploy#check-that-it-is-ready), ingest a document, and confirm it appears in search. `quivr storage status` checks the PostgreSQL schema.
+
+### Diagnose migration and index setup
+
+- `migration_busy` means another migrator held the lock. Let it finish before rerunning the new migrator.
+- Read `X-Quivr-Index-Setup` on the private `/readyz` response. `ready` means the process verified the expected indexes. Keep an API or worker running while setup is pending or retrying. Index setup can be pending even when the process returns HTTP 204.
+- For `index_setup_busy` or `index_setup_failed`, check the structured setup logs. The live process retries and can repair matching invalid indexes. For `index_definition_conflict`, inspect the conflicting object in PostgreSQL and have the DBA rename it before retrying.
+- If the hot queue's attempt primary key bloats, a DBA can run `REINDEX INDEX CONCURRENTLY queue_document_attempts_pkey` outside a transaction. Allow temporary disk space for the replacement index.
+
+### Keep the rollback window
 
 If both versions support the data written so far, application rollback can use the previous image, configuration and pins while leaving the additive changes in place. Rebuilding into a newer index format, enabling features that older writers can't support, or applying destructive migrations can close this window. Recovery after an incompatible change requires a forward fix or restoring the coordinated backup.
 

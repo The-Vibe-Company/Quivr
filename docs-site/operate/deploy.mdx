@@ -52,9 +52,15 @@ Supply `QUIVR_API_KEYS` or the wrapper's individual key variables, starting with
 
 Mount the JSON read-only and make it readable by UID/GID `10001`. Use `listen` for API traffic and `probe_listen` for private health checks and metrics. To route to ports inside the containers, bind the listeners to container-reachable addresses such as `0.0.0.0:8080` and `0.0.0.0:8081`. Place the API behind your [TLS proxy](/operate/security#secure-the-network).
 
-1. Start the backing services and plugins. Follow [PostgreSQL prerequisites](/reference/configuration#postgresql-connections) and size each dependency using the [infrastructure profiles](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/infrastructure.md).
+1. Start the backing services and plugins. Follow the [PostgreSQL prerequisites](#use-dba-managed-postgresql) for an external database and size each dependency using the [infrastructure profiles](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/infrastructure.md).
 2. Run `quivr migrate` with the new configuration and wait for it to exit successfully. It prepares the database, object store and index. The Railway API wrapper runs this step at startup. Railway workers wait up to 10 minutes for pending database migrations before they can become ready.
 3. Start `quivr api` and `quivr worker` and give each process access to its configuration, secrets and dependencies. Restart the processes when changing their JSON settings.
+
+### Use DBA-managed PostgreSQL
+
+Use a dedicated PostgreSQL 17 database on the writable primary. Use the same non-superuser login for migration, API and workers. Grant it `CONNECT` on the database, `USAGE` and `CREATE` on the `public` schema, and `USAGE` on `plpgsql`. Set its database-specific `search_path` to `public`. If the DBA removed the `plpgsql` extension, install it before granting access.
+
+Keep Quivr's objects in `public` and owned by that login so migrations and background maintenance can modify them. When switching an existing database to a new login, have the DBA verify object ownership first. The `postgres_prerequisite` diagnostic identifies startup and migration grant failures.
 
 ### Run first-party plugin images
 
