@@ -39,6 +39,7 @@ const (
 	FeatureRegionFilters                  Feature = "region_filters"
 	FeatureKeywordMatch                   Feature = "keyword_match"
 	FeatureQueryTargetModalities          Feature = "query_target_modalities"
+	FeatureDepictedPersons                Feature = "depicted_persons"
 )
 
 // FeatureDefinition records the public history and manifest admission rules.
@@ -84,6 +85,7 @@ var featureTable = []FeatureDefinition{
 	{FeatureRegionFilters, "0.24.0", "Retrieval candidate filters on segment image region labels", "", ""},
 	{FeatureKeywordMatch, "0.24.0", "Opt-in keyword match operator on bm25 and hybrid candidate requests", "", ""},
 	{FeatureQueryTargetModalities, "0.24.0", "embed_query target modalities of a text query from a modality-filtered candidate request", "", ""},
+	{FeatureDepictedPersons, "0.25.0", "Common metadata persons: the people shown in the media, on plugin output and retrieval candidates", "", ""},
 }
 
 // FeatureTable returns the introduction history, oldest first.

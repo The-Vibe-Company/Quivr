@@ -1,5 +1,5 @@
 """Which external normalizer the local harness pins (THE-686). Runs without Docker."""
-import shutil, unittest, uuid
+import json, shutil, unittest, uuid
 from unittest import mock
 
 import local
@@ -34,6 +34,22 @@ class Selection(unittest.TestCase):
                 self.assertEqual(pin['routes'], [{'media_type': value, 'mode': 'required'} for value in types])
                 self.assertEqual(pin['configuration'], {})
                 self.assertTrue(pin['endpoint'].startswith('http://127.0.0.1:'))
+
+    def test_signed_selection_shares_its_ring_with_the_engine(self):
+        # newsml-g2 speaks Plugin API 0.25 (signed calls since 0.14): without its ring in
+        # QUIVR_ENGINE_PLUGIN_KEYS the api and worker refuse to start (config_missing).
+        self.stack.state['cursor_key'] = 'synthetic-cursor-key'
+        inherited = {'QUIVR_ENGINE_PLUGIN_KEYS': json.dumps({'core.retrieve': {'active': 'x', 'keys': []}}), 'OTHER': '1'}
+        np.select(self.stack, 'newsml-g2')
+        ring = np.signing_ring(self.stack)
+        self.assertEqual(ring['active'], 'local')
+        env = np.engine_environment(self.stack, inherited)
+        self.assertEqual(json.loads(env['QUIVR_ENGINE_PLUGIN_KEYS']),
+                         {'core.retrieve': {'active': 'x', 'keys': []}, 'newsml-g2': ring})
+        self.assertEqual(env['OTHER'], '1')
+        np.select(self.stack, 'pdf-text')
+        self.assertIsNone(np.signing_ring(self.stack))
+        self.assertIs(np.engine_environment(self.stack, inherited), inherited)
 
     def test_template_pins_markdown_once_scaffolded(self):
         np.select(self.stack, 'template')

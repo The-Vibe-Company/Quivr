@@ -72,6 +72,16 @@
         "maxLength": 200,
         "minLength": 1
       }
+    },
+    "persons": {
+      "description": "Since Plugin API 0.25. Names of the people shown in the media, such as IPTC PersonInImage; never people only mentioned in the text.",
+      "type": "array",
+      "maxItems": 32,
+      "items": {
+        "type": "string",
+        "maxLength": 256,
+        "minLength": 1
+      }
     }
   }
 }

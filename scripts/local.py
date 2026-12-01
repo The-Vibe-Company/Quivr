@@ -253,7 +253,7 @@ class Stack:
     def engine_environment(self, config):
         env = local_secrets.engine_environment(self.directory/config)
         env.pop('QUIVR_ENGINE_PLUGIN_KEYS_FILE', None)
-        env.update(connector_plugin.engine_environment(self,push_plugin.engine_environment(self)))
+        env.update(normalizer_plugin.engine_environment(self,connector_plugin.engine_environment(self,push_plugin.engine_environment(self))))
         return env
     def running(self):
         """Whether this project's PostgreSQL container is up; make migrate needs a started project."""

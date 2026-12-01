@@ -134,6 +134,12 @@ func (m *Manifest) SupportsQueryTargetModalities() bool {
 	return m.strictlySpeaks(FeatureQueryTargetModalities)
 }
 
+// SupportsDepictedPersons requires the declared range to exclude older
+// retrieval request schemas whose common metadata rejects persons.
+func (m *Manifest) SupportsDepictedPersons() bool {
+	return m.strictlySpeaks(FeatureDepictedPersons)
+}
+
 // SupportsMultimodalQuery requires the declared range to exclude older
 // embed_query request schemas that reject an image query.
 func (m *Manifest) SupportsMultimodalQuery() bool {

@@ -21,6 +21,7 @@ and worker healthy, then switches the pin to pdf-text. Every oracle is a
 process exit status or a public HTTP read.
 """
 import ci_dependencies
+import connector_plugin
 import go_bin_cache
 import plugin_environment
 import json, os, pathlib, signal, subprocess, sys, time, urllib.error, urllib.request
@@ -35,6 +36,25 @@ PLUGINS = {'pdf-text': ('pdf_text', ['application/pdf'], {}),
                                     'application/vnd.iptc.g2.newsmessage+xml'], {}),
            'template': (NAME.replace('-', '_'), ['text/markdown'], {'max_sections': 32})}
 CHOICES = [*PLUGINS, 'none']
+# Built-in selections whose manifest speaks Plugin API 0.14 (signed_calls) or later: the engine
+# signs every call to them, so the api and worker refuse to start without their signing ring.
+SIGNING_IDS = {'newsml-g2': 'newsml-g2'}
+
+
+def signing_ring(stack):
+    """The local signing ring of the selected built-in plugin, or None when it speaks an unsigned API."""
+    signing_id = SIGNING_IDS.get(selected(stack))
+    return connector_plugin.signing_ring(stack, {'signing_id': signing_id}) if signing_id else None
+
+
+def engine_environment(stack, inherited):
+    """Add the selected plugin's ring to the engine's QUIVR_ENGINE_PLUGIN_KEYS of inherited."""
+    ring = signing_ring(stack)
+    if ring is None:
+        return inherited
+    keys = json.loads(inherited.get('QUIVR_ENGINE_PLUGIN_KEYS') or '{}')
+    keys[SIGNING_IDS[selected(stack)]] = ring
+    return {**inherited, 'QUIVR_ENGINE_PLUGIN_KEYS': json.dumps(keys)}
 
 
 def from_environment(default='pdf-text'):
@@ -170,6 +190,8 @@ def start(stack):
     if selected(stack) not in PLUGINS:
         return
     env = {**plugin_environment.inherited(), 'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(stack.state['plugin_port']), 'QUIVR_PLUGIN_MANIFEST': str(manifest(stack))}
+    if (ring := signing_ring(stack)) is not None:
+        env['QUIVR_PLUGIN_SIGNING_KEYS'] = json.dumps(ring)
     with (stack.directory / 'normalizer-plugin.log').open('a') as log:
         p = subprocess.Popen([str(python()), '-m', PLUGINS[selected(stack)][0]], cwd=directory(stack), env=env, stdout=log, stderr=log, start_new_session=True)
     stack.state['plugin_pid'] = p.pid

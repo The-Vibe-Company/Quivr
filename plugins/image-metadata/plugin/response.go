@@ -96,6 +96,9 @@ func commonMetadata(req *quivrplugin.NormalizerRequest, m imageMeta) quivrplugin
 		Author:     m.creators,
 		Tags:       m.keywords,
 		Place:      cleanList(50, maxFieldRunes, []string{m.sublocation, m.city, m.state}),
+		// Depicted persons only (Plugin API 0.25): IPTC PersonInImage names
+		// who is shown; people the caption mentions never enter this list.
+		Persons: m.persons,
 	}
 	if m.country != "" {
 		c.Country = []string{m.country}

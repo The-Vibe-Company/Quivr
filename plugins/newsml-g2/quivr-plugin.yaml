@@ -1,9 +1,10 @@
 id: newsml-g2
-version: 0.1.2
+version: 0.2.0
 description: Normalizes IPTC NewsML-G2 text and photo news items and preserves their metadata.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
-  plugin_api: ">=0.1.0 <0.2.0"
+  # common metadata persons needs Plugin API 0.25.0 (depicted_persons).
+  plugin_api: ">=0.25.0 <0.26.0"
 contributions:
   normalizer:
     media_types:

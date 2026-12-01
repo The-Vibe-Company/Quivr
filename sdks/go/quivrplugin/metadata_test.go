@@ -65,3 +65,53 @@ func TestCommonMetadataExtensionStaysWithinGenericJSONLimit(t *testing.T) {
 		t.Fatalf("common and 48 KiB connector metadata are %d bytes, exceeds the engine's 64 KiB generic JSON limit", len(combined))
 	}
 }
+
+// Persons (Plugin API 0.25) is bounded to 32 names of 256 runes, blanks are
+// dropped, and the wire key round-trips into CommonMetadata.
+func TestCommonMetadataExtensionPersonsRoundTrip(t *testing.T) {
+	persons := []string{" ", "  Jane Example ", strings.Repeat("é", 300)}
+	for i := 0; i < 40; i++ {
+		persons = append(persons, "Person")
+	}
+	ext := CommonMetadataExtension(CommonMetadata{SourceType: "image", Persons: persons})
+	got, ok := ext.Data["persons"].([]string)
+	if !ok {
+		t.Fatalf("persons has type %T, want []string", ext.Data["persons"])
+	}
+	if len(got) != 32 || got[0] != "Jane Example" || got[1] != strings.Repeat("é", 256) {
+		t.Fatalf("persons = %d values %q, want 32 bounded values", len(got), got)
+	}
+	raw, err := json.Marshal(ext.Data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back CommonMetadata
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if back.SourceType != "image" || len(back.Persons) != 32 || back.Persons[0] != "Jane Example" {
+		t.Fatalf("round trip = %+v", back)
+	}
+	if ext := CommonMetadataExtension(CommonMetadata{SourceType: "image", Persons: []string{" "}}); ext.Data["persons"] != nil {
+		t.Fatalf("blank persons emitted: %v", ext.Data["persons"])
+	}
+	if b, _ := json.Marshal(CommonMetadata{SourceType: "image"}); string(b) != `{"source_type":"image"}` {
+		t.Fatalf("empty persons serialized: %s", b)
+	}
+}
+
+// The 8 KiB budget trims the other lists before the depicted persons.
+func TestCommonMetadataExtensionTrimsPersonsLast(t *testing.T) {
+	values := make([]string, 50)
+	for i := range values {
+		values[i] = strings.Repeat("界", 200)
+	}
+	persons := []string{"Jane Example", "John Sample"}
+	ext := CommonMetadataExtension(CommonMetadata{Author: values, Subjects: values, Tags: values, Place: values, Persons: persons})
+	if got, _ := ext.Data["persons"].([]string); strings.Join(got, "|") != "Jane Example|John Sample" {
+		t.Fatalf("persons = %v, want both names kept", got)
+	}
+	if size := commonMetadataJSONSize(ext.Data); size > commonMetadataJSONBudget {
+		t.Fatalf("common metadata is %d bytes", size)
+	}
+}

@@ -33,7 +33,12 @@ extensions:
 
 func outputContext(t *testing.T) plugins.OutputContext {
 	t.Helper()
-	report := plugins.Validate([]byte(outputManifest))
+	return outputContextFor(t, outputManifest)
+}
+
+func outputContextFor(t *testing.T, manifest string) plugins.OutputContext {
+	t.Helper()
+	report := plugins.Validate([]byte(manifest))
 	if !report.Valid {
 		t.Fatalf("manifest: %+v", report.Errors)
 	}
@@ -157,5 +162,46 @@ func BenchmarkCheckNormalizerOutputExtensions(b *testing.B) {
 		if issues := plugins.CheckNormalizerOutput(context.Background(), body, oc); len(issues) > 0 {
 			b.Fatal(issues)
 		}
+	}
+}
+
+// Common metadata persons (Plugin API 0.25, depicted_persons) is bounded by the
+// shared contract and accepted only from a plugin whose range speaks 0.25: an
+// older or wide range declares a contract without the key.
+func TestCheckNormalizerOutputDepictedPersons(t *testing.T) {
+	persons := func(data string) string {
+		return `{"manifest":{"kind":"manifest","parts":[{"key":"a","role":"r","content":{"kind":"text","text":"x"}}]},
+			"extensions":{"quivr.metadata":{"schema_version":"1","data":` + data + `}}}`
+	}
+	current := strings.Replace(outputManifest, `plugin_api: ">=0.1.0 <0.2.0"`, `plugin_api: ">=0.25.0 <0.26.0"`, 1)
+	wide := strings.Replace(outputManifest, `plugin_api: ">=0.1.0 <0.2.0"`, `plugin_api: ">=0.24.0 <0.26.0"`, 1)
+	if current == outputManifest || wide == outputManifest {
+		t.Fatal("test manifest has no plugin_api range to replace")
+	}
+	valid := persons(`{"source_type":"image","persons":["Jane Example","` + strings.Repeat("é", 256) + `"]}`)
+	for _, tc := range []struct {
+		name, manifest, body string
+		want                 string // "" accepts; otherwise the invalid_extension message
+	}{
+		{"0.25 range", current, valid, ""},
+		{"0.25 range, 33 persons", current, persons(`{"persons":[` + strings.Repeat(`"x",`, 32) + `"x"]}`), "persons"},
+		{"0.25 range, 257 runes", current, persons(`{"persons":["` + strings.Repeat("é", 257) + `"]}`), "persons"},
+		{"0.25 range, non-string", current, persons(`{"persons":[{"name":"Jane Example"}]}`), "persons"},
+		{"old range", outputManifest, valid, "requires a plugin_api range admitting only Plugin API 0.25.0"},
+		{"wide range", wide, valid, "requires a plugin_api range admitting only Plugin API 0.25.0"},
+		{"old range without persons", outputManifest, persons(`{"source_type":"image"}`), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			issues := plugins.CheckNormalizerOutput(context.Background(), []byte(tc.body), outputContextFor(t, tc.manifest))
+			if tc.want == "" {
+				if len(issues) > 0 {
+					t.Fatalf("unexpected issues: %+v", issues)
+				}
+				return
+			}
+			if len(issues) != 1 || issues[0].Code != plugins.CodeInvalidExtension || !strings.Contains(issues[0].Message, tc.want) {
+				t.Fatalf("want one invalid_extension issue mentioning %q, got %+v", tc.want, issues)
+			}
+		})
 	}
 }

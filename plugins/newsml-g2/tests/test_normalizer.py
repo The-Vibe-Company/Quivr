@@ -181,6 +181,36 @@ class Normalizer(unittest.TestCase):
         common_schema = json.loads((ROOT.parent.parent / 'contracts' / 'shared' / 'v0' / 'common-metadata.schema.json').read_text(encoding='utf-8'))
         jsonschema.validate(response.extensions['quivr.metadata'].data, common_schema)
 
+    def test_depicted_persons_come_from_picture_person_subjects_only(self):
+        long_name = 'é' * 300
+        subjects = (
+            '<subject type="cpnat:person" qcode="person:1"><name>Jane Example</name><name xml:lang="fr">Jane Exemple</name></subject>'
+            '<subject type="http://cv.iptc.org/newscodes/cpnature/person" uri="urn:example:person:2"><name>John Sample</name></subject>'
+            '<subject type="cpnat:person" qcode="person:1"><name>Jane Example</name></subject>'
+            '<subject type="cpnat:person" qcode="person:nameless"/>'
+            '<subject type="cpnat:organisation"><name>Example Harbour Authority</name></subject>'
+            f'<subject type="cpnat:person"><name>{long_name}</name></subject>'
+            + ''.join(f'<subject type="cpnat:person"><name>Person {i}</name></subject>' for i in range(40))
+        )
+        caption = '<description role="drol:caption">Barack Obama greets John Kerry at the harbour.</description>'
+        picture = expect_response(self.invoke(
+            f'<newsItem xmlns="{NAR}"><itemMeta><itemClass qcode="ninat:picture"/></itemMeta>'
+            f'<contentMeta>{caption}{subjects}</contentMeta></newsItem>'))
+        persons = picture.extensions['quivr.metadata'].data['persons']
+        self.assertEqual(persons[:3], ['Jane Example', 'John Sample', 'é' * 256])
+        self.assertEqual(len(persons), 32)
+        self.assertNotIn('Example Harbour Authority', persons)
+        jsonschema.validate(picture.extensions['quivr.metadata'].data, json.loads(
+            (ROOT.parent.parent / 'contracts' / 'shared' / 'v0' / 'common-metadata.schema.json').read_text()))
+        text = expect_response(self.invoke(
+            f'<newsItem xmlns="{NAR}"><itemMeta><itemClass qcode="ninat:text"/></itemMeta>'
+            f'<contentMeta><headline>Talks</headline>{subjects}</contentMeta></newsItem>'))
+        self.assertNotIn('persons', text.extensions['quivr.metadata'].data)
+        captioned = expect_response(self.invoke(
+            f'<newsItem xmlns="{NAR}"><itemMeta><itemClass qcode="ninat:picture"/></itemMeta>'
+            f'<contentMeta>{caption}</contentMeta></newsItem>'))
+        self.assertNotIn('persons', captioned.extensions['quivr.metadata'].data)
+
     def test_photo_item_extracts_caption_source_type_and_remote_content(self):
         response = expect_response(invoke_fixture(plugin, ROOT / 'fixtures' / 'photo.json'))
         self.assertIsNone(response.warnings)
@@ -198,7 +228,7 @@ class Normalizer(unittest.TestCase):
                     'Location: East Pier, France\n'
                     'Country: FR\n'
                     'Captured: 2026-02-14T06:30:00Z\n'
-                    'Topics: weather\n'
+                    'Topics: weather, Jane Example, John Sample\n'
                     'Keywords: lighthouse, harbour\n'
                     'Creator: Example Photographer\n'
                     'Slug: HARBOUR LIGHTHOUSE\n'
@@ -216,10 +246,11 @@ class Normalizer(unittest.TestCase):
             'published_at': '2026-02-14T06:30:00Z',
             'source': 'https://example.com/photos',
             'author': ['urn:example:photographer:1'],
-            'subjects': ['weather'],
+            'subjects': ['weather', 'Jane Example', 'John Sample'],
             'tags': ['lighthouse', 'harbour'],
             'place': ['East Pier', 'France'],
             'country': ['FR'],
+            'persons': ['Jane Example', 'John Sample'],
         })
         document = response.extensions['newsml-g2.document'].data
         self.assertEqual(document['content_created'], '2026-02-14T06:30:00Z')

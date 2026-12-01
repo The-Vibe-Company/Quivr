@@ -1,12 +1,13 @@
 # Quivr plugin manifest. Check it with: quivr plugin inspect .
 # Reference: contracts/plugins/v0/README.md in the Quivr repository.
 id: image-metadata
-version: 0.1.0
+version: 0.2.0
 description: Normalizes JPEG, PNG and WebP images into a searchable Manifest from their embedded EXIF, IPTC, XMP and PNG text metadata, with an upright JPEG thumbnail and preview.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
-  # part_media and derivatives need Plugin API 0.22.0 (normalizer_derivatives).
-  plugin_api: ">=0.22.0 <0.23.0"
+  # part_media and derivatives need Plugin API 0.22.0 (normalizer_derivatives);
+  # common metadata persons needs 0.25.0 (depicted_persons).
+  plugin_api: ">=0.25.0 <0.26.0"
 contributions:
   normalizer:
     media_types:

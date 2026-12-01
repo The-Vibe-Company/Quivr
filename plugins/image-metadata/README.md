@@ -1,6 +1,6 @@
 # Image Metadata Normalizer Plugin
 
-First-party Quivr normalizer (`image-metadata`, Plugin API `0.22.0`). It turns a JPEG, PNG or WebP photo into a Record Version that is searchable from its embedded metadata as soon as it is published, before any visual model runs. It also returns an upright thumbnail and, for larger images, an upright preview, which the engine verifies and stores. This is Slice 1 of [ADR 0010](../../docs/adr/0010-native-multimodal-architecture-on-embeddinggemma-2.md).
+First-party Quivr normalizer (`image-metadata`, Plugin API `0.25.0`). It turns a JPEG, PNG or WebP photo into a Record Version that is searchable from its embedded metadata as soon as it is published, before any visual model runs. It also returns an upright thumbnail and, for larger images, an upright preview, which the engine verifies and stores. This is Slice 1 of [ADR 0010](../../docs/adr/0010-native-multimodal-architecture-on-embeddinggemma-2.md).
 
 ## What it produces
 
@@ -13,7 +13,7 @@ For one input image, the plugin returns:
   - `metadata` holds one labelled line per editorial fact the `title` and `caption` Parts do not already carry: persons shown, keywords, location and capture date, then creator, credit, source and copyright (and the title, when a distinct headline took the `title` Part). Camera, lens, exposure and dimensions describe the file rather than the picture, so they stay in the `image-metadata.image` extension: a photo without editorial metadata has no `metadata` Part and a visual model pairs no camera noise with its pixels.
   - The three text Parts use `parent_key: image`, and each is omitted when it would be empty.
 - **Extensions.**
-  - `quivr.metadata` carries the common metadata: `author`, `tags`, `source`, `place`, `country`, `source_type: image`, and `published_at` from the capture date: a date-time without a time zone is read as UTC, and a calendar day as its midnight UTC.
+  - `quivr.metadata` carries the common metadata: `author`, `tags`, `source`, `place`, `country`, `persons` (the people shown, from `Iptc4xmpExt:PersonInImage`; never names only the caption mentions), `source_type: image`, and `published_at` from the capture date: a date-time without a time zone is read as UTC, and a calendar day as its midnight UTC.
   - `image-metadata.image` v1 carries structured facts: `width`, `height`, `format`, `exif_orientation`, `camera`, `captured_at`, `exposure`, `title`, `headline`, `caption`, `persons_shown` (from the IPTC Extension XMP property `Iptc4xmpExt:PersonInImage`), `keywords`, `creator`, `credit`, `source`, `copyright` and `location`. Its schema is in `quivr-plugin.yaml`.
 - **`part_media`.** The intrinsic size and EXIF orientation of the `image` Part.
 - **`derivatives`.** Up to two `image_rendition` JPEGs of the `image` Part:

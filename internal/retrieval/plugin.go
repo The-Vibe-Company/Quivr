@@ -1807,7 +1807,7 @@ func (sv *server) candidate(h content.Hydrated, score float64, explanation strin
 			c.Title = title
 		}
 		if len(h.CommonMetadata) > 0 && h.CommonMetadata[0] == '{' && string(h.CommonMetadata) != "{}" {
-			c.CommonMetadata = h.CommonMetadata
+			c.CommonMetadata = plugins.CandidateCommonMetadata(sv.s.Ranker.Manifest(), h.CommonMetadata)
 		}
 		ord := max(0, h.Segment.Derivation.Ordinal)
 		c.PassageOrdinal = &ord
