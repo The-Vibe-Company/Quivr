@@ -20,6 +20,7 @@ Look up Quivr's terms as you follow the tour or use the API. The linked pages sh
 | **Blob** | The verified bytes of a stored file, such as a PDF [you upload](/guides/add-content). |
 | **Idempotency key** | A value you send so that [retrying the same request](/guides/add-content) returns the original result. |
 | **Ingestion Receipt** | What Quivr returns when it accepts a submission. Use it to [track processing](/get-started/first-search). |
+| **Connector kind** | A type of [source connector](/plugins/index#sources), such as RSS. |
 | **Connector Instance** | A [configured source](/guides/connect-a-source), such as a feed URL, with a collection for its items. |
 | **Quarantine** | A version is held out of search when processing fails in a way that needs [operator attention](/operate/troubleshoot). |
 | **Withdrawal** | Permanently removing a document from [search and future alert matches](/overview/how-quivr-works#corrections-and-withdrawals). Readers with access can still open its versions. |
@@ -34,6 +35,7 @@ Look up Quivr's terms as you follow the tour or use the API. The linked pages sh
 | **Segment** | A passage that [search can return](/overview/how-quivr-works#the-path-of-a-document). |
 | **Vector** | A list of numbers that lets Quivr [compare content by meaning](/overview/how-quivr-works#keyword-search-and-meaning-search). |
 | **Vector Space** | A set of comparable vectors produced using the same [model and settings](/operate/vector-model). |
+| **Space promotion** | [Switching search to a filled vector space](/operate/vector-model#go-back-to-the-previous-space). Promoting the previous space again switches back. |
 | **Retrieval Profile** | A named [search strategy](/operate/search-profiles) that specifies how to find and rank matches within a time and cost budget. |
 
 ## Alerts and changes
@@ -42,9 +44,11 @@ Look up Quivr's terms as you follow the tour or use the API. The linked pages sh
 | --- | --- |
 | **Saved Query** | The search criteria and collections [an alert uses](/guides/alerts). |
 | **Subscription** | An [alert](/guides/alerts) that uses a saved query and a rule to check new content. |
+| **Alert rule** | The [plugin](/overview/plugin-system#five-plugin-jobs) that checks a document version against a saved query. |
+| **Owner** | An optional [alert field](/guides/alerts) for an identifier from your app. Quivr stores and returns it as given. |
 | **Match** | A recorded [alert decision](/overview/how-quivr-works#alerts-on-new-content) that a document version meets the rule, with the reason. |
 | **Destination** | A configured address for [sending alert notifications](/guides/alerts). |
-| **Delivery** | The attempts to send a [match notification](/guides/alerts) to one destination. |
+| **Delivery** | A [match notification](/guides/alerts) for one destination. Sending it can take several attempts. |
 | **Webhook** | An HTTP request Quivr sends to tell your app about [a match](/guides/alerts). |
 | **Change feed and cursor** | The [ordered stream of changes](/guides/follow-changes) and the position your app can use to resume reading it. |
 

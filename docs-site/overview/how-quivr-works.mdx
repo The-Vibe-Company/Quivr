@@ -32,7 +32,7 @@ Text can appear in keyword search while its vectors are still being prepared.
 
 ## Alerts on new content
 
-A saved query describes what to look for and which collections to check. An **alert**, called a Subscription in the API, puts that query to work on incoming content. The alert uses a rule to decide what counts as a match, such as requiring the words “ferry service suspended”. Rules can check the notice as it becomes searchable. Rules that need vectors may wait for them.
+A saved query describes what to look for, such as the phrase “ferry service suspended”, and which collections to check. An **alert**, called a Subscription in the API, applies that query to incoming content. Once the notice becomes searchable, the alert rule plugin checks the notice against the saved query. It can report a match, no match, or that it needs to wait for vectors.
 
 When the rule finds a match, Quivr records it with a reason. A configured destination can receive a webhook, an HTTP notification that identifies the match. Your app can use the notification to fetch the match and its reason from the API. The [alerts guide](/guides/alerts) shows the webhook body.
 
