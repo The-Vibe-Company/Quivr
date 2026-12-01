@@ -119,7 +119,7 @@ func flatten(img image.Image, w, h int) *image.RGBA {
 	if b.Dx() == w && b.Dy() == h {
 		xdraw.Draw(dst, dst.Bounds(), img, b.Min, op)
 	} else {
-		xdraw.CatmullRom.Scale(dst, dst.Bounds(), img, b, op, nil)
+		scaleRendition(dst, img, op)
 	}
 	return dst
 }

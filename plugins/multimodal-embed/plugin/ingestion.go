@@ -17,17 +17,18 @@ import (
 )
 
 type ingester struct {
-	config    configuration
-	spaceID   string
-	provider  provider
-	queries   *provider
-	documents *documentBatcher
-	images    *imageBatcher
-	mu        sync.Mutex
-	cache     map[[32]byte]*list.Element
-	order     *list.List
-	bytes     int
-	tokenizer tokenCounter
+	config     configuration
+	spaceID    string
+	provider   provider
+	queries    *provider
+	documents  *documentBatcher
+	images     *imageBatcher
+	mu         sync.Mutex
+	cache      map[[32]byte]*list.Element
+	order      *list.List
+	bytes      int
+	tokenizer  tokenCounter
+	imagePlans imagePlanCache
 }
 type cachedVector struct {
 	key    [32]byte
@@ -83,16 +84,15 @@ func (i *ingester) put(key [32]byte, v []float32) {
 		i.bytes -= len(item.vector) * 4
 	}
 }
-func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestRequest) ([]quivrplugin.Segment, error) {
+func (i *ingester) planSegments(ctx context.Context, req *quivrplugin.IngestRequest, images []quivrplugin.IngestBlobPart) (segmentPlan, error) {
 	c := i.config
-	images := c.imageParts(req.BlobParts)
 	visualSpecs := c.imageSegmentSpecs(req.Parts, images)
 	segments, inputs, costs, err := c.packedSegments(ctx, c.indexableParts(req.Parts), i.tokenizer)
 	if err != nil {
 		// An image with no text is still indexed by its pixels.
 		var refusal *quivrplugin.IngestError
 		if len(visualSpecs) == 0 || !errors.As(err, &refusal) || refusal.Code != "no_indexable_text" {
-			return nil, err
+			return segmentPlan{}, err
 		}
 		segments, inputs, costs = nil, nil, nil
 	}
@@ -100,11 +100,11 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		// Refuse in both stages what the embedding call would refuse, so the
 		// segments a segments-only call answers can always be embedded.
 		if len(segments)+len(visualSpecs) > c.maxSegments() {
-			return nil, quivrplugin.TerminalIngestError("segmentation_limit", fmt.Sprintf("%d text and %d image segments exceed max_segments %d", len(segments), len(visualSpecs), c.maxSegments()))
+			return segmentPlan{}, quivrplugin.TerminalIngestError("segmentation_limit", fmt.Sprintf("%d text and %d image segments exceed max_segments %d", len(segments), len(visualSpecs), c.maxSegments()))
 		}
 		for _, cost := range costs {
 			if cost > c.BatchTokens {
-				return nil, quivrplugin.TerminalIngestError("segmentation_limit", "model input exceeds max_batch_tokens")
+				return segmentPlan{}, quivrplugin.TerminalIngestError("segmentation_limit", "model input exceeds max_batch_tokens")
 			}
 		}
 		for n := range segments {
@@ -114,15 +114,42 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 	for _, spec := range visualSpecs {
 		segments = append(segments, spec.segment)
 	}
+	return segmentPlan{segments: segments, inputs: inputs, costs: costs, visuals: visualSpecs}, nil
+}
+
+func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestRequest) ([]quivrplugin.Segment, error) {
+	c := i.config
+	images := c.imageParts(req.BlobParts)
+	segmentsOnly := len(req.Spaces) == 0
+	reusable := len(images) > 0 && req.Version.RecordVersionID != ""
+	var key [32]byte
+	var plan segmentPlan
+	if reusable {
+		key = imagePlanKey(req, images)
+		if !segmentsOnly {
+			plan = i.imagePlans.get(key)
+		}
+	}
+	if plan.segments == nil {
+		var err error
+		plan, err = i.planSegments(ctx, req, images)
+		if err != nil {
+			return nil, err
+		}
+	}
 	// Segments only (Stage 1): no Blob read and no provider call.
-	if len(req.Spaces) == 0 {
-		return segments, nil
+	if segmentsOnly {
+		if reusable {
+			i.imagePlans.put(key, plan)
+		}
+		return plan.segments, nil
 	}
 	if len(req.Spaces) != 1 || req.Spaces[0] != i.spaceID {
 		return nil, quivrplugin.TerminalIngestError("unknown_space", "request must name the configured space")
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(c.CallBudgetMS)*time.Millisecond)
 	defer cancel()
+	inputs, costs := plan.inputs, plan.costs
 	vectors := make([][]float32, len(inputs))
 	keys := make([][32]byte, len(inputs))
 	missing := []int{}
@@ -175,15 +202,30 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 		}
 		start = end
 	}
-	if len(visualSpecs) > 0 {
+	if len(plan.visuals) > 0 {
+		visualSpecs := slices.Clone(plan.visuals)
+		// Use the current invocation's credentials. A stored plan has no
+		// signed URLs, and a Stage-1 URL may have expired before Stage 2.
+		for n := range visualSpecs {
+			bp := &visualSpecs[n].bp
+			if bp.Reference == (quivrplugin.BlobReference{}) {
+				for _, current := range images {
+					if current.Key == bp.Key {
+						bp.Reference = current.Reference
+						break
+					}
+				}
+			}
+		}
 		visual, err := i.embedImageSpecs(ctx, req, visualSpecs)
 		if err != nil {
 			return nil, err
 		}
 		vectors = append(vectors, visual...)
 	}
+	segments := slices.Clone(plan.segments)
 	for n := range segments {
-		segments[n].Vectors[i.spaceID] = vectors[n]
+		segments[n].Vectors = map[string][]float32{i.spaceID: vectors[n]}
 	}
 	return segments, nil
 }
