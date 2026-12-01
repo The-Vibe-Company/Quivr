@@ -13,10 +13,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -38,28 +40,39 @@ type syntheticDoc struct {
 // (computing true cosine distances from stored vectors) and REST /v1/objects
 // cursor reads over the same documents.
 type syntheticClusterServer struct {
-	mu           sync.Mutex
-	byTenant     map[string][]syntheticDoc // key = tenant (for InitialCollection) or collection (legacy)
-	cursorCalls  atomic.Int64
-	searchCalls  atomic.Int64
-	cursorHook   func(w http.ResponseWriter, r *http.Request) bool // optional: return true if hook handled response
-	vectorName   string
-	scoreFixed   string
-	useNamedVecs bool
+	mu                  sync.Mutex
+	byTenant            map[string][]syntheticDoc // key = tenant (for InitialCollection) or collection (legacy)
+	sampleDocs          map[string][]syntheticDoc // optional additional observations for centroid-only fixtures
+	cursorCalls         atomic.Int64
+	searchCalls         atomic.Int64
+	filteredSampleCalls atomic.Int64
+	cursorHook          func(w http.ResponseWriter, r *http.Request) bool // optional: return true if hook handled response
+	vectorName          string
+	scoreFixed          string
+	useNamedVecs        bool
 }
 
-func newSyntheticClusterServer(t *testing.T, vectorName string) (*syntheticClusterServer, *Store) {
-	t.Helper()
+func newSyntheticClusterServer(vectorName string) (*syntheticClusterServer, *Store) {
 	srv := &syntheticClusterServer{
 		byTenant:     make(map[string][]syntheticDoc),
+		sampleDocs:   make(map[string][]syntheticDoc),
 		vectorName:   vectorName,
 		scoreFixed:   "0.5",
 		useNamedVecs: true,
 	}
-	ts := httptest.NewServer(http.HandlerFunc(srv.handle))
-	t.Cleanup(ts.Close)
-	store := New(ts.URL)
-	return srv, store
+	return srv, newStore("http://weaviate.test", srv, nil)
+}
+
+func (s *syntheticClusterServer) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Body != nil {
+		defer r.Body.Close()
+	}
+	w := httptest.NewRecorder()
+	s.handle(w, r)
+	if err := r.Context().Err(); err != nil {
+		return nil, err
+	}
+	return w.Result(), nil
 }
 
 func (s *syntheticClusterServer) setDocs(key string, docs []syntheticDoc) {
@@ -68,6 +81,20 @@ func (s *syntheticClusterServer) setDocs(key string, docs []syntheticDoc) {
 	cp := make([]syntheticDoc, len(docs))
 	copy(cp, docs)
 	s.byTenant[key] = cp
+}
+
+// setCluster keeps the scored hits small while supplying enough distinct
+// sample objects from the same distribution to reach readiness.
+func (s *syntheticClusterServer) setCluster(key string, docs []syntheticDoc) {
+	s.setDocs(key, docs)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	samples := make([]syntheticDoc, 64)
+	for i := range samples {
+		samples[i] = docs[i%len(docs)]
+		samples[i].id = fmt.Sprintf("00000000-0000-0000-0001-%012d", i)
+	}
+	s.sampleDocs[key] = samples
 }
 
 func (s *syntheticClusterServer) handle(w http.ResponseWriter, r *http.Request) {
@@ -82,19 +109,19 @@ func (s *syntheticClusterServer) handle(w http.ResponseWriter, r *http.Request) 
 		}
 		s.handleObjectsCursor(w, r)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/graphql":
-		s.searchCalls.Add(1)
 		s.handleGraphQL(w, r)
 	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/schema/"):
 		collection := strings.TrimPrefix(r.URL.Path, "/v1/schema/")
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"class": collection,
-			"vectorConfig": map[string]any{
+		schema := map[string]any{"class": collection}
+		if s.useNamedVecs {
+			schema["vectorConfig"] = map[string]any{
 				s.vectorName: map[string]any{
 					"vectorIndexType":   "hnsw",
 					"vectorIndexConfig": map[string]any{"distance": "cosine"},
 				},
-			},
-		})
+			}
+		}
+		_ = json.NewEncoder(w).Encode(schema)
 	default:
 		http.NotFound(w, r)
 	}
@@ -115,7 +142,10 @@ func (s *syntheticClusterServer) handleObjectsCursor(w http.ResponseWriter, r *h
 	}
 
 	s.mu.Lock()
-	docs := append([]syntheticDoc(nil), s.byTenant[key]...)
+	docs := s.sampleDocs[key]
+	if docs == nil {
+		docs = s.byTenant[key]
+	}
 	s.mu.Unlock()
 
 	start := 0
@@ -207,13 +237,24 @@ func (s *syntheticClusterServer) handleGraphQL(w http.ResponseWriter, r *http.Re
 		key = collection
 	}
 	s.mu.Lock()
-	docs := append([]syntheticDoc(nil), s.byTenant[key]...)
+	docs := s.byTenant[key]
 	s.mu.Unlock()
 
+	if strings.Contains(body.Query, "_additional{id ") {
+		s.filteredSampleCalls.Add(1)
+		s.handleFilteredSample(w, body.Query, collection, docs)
+		return
+	}
+	s.searchCalls.Add(1)
 	qInv, qOK := inverseL2Norm(qVec)
 	rows := make([]map[string]any, 0, len(docs))
 	for _, d := range docs {
 		if len(d.vector) == 0 {
+			continue
+		}
+		if tenant == "" && (!matchesSampleFilter(body.Query, "organization", d.organization) ||
+			!matchesSampleFilter(body.Query, "corpusId", d.corpusID) ||
+			!matchesSampleFilter(body.Query, "generationId", d.generationID)) {
 			continue
 		}
 		if wantModality != "" && d.modality != wantModality {
@@ -242,6 +283,48 @@ func (s *syntheticClusterServer) handleGraphQL(w http.ResponseWriter, r *http.Re
 	})
 }
 
+func matchesSampleFilter(query, field, value string) bool {
+	return strings.Contains(query, `{path:[`+strconv.Quote(field)+`],operator:Equal,valueText:`+strconv.Quote(value)+`}`)
+}
+
+func (s *syntheticClusterServer) handleFilteredSample(w http.ResponseWriter, query, collection string, docs []syntheticDoc) {
+	// A filtered legacy sample must put the route predicate on the request
+	// before any vector data is returned.
+	var limit int
+	_, page, _ := strings.Cut(query, "limit:")
+	if _, err := fmt.Sscanf(page, "%d", &limit); err != nil {
+		http.Error(w, "bad pagination", http.StatusBadRequest)
+		return
+	}
+	_, bound, _ := strings.Cut(query, `{path:["id"],operator:GreaterThanEqual,valueText:"`)
+	after, _, _ := strings.Cut(bound, `"`)
+	rows := make([]map[string]any, 0, limit)
+	for _, d := range docs {
+		if !matchesSampleFilter(query, "organization", d.organization) ||
+			!matchesSampleFilter(query, "corpusId", d.corpusID) ||
+			!matchesSampleFilter(query, "generationId", d.generationID) {
+			continue
+		}
+		if d.id < after {
+			continue
+		}
+		additional := map[string]any{"id": d.id}
+		if strings.Contains(query, "vectors{"+s.vectorName+"}") {
+			additional["vectors"] = map[string][]float32{s.vectorName: d.vector}
+		} else if !s.useNamedVecs {
+			additional["vector"] = d.vector
+		}
+		rows = append(rows, map[string]any{
+			"organization": d.organization, "corpusId": d.corpusID, "generationId": d.generationID,
+			"modality": d.modality, "_additional": additional,
+		})
+		if len(rows) == limit {
+			break
+		}
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"Get": map[string]any{collection: rows}}})
+}
+
 func tenantRoute(corpusID, genID, space string, modalityProjected bool) retrieval.Route {
 	return retrieval.Route{
 		CorpusID: corpusID,
@@ -256,131 +339,133 @@ func tenantRoute(corpusID, genID, space string, modalityProjected bool) retrieva
 }
 
 func TestModalityCenteringSyntheticTwoCluster(t *testing.T) {
-	const (
-		org   = "example"
-		space = "google/embeddinggemma-2@1"
-	)
-	srv, store := newSyntheticClusterServer(t, legacyVector)
-	scope := corpus.Scope{Organization: org}
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			org   = "example"
+			space = "google/embeddinggemma-2@1"
+		)
+		srv, store := newSyntheticClusterServer(legacyVector)
+		scope := corpus.Scope{Organization: org}
 
-	textRoute := tenantRoute("corpus-text", "gen-text-1", space, true)
-	photoRoute := tenantRoute("corpus-photo", "gen-photo-1", space, true)
-	routes := []retrieval.Route{textRoute, photoRoute}
+		textRoute := tenantRoute("corpus-text", "gen-text-1", space, true)
+		photoRoute := tenantRoute("corpus-photo", "gen-photo-1", space, true)
+		routes := []retrieval.Route{textRoute, photoRoute}
 
-	// Synthetic 4D shared space with strong modality cones:
-	//   dim 0 = text modality axis (+0.8), dim 3 = image modality axis (+0.8)
-	//   dim 1 = topic A ("glacier"),       dim 2 = topic B ("finance")
-	// Text corpus mean mu_text = (0.8, 0, 0, 0)
-	// Photo corpus mean mu_photo = (0, 0, 0, 0.8)
-	textTenant := tenantName(org, textRoute.CorpusID, textRoute.Generation.ID)
-	photoTenant := tenantName(org, photoRoute.CorpusID, photoRoute.Generation.ID)
-	srv.setDocs(textTenant, []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000001", segmentID: "text-irrel-1", generationID: textRoute.Generation.ID, modality: "text", vector: []float32{0.8, 0.0, 0.6, 0.0}},
-		{id: "00000000-0000-0000-0000-000000000002", segmentID: "text-irrel-2", generationID: textRoute.Generation.ID, modality: "text", vector: []float32{0.8, 0.0, -0.6, 0.0}},
+		// Synthetic 4D shared space with strong modality cones:
+		//   dim 0 = text modality axis (+0.8), dim 3 = image modality axis (+0.8)
+		//   dim 1 = topic A ("glacier"),       dim 2 = topic B ("finance")
+		// Text corpus mean mu_text = (0.8, 0, 0, 0)
+		// Photo corpus mean mu_photo = (0, 0, 0, 0.8)
+		textTenant := tenantName(org, textRoute.CorpusID, textRoute.Generation.ID)
+		photoTenant := tenantName(org, photoRoute.CorpusID, photoRoute.Generation.ID)
+		srv.setCluster(textTenant, []syntheticDoc{
+			{id: "00000000-0000-0000-0000-000000000001", segmentID: "text-irrel-1", generationID: textRoute.Generation.ID, modality: "text", vector: []float32{0.8, 0.0, 0.6, 0.0}},
+			{id: "00000000-0000-0000-0000-000000000002", segmentID: "text-irrel-2", generationID: textRoute.Generation.ID, modality: "text", vector: []float32{0.8, 0.0, -0.6, 0.0}},
+		})
+		srv.setCluster(photoTenant, []syntheticDoc{
+			{id: "00000000-0000-0000-0000-000000000011", segmentID: "photo-rel", generationID: photoRoute.Generation.ID, modality: "image", vector: []float32{0.0, 0.6, 0.0, 0.8}},
+			{id: "00000000-0000-0000-0000-000000000012", segmentID: "photo-irrel", generationID: photoRoute.Generation.ID, modality: "image", vector: []float32{0.0, -0.6, 0.0, 0.8}},
+		})
+
+		// Text query for topic A ("glacier"), scaled by 2.0 to also verify q_hat normalization:
+		// q_hat = (0.8, 0.6, 0, 0)
+		// Raw cosines:
+		//   text-irrel-1: 0.64, text-irrel-2: 0.64
+		//   photo-rel:    0.36, photo-irrel: -0.36
+		// Centered (beta=1.0):
+		//   <q_hat, mu_text>  = 0.64 -> text-irrel-1/2 become 0.00
+		//   <q_hat, mu_photo> = 0.00 -> photo-rel stays +0.36 (ranks #1!)
+		query := retrieval.Request{Mode: "semantic", Vector: []float32{1.6, 1.2, 0, 0}}
+
+		// Mode "off" (default): same-modality bias ranks irrelevant text ahead of relevant photo,
+		// and issues zero cursor reads.
+		rawOff, err := store.Search(context.Background(), routes, scope, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if srv.cursorCalls.Load() != 0 {
+			t.Fatalf("mode off issued %d cursor calls, want 0", srv.cursorCalls.Load())
+		}
+		if len(rawOff) != 4 || rawOff[0].SegmentID != "text-irrel-1" || rawOff[2].SegmentID != "photo-rel" {
+			t.Fatalf("mode off ranking = %+v, want text-irrel-1 ahead of photo-rel", rawOff)
+		}
+
+		// Explicit mode "off" must be byte-identical to default.
+		stopOff := store.SetModalityCentering(ModalityCenteringConfig{Mode: ModalityCenteringOff, Beta: 1.0, Sample: 4096})
+		defer stopOff()
+		explicitOff, err := store.Search(context.Background(), routes, scope, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCandidatesEqual(t, explicitOff, rawOff)
+
+		// Enable first_order centering.
+		stop := store.SetModalityCentering(ModalityCenteringConfig{
+			Mode:   ModalityCenteringFirstOrder,
+			Beta:   1.0,
+			Sample: 4096,
+		})
+		defer stop()
+
+		// Cold query runs uncorrected immediately while triggering background sampling.
+		cold, err := store.Search(context.Background(), routes, scope, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCandidatesEqual(t, cold, rawOff)
+
+		// Wait deterministically for background sampling to complete.
+		synctest.Wait()
+
+		// Warm query applies s' = cos(q, d) - beta * <q_hat, mu_c>: relevant photo ranks first!
+		centered, err := store.Search(context.Background(), routes, scope, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(centered) != 4 {
+			t.Fatalf("got %d candidates, want 4", len(centered))
+		}
+		if centered[0].SegmentID != "photo-rel" {
+			t.Fatalf("first hit = %s (score %.4f), want photo-rel; all = %+v", centered[0].SegmentID, centered[0].Score, centered)
+		}
+		if math.Abs(centered[0].Score-0.36) > 1e-5 {
+			t.Fatalf("photo-rel score = %.6f, want 0.36", centered[0].Score)
+		}
+		if math.Abs(centered[1].Score-0.0) > 1e-5 || math.Abs(centered[2].Score-0.0) > 1e-5 {
+			t.Fatalf("irrelevant text scores = %.6f, %.6f; want 0.0", centered[1].Score, centered[2].Score)
+		}
+		if math.Abs(centered[3].Score-(-0.36)) > 1e-5 {
+			t.Fatalf("photo-irrel score = %.6f, want -0.36", centered[3].Score)
+		}
+
+		// PendingVector path must produce the exact same centered result.
+		pending, resolvePending := retrieval.NewPendingVector()
+		resolvePending([]float32{1.6, 1.2, 0, 0}, nil)
+		centeredPending, err := store.Search(context.Background(), routes, scope, retrieval.Request{Mode: "semantic", Pending: pending})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCandidatesEqual(t, centeredPending, centered)
+
+		// Verify beta scaling (beta = 0.5 reduces offset by half: text becomes 0.32, photo stays 0.36).
+		stopBeta := store.SetModalityCentering(ModalityCenteringConfig{
+			Mode:   ModalityCenteringFirstOrder,
+			Beta:   0.5,
+			Sample: 4096,
+		})
+		defer stopBeta()
+		if _, err := store.Search(context.Background(), routes, scope, query); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		halfBeta, err := store.Search(context.Background(), routes, scope, query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if halfBeta[0].SegmentID != "photo-rel" || math.Abs(halfBeta[0].Score-0.36) > 1e-5 || math.Abs(halfBeta[1].Score-0.32) > 1e-5 {
+			t.Fatalf("beta=0.5 results = %+v, want photo-rel=0.36, text=0.32", halfBeta)
+		}
 	})
-	srv.setDocs(photoTenant, []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000011", segmentID: "photo-rel", generationID: photoRoute.Generation.ID, modality: "image", vector: []float32{0.0, 0.6, 0.0, 0.8}},
-		{id: "00000000-0000-0000-0000-000000000012", segmentID: "photo-irrel", generationID: photoRoute.Generation.ID, modality: "image", vector: []float32{0.0, -0.6, 0.0, 0.8}},
-	})
-
-	// Text query for topic A ("glacier"), scaled by 2.0 to also verify q_hat normalization:
-	// q_hat = (0.8, 0.6, 0, 0)
-	// Raw cosines:
-	//   text-irrel-1: 0.64, text-irrel-2: 0.64
-	//   photo-rel:    0.36, photo-irrel: -0.36
-	// Centered (beta=1.0):
-	//   <q_hat, mu_text>  = 0.64 -> text-irrel-1/2 become 0.00
-	//   <q_hat, mu_photo> = 0.00 -> photo-rel stays +0.36 (ranks #1!)
-	query := retrieval.Request{Mode: "semantic", Vector: []float32{1.6, 1.2, 0, 0}}
-
-	// Mode "off" (default): same-modality bias ranks irrelevant text ahead of relevant photo,
-	// and issues zero cursor reads.
-	rawOff, err := store.Search(context.Background(), routes, scope, query)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if srv.cursorCalls.Load() != 0 {
-		t.Fatalf("mode off issued %d cursor calls, want 0", srv.cursorCalls.Load())
-	}
-	if len(rawOff) != 4 || rawOff[0].SegmentID != "text-irrel-1" || rawOff[2].SegmentID != "photo-rel" {
-		t.Fatalf("mode off ranking = %+v, want text-irrel-1 ahead of photo-rel", rawOff)
-	}
-
-	// Explicit mode "off" must be byte-identical to default.
-	stopOff := store.SetModalityCentering(ModalityCenteringConfig{Mode: ModalityCenteringOff, Beta: 1.0, Sample: 4096})
-	defer stopOff()
-	explicitOff, err := store.Search(context.Background(), routes, scope, query)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertCandidatesEqual(t, explicitOff, rawOff)
-
-	// Enable first_order centering.
-	stop := store.SetModalityCentering(ModalityCenteringConfig{
-		Mode:   ModalityCenteringFirstOrder,
-		Beta:   1.0,
-		Sample: 4096,
-	})
-	defer stop()
-
-	// Cold query runs uncorrected immediately while triggering background sampling.
-	cold, err := store.Search(context.Background(), routes, scope, query)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertCandidatesEqual(t, cold, rawOff)
-
-	// Wait deterministically for background sampling to complete.
-	store.modalityCenterer().wg.Wait()
-
-	// Warm query applies s' = cos(q, d) - beta * <q_hat, mu_c>: relevant photo ranks first!
-	centered, err := store.Search(context.Background(), routes, scope, query)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(centered) != 4 {
-		t.Fatalf("got %d candidates, want 4", len(centered))
-	}
-	if centered[0].SegmentID != "photo-rel" {
-		t.Fatalf("first hit = %s (score %.4f), want photo-rel; all = %+v", centered[0].SegmentID, centered[0].Score, centered)
-	}
-	if math.Abs(centered[0].Score-0.36) > 1e-5 {
-		t.Fatalf("photo-rel score = %.6f, want 0.36", centered[0].Score)
-	}
-	if math.Abs(centered[1].Score-0.0) > 1e-5 || math.Abs(centered[2].Score-0.0) > 1e-5 {
-		t.Fatalf("irrelevant text scores = %.6f, %.6f; want 0.0", centered[1].Score, centered[2].Score)
-	}
-	if math.Abs(centered[3].Score-(-0.36)) > 1e-5 {
-		t.Fatalf("photo-irrel score = %.6f, want -0.36", centered[3].Score)
-	}
-
-	// PendingVector path must produce the exact same centered result.
-	pending, resolvePending := retrieval.NewPendingVector()
-	resolvePending([]float32{1.6, 1.2, 0, 0}, nil)
-	centeredPending, err := store.Search(context.Background(), routes, scope, retrieval.Request{Mode: "semantic", Pending: pending})
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertCandidatesEqual(t, centeredPending, centered)
-
-	// Verify beta scaling (beta = 0.5 reduces offset by half: text becomes 0.32, photo stays 0.36).
-	stopBeta := store.SetModalityCentering(ModalityCenteringConfig{
-		Mode:   ModalityCenteringFirstOrder,
-		Beta:   0.5,
-		Sample: 4096,
-	})
-	defer stopBeta()
-	if _, err := store.Search(context.Background(), routes, scope, query); err != nil {
-		t.Fatal(err)
-	}
-	store.modalityCenterer().wg.Wait()
-	halfBeta, err := store.Search(context.Background(), routes, scope, query)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if halfBeta[0].SegmentID != "photo-rel" || math.Abs(halfBeta[0].Score-0.36) > 1e-5 || math.Abs(halfBeta[1].Score-0.32) > 1e-5 {
-		t.Fatalf("beta=0.5 results = %+v, want photo-rel=0.36, text=0.32", halfBeta)
-	}
 }
 
 func TestModalityCenteringSingleCorpusByteIdentical(t *testing.T) {
@@ -388,7 +473,7 @@ func TestModalityCenteringSingleCorpusByteIdentical(t *testing.T) {
 		org   = "example"
 		space = "google/embeddinggemma-2@1"
 	)
-	srv, store := newSyntheticClusterServer(t, legacyVector)
+	srv, store := newSyntheticClusterServer(legacyVector)
 	scope := corpus.Scope{Organization: org}
 	textRoute := tenantRoute("corpus-text", "gen-text-1", space, true)
 	srv.setDocs(tenantName(org, textRoute.CorpusID, textRoute.Generation.ID), []syntheticDoc{
@@ -430,331 +515,213 @@ func TestModalityCenteringSingleCorpusByteIdentical(t *testing.T) {
 }
 
 func TestModalityCenteringRefreshesOnGenerationChange(t *testing.T) {
-	const (
-		org   = "example"
-		space = "google/embeddinggemma-2@1"
-	)
-	srv, store := newSyntheticClusterServer(t, legacyVector)
-	scope := corpus.Scope{Organization: org}
-	stop := store.SetModalityCentering(ModalityCenteringConfig{
-		Mode:   ModalityCenteringFirstOrder,
-		Beta:   1.0,
-		Sample: 4096,
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			org   = "example"
+			space = "google/embeddinggemma-2@1"
+		)
+		srv, store := newSyntheticClusterServer(legacyVector)
+		scope := corpus.Scope{Organization: org}
+		stop := store.SetModalityCentering(ModalityCenteringConfig{
+			Mode:   ModalityCenteringFirstOrder,
+			Beta:   1.0,
+			Sample: 4096,
+		})
+		defer stop()
+
+		textGen1 := tenantRoute("corpus-text", "gen-text-1", space, false)
+		photoGen1 := tenantRoute("corpus-photo", "gen-photo-1", space, false)
+		srv.setCluster(tenantName(org, textGen1.CorpusID, textGen1.Generation.ID), []syntheticDoc{
+			{id: "00000000-0000-0000-0000-000000000001", segmentID: "t1", generationID: textGen1.Generation.ID, vector: []float32{0.8, 0.0, 0.6, 0.0}},
+		})
+		srv.setCluster(tenantName(org, photoGen1.CorpusID, photoGen1.Generation.ID), []syntheticDoc{
+			{id: "00000000-0000-0000-0000-000000000002", segmentID: "p1", generationID: photoGen1.Generation.ID, vector: []float32{0.0, 0.6, 0.0, 0.8}},
+			{id: "00000000-0000-0000-0000-000000000012", segmentID: "p1-neg", generationID: photoGen1.Generation.ID, vector: []float32{0.0, -0.6, 0.0, 0.8}},
+		})
+
+		q := retrieval.Request{Mode: "semantic", Vector: []float32{0.8, 0.6, 0.0, 0.0}}
+
+		// Warm gen-1.
+		if _, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen1}, scope, q); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		warm1, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen1}, scope, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if warm1[0].SegmentID != "p1" || math.Abs(warm1[0].Score-0.36) > 1e-5 {
+			t.Fatalf("gen-1 warm = %+v, want p1=0.36", warm1)
+		}
+
+		<-time.After(time.Second)
+		// Generation rebuild: photo moves to gen-photo-2 with a shifted centroid.
+		photoGen2 := tenantRoute("corpus-photo", "gen-photo-2", space, false)
+		srv.setCluster(tenantName(org, photoGen2.CorpusID, photoGen2.Generation.ID), []syntheticDoc{
+			{id: "00000000-0000-0000-0000-000000000003", segmentID: "p2", generationID: photoGen2.Generation.ID, vector: []float32{0.6, 0.8, 0.0, 0.0}},
+		})
+		// Raw cosine for p2 with q=(0.8, 0.6, 0, 0) is 0.48 + 0.48 = 0.96.
+		// Raw cosine for t1 is 0.64.
+		// Once gen-photo-2 centroid mu_p2 = (0.6, 0.8, 0, 0) is cached:
+		//   <q, mu_p2> = 0.96 -> p2 centered score = 0.00
+		//   <q, mu_t1> = 0.64 -> t1 centered score = 0.00
+		// First search on gen-2 must run uncorrected (p2=0.96, t1=0.64) and NOT reuse gen-1's centroid.
+		firstGen2, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen2}, scope, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if firstGen2[0].SegmentID != "p2" || math.Abs(firstGen2[0].Score-0.96) > 1e-5 || math.Abs(firstGen2[1].Score-0.64) > 1e-5 {
+			t.Fatalf("first gen-2 query should run uncorrected, got %+v", firstGen2)
+		}
+
+		synctest.Wait()
+
+		// Cached gen-2 centroid now applies while gen-1 stays usable.
+		warm2, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen2}, scope, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if math.Abs(warm2[0].Score-0.0) > 1e-5 || math.Abs(warm2[1].Score-0.0) > 1e-5 {
+			t.Fatalf("gen-2 warm scores = %+v, want both ~0.0 after refresh", warm2)
+		}
+		<-time.After(time.Second)
+		afterRollover, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen1}, scope, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCandidatesEqual(t, afterRollover, warm1)
+
+		// A third generation displaces gen-2 because the last query refreshed
+		// gen-1's recency through the cache-hit path.
+		<-time.After(time.Second)
+		photoGen3 := tenantRoute("corpus-photo", "gen-photo-3", space, false)
+		srv.setCluster(tenantName(org, photoGen3.CorpusID, photoGen3.Generation.ID), []syntheticDoc{
+			{id: "00000000-0000-0000-0000-000000000004", segmentID: "p3", generationID: photoGen3.Generation.ID, vector: []float32{1, 0, 0, 0}},
+		})
+		if _, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen3}, scope, q); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		calls := srv.cursorCalls.Load()
+		stillWarm, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen1}, scope, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCandidatesEqual(t, stillWarm, warm1)
+		synctest.Wait()
+		if got := srv.cursorCalls.Load(); got != calls {
+			t.Fatalf("recently hit generation was resampled: %d extra cursor requests", got-calls)
+		}
+		evicted, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen2}, scope, q)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertCandidatesEqual(t, evicted, firstGen2)
 	})
-	defer stop()
-
-	textGen1 := tenantRoute("corpus-text", "gen-text-1", space, false)
-	photoGen1 := tenantRoute("corpus-photo", "gen-photo-1", space, false)
-	srv.setDocs(tenantName(org, textGen1.CorpusID, textGen1.Generation.ID), []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000001", segmentID: "t1", generationID: textGen1.Generation.ID, vector: []float32{0.8, 0.0, 0.6, 0.0}},
-	})
-	srv.setDocs(tenantName(org, photoGen1.CorpusID, photoGen1.Generation.ID), []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000002", segmentID: "p1", generationID: photoGen1.Generation.ID, vector: []float32{0.0, 0.6, 0.0, 0.8}},
-		{id: "00000000-0000-0000-0000-000000000012", segmentID: "p1-neg", generationID: photoGen1.Generation.ID, vector: []float32{0.0, -0.6, 0.0, 0.8}},
-	})
-
-	q := retrieval.Request{Mode: "semantic", Vector: []float32{0.8, 0.6, 0.0, 0.0}}
-
-	// Warm gen-1.
-	if _, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen1}, scope, q); err != nil {
-		t.Fatal(err)
-	}
-	c := store.modalityCenterer()
-	c.wg.Wait()
-
-	warm1, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen1}, scope, q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if warm1[0].SegmentID != "p1" || math.Abs(warm1[0].Score-0.36) > 1e-5 {
-		t.Fatalf("gen-1 warm = %+v, want p1=0.36", warm1)
-	}
-
-	// Generation rebuild: photo moves to gen-photo-2 with shifted centroid (0.8, 0, 0, 0.6).
-	photoGen2 := tenantRoute("corpus-photo", "gen-photo-2", space, false)
-	srv.setDocs(tenantName(org, photoGen2.CorpusID, photoGen2.Generation.ID), []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000003", segmentID: "p2", generationID: photoGen2.Generation.ID, vector: []float32{0.6, 0.8, 0.0, 0.0}},
-	})
-	// Raw cosine for p2 with q=(0.8, 0.6, 0, 0) is 0.48 + 0.48 = 0.96.
-	// Raw cosine for t1 is 0.64.
-	// Once gen-photo-2 centroid mu_p2 = (0.6, 0.8, 0, 0) is cached:
-	//   <q, mu_p2> = 0.96 -> p2 centered score = 0.00
-	//   <q, mu_t1> = 0.64 -> t1 centered score = 0.00
-	// First search on gen-2 must run uncorrected (p2=0.96, t1=0.64) and NOT reuse gen-1's centroid.
-	firstGen2, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen2}, scope, q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if firstGen2[0].SegmentID != "p2" || math.Abs(firstGen2[0].Score-0.96) > 1e-5 || math.Abs(firstGen2[1].Score-0.64) > 1e-5 {
-		t.Fatalf("first gen-2 query should run uncorrected, got %+v", firstGen2)
-	}
-
-	c.wg.Wait()
-
-	// Cached gen-2 centroid now applies and stale gen-1 photo entry was evicted.
-	warm2, err := store.Search(context.Background(), []retrieval.Route{textGen1, photoGen2}, scope, q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if math.Abs(warm2[0].Score-0.0) > 1e-5 || math.Abs(warm2[1].Score-0.0) > 1e-5 {
-		t.Fatalf("gen-2 warm scores = %+v, want both ~0.0 after refresh", warm2)
-	}
-	c.mu.RLock()
-	oldKey := centroidKey{
-		organization: org,
-		corpusID:     photoGen1.CorpusID,
-		generationID: photoGen1.Generation.ID,
-		collection:   photoGen1.Generation.Collection,
-		spaceID:      space,
-		vectorName:   legacyVector,
-	}
-	_, stalePresent := c.entries[oldKey]
-	c.mu.RUnlock()
-	if stalePresent {
-		t.Fatal("stale gen-1 centroid entry was not evicted on generation change")
-	}
 }
 
-func TestModalityCenteringNeverBlocksAndRetriesWithFakeClock(t *testing.T) {
-	const (
-		org   = "example"
-		space = "google/embeddinggemma-2@1"
-	)
-	srv, store := newSyntheticClusterServer(t, legacyVector)
-	scope := corpus.Scope{Organization: org}
-
-	textRoute := tenantRoute("corpus-text", "gen-text-1", space, false)
-	otherRoute := tenantRoute("corpus-other", "gen-other-1", space, false)
-	photoRoute := tenantRoute("corpus-photo", "gen-photo-1", space, false)
-	textTenant := tenantName(org, textRoute.CorpusID, textRoute.Generation.ID)
-	otherTenant := tenantName(org, otherRoute.CorpusID, otherRoute.Generation.ID)
-	photoTenant := tenantName(org, photoRoute.CorpusID, photoRoute.Generation.ID)
-
-	srv.setDocs(textTenant, []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000001", segmentID: "text-irrel", generationID: textRoute.Generation.ID, vector: []float32{0.8, 0.0, 0.6, 0.0}},
-	})
-	srv.setDocs(otherTenant, []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000002", segmentID: "other-1", generationID: otherRoute.Generation.ID, vector: []float32{0.0, 0.0, 0.0, 1.0}},
-	})
-	srv.setDocs(photoTenant, []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000003", segmentID: "photo-rel", generationID: photoRoute.Generation.ID, vector: []float32{0.0, 0.6, 0.0, 0.8}},
-		{id: "00000000-0000-0000-0000-000000000004", segmentID: "photo-irrel", generationID: photoRoute.Generation.ID, vector: []float32{0.0, -0.6, 0.0, 0.8}},
-	})
-
-	stop := store.SetModalityCentering(ModalityCenteringConfig{
-		Mode:   ModalityCenteringFirstOrder,
-		Beta:   1.0,
-		Sample: 4096,
-	})
-	defer stop()
-
-	// Install deterministic fake clock (zero wall-clock waits).
-	var clockMu sync.Mutex
-	fakeNow := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
-	c := store.modalityCenterer()
-	c.mu.Lock()
-	c.now = func() time.Time {
-		clockMu.Lock()
-		defer clockMu.Unlock()
-		return fakeNow
-	}
-	c.mu.Unlock()
-
-	q := retrieval.Request{Mode: "semantic", Vector: []float32{0.8, 0.6, 0.0, 0.0}}
-
-	// Warm textRoute deterministically first so that on the subsequent
-	// {textRoute, photoRoute} search, textRoute is ready while photoRoute is
-	// blocked on a channel (proving both never-blocks and partial-readiness safety).
-	if _, err := store.Search(context.Background(), []retrieval.Route{textRoute, otherRoute}, scope, q); err != nil {
-		t.Fatal(err)
-	}
-	c.wg.Wait()
-
-	photoStarted := make(chan struct{}, 4)
-	releasePhoto := make(chan struct{})
-	srv.mu.Lock()
-	srv.cursorHook = func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Query().Get("tenant") == photoTenant {
-			photoStarted <- struct{}{}
-			select {
-			case <-releasePhoto:
-			case <-r.Context().Done():
-				return true
-			}
+func TestModalityCenteringKeepsSharedSearchUntilEveryRouteIsReady(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const org, collection, space = "example", "LegacyShared", "google/embeddinggemma-2@1"
+		srv, store := newSyntheticClusterServer(legacyVector)
+		defer store.SetModalityCentering(ModalityCenteringConfig{Mode: ModalityCenteringFirstOrder, Beta: 1})()
+		routes := []retrieval.Route{
+			{CorpusID: "first", Generation: content.Generation{ID: "g1", Collection: collection, SpaceID: space}},
+			{CorpusID: "second", Generation: content.Generation{ID: "g2", Collection: collection, SpaceID: space}},
 		}
-		return false
-	}
-	srv.mu.Unlock()
-
-	routes := []retrieval.Route{textRoute, photoRoute}
-
-	// Search must return immediately with uncorrected raw scores while photo
-	// sampling is blocked (never blocks, and never half-centers text alone).
-	rows1, err := store.Search(context.Background(), routes, scope, q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rows1[0].SegmentID != "text-irrel" || math.Abs(rows1[0].Score-0.64) > 1e-5 || math.Abs(rows1[1].Score-0.36) > 1e-5 {
-		t.Fatalf("blocked sampler search = %+v, want uncorrected text-irrel=0.64, photo-rel=0.36", rows1)
-	}
-
-	// Wait for the background photo sampler to reach the channel gate.
-	select {
-	case <-photoStarted:
-	case <-time.After(5 * time.Second):
-		t.Fatal("background photo sampler did not start")
-	}
-
-	// Second search while photo is still blocked must also stay uncorrected
-	// and must not spawn a duplicate background sampler.
-	rows2, err := store.Search(context.Background(), routes, scope, q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	assertCandidatesEqual(t, rows2, rows1)
-	select {
-	case <-photoStarted:
-		t.Fatal("duplicate photo sampler launched while one was already in flight")
-	default:
-	}
-
-	// Release the blocked photo sampler and wait deterministically for completion.
-	close(releasePhoto)
-	c.wg.Wait()
-
-	// Both centroids are now cached: search must rank photo-rel first!
-	rows3, err := store.Search(context.Background(), routes, scope, q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rows3[0].SegmentID != "photo-rel" || math.Abs(rows3[0].Score-0.36) > 1e-5 {
-		t.Fatalf("after sampler finished: got %+v, want photo-rel=0.36 first", rows3)
-	}
-
-	// Test HTTP error retry backoff with fake clock on a fresh generation gen-photo-err.
-	photoErrRoute := tenantRoute("corpus-photo", "gen-photo-err", space, false)
-	photoErrTenant := tenantName(org, photoErrRoute.CorpusID, photoErrRoute.Generation.ID)
-	srv.setDocs(photoErrTenant, []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000099", segmentID: "photo-rel-2", generationID: photoErrRoute.Generation.ID, vector: []float32{0.0, 0.6, 0.0, 0.8}},
-		{id: "00000000-0000-0000-0000-000000000100", segmentID: "photo-irrel-2", generationID: photoErrRoute.Generation.ID, vector: []float32{0.0, -0.6, 0.0, 0.8}},
-	})
-	var errAttempts atomic.Int64
-	shouldFail := atomic.Bool{}
-	shouldFail.Store(true)
-	srv.mu.Lock()
-	srv.cursorHook = func(w http.ResponseWriter, r *http.Request) bool {
-		if r.URL.Query().Get("tenant") == photoErrTenant {
-			errAttempts.Add(1)
-			if shouldFail.Load() {
-				http.Error(w, "temporary error", http.StatusInternalServerError)
-				return true
-			}
+		var docs []syntheticDoc
+		for i := range 64 {
+			docs = append(docs, syntheticDoc{
+				id: strconv.Itoa(i), segmentID: strconv.Itoa(i), organization: org,
+				corpusID: "first", generationID: "g1", vector: []float32{1, 0},
+			})
 		}
-		return false
-	}
-	srv.mu.Unlock()
-
-	routesErr := []retrieval.Route{textRoute, photoErrRoute}
-	if _, err := store.Search(context.Background(), routesErr, scope, q); err != nil {
-		t.Fatal(err)
-	}
-	c.wg.Wait()
-	if got := errAttempts.Load(); got != 1 {
-		t.Fatalf("initial sample attempts = %d, want 1", got)
-	}
-
-	// Flip server healthy, but BEFORE retryBackoff elapses Search must NOT re-sample.
-	shouldFail.Store(false)
-	clockMu.Lock()
-	fakeNow = fakeNow.Add(centroidRetryBackoff - time.Second)
-	clockMu.Unlock()
-	if _, err := store.Search(context.Background(), routesErr, scope, q); err != nil {
-		t.Fatal(err)
-	}
-	c.wg.Wait()
-	if got := errAttempts.Load(); got != 1 {
-		t.Fatalf("sampled before backoff elapsed: attempts = %d, want 1", got)
-	}
-
-	// Advance fake clock past retryBackoff: next search triggers retry and warms cache.
-	clockMu.Lock()
-	fakeNow = fakeNow.Add(2 * time.Second)
-	clockMu.Unlock()
-	if _, err := store.Search(context.Background(), routesErr, scope, q); err != nil {
-		t.Fatal(err)
-	}
-	c.wg.Wait()
-	if got := errAttempts.Load(); got != 2 {
-		t.Fatalf("retry after backoff: attempts = %d, want 2", got)
-	}
-	afterRetry, err := store.Search(context.Background(), routesErr, scope, q)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if afterRetry[0].SegmentID != "photo-rel-2" {
-		t.Fatalf("after retry: got %+v, want photo-rel-2 first", afterRetry)
-	}
+		// 63 valid vectors plus a vectorless anchor must stay below readiness.
+		for i := 64; i < 127; i++ {
+			docs = append(docs, syntheticDoc{
+				id: strconv.Itoa(i), segmentID: strconv.Itoa(i), organization: org,
+				corpusID: "second", generationID: "g2", vector: []float32{0, 1},
+			})
+		}
+		docs = append(docs, syntheticDoc{id: "127", organization: org, corpusID: "second", generationID: "g2"})
+		srv.setDocs(collection, docs)
+		query := retrieval.Request{Mode: "semantic", Vector: []float32{1, 0}, K: 1}
+		search := func(wantRequests int64, wantScore float64) {
+			t.Helper()
+			before := srv.searchCalls.Load()
+			hits, err := store.Search(context.Background(), routes, corpus.Scope{Organization: org}, query)
+			if delta := srv.searchCalls.Load() - before; delta != wantRequests {
+				t.Fatalf("search made %d requests, want %d", delta, wantRequests)
+			}
+			if err != nil || len(hits) != 1 || hits[0].Score != wantScore {
+				t.Fatalf("search = %+v, %v, want one hit with score %g", hits, err, wantScore)
+			}
+			synctest.Wait()
+		}
+		search(1, 1) // Both routes are cold.
+		const firstAttempts = 2
+		if got := srv.filteredSampleCalls.Load(); got != firstAttempts {
+			t.Fatalf("cold search made %d filtered samples, want %d", got, firstAttempts)
+		}
+		search(1, 1) // One route has 63 usable samples.
+		<-time.After(30 * time.Second)
+		search(1, 1) // Second attempt still has too few vectors.
+		if got := srv.filteredSampleCalls.Load(); got != 3 {
+			t.Fatalf("filtered sample attempts after first backoff = %d, want 3", got)
+		}
+		docs[127].vector = []float32{0, 1}
+		docs[127].segmentID = "last"
+		srv.setDocs(collection, docs)
+		<-time.After(59 * time.Second)
+		search(1, 1)
+		if got := srv.filteredSampleCalls.Load(); got != 3 {
+			t.Fatalf("retried before doubled backoff elapsed: %d filtered samples", got)
+		}
+		<-time.After(time.Second)
+		search(1, 1) // Sampling starts, with this search still using shared ranking.
+		search(2, 0)
+	})
 }
 
 func TestModalityCenteringStopCancelsInFlightSampler(t *testing.T) {
-	const (
-		org   = "example"
-		space = "google/embeddinggemma-2@1"
-	)
-	srv, store := newSyntheticClusterServer(t, legacyVector)
-	scope := corpus.Scope{Organization: org}
+	synctest.Test(t, func(t *testing.T) {
+		const org, space = "example", "google/embeddinggemma-2@1"
+		srv, store := newSyntheticClusterServer(legacyVector)
+		routes := []retrieval.Route{
+			tenantRoute("text", "g1", space, false),
+			tenantRoute("photo", "g2", space, false),
+		}
+		canceled := make(chan struct{}, len(routes))
+		srv.cursorHook = func(w http.ResponseWriter, r *http.Request) bool {
+			<-r.Context().Done()
+			canceled <- struct{}{}
+			return true
+		}
+		stop := store.SetModalityCentering(ModalityCenteringConfig{Mode: ModalityCenteringFirstOrder, Beta: 1})
+		defer stop()
 
-	textRoute := tenantRoute("corpus-text", "gen-stop-1", space, false)
-	photoRoute := tenantRoute("corpus-photo", "gen-stop-2", space, false)
-
-	started := make(chan struct{}, 2)
-	canceled := make(chan struct{}, 2)
-	srv.mu.Lock()
-	srv.cursorHook = func(w http.ResponseWriter, r *http.Request) bool {
-		started <- struct{}{}
-		<-r.Context().Done()
-		canceled <- struct{}{}
-		return true
-	}
-	srv.mu.Unlock()
-
-	stop := store.SetModalityCentering(ModalityCenteringConfig{
-		Mode:   ModalityCenteringFirstOrder,
-		Beta:   1.0,
-		Sample: 4096,
-	})
-
-	q := retrieval.Request{Mode: "semantic", Vector: []float32{0.8, 0.6, 0.0, 0.0}}
-	if _, err := store.Search(context.Background(), []retrieval.Route{textRoute, photoRoute}, scope, q); err != nil {
-		t.Fatal(err)
-	}
-
-	// Wait for at least one background sampler to enter the blocked HTTP call.
-	select {
-	case <-started:
-	case <-time.After(5 * time.Second):
-		t.Fatal("background sampler did not start")
-	}
-
-	// stop() must cancel the in-flight HTTP request and return cleanly.
-	done := make(chan struct{})
-	go func() {
+		search := func() {
+			t.Helper()
+			q := retrieval.Request{Mode: "semantic", Vector: []float32{1, 0}}
+			if _, err := store.Search(context.Background(), routes, corpus.Scope{Organization: org}, q); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+		}
+		search()
+		search()
+		if len(canceled) != 0 || srv.cursorCalls.Load() != int64(len(routes)) {
+			t.Fatalf("samplers before stop: %d canceled, %d calls, want two blocked samplers", len(canceled), srv.cursorCalls.Load())
+		}
 		stop()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("stop() hung waiting on blocked background sampler")
-	}
-	select {
-	case <-canceled:
-	case <-time.After(5 * time.Second):
-		t.Fatal("blocked sampler request context was not canceled by stop()")
-	}
-	if store.modalityCenterer() != nil {
-		t.Fatal("centerer still registered after stop()")
-	}
+		if len(canceled) != len(routes) {
+			t.Fatalf("stop canceled %d of %d blocked samplers", len(canceled), len(routes))
+		}
+		if store.modalityCenterer() != nil {
+			t.Fatal("centerer still registered after stop")
+		}
+	})
 }
 
 func TestModalityCenteringLeavesLexicalHybridAndNonCosineUntouched(t *testing.T) {
@@ -762,7 +729,7 @@ func TestModalityCenteringLeavesLexicalHybridAndNonCosineUntouched(t *testing.T)
 		org   = "example"
 		space = "google/embeddinggemma-2@1"
 	)
-	srv, store := newSyntheticClusterServer(t, legacyVector)
+	srv, store := newSyntheticClusterServer(legacyVector)
 	scope := corpus.Scope{Organization: org}
 
 	textRoute := tenantRoute("corpus-text", "gen-text-1", space, false)
@@ -825,134 +792,110 @@ func TestModalityCenteringLeavesLexicalHybridAndNonCosineUntouched(t *testing.T)
 }
 
 func TestModalityCenteringCursorPaginationSampleCapAndModalityBuckets(t *testing.T) {
-	const (
-		org   = "example"
-		space = "google/embeddinggemma-2@1"
+	const org, space = "example", "google/embeddinggemma-2@1"
+	srv, store := newSyntheticClusterServer(legacyVector)
+	route := tenantRoute("mixed", "g1", space, true)
+	tenant := tenantName(org, route.CorpusID, route.Generation.ID)
+	docs := []syntheticDoc{{id: "anchor"}} // Vectorless anchor consumes no sample budget.
+	for i := range 64 {
+		topic := float32(0.6)
+		if i%2 != 0 {
+			topic = -topic
+		}
+		docs = append(docs,
+			syntheticDoc{id: fmt.Sprintf("text-%d", i), modality: "text", vector: []float32{0.8, 0, topic, 0}},
+			syntheticDoc{id: fmt.Sprintf("image-%d", i), modality: "image", vector: []float32{0, topic, 0, 0.8}},
+		)
+	}
+	docs = append(docs,
+		syntheticDoc{id: "audio-1", modality: "audio", vector: []float32{0, 1, 0, 0}},
+		syntheticDoc{id: "extra", modality: "image", vector: []float32{1, 0, 0, 0}},
 	)
-	srv, store := newSyntheticClusterServer(t, legacyVector)
-	scope := corpus.Scope{Organization: org}
+	srv.setDocs(tenant, docs)
 
-	// Corpus A has mixed text + image objects (plus vectorless item anchors)
-	// spanning multiple cursor pages, capped by sample=4.
-	mixedRoute := tenantRoute("corpus-mixed", "gen-mixed-1", space, true)
-	otherRoute := tenantRoute("corpus-other", "gen-other-1", space, true)
-
-	mixedTenant := tenantName(org, mixedRoute.CorpusID, mixedRoute.Generation.ID)
-	otherTenant := tenantName(org, otherRoute.CorpusID, otherRoute.Generation.ID)
-
-	srv.setDocs(mixedTenant, []syntheticDoc{
-		// Vectorless item anchor must be skipped without consuming sample budget.
-		{id: "00000000-0000-0000-0000-000000000001", segmentID: "anchor-1", generationID: mixedRoute.Generation.ID},
-		{id: "00000000-0000-0000-0000-000000000002", segmentID: "m-text-1", generationID: mixedRoute.Generation.ID, modality: "text", vector: []float32{0.8, 0.0, 0.6, 0.0}},
-		{id: "00000000-0000-0000-0000-000000000003", segmentID: "m-text-2", generationID: mixedRoute.Generation.ID, modality: "text", vector: []float32{0.8, 0.0, -0.6, 0.0}},
-		{id: "00000000-0000-0000-0000-000000000004", segmentID: "m-img-1", generationID: mixedRoute.Generation.ID, modality: "image", vector: []float32{0.0, 0.6, 0.0, 0.8}},
-		{id: "00000000-0000-0000-0000-000000000005", segmentID: "m-img-2", generationID: mixedRoute.Generation.ID, modality: "image", vector: []float32{0.0, -0.6, 0.0, 0.8}},
-		// Beyond sample=4: must NOT be included in centroid!
-		{id: "00000000-0000-0000-0000-000000000006", segmentID: "m-extra", generationID: mixedRoute.Generation.ID, modality: "image", vector: []float32{1.0, 0.0, 0.0, 0.0}},
-	})
-	srv.setDocs(otherTenant, []syntheticDoc{
-		{id: "00000000-0000-0000-0000-000000000010", segmentID: "o-img-1", generationID: otherRoute.Generation.ID, modality: "image", vector: []float32{0.0, 0.6, 0.0, 0.8}},
-	})
-
-	stop := store.SetModalityCentering(ModalityCenteringConfig{
-		Mode:   ModalityCenteringFirstOrder,
-		Beta:   1.0,
-		Sample: 4,
-	})
-	defer stop()
-
-	q := retrieval.Request{Mode: "semantic", Vector: []float32{0.8, 0.6, 0.0, 0.0}}
-	routes := []retrieval.Route{mixedRoute, otherRoute}
-	if _, err := store.Search(context.Background(), routes, scope, q); err != nil {
-		t.Fatal(err)
-	}
-	c := store.modalityCenterer()
-	c.wg.Wait()
-
-	// Inspect computed centroids for mixedRoute:
-	// - overall: mean of 4 vectors = (0.4, 0, 0, 0.4)
-	// - byModality["text"]:  (0.8, 0, 0, 0)
-	// - byModality["image"]: (0, 0, 0, 0.8)  (m-extra was capped by sample=4!)
 	key := centroidKey{
-		organization: org,
-		corpusID:     mixedRoute.CorpusID,
-		generationID: mixedRoute.Generation.ID,
-		collection:   mixedRoute.Generation.Collection,
-		spaceID:      space,
-		vectorName:   legacyVector,
+		organization: org, corpusID: route.CorpusID, generationID: route.Generation.ID,
+		collection: route.Generation.Collection, spaceID: space, vectorName: legacyVector,
 	}
-	c.mu.RLock()
-	cc := c.entries[key].centroids
-	c.mu.RUnlock()
-	if cc == nil || cc.count != 4 {
-		t.Fatalf("sampled count = %v, want 4", cc)
+	cc, err := store.sampleRouteCentroids(context.Background(), key, route, 129)
+	if err != nil || cc == nil || cc.count != 129 {
+		t.Fatalf("sample = %+v, %v, want 129 vectors", cc, err)
 	}
-	assertVecApprox(t, cc.overall, []float32{0.4, 0, 0, 0.4})
-	assertVecApprox(t, cc.byModality["text"].mean, []float32{0.8, 0, 0, 0})
-	assertVecApprox(t, cc.byModality["image"].mean, []float32{0, 0, 0, 0.8})
+	assertVecApprox(t, cc.overall, []float32{0.8 * 64 / 129, 1.0 / 129, 0, 0.8 * 64 / 129})
+	if got := srv.cursorCalls.Load(); got != 2 {
+		t.Fatalf("cursor pages = %d, want 2 after a vectorless anchor", got)
+	}
 
-	// Modality-filtered query uses byModality["image"] (dot with q_hat=(0.8,0.6,0,0) is 0.0),
-	// whereas overall dot would be 0.32.
-	invNorm, _ := inverseL2Norm(q.Vector)
-	dotImg, ok := cc.dot(q.Vector, invNorm, []string{"image"})
-	if !ok || math.Abs(dotImg-0.0) > 1e-5 {
-		t.Fatalf("image modality dot = %v (ok=%v), want 0.0", dotImg, ok)
-	}
-	dotTxt, ok := cc.dot(q.Vector, invNorm, []string{"text"})
-	if !ok || math.Abs(dotTxt-0.64) > 1e-5 {
-		t.Fatalf("text modality dot = %v (ok=%v), want 0.64", dotTxt, ok)
-	}
-	dotBoth, ok := cc.dot(q.Vector, invNorm, []string{"text", "image"})
-	if !ok || math.Abs(dotBoth-0.32) > 1e-5 {
-		t.Fatalf("text+image weighted dot = %v (ok=%v), want 0.32", dotBoth, ok)
+	q := []float32{0.8, 0.6, 0, 0}
+	invNorm, _ := inverseL2Norm(q)
+	for _, tc := range []struct {
+		modalities []string
+		dot        float64
+		ready      bool
+	}{
+		{[]string{"image"}, 0, true},
+		{[]string{"text"}, 0.64, true},
+		{[]string{"text", "image"}, 0.32, true},
+		{[]string{"audio"}, 0, false},
+	} {
+		dot, ready := cc.dot(q, invNorm, tc.modalities)
+		if ready != tc.ready || math.Abs(dot-tc.dot) > 1e-5 {
+			t.Errorf("dot for %v = %g, %t, want %g, %t", tc.modalities, dot, ready, tc.dot, tc.ready)
+		}
 	}
 }
 
 func TestModalityCenteringLegacyCollectionTenantIsolation(t *testing.T) {
-	const (
-		orgA  = "org-a"
-		orgB  = "org-b"
-		space = "google/embeddinggemma-2@1"
-		coll  = "LegacyShared"
-	)
-	srv, store := newSyntheticClusterServer(t, legacyVector)
-	// Legacy collection holds objects from org-a and org-b in the same class.
-	srv.setDocs(coll, []syntheticDoc{
-		// org-b poison vector in the same collection must NEVER leak into org-a's centroid!
-		{id: "00000000-0000-0000-0000-000000000001", segmentID: "poison", organization: orgB, corpusID: "corpus-text", generationID: "gen-text", vector: []float32{0.0, 0.0, 0.0, 1.0}},
-		{id: "00000000-0000-0000-0000-000000000002", segmentID: "text-a", organization: orgA, corpusID: "corpus-text", generationID: "gen-text", vector: []float32{1.0, 0.0, 0.0, 0.0}},
-		{id: "00000000-0000-0000-0000-000000000003", segmentID: "photo-a", organization: orgA, corpusID: "corpus-photo", generationID: "gen-photo", vector: []float32{0.0, 0.0, 0.0, 1.0}},
-	})
-
-	routeText := retrieval.Route{CorpusID: "corpus-text", Generation: content.Generation{ID: "gen-text", Collection: coll, SpaceID: space}}
-	cc, err := store.sampleRouteCentroids(context.Background(), centroidKey{
-		organization: orgA,
-		corpusID:     "corpus-text",
-		generationID: "gen-text",
-		collection:   coll,
-		spaceID:      space,
-		vectorName:   legacyVector,
-	}, routeText, 100)
-	if err != nil {
-		t.Fatal(err)
+	const orgA, orgB, space, collection = "org-a", "org-b", "google/embeddinggemma-2@1", "LegacyShared"
+	route := retrieval.Route{CorpusID: "text", Generation: content.Generation{ID: "g1", Collection: collection, SpaceID: space}}
+	key := centroidKey{
+		organization: orgA, corpusID: route.CorpusID, generationID: route.Generation.ID,
+		collection: collection, spaceID: space, vectorName: legacyVector,
 	}
-	if cc == nil || cc.count != 1 {
-		t.Fatalf("legacy sampled count = %+v, want 1 (org-b excluded)", cc)
+	for _, named := range []bool{true, false} {
+		t.Run(fmt.Sprintf("named=%t", named), func(t *testing.T) {
+			srv, store := newSyntheticClusterServer(legacyVector)
+			srv.useNamedVecs = named
+			srv.setDocs(collection, []syntheticDoc{
+				{id: "1", organization: orgB, corpusID: "text", generationID: "g1", vector: []float32{0, 1}},
+				{id: "2", organization: orgA, corpusID: "photo", generationID: "g1", vector: []float32{0, 1}},
+				{id: "3", organization: orgA, corpusID: "text", generationID: "g2", vector: []float32{0, 1}},
+				{id: "4", organization: orgA, corpusID: "text", generationID: "g1"},
+				{id: "5", organization: orgA, corpusID: "text", generationID: "g1", vector: []float32{1, 0}},
+				{id: "6", organization: orgA, corpusID: "text", generationID: "g1", vector: []float32{0, -1}},
+			})
+			cc, err := store.sampleRouteCentroids(context.Background(), key, route, 2)
+			if srv.cursorCalls.Load() != 0 || srv.filteredSampleCalls.Load() != 2 {
+				t.Fatalf("shared sampling issued %d cursors and %d filtered reads, want two filtered reads",
+					srv.cursorCalls.Load(), srv.filteredSampleCalls.Load())
+			}
+			if err != nil || cc == nil || cc.count != 2 {
+				t.Fatalf("shared sample = %+v, %v, want two distinct vectors from the matching route", cc, err)
+			}
+			assertVecApprox(t, cc.overall, []float32{0.5, -0.5})
+		})
 	}
-	assertVecApprox(t, cc.overall, []float32{1, 0, 0, 0})
 }
 
 type fakeGRPCCursorClient struct {
 	pb.WeaviateClient
-	mu       sync.Mutex
-	requests []*pb.SearchRequest
-	pages    map[string][]*pb.SearchResult // key = after cursor
+	mu            sync.Mutex
+	requests      []*pb.SearchRequest
+	pages         map[string][]*pb.SearchResult // key = after cursor
+	filteredPages [][]*pb.SearchResult
 }
 
 func (f *fakeGRPCCursorClient) Search(_ context.Context, req *pb.SearchRequest, _ ...grpc.CallOption) (*pb.SearchReply, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.requests = append(f.requests, req)
+	if f.filteredPages != nil {
+		i := len(f.requests) - 1
+		if i >= len(f.filteredPages) {
+			return &pb.SearchReply{}, nil
+		}
+		return &pb.SearchReply{Results: f.filteredPages[i]}, nil
+	}
 	return &pb.SearchReply{Results: f.pages[req.GetAfter()]}, nil
 }
 
@@ -1042,101 +985,155 @@ func TestModalityCenteringGRPCCursorPagination(t *testing.T) {
 	}
 }
 
-func TestModalityCenteringMixedCorpusNDCGGain(t *testing.T) {
-	const (
-		org   = "example"
-		space = "google/embeddinggemma-2@1"
-	)
-	srv, store := newSyntheticClusterServer(t, legacyVector)
-	scope := corpus.Scope{Organization: org}
-
-	textRoute := tenantRoute("corpus-text", "gen-t", space, true)
-	photoRoute := tenantRoute("corpus-photo", "gen-p", space, true)
-	routes := []retrieval.Route{textRoute, photoRoute}
-
-	// Build 10 orthogonal-topic clusters across dim 2..11, with strong modality
-	// offset cones on dim 0 (text: +0.85) and dim 1 (photo: +0.85).
-	const (
-		dim    = 12
-		topics = 10
-		cone   = float32(0.85)
-		topicW = float32(0.5267827) // sqrt(1 - 0.85^2)
-	)
-	textDocs := make([]syntheticDoc, 0, topics)
-	photoDocs := make([]syntheticDoc, 0, topics)
-	for topic := range topics {
-		tv := make([]float32, dim)
-		tv[0] = cone
-		tv[2+topic] = topicW
-		textDocs = append(textDocs, syntheticDoc{
-			id:           fmt.Sprintf("00000000-0000-0000-0001-%012d", topic),
-			segmentID:    fmt.Sprintf("text-%d", topic),
-			generationID: textRoute.Generation.ID,
-			modality:     "text",
-			vector:       tv,
-		})
-		pv := make([]float32, dim)
-		pv[1] = cone
-		pv[2+topic] = topicW
-		photoDocs = append(photoDocs, syntheticDoc{
-			id:           fmt.Sprintf("00000000-0000-0000-0002-%012d", topic),
-			segmentID:    fmt.Sprintf("photo-%d", topic),
-			generationID: photoRoute.Generation.ID,
-			modality:     "image",
-			vector:       pv,
-		})
+func TestModalityCenteringGRPCLegacyFilterBeforePagination(t *testing.T) {
+	const org, space, collection = "org-a", "google/embeddinggemma-2@1", "LegacyShared"
+	store := New("http://weaviate.test")
+	route := retrieval.Route{CorpusID: "photo", Generation: content.Generation{ID: "g1", Collection: collection, SpaceID: space}}
+	params := map[string]string{"organization": org, "corpusId": "photo", "generationId": "g1"}
+	row := func(id string, vector []float32) *pb.SearchResult {
+		obj := grpcObj(id, "", legacyVector, vector)
+		for name, value := range params {
+			obj.Properties.NonRefProps.Fields[name] = &pb.Value{Kind: &pb.Value_TextValue{TextValue: value}}
+		}
+		return obj
 	}
-	srv.setDocs(tenantName(org, textRoute.CorpusID, textRoute.Generation.ID), textDocs)
-	srv.setDocs(tenantName(org, photoRoute.CorpusID, photoRoute.Generation.ID), photoDocs)
+	first, second := row("2", []float32{1, 0}), row("3", []float32{0, 1})
+	client := &fakeGRPCCursorClient{filteredPages: [][]*pb.SearchResult{
+		{row("1", nil), first},
+		{first, second}, // The inclusive UUID bound repeats the last object.
+	}}
+	store.grpc = client
 
-	// Text queries seeking cross-modal photo targets (relevant = photo-<i>).
-	ndcg := func() float64 {
-		var total float64
+	key := centroidKey{
+		organization: org, corpusID: route.CorpusID, generationID: route.Generation.ID,
+		collection: collection, spaceID: space, vectorName: legacyVector,
+	}
+	cc, err := store.sampleRouteCentroids(context.Background(), key, route, 2)
+	if err != nil || cc == nil || cc.count != 2 {
+		t.Fatalf("filtered gRPC sample = %+v, %v, want two distinct vectors", cc, err)
+	}
+	assertVecApprox(t, cc.overall, []float32{0.5, 0.5})
+	if len(client.requests) != 2 {
+		t.Fatalf("filtered requests = %d, want 2 pages", len(client.requests))
+	}
+	equals := func(field string) *pb.Filters {
+		return &pb.Filters{
+			Operator: pb.Filters_OPERATOR_EQUAL, Target: &pb.FilterTarget{Target: &pb.FilterTarget_Property{Property: field}},
+			TestValue: &pb.Filters_ValueText{ValueText: params[field]},
+		}
+	}
+	want := &pb.Filters{Operator: pb.Filters_OPERATOR_AND, Filters: []*pb.Filters{
+		equals("organization"), equals("corpusId"), equals("generationId"),
+	}}
+	continued := &pb.Filters{Operator: pb.Filters_OPERATOR_AND, Filters: []*pb.Filters{want, {
+		Operator:  pb.Filters_OPERATOR_GREATER_THAN_EQUAL,
+		Target:    &pb.FilterTarget{Target: &pb.FilterTarget_Property{Property: "_id"}},
+		TestValue: &pb.Filters_ValueText{ValueText: "2"},
+	}}}
+	for i, req := range client.requests {
+		if req.GetAfter() != "" || req.GetOffset() != 0 || !proto.Equal(req.GetFilters(), []*pb.Filters{want, continued}[i]) {
+			t.Errorf("page %d missing its route or UUID filter: %v", i, req)
+		}
+	}
+}
+
+func TestModalityCenteringMixedCorpusNDCGGain(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const (
+			org   = "example"
+			space = "google/embeddinggemma-2@1"
+		)
+		srv, store := newSyntheticClusterServer(legacyVector)
+		scope := corpus.Scope{Organization: org}
+
+		textRoute := tenantRoute("corpus-text", "gen-t", space, true)
+		photoRoute := tenantRoute("corpus-photo", "gen-p", space, true)
+		routes := []retrieval.Route{textRoute, photoRoute}
+
+		// Build 10 orthogonal-topic clusters across dim 2..11, with strong modality
+		// offset cones on dim 0 (text: +0.85) and dim 1 (photo: +0.85).
+		const (
+			dim    = 12
+			topics = 10
+			cone   = float32(0.85)
+			topicW = float32(0.5267827) // sqrt(1 - 0.85^2)
+		)
+		textDocs := make([]syntheticDoc, 0, topics)
+		photoDocs := make([]syntheticDoc, 0, topics)
 		for topic := range topics {
-			qv := make([]float32, dim)
-			qv[0] = cone
-			qv[2+topic] = topicW
-			rows, err := store.Search(context.Background(), routes, scope, retrieval.Request{
-				Mode:   "semantic",
-				Vector: qv,
-				K:      10,
+			tv := make([]float32, dim)
+			tv[0] = cone
+			tv[2+topic] = topicW
+			textDocs = append(textDocs, syntheticDoc{
+				id:           fmt.Sprintf("00000000-0000-0000-0001-%012d", topic),
+				segmentID:    fmt.Sprintf("text-%d", topic),
+				generationID: textRoute.Generation.ID,
+				modality:     "text",
+				vector:       tv,
 			})
-			if err != nil {
-				t.Fatal(err)
-			}
-			wantID := fmt.Sprintf("photo-%d", topic)
-			for rank, r := range rows {
-				if r.SegmentID == wantID {
-					total += 1.0 / math.Log2(float64(rank+2))
-					break
+			pv := make([]float32, dim)
+			pv[1] = cone
+			pv[2+topic] = topicW
+			photoDocs = append(photoDocs, syntheticDoc{
+				id:           fmt.Sprintf("00000000-0000-0000-0002-%012d", topic),
+				segmentID:    fmt.Sprintf("photo-%d", topic),
+				generationID: photoRoute.Generation.ID,
+				modality:     "image",
+				vector:       pv,
+			})
+		}
+		srv.setCluster(tenantName(org, textRoute.CorpusID, textRoute.Generation.ID), textDocs)
+		srv.setCluster(tenantName(org, photoRoute.CorpusID, photoRoute.Generation.ID), photoDocs)
+
+		// Text queries seeking cross-modal photo targets (relevant = photo-<i>).
+		ndcg := func() float64 {
+			var total float64
+			for topic := range topics {
+				qv := make([]float32, dim)
+				qv[0] = cone
+				qv[2+topic] = topicW
+				rows, err := store.Search(context.Background(), routes, scope, retrieval.Request{
+					Mode:   "semantic",
+					Vector: qv,
+					K:      10,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantID := fmt.Sprintf("photo-%d", topic)
+				for rank, r := range rows {
+					if r.SegmentID == wantID {
+						total += 1.0 / math.Log2(float64(rank+2))
+						break
+					}
 				}
 			}
+			return total / float64(topics)
 		}
-		return total / float64(topics)
-	}
 
-	offNDCG := ndcg()
+		offNDCG := ndcg()
 
-	stop := store.SetModalityCentering(ModalityCenteringConfig{
-		Mode:   ModalityCenteringFirstOrder,
-		Beta:   1.0,
-		Sample: 4096,
+		stop := store.SetModalityCentering(ModalityCenteringConfig{
+			Mode:   ModalityCenteringFirstOrder,
+			Beta:   1.0,
+			Sample: 4096,
+		})
+		defer stop()
+
+		// Warm centroids once, then measure.
+		qWarm := make([]float32, dim)
+		qWarm[0] = 1
+		if _, err := store.Search(context.Background(), routes, scope, retrieval.Request{Mode: "semantic", Vector: qWarm, K: 10}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+
+		onNDCG := ndcg()
+		gain := onNDCG - offNDCG
+		if gain < 0.02 {
+			t.Fatalf("mixed-corpus nDCG@10 gain = %.4f (off=%.4f, on=%.4f), want >= +0.02", gain, offNDCG, onNDCG)
+		}
 	})
-	defer stop()
-
-	// Warm centroids once, then measure.
-	qWarm := make([]float32, dim)
-	qWarm[0] = 1
-	if _, err := store.Search(context.Background(), routes, scope, retrieval.Request{Mode: "semantic", Vector: qWarm, K: 10}); err != nil {
-		t.Fatal(err)
-	}
-	store.modalityCenterer().wg.Wait()
-
-	onNDCG := ndcg()
-	gain := onNDCG - offNDCG
-	if gain < 0.02 {
-		t.Fatalf("mixed-corpus nDCG@10 gain = %.4f (off=%.4f, on=%.4f), want >= +0.02", gain, offNDCG, onNDCG)
-	}
 }
 
 // BenchmarkModalityCenteringCachedApply measures the cached query-path cost of
@@ -1174,9 +1171,7 @@ func BenchmarkModalityCenteringCachedApply(b *testing.B) {
 		}
 		c.entries[key] = &centroidEntry{
 			centroids: &corpusCentroids{overall: mu, count: 4096},
-			ready:     true,
 		}
-		c.latest[key.slot()] = key
 
 		rows := make([]content.Candidate, 50)
 		for j := range rows {
@@ -1196,10 +1191,14 @@ func BenchmarkModalityCenteringCachedApply(b *testing.B) {
 	q := retrieval.Request{Mode: "semantic", Vector: qVec}
 	ctx := context.Background()
 
+	var offsets [maxTenantSearches]float64
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		c.apply(ctx, store, routes, scope, q, results)
+		if !c.offsets(ctx, store, routes, scope, q, offsets[:]) {
+			b.Fatal("cached centroids unavailable")
+		}
+		applyCentroidOffsets(results, offsets[:])
 	}
 }
 

@@ -3,9 +3,12 @@ package weaviate
 import (
 	"context"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"log/slog"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -51,7 +54,9 @@ const (
 	centroidPageSize          = 256
 	centroidPageResponseLimit = 16 << 20
 	centroidSampleTimeout     = 30 * time.Second
+	minCentroidSamples        = 64
 	centroidRetryBackoff      = 30 * time.Second
+	maxCentroidRetryBackoff   = 30 * time.Minute
 	maxCentroidSamplers       = 4
 	maxCentroidEntries        = 4096
 )
@@ -241,7 +246,7 @@ func (cc *corpusCentroids) dot(q []float32, invQNorm float64, qModalities []stri
 	}
 	if len(qModalities) == 1 {
 		mc, ok := cc.byModality[qModalities[0]]
-		if !ok || mc.count == 0 || len(mc.mean) != len(q) {
+		if !ok || mc.count < minCentroidSamples || len(mc.mean) != len(q) {
 			return 0, false
 		}
 		return dotProduct(q, mc.mean) * invQNorm, true
@@ -259,7 +264,7 @@ func (cc *corpusCentroids) dot(q []float32, invQNorm float64, qModalities []stri
 		weightedSum += float64(mc.count) * dotProduct(q, mc.mean)
 		totalWeight += mc.count
 	}
-	if totalWeight == 0 {
+	if totalWeight < minCentroidSamples {
 		return 0, false
 	}
 	return (weightedSum / float64(totalWeight)) * invQNorm, true
@@ -267,17 +272,15 @@ func (cc *corpusCentroids) dot(q []float32, invQNorm float64, qModalities []stri
 
 type centroidEntry struct {
 	centroids  *corpusCentroids
-	ready      bool
 	inFlight   bool
 	retryAfter time.Time
-	lastSeen   time.Time
+	backoff    time.Duration
+	lastSeen   atomic.Int64
 }
 
 type modalityCenterer struct {
-	beta         float64
-	sample       int
-	retryBackoff time.Duration
-	now          func() time.Time
+	beta   float64
+	sample int
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -287,7 +290,7 @@ type modalityCenterer struct {
 	closed        bool
 	activeWorkers int
 	entries       map[centroidKey]*centroidEntry
-	latest        map[centroidSlot]centroidKey
+	slots         map[centroidSlot][]centroidKey
 }
 
 func newModalityCenterer(cfg ModalityCenteringConfig) *modalityCenterer {
@@ -305,14 +308,12 @@ func newModalityCenterer(cfg ModalityCenteringConfig) *modalityCenterer {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &modalityCenterer{
-		beta:         beta,
-		sample:       sample,
-		retryBackoff: centroidRetryBackoff,
-		now:          time.Now,
-		ctx:          ctx,
-		cancel:       cancel,
-		entries:      make(map[centroidKey]*centroidEntry),
-		latest:       make(map[centroidSlot]centroidKey),
+		beta:    beta,
+		sample:  sample,
+		ctx:     ctx,
+		cancel:  cancel,
+		entries: make(map[centroidKey]*centroidEntry),
+		slots:   make(map[centroidSlot][]centroidKey),
 	}
 }
 
@@ -326,29 +327,21 @@ func (c *modalityCenterer) cancelOnly() {
 func (c *modalityCenterer) close() {
 	c.cancelOnly()
 	c.wg.Wait()
+	c.mu.Lock()
+	clear(c.entries)
+	clear(c.slots)
+	c.mu.Unlock()
 }
 
-// apply subtracts beta * <q_hat, mu_c> from each route's candidate scores when
-// every hit-bearing route has a cached centroid of matching dimension. Any
-// missing or stale-generation centroids trigger lazy background sampling off
-// the query path; until ready, scores are left untouched and never block.
-func (c *modalityCenterer) apply(ctx context.Context, s *Store, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, results [][]content.Candidate) {
-	qVec, err := q.QueryVector(ctx)
-	if err != nil || len(qVec) == 0 {
-		return
-	}
-	invNorm, ok := inverseL2Norm(qVec)
-	if !ok {
-		return
+// offsets captures usable centroids for every route before selecting the search
+// path. Misses start background sampling. Even if a sampler finishes during the
+// search, this request keeps the ranking path and score scale it started with.
+func (c *modalityCenterer) offsets(ctx context.Context, s *Store, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request, offsets []float64) bool {
+	if c.sample < minCentroidSamples || (len(q.Vector) == 0 && q.Pending == nil) {
+		return false
 	}
 	space, _ := routeSpace(routes[0], q.Space)
-	var offsetsBuf [maxTenantSearches]float64
-	offsets := offsetsBuf[:]
-	if len(routes) > len(offsets) {
-		offsets = make([]float64, len(routes))
-	} else {
-		offsets = offsets[:len(routes)]
-	}
+	var centroids [maxTenantSearches]*corpusCentroids
 	allReady := true
 	for i, route := range routes {
 		key := centroidKey{
@@ -359,69 +352,75 @@ func (c *modalityCenterer) apply(ctx context.Context, s *Store, routes []retriev
 			spaceID:      space,
 			vectorName:   s.VectorName(route.Generation, space),
 		}
-		dot, ready := c.dotOrTrigger(s, key, route, qVec, invNorm, q.Modalities)
-		if len(results[i]) == 0 {
-			continue
-		}
-		if !ready {
-			allReady = false
-		} else {
-			offsets[i] = c.beta * dot
-		}
+		centroids[i] = c.centroidsOrTrigger(s, key, route)
+		allReady = allReady && centroids[i] != nil
 	}
 	if !allReady {
-		return
+		return false
 	}
-	for i := range results {
-		offset := offsets[i]
-		if offset == 0 || math.IsNaN(offset) || math.IsInf(offset, 0) {
+	qVec, err := q.QueryVector(ctx)
+	if err != nil {
+		return false
+	}
+	invNorm, ok := inverseL2Norm(qVec)
+	if !ok {
+		return false
+	}
+	for i, cc := range centroids[:len(routes)] {
+		dot, ready := cc.dot(qVec, invNorm, q.Modalities)
+		if !ready {
+			return false
+		}
+		offsets[i] = c.beta * dot
+	}
+	return true
+}
+
+func applyCentroidOffsets(results [][]content.Candidate, offsets []float64) {
+	for i, rows := range results {
+		if offsets[i] == 0 {
 			continue
 		}
-		for j := range results[i] {
-			results[i][j].Score -= offset
+		for j := range rows {
+			rows[j].Score -= offsets[i]
 		}
 	}
 }
 
-func (c *modalityCenterer) dotOrTrigger(s *Store, key centroidKey, route retrieval.Route, q []float32, invQNorm float64, qModalities []string) (float64, bool) {
+func (c *modalityCenterer) centroidsOrTrigger(s *Store, key centroidKey, route retrieval.Route) *corpusCentroids {
 	c.mu.RLock()
 	entry := c.entries[key]
-	if entry != nil && entry.ready {
+	if entry != nil && entry.centroids != nil {
+		entry.lastSeen.Store(time.Now().UnixNano())
 		cc := entry.centroids
 		c.mu.RUnlock()
-		return cc.dot(q, invQNorm, qModalities)
+		return cc
 	}
 	c.mu.RUnlock()
 
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.closed {
-		c.mu.Unlock()
-		return 0, false
+		return nil
 	}
-	now := c.now()
-	slot := key.slot()
-	if prevKey, ok := c.latest[slot]; ok && prevKey != key {
-		if prev := c.entries[prevKey]; prev != nil && !prev.inFlight {
-			delete(c.entries, prevKey)
-		}
-	}
-	c.latest[slot] = key
-
+	now := time.Now()
 	entry = c.entries[key]
-	if entry != nil && entry.ready {
-		entry.lastSeen = now
-		cc := entry.centroids
-		c.mu.Unlock()
-		return cc.dot(q, invQNorm, qModalities)
-	}
 	if entry == nil {
-		if len(c.entries) >= maxCentroidEntries {
-			c.evictLocked()
+		slot := key.slot()
+		if keys := c.slots[slot]; len(keys) == 2 && !c.evictLocked(slices.Values(keys)) {
+			// Both generations are sampling. Let their work finish.
+			return nil
 		}
-		entry = &centroidEntry{lastSeen: now}
+		if len(c.entries) >= maxCentroidEntries {
+			c.evictLocked(maps.Keys(c.entries))
+		}
+		entry = &centroidEntry{}
 		c.entries[key] = entry
-	} else {
-		entry.lastSeen = now
+		c.slots[slot] = append(c.slots[slot], key)
+	}
+	entry.lastSeen.Store(now.UnixNano())
+	if entry.centroids != nil {
+		return entry.centroids
 	}
 	if !entry.inFlight && !now.Before(entry.retryAfter) && c.activeWorkers < maxCentroidSamplers {
 		entry.inFlight = true
@@ -429,31 +428,41 @@ func (c *modalityCenterer) dotOrTrigger(s *Store, key centroidKey, route retriev
 		c.wg.Add(1)
 		go c.sampleAsync(s, key, route)
 	}
-	c.mu.Unlock()
-	return 0, false
+	return nil
 }
 
-// evictLocked drops the least-recently-seen non-in-flight entry. Caller holds c.mu.
-func (c *modalityCenterer) evictLocked() {
+// evictLocked drops the least-recently-seen non-in-flight entry among keys.
+// Caller holds c.mu.
+func (c *modalityCenterer) evictLocked(keys iter.Seq[centroidKey]) bool {
 	var oldestKey centroidKey
-	var oldestTime time.Time
+	var oldestTime int64
 	found := false
-	for k, e := range c.entries {
+	for k := range keys {
+		e := c.entries[k]
 		if e.inFlight {
 			continue
 		}
-		if !found || e.lastSeen.Before(oldestTime) {
+		lastSeen := e.lastSeen.Load()
+		if !found || lastSeen < oldestTime {
 			oldestKey = k
-			oldestTime = e.lastSeen
+			oldestTime = lastSeen
 			found = true
 		}
 	}
-	if found {
-		delete(c.entries, oldestKey)
-		if latestKey, ok := c.latest[oldestKey.slot()]; ok && latestKey == oldestKey {
-			delete(c.latest, oldestKey.slot())
-		}
+	if !found {
+		return false
 	}
+	delete(c.entries, oldestKey)
+	slot := oldestKey.slot()
+	remaining := c.slots[slot]
+	i := slices.Index(remaining, oldestKey)
+	remaining = slices.Delete(remaining, i, i+1)
+	if len(remaining) == 0 {
+		delete(c.slots, slot)
+	} else {
+		c.slots[slot] = remaining
+	}
+	return true
 }
 
 func (c *modalityCenterer) sampleAsync(s *Store, key centroidKey, route retrieval.Route) {
@@ -479,43 +488,26 @@ func (c *modalityCenterer) sampleAsync(s *Store, key centroidKey, route retrieva
 	defer c.mu.Unlock()
 	c.activeWorkers--
 
-	entry := c.entries[key]
-	if entry == nil {
-		return
-	}
+	entry := c.entries[key] // In-flight entries cannot be evicted.
 	entry.inFlight = false
-	if c.closed || c.latest[key.slot()] != key {
-		delete(c.entries, key)
+	if c.closed {
 		return
 	}
 	if err != nil {
-		if c.ctx.Err() == nil {
-			slog.Warn("modality centroid sampling failed",
-				"component", "weaviate",
-				"corpus_id", key.corpusID,
-				"generation_id", key.generationID,
-				"space_id", key.spaceID,
-				"error", err,
-			)
-		}
-		entry.retryAfter = c.now().Add(c.retryBackoff)
-		return
+		slog.Warn("modality centroid sampling failed",
+			"component", "weaviate",
+			"corpus_id", key.corpusID,
+			"generation_id", key.generationID,
+			"space_id", key.spaceID,
+			"error", err,
+		)
 	}
-	if cc == nil || cc.count == 0 {
-		entry.retryAfter = c.now().Add(c.retryBackoff)
+	if err != nil || cc == nil || cc.count < minCentroidSamples {
+		entry.backoff = min(maxCentroidRetryBackoff, max(centroidRetryBackoff, 2*entry.backoff))
+		entry.retryAfter = time.Now().Add(entry.backoff)
 		return
 	}
 	entry.centroids = cc
-	entry.ready = true
-	entry.retryAfter = time.Time{}
-	entry.lastSeen = c.now()
-	// Prune any older generation for this (org, corpus, space) slot.
-	slot := key.slot()
-	for k, e := range c.entries {
-		if k != key && k.slot() == slot && !e.inFlight {
-			delete(c.entries, k)
-		}
-	}
 }
 
 type sampledObject struct {
@@ -527,59 +519,86 @@ type sampledObject struct {
 	vector       []float32
 }
 
-// sampleRouteCentroids scans up to sample stored vectors for one (space,
-// corpus, generation) route using Weaviate's cursor API and computes its
-// unit-vector mean centroid(s).
+// sampleRouteCentroids reads only vectors belonging to this route. Native
+// tenants support cursor pagination. Shared collections page by UUID within
+// a server-side route filter because Weaviate cannot combine where and after.
 func (s *Store) sampleRouteCentroids(ctx context.Context, key centroidKey, route retrieval.Route, sample int) (*corpusCentroids, error) {
-	if !className.MatchString(key.collection) {
-		return nil, errors.New("invalid projection collection")
+	if !className.MatchString(key.collection) || key.organization == "" || key.corpusID == "" || key.generationID == "" {
+		return nil, errors.New("invalid projection route")
 	}
 	tctx, err := tenantContext(ctx, key.collection, key.organization, key.corpusID, key.generationID)
 	if err != nil {
 		return nil, err
 	}
-	hasTenant := tenantFrom(tctx) != ""
+	var where filter
+	vectorField := "vectors{" + key.vectorName + "}"
+	shared := key.collection != InitialCollection
+	if shared {
+		where = and(equal("organization", key.organization), equal("corpusId", key.corpusID), equal("generationId", key.generationID))
+		if s.grpc == nil && key.vectorName == legacyVector {
+			// Older REST collections can have an unnamed default vector.
+			var schema struct {
+				VectorConfig map[string]json.RawMessage `json:"vectorConfig"`
+			}
+			if _, err := s.call(tctx, http.MethodGet, "/v1/schema/"+key.collection, nil, &schema); err != nil {
+				return nil, err
+			}
+			if len(schema.VectorConfig) == 0 {
+				vectorField = "vector"
+			}
+		}
+	}
+
 	acc := newCentroidAccumulator()
 	maxScanned := max(sample*4, DefaultModalityCenteringSample)
 	after := ""
-	scanned := 0
-
-	for acc.total < sample && scanned < maxScanned {
+	for scanned := 0; acc.total < sample && scanned < maxScanned; {
 		if err := tctx.Err(); err != nil {
 			return nil, err
 		}
-		limit := min(centroidPageSize, sample-acc.total)
+		remaining := sample - acc.total
+		pageFilter := where
+		if shared && after != "" {
+			// The inclusive lower bound can repeat the last row. Reserve
+			// room for it without counting it toward the vector sample.
+			pageFilter = and(where, filter{
+				operator: pb.Filters_OPERATOR_GREATER_THAN_EQUAL,
+				field:    "id", jsonKey: "valueText", value: after,
+			})
+			remaining++
+		}
+		limit := min(centroidPageSize, remaining, maxScanned-scanned)
 		var page []sampledObject
-		if s.grpc != nil {
-			page, err = s.grpcSamplePage(tctx, key, hasTenant, route.Generation.ModalityProjected, after, limit)
-		} else {
-			page, err = s.restSamplePage(tctx, key, hasTenant, route.Generation.ModalityProjected, after, limit)
+		switch {
+		case s.grpc != nil:
+			page, err = s.grpcSamplePage(tctx, key, pageFilter, route.Generation.ModalityProjected, after, limit)
+		case shared:
+			page, err = s.graphqlSamplePage(tctx, key, pageFilter, route.Generation.ModalityProjected, vectorField, limit)
+		default:
+			page, err = s.restSamplePage(tctx, key, route.Generation.ModalityProjected, after, limit)
 		}
 		if err != nil {
 			return nil, err
 		}
-		if len(page) == 0 {
-			break
-		}
-		lastID := ""
+		scanned += len(page)
 		for _, obj := range page {
-			scanned++
-			if obj.id != "" {
-				lastID = obj.id
-			}
-			if !hasTenant {
-				if obj.organization != key.organization || obj.corpusID != key.corpusID || obj.generationID != key.generationID {
+			if shared {
+				if obj.organization != key.organization || obj.corpusID != key.corpusID || obj.generationID != key.generationID || obj.id == "" {
+					return nil, errors.New("projection sample outside route")
+				}
+				if obj.id == after {
 					continue
 				}
 			}
-			if len(obj.vector) == 0 {
-				continue
-			}
-			if acc.add(obj.vector, obj.modality) && acc.total >= sample {
+			if acc.add(obj.vector, obj.modality) && acc.total == sample {
 				break
 			}
 		}
-		if len(page) < limit || lastID == "" || lastID == after {
+		if len(page) < limit {
+			break
+		}
+		lastID := page[len(page)-1].id
+		if lastID == "" || lastID == after {
 			break
 		}
 		after = lastID
@@ -587,9 +606,10 @@ func (s *Store) sampleRouteCentroids(ctx context.Context, key centroidKey, route
 	return acc.build(), nil
 }
 
-func (s *Store) grpcSamplePage(ctx context.Context, key centroidKey, hasTenant, modalityProjected bool, after string, limit int) ([]sampledObject, error) {
+func (s *Store) grpcSamplePage(ctx context.Context, key centroidKey, where filter, modalityProjected bool, after string, limit int) ([]sampledObject, error) {
+	shared := where.operator != 0
 	var props []string
-	if !hasTenant {
+	if shared {
 		props = append(props, "organization", "corpusId", "generationId")
 	}
 	if modalityProjected {
@@ -598,15 +618,18 @@ func (s *Store) grpcSamplePage(ctx context.Context, key centroidKey, hasTenant, 
 	req := &pb.SearchRequest{
 		Collection:  key.collection,
 		Limit:       uint32(limit),
-		After:       after,
 		Uses_127Api: true,
 		Metadata: &pb.MetadataRequest{
 			Uuid:    true,
 			Vectors: []string{key.vectorName},
 		},
 	}
-	if len(props) > 0 {
-		req.Properties = &pb.PropertiesRequest{NonRefProperties: props}
+	req.Properties = &pb.PropertiesRequest{NonRefProperties: props}
+	if shared {
+		req.Filters = where.proto()
+		req.SortBy = []*pb.SortBy{{Path: []string{"id"}, Ascending: true}}
+	} else {
+		req.After = after
 	}
 	results, err := s.grpcSearch(ctx, req, telemetry.OpRead, centroidPageResponseLimit, false)
 	if err != nil {
@@ -635,7 +658,7 @@ func (s *Store) grpcSamplePage(ctx context.Context, key centroidKey, hasTenant, 
 			id:     id,
 			vector: vec,
 		}
-		if !hasTenant {
+		if shared {
 			item.organization = fields["organization"].GetTextValue()
 			item.corpusID = fields["corpusId"].GetTextValue()
 			item.generationID = fields["generationId"].GetTextValue()
@@ -648,7 +671,51 @@ func (s *Store) grpcSamplePage(ctx context.Context, key centroidKey, hasTenant, 
 	return out, nil
 }
 
-func (s *Store) restSamplePage(ctx context.Context, key centroidKey, hasTenant, modalityProjected bool, after string, limit int) ([]sampledObject, error) {
+func (s *Store) graphqlSamplePage(ctx context.Context, key centroidKey, where filter, modalityProjected bool, vectorField string, limit int) ([]sampledObject, error) {
+	fields := "organization corpusId generationId"
+	if modalityProjected {
+		fields += " " + modalityProperty
+	}
+	query := fmt.Sprintf(`{Get{%s(%ssort:[{path:["id"],order:asc}],limit:%d){%s _additional{id %s}}}}`,
+		key.collection, where.graphql(), limit, fields, vectorField)
+	var resp struct {
+		Data struct {
+			Get map[string][]struct {
+				Organization string
+				CorpusID     string `json:"corpusId"`
+				GenerationID string `json:"generationId"`
+				Modality     string
+				Additional   struct {
+					ID      string
+					Vector  []float32
+					Vectors map[string][]float32
+				} `json:"_additional"`
+			}
+		}
+		Errors []json.RawMessage
+	}
+	if _, err := s.callLimit(ctx, http.MethodPost, "/v1/graphql", map[string]string{"query": query}, &resp, centroidPageResponseLimit); err != nil {
+		return nil, err
+	}
+	if len(resp.Errors) != 0 {
+		return nil, errors.New("projection sample query failed")
+	}
+	rows := resp.Data.Get[key.collection]
+	out := make([]sampledObject, 0, len(rows))
+	for _, row := range rows {
+		vec := row.Additional.Vector
+		if vectorField != "vector" {
+			vec = row.Additional.Vectors[key.vectorName]
+		}
+		out = append(out, sampledObject{
+			id: row.Additional.ID, vector: vec, modality: row.Modality,
+			organization: row.Organization, corpusID: row.CorpusID, generationID: row.GenerationID,
+		})
+	}
+	return out, nil
+}
+
+func (s *Store) restSamplePage(ctx context.Context, key centroidKey, modalityProjected bool, after string, limit int) ([]sampledObject, error) {
 	path := "/v1/objects?class=" + key.collection + "&limit=" + strconv.Itoa(limit) + "&include=vector"
 	if after != "" {
 		path += "&after=" + url.QueryEscape(after)
@@ -675,11 +742,6 @@ func (s *Store) restSamplePage(ctx context.Context, key centroidKey, hasTenant, 
 		item := sampledObject{
 			id:     obj.ID,
 			vector: vec,
-		}
-		if !hasTenant && obj.Properties != nil {
-			item.organization, _ = obj.Properties["organization"].(string)
-			item.corpusID, _ = obj.Properties["corpusId"].(string)
-			item.generationID, _ = obj.Properties["generationId"].(string)
 		}
 		if modalityProjected && obj.Properties != nil {
 			item.modality, _ = obj.Properties[modalityProperty].(string)
