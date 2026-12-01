@@ -1,7 +1,7 @@
 {
   "compatibility": {
     "engine": ">=0.1.0 <0.3.0",
-    "plugin_api": ">=0.18.0 <0.19.0"
+    "plugin_api": ">=0.23.0 <0.24.0"
   },
   "configuration": {
     "execution_keys": [
@@ -19,13 +19,13 @@
       "additionalProperties": false,
       "properties": {
         "auth": {
-          "const": "none"
+          "const": "bearer"
         },
         "base_url": {
-          "const": "http://127.0.0.1:8080/v1"
+          "const": "https://embeddings.example.org/v1"
         },
         "batch_size": {
-          "const": 16
+          "const": 32
         },
         "batch_wait_ms": {
           "const": 25
@@ -34,22 +34,25 @@
           "const": 512
         },
         "call_budget_ms": {
-          "const": 30000
+          "const": 90000
         },
         "contextual_anchor": {
           "const": ""
         },
         "dimensions": {
-          "const": 384
+          "const": 768
         },
         "document_prefix": {
-          "const": "passage: "
+          "const": ""
         },
         "document_template": {
-          "const": "{prefix}{text}"
+          "const": "title: {title} | text: {text}"
         },
         "dual_lead_segment": {
           "const": false
+        },
+        "enable_images": {
+          "const": true
         },
         "encoding_format": {
           "enum": [
@@ -60,6 +63,9 @@
         "format": {
           "const": "openai"
         },
+        "image_max_edge": {
+          "const": 512
+        },
         "include_title_in_lead": {
           "const": false
         },
@@ -67,28 +73,28 @@
           "const": 0
         },
         "max_batch_tokens": {
-          "const": 8192
+          "const": 65536
         },
         "max_chunks": {
-          "const": 4
+          "const": 256
         },
         "max_concurrent_requests": {
-          "const": 4
+          "const": 16
         },
         "max_retries": {
           "const": 2
         },
         "max_tokens_per_segment": {
-          "const": 512
+          "const": 2048
         },
         "metric": {
           "const": "cosine"
         },
         "model": {
-          "const": "intfloat/multilingual-e5-small"
+          "const": "google/embeddinggemma-2"
         },
         "model_revision": {
-          "const": "1"
+          "const": "914f7f89142e33e7"
         },
         "normalize_wire_text": {
           "const": false
@@ -97,25 +103,25 @@
           "const": 0
         },
         "plugin_id": {
-          "const": "text.embed"
+          "const": "multimodal.embed"
         },
         "plugin_version": {
           "const": "1.2.0"
         },
         "query_prefix": {
-          "const": "query: "
+          "const": ""
         },
         "query_template": {
-          "const": "{prefix}{query}"
+          "const": "task: search result | query: {query}"
         },
         "rebalance_tail": {
           "const": true
         },
         "request_timeout_ms": {
-          "const": 4000
+          "const": 10000
         },
         "send_dimensions": {
-          "const": false
+          "const": true
         },
         "tail_min_fraction": {
           "const": 0.25
@@ -152,29 +158,31 @@
   "contributions": {
     "ingestion": {
       "limits": {
-        "max_segments": 256
+        "max_segments": 512
       },
       "paging": true,
       "query_timeout_ms": 10000,
       "spaces": {
-        "text.embed.intfloat-multilingual-e5-sma-384-32096b91c08ed286": {
-          "dimensions": 384,
+        "multimodal.embed.google-embeddinggemma-2-768-548f2e81c3dfdc22": {
+          "dimensions": 768,
           "indexes": [
-            "text"
+            "text",
+            "image"
           ],
           "metric": "cosine",
-          "model": "intfloat/multilingual-e5-small",
+          "model": "google/embeddinggemma-2",
           "query_modalities": [
-            "text"
+            "text",
+            "image"
           ],
-          "version": "1"
+          "version": "914f7f89142e33e7"
         }
       },
       "timeout_ms": 120000
     }
   },
-  "description": "Text passages embedded with a configured hosted or OpenAI-compatible model.",
-  "id": "text.embed",
+  "description": "Text passages and images embedded in a shared vector space.",
+  "id": "multimodal.embed",
   "run": {
     "command": [
       "go",
@@ -186,7 +194,7 @@
     {
       "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration.",
       "name": "EMBED_API_KEY",
-      "required": false
+      "required": true
     }
   ],
   "version": "1.2.0"

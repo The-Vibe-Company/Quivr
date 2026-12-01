@@ -74,7 +74,7 @@ def hosted(binary, directory, candidate, gate):
     import ports
     directory.mkdir(parents=True, exist_ok=True)
     directory.chmod(0o700)
-    owner = 'text.embed.c' + hashlib.sha256(candidate['label'].encode()).hexdigest()[:12]
+    owner = 'multimodal.embed.c' + hashlib.sha256(candidate['label'].encode()).hexdigest()[:12]
     config = {'plugin_id': owner, 'format': gate.format, 'base_url': gate.url, 'auth': 'none', 'model': candidate['model'],
               'dimensions': candidate['dimensions'], 'max_tokens_per_segment': candidate['segment_tokens'],
               'max_batch_tokens': 32768, 'batch_size': 16, 'body_tokens': candidate['segment_tokens'],
@@ -114,9 +114,9 @@ def hosted(binary, directory, candidate, gate):
 def execute(campaign, options, endpoint, key, budget, out):
     import scoring
     sets = [(name, run.public_sets.prepare(name, options.cache)) for name in campaign['sets']]
-    binary = out / 'text-embed'
+    binary = out / 'multimodal-embed'
     subprocess.run([os.environ.get('GO', 'go'), 'build', '-o', str(binary), '.'],
-                   cwd=run.ROOT / 'plugins' / 'text-embed', check=True)
+                   cwd=run.ROOT / 'plugins' / 'multimodal-embed', check=True)
     stacks = []
     # All sidecars and evaluation owners share one engine and one Corpus per
     # set. ExitStack keeps them alive until engine teardown has drained work.

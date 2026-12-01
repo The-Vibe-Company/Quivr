@@ -58,7 +58,7 @@ class CoreEntrypointTest(unittest.TestCase):
         self.assertEqual(pins[0]['configuration']['base_url'], 'http://embeddings:8080/v1')
         self.assertEqual(pins[0]['configuration']['batch_size'], 1)
         self.assertEqual(pins[0]['configuration']['max_concurrent_requests'], 1)
-        self.assertEqual(config['ingestion']['default'], 'text.embed')
+        self.assertEqual(config['ingestion']['default'], 'multimodal.embed')
         for endpoint in ('http://example.org:8080', 'http://embeddings:8080/path', 'http://user@embeddings:8080'):
             with self.subTest(endpoint=endpoint), self.assertRaises(ValueError):
                 core_entrypoint.build_config({**env, 'EMBED_URL': endpoint})
@@ -99,7 +99,7 @@ class CoreEntrypointTest(unittest.TestCase):
                 cpu = [item for item in commands if item[0] == 'text-encoder']
                 expected = flag == '1' and role == 'api'
                 self.assertEqual(bool(cpu), expected)
-                hosted = [child for name, _, _, child in commands if name == 'text-embed']
+                hosted = [child for name, _, _, child in commands if name == 'multimodal-embed']
                 if hosted:
                     self.assertEqual(hosted[0].get('QUIVR_HOSTED_QUERY_URL'),
                                      'http://127.0.0.1:9995/v1' if expected else None)
@@ -117,10 +117,9 @@ class CoreEntrypointTest(unittest.TestCase):
              patch.object(core_entrypoint.pathlib.Path, 'is_file', return_value=False):
             with self.assertRaisesRegex(ValueError, 'QUIVR_BUILD_LOCAL_QUERY_ENCODER=1'):
                 core_entrypoint.main()
-        for selection in ('', 'cohere'):
-            with self.assertRaisesRegex(ValueError, 'QUIVR_LOCAL_QUERY_ENCODER'):
-                core_entrypoint.sidecar_commands({**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1',
-                                                  'QUIVR_DEMO_EMBEDDING': selection}, 'api')
+        with self.assertRaisesRegex(ValueError, 'QUIVR_LOCAL_QUERY_ENCODER'):
+            core_entrypoint.sidecar_commands({**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1',
+                                              'QUIVR_DEMO_EMBEDDING': ''}, 'api')
         for role in ('worker', 'migrate'):
             commands = core_entrypoint.sidecar_commands({**env, 'QUIVR_LOCAL_QUERY_ENCODER': '1',
                                                        'QUIVR_QUERY_ENCODER_THREADS': 'many'}, role)
@@ -215,7 +214,7 @@ class CoreEntrypointTest(unittest.TestCase):
         # main owns environment inheritance; sidecar_commands alone cannot see this leak.
         with tempfile.TemporaryDirectory() as tmp:
             runtime = pathlib.Path(tmp) / 'runtime.json'
-            manifest = pathlib.Path(tmp) / 'text-embed' / 'quivr-plugin.yaml'
+            manifest = pathlib.Path(tmp) / 'multimodal-embed' / 'quivr-plugin.yaml'
             real_path = type(runtime)
             fixture_secrets = {name: ENV[name] for name in
                                ('DATABASE_URL', 'S3_ACCESS_KEY', 'S3_SECRET_KEY', 'QUIVR_CURSOR_KEY', 'QUIVR_API_KEY')}
@@ -232,11 +231,11 @@ class CoreEntrypointTest(unittest.TestCase):
                 secret.write_bytes((value + '\r\n').encode())
                 secret_env[name + '_FILE'] = str(secret)
             base_env = {name: value for name, value in ENV.items() if name not in fixture_secrets}
-            for role, provider in ((r, p) for r in ('api', 'worker', 'migrate') for p in ('cohere', 'gemma')):
-                with self.subTest(role=role, provider=provider), patch.dict(os.environ, {
+            for role in ('api', 'worker', 'migrate'):
+                with self.subTest(role=role), patch.dict(os.environ, {
                     **base_env, **secret_env, 'QUIVR_ROLE': role, 'QUIVR_DEMO_JEV_RERANK': '1',
                     'TYPESAFE_API_KEY': 'fixture-typesafe-key', 'PATH': '/usr/bin',
-                    'AZURE_FOUNDRY_KEY': 'fixture-foundry-key', 'QUIVR_DEMO_EMBEDDING': provider,
+                    'AZURE_FOUNDRY_KEY': 'fixture-foundry-key', 'QUIVR_DEMO_EMBEDDING': 'gemma',
                     'EMBED_URL': 'https://example--embeddings.modal.run', 'EMBED_API_KEY': 'fixture-modal-token',
                     'AZURE_FOUNDRY_ENDPOINT': 'https://resource.example.org', 'QUIVR_DEMO_HOSTED_EMBED': '1',
                 }, clear=True), patch.object(core_entrypoint.pathlib, 'Path',
@@ -250,7 +249,7 @@ class CoreEntrypointTest(unittest.TestCase):
                         core_entrypoint.main()
                     self.assertEqual(stopped.exception.code, 0)
                     configure = migrate.call_args_list[0]
-                    self.assertEqual(configure.args[0], ['/usr/local/bin/quivr-text-embed', 'configure',
+                    self.assertEqual(configure.args[0], ['/usr/local/bin/quivr-multimodal-embed', 'configure',
                                      str(manifest.parent / 'configuration.json')])
                     self.assertNotIn('AZURE_FOUNDRY_KEY', configure.kwargs['env'])
                     self.assertNotIn('EMBED_API_KEY', configure.kwargs['env'])
@@ -263,9 +262,9 @@ class CoreEntrypointTest(unittest.TestCase):
                         core_env = next(child for name, _, _, child in commands if name == 'quivr ' + role)
                         effective = core_env if core_env is not None else dict(os.environ)
                         jev = [child for name, _, _, child in commands if name == 'jev-rerank']
-                        hosted = [child for name, _, _, child in commands if name == 'text-embed']
+                        hosted = [child for name, _, _, child in commands if name == 'multimodal-embed']
                         self.assertEqual(hosted[0]['EMBED_API_KEY'],
-                                         'fixture-foundry-key' if provider == 'cohere' else 'fixture-modal-token')
+                                         'fixture-modal-token')
                         self.assertEqual(len(jev), 1 if role == 'api' else 0)
                         if jev:
                             self.assertEqual(jev[0]['TYPESAFE_API_KEY'], 'fixture-typesafe-key')
@@ -369,58 +368,48 @@ class CoreEntrypointTest(unittest.TestCase):
                 else:
                     self.assertEqual(config, core_entrypoint.build_config(ENV))
 
-    def test_hosted_embedding_is_default_for_all_sources_and_has_its_own_secret(self):
-        # Owns runtime selection and inheritance; a shared-key or served-owner
-        # regression is not visible to the hosted plugin's provider tests.
-        for switch, selection in [(None, None), ('', None), ('0', None), ('true', None), ('1', None),
-                                  (None, 'cohere'), ('1', 'cohere')]:
-            with self.subTest(switch=switch, selection=selection):
-                env = {**ENV, 'QUIVR_DEMO_HOSTED_EMBED': switch,
-                       'AZURE_FOUNDRY_ENDPOINT': 'https://resource.example.org/',
-                       'AZURE_FOUNDRY_KEY': 'fixture-foundry-key'}
-                if switch is None:
-                    del env['QUIVR_DEMO_HOSTED_EMBED']
-                if selection is not None:
-                    env['QUIVR_DEMO_EMBEDDING'] = selection
-                config = core_entrypoint.build_config(env)
-                pins = {pathlib.PurePosixPath(p['manifest']).parent.name: p for p in config['plugins']}
-                enabled = switch == '1' or selection == 'cohere'
-                self.assertEqual('text-embed' in pins, enabled)
-                self.assertEqual(pins['core-ingest'], next(p for p in core_entrypoint.build_config(ENV)['plugins']
-                                 if p['manifest'] == pins['core-ingest']['manifest']))
-                self.assertNotIn('fixture-foundry-key', json.dumps(config))
-                if enabled:
-                    # A default without routes covers every normalized source,
-                    # including XML and future media types; no E5 evaluation.
-                    self.assertEqual(config['ingestion'], {'default': 'text.embed'})
-                    hosted = pins['text-embed']['configuration']
-                    self.assertEqual(hosted['base_url'], 'https://resource.example.org/providers/cohere/v2')
-                    self.assertEqual((hosted['model'], hosted['dimensions']), ('Cohere-Embed-V5-Pro', 1024))
-                    self.assertEqual(hosted['usd_per_million_tokens'], 0.12)
-                else:
-                    self.assertEqual(config, core_entrypoint.build_config(ENV))
-                for role in ('api', 'worker'):
-                    children = {name: (argv, child) for name, argv, _, child in core_entrypoint.sidecar_commands(env, role)}
-                    self.assertEqual('text-embed' in children, enabled)
-                    for name, (argv, child) in children.items():
-                        if name == 'text-embed':
-                            self.assertEqual(argv, ['/usr/local/bin/quivr-text-embed'])
-                            self.assertEqual(child['EMBED_API_KEY'], 'fixture-foundry-key')
-                            self.assertEqual(child['QUIVR_PLUGIN_MANIFEST'], pins['text-embed']['manifest'])
-                            self.assertEqual(child['QUIVR_PLUGIN_PORT'], '9980')
-                            self.assertNotIn('AZURE_FOUNDRY_ENDPOINT', child)
-                        else:
-                            self.assertNotIn('AZURE_FOUNDRY_KEY', child)
+    def test_retired_hosted_selectors_require_migration(self):
+        for legacy in ({'QUIVR_DEMO_HOSTED_EMBED': '1'}, {'QUIVR_DEMO_EMBEDDING': 'cohere'}):
+            with self.subTest(legacy=legacy), self.assertRaisesRegex(ValueError, 'requires migration'):
+                core_entrypoint.build_config({**ENV, **legacy})
 
-    def test_hosted_embedding_requires_endpoint_and_key_only_when_enabled(self):
-        for name in ('AZURE_FOUNDRY_ENDPOINT', 'AZURE_FOUNDRY_KEY'):
-            for value in ('', '  '):
-                env = {**ENV, 'QUIVR_DEMO_HOSTED_EMBED': '1',
-                       'AZURE_FOUNDRY_ENDPOINT': 'https://resource.example.org',
-                       'AZURE_FOUNDRY_KEY': 'fixture-foundry-key', name: value}
-                with self.subTest(name=name, value=value):
-                    with self.assertRaisesRegex(ValueError, name):
-                        core_entrypoint.build_config(env)
+    def test_legacy_pin_retains_original_endpoint_without_routing_new_ingestion(self):
+        env = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'gemma',
+               'EMBED_URL': 'https://embeddings.example.org', 'EMBED_API_KEY': 'fixture-new-key',
+               'LEGACY_EMBED_API_KEY': 'fixture-legacy-key', 'QUIVR_LOCAL_QUERY_ENCODER': '1'}
+        with tempfile.TemporaryDirectory() as directory:
+            pin_path = pathlib.Path(directory) / 'legacy-pin.json'
+            pin = {'manifest': '/migration/quivr-plugin.yaml', 'endpoint': 'http://127.0.0.1:9980',
+                   'configuration': {'format': 'cohere'}}
+            pin_path.write_text(json.dumps(pin))
+            env['QUIVR_LEGACY_TEXT_EMBED_PIN'] = str(pin_path)
+            config = core_entrypoint.build_config(env)
+            self.assertEqual(config['ingestion'], {'default': 'multimodal.embed', 'retained': ['text.embed']})
+            self.assertIn(pin, config['plugins'])
+            hosted = next(p for p in config['plugins'] if p['manifest'] == core_entrypoint.HOSTED_MANIFEST)
+            self.assertEqual(hosted['endpoint'], 'http://127.0.0.1:9981')
+            signing = core_entrypoint.engine_signing_environment(env)
+            for role in ('api', 'worker'):
+                children = {name: (argv, child) for name, argv, _, child in
+                            core_entrypoint.sidecar_commands(env, role, signing=signing)}
+                argv, legacy = children['legacy-text-embed']
+                self.assertEqual(argv, ['/usr/local/bin/quivr-multimodal-embed'])
+                self.assertEqual(legacy['QUIVR_PLUGIN_MANIFEST'], pin['manifest'])
+                self.assertEqual(legacy['QUIVR_PLUGIN_PORT'], '9980')
+                self.assertEqual(legacy['EMBED_API_KEY'], 'fixture-legacy-key')
+                self.assertNotIn('QUIVR_HOSTED_QUERY_URL', legacy)
+                self.assertEqual(children['multimodal-embed'][1]['EMBED_API_KEY'], 'fixture-new-key')
+                ring = json.loads(signing['QUIVR_ENGINE_PLUGIN_KEYS'])['text.embed']
+                self.assertEqual(json.loads(legacy['QUIVR_PLUGIN_SIGNING_KEYS']), ring)
+
+            pin['configuration'] = {'format': 'openai', 'model': 'google/embeddinggemma-2',
+                                    'model_revision': '914f7f89142e33e7', 'dimensions': 768}
+            pin_path.write_text(json.dumps(pin))
+            for role in ('api', 'worker'):
+                legacy = next(child for name, _, _, child in core_entrypoint.sidecar_commands(env, role)
+                              if name == 'legacy-text-embed')
+                self.assertEqual(legacy.get('QUIVR_HOSTED_QUERY_URL'),
+                                 'http://127.0.0.1:9995/v1' if role == 'api' else None)
 
     def test_gemma_selects_modal_openai_embeddings_with_an_isolated_bearer_secret(self):
         # Deployment mapping owns model identity, prompt bytes and opt-in selection.
@@ -428,8 +417,8 @@ class CoreEntrypointTest(unittest.TestCase):
                'EMBED_URL': 'https://example--embeddings.modal.run/', 'EMBED_API_KEY': 'fixture-modal-token',
                'AZURE_FOUNDRY_KEY': 'unused-placeholder-key'}
         config = core_entrypoint.build_config(env)
-        pin = next(p for p in config['plugins'] if p['manifest'] == '/tmp/text-embed/quivr-plugin.yaml')
-        self.assertEqual(config['ingestion'], {'default': 'text.embed'})
+        pin = next(p for p in config['plugins'] if p['manifest'] == '/tmp/multimodal-embed/quivr-plugin.yaml')
+        self.assertEqual(config['ingestion'], {'default': 'multimodal.embed'})
         self.assertEqual(pin['configuration'], {
             'format': 'openai', 'base_url': 'https://example--embeddings.modal.run/v1',
             'auth': 'bearer', 'model': 'google/embeddinggemma-2', 'dimensions': 768,
@@ -448,10 +437,10 @@ class CoreEntrypointTest(unittest.TestCase):
         self.assertNotIn('fixture-modal-token', json.dumps(config))
         for role in ('api', 'worker'):
             child = next(child for name, _, _, child in core_entrypoint.sidecar_commands(env, role)
-                         if name == 'text-embed')
+                         if name == 'multimodal-embed')
             self.assertEqual(child['EMBED_API_KEY'], 'fixture-modal-token')
             self.assertNotIn('AZURE_FOUNDRY_KEY', child)
-            engine_ring = json.loads(core_entrypoint.engine_signing_environment(env)['QUIVR_ENGINE_PLUGIN_KEYS'])['text.embed']
+            engine_ring = json.loads(core_entrypoint.engine_signing_environment(env)['QUIVR_ENGINE_PLUGIN_KEYS'])['multimodal.embed']
             self.assertEqual(json.loads(child['QUIVR_PLUGIN_SIGNING_KEYS']), engine_ring)
         for selection, endpoint in [('typo', env['EMBED_URL']), ('gemma', ''),
                                     ('gemma', 'http://example--embeddings.modal.run'),
@@ -472,44 +461,33 @@ class CoreEntrypointTest(unittest.TestCase):
         env = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'gemma',
                'EMBED_URL': 'https://example--embeddings.modal.run', 'EMBED_API_KEY': 'fixture-modal-token'}
 
-        def text_embed(env):
+        def embedding_config(env):
             config = core_entrypoint.build_config(env)
             return next(p for p in config['plugins']
-                        if p['manifest'] == '/tmp/text-embed/quivr-plugin.yaml')['configuration']
+                        if p['manifest'] == '/tmp/multimodal-embed/quivr-plugin.yaml')['configuration']
 
-        omitted = text_embed(env)
+        omitted = embedding_config(env)
         self.assertNotIn('encoding_format', omitted)
-        self.assertEqual(text_embed({**env, 'EMBED_ENCODING_FORMAT': ' '}), omitted)
-        self.assertEqual(text_embed({**env, 'EMBED_ENCODING_FORMAT': 'float'}), {**omitted, 'encoding_format': 'float'})
-        self.assertEqual(text_embed({**env, 'EMBED_ENCODING_FORMAT': 'base64'}), {**omitted, 'encoding_format': 'base64'})
+        self.assertEqual(embedding_config({**env, 'EMBED_ENCODING_FORMAT': ' '}), omitted)
+        self.assertEqual(embedding_config({**env, 'EMBED_ENCODING_FORMAT': 'float'}), {**omitted, 'encoding_format': 'float'})
+        self.assertEqual(embedding_config({**env, 'EMBED_ENCODING_FORMAT': 'base64'}), {**omitted, 'encoding_format': 'base64'})
         for value in ('Base64', 'hex', 'int8'):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'EMBED_ENCODING_FORMAT'):
                 core_entrypoint.build_config({**env, 'EMBED_ENCODING_FORMAT': value})
-        cohere = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'cohere', 'AZURE_FOUNDRY_ENDPOINT': 'https://resource.example.org',
-                  'AZURE_FOUNDRY_KEY': 'fixture-foundry-key'}
-        self.assertNotIn('encoding_format', text_embed(cohere))
-        with self.assertRaisesRegex(ValueError, 'EMBED_ENCODING_FORMAT'):
-            core_entrypoint.build_config({**cohere, 'EMBED_ENCODING_FORMAT': 'base64'})
 
-    def test_gemma_indexes_images_only_when_opted_in(self):
-        env = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'gemma',
-               'EMBED_URL': 'https://example--embeddings.modal.run', 'EMBED_API_KEY': 'fixture-modal-token'}
-
-        def text_embed(env):
-            config = core_entrypoint.build_config(env)
-            return next(p for p in config['plugins']
-                        if p['manifest'] == '/tmp/text-embed/quivr-plugin.yaml')['configuration']
-
-        text_only = text_embed(env)
-        self.assertNotIn('enable_images', text_only)
-        self.assertNotIn('image_max_edge', text_only)
-        self.assertEqual(text_embed({**env, 'QUIVR_DEMO_ENABLE_IMAGES': '0'}), text_only)
-        self.assertEqual(text_embed({**env, 'QUIVR_DEMO_ENABLE_IMAGES': '1'}),
-                         {**text_only, 'enable_images': True, 'image_max_edge': 512})
+    def test_private_cpu_endpoint_explicitly_turns_off_image_embedding(self):
+        env = {**ENV, 'QUIVR_DEMO_EMBEDDING': 'gemma', 'EMBED_API_KEY': 'fixture-token'}
+        remote = {**env, 'EMBED_URL': 'https://embeddings.example.org'}
         private = {**env, 'QUIVR_SINGLE_MACHINE': '1', 'EMBED_URL': 'http://embeddings:8080'}
-        self.assertNotIn('enable_images', text_embed(private))
+
+        def embedding_config(settings):
+            return next(p['configuration'] for p in core_entrypoint.build_config(settings)['plugins']
+                        if p['manifest'] == core_entrypoint.HOSTED_MANIFEST)
+
+        self.assertNotIn('enable_images', embedding_config(remote))
+        self.assertIs(embedding_config(private)['enable_images'], False)
         with self.assertRaisesRegex(ValueError, 'QUIVR_DEMO_ENABLE_IMAGES'):
-            core_entrypoint.build_config({**private, 'QUIVR_DEMO_ENABLE_IMAGES': '1'})
+            embedding_config({**private, 'QUIVR_DEMO_ENABLE_IMAGES': '1'})
 
     def test_demo_records_query_text(self):
         # The engine default is off; the demo's usage view lists its most frequent queries.

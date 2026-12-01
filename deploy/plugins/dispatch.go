@@ -10,7 +10,7 @@ import (
 	"sort"
 	"strings"
 
-	textembed "github.com/The-Vibe-Company/quivr/plugins/text-embed/plugin"
+	multimodalembed "github.com/The-Vibe-Company/quivr/plugins/multimodal-embed/plugin"
 )
 
 // Entry runs one bundled plugin with its command arguments (excluding argv[0]
@@ -22,21 +22,21 @@ func MainFunc(fn func()) Entry {
 	return func(_ []string) { fn() }
 }
 
-// TextEmbed runs the text-embed plugin, emitting [executable, "text-embed"]
+// MultimodalEmbed runs the multimodal-embed plugin, emitting [executable, "multimodal-embed"]
 // as run.command when invoked with configure.
-func TextEmbed(args []string) {
+func MultimodalEmbed(args []string) {
 	var command []string
 	if exe, err := os.Executable(); err == nil {
 		if resolved, err := filepath.EvalSymlinks(exe); err == nil {
 			exe = resolved
 		}
-		if normalize(filepath.Base(exe)) == "text-embed" {
+		if normalize(filepath.Base(exe)) == "multimodal-embed" {
 			command = []string{exe}
 		} else {
-			command = []string{exe, "text-embed"}
+			command = []string{exe, "multimodal-embed"}
 		}
 	}
-	if err := textembed.Run(args, command); err != nil {
+	if err := multimodalembed.Run(args, command); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

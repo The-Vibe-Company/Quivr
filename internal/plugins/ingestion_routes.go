@@ -13,6 +13,9 @@ type IngestionRouting struct {
 	Default    string              `json:"default,omitempty"`
 	Routes     map[string]string   `json:"routes,omitempty"`
 	Evaluation map[string][]string `json:"evaluation,omitempty"`
+	// Retained pins owners for historical generations and work without
+	// preserving operator-created routes to them on startup.
+	Retained []string `json:"retained,omitempty"`
 }
 
 // ConfigureIngestion validates and installs the source-media routing and
@@ -21,7 +24,7 @@ type IngestionRouting struct {
 // must name a default explicitly.
 func (s *PinSet) ConfigureIngestion(c IngestionRouting) error {
 	if s == nil {
-		if c.Default != "" || len(c.Routes) > 0 || len(c.Evaluation) > 0 {
+		if c.Default != "" || len(c.Routes) > 0 || len(c.Evaluation) > 0 || len(c.Retained) > 0 {
 			return ingestionRoutingError("/ingestion", "no ingestion plugins are pinned")
 		}
 		return nil
@@ -39,9 +42,23 @@ func (s *PinSet) ConfigureIngestion(c IngestionRouting) error {
 			return ingestionRoutingError("/ingestion/default", "several ingestion plugins are pinned; choose one as the default")
 		}
 	}
+	retained := make(map[string]bool, len(c.Retained))
+	for i, id := range c.Retained {
+		path := fmt.Sprintf("/ingestion/retained/%d", i)
+		if s.ingestions[id] == nil {
+			return ingestionRoutingError(path, fmt.Sprintf("plugin %q is not a pinned ingestion plugin", id))
+		}
+		if retained[id] {
+			return ingestionRoutingError(path, fmt.Sprintf("plugin %q is listed more than once", id))
+		}
+		retained[id] = true
+	}
 	if defaultID != "" {
 		if _, ok := s.ingestions[defaultID]; !ok {
 			return ingestionRoutingError("/ingestion/default", fmt.Sprintf("plugin %q is not a pinned ingestion plugin", defaultID))
+		}
+		if retained[defaultID] {
+			return ingestionRoutingError("/ingestion/default", fmt.Sprintf("retained plugin %q cannot be the default", defaultID))
 		}
 	} else if len(c.Routes) > 0 {
 		return ingestionRoutingError("/ingestion/routes", "routes require a pinned ingestion plugin")
@@ -62,6 +79,9 @@ func (s *PinSet) ConfigureIngestion(c IngestionRouting) error {
 		}
 		if _, ok := s.ingestions[pluginID]; !ok {
 			return ingestionRoutingError("/ingestion/routes/"+pointerToken(mediaType), fmt.Sprintf("plugin %q is not a pinned ingestion plugin", pluginID))
+		}
+		if retained[pluginID] {
+			return ingestionRoutingError("/ingestion/routes/"+pointerToken(mediaType), fmt.Sprintf("retained plugin %q cannot serve a source route", pluginID))
 		}
 		routes[mediaType] = pluginID
 	}
@@ -93,6 +113,9 @@ func (s *PinSet) ConfigureIngestion(c IngestionRouting) error {
 			if _, ok := s.ingestions[pluginID]; !ok {
 				return ingestionRoutingError(path, fmt.Sprintf("plugin %q is not a pinned ingestion plugin", pluginID))
 			}
+			if retained[pluginID] {
+				return ingestionRoutingError(path, fmt.Sprintf("retained plugin %q cannot serve an evaluation route", pluginID))
+			}
 			if pluginID == servedID {
 				return ingestionRoutingError(path, fmt.Sprintf("plugin %q is already served for media type %q", pluginID, mediaType))
 			}
@@ -101,8 +124,8 @@ func (s *PinSet) ConfigureIngestion(c IngestionRouting) error {
 		}
 		evaluation[mediaType] = copied
 	}
-	s.explicitIngestionRouting = c.Default != "" || len(c.Routes) > 0
-	s.ingestionRouting = IngestionRouting{Default: defaultID, Routes: routes, Evaluation: evaluation}
+	s.explicitIngestionRouting = c.Default != "" || len(c.Routes) > 0 || len(c.Retained) > 0
+	s.ingestionRouting = IngestionRouting{Default: defaultID, Routes: routes, Evaluation: evaluation, Retained: append([]string(nil), c.Retained...)}
 	s.ingestion = s.ingestions[defaultID]
 	return nil
 }
@@ -215,7 +238,7 @@ func (s *PinSet) IngestionRouting() IngestionRouting {
 			evaluation[mediaType] = copied
 		}
 	}
-	return IngestionRouting{Default: s.ingestionRouting.Default, Routes: routes, Evaluation: evaluation}
+	return IngestionRouting{Default: s.ingestionRouting.Default, Routes: routes, Evaluation: evaluation, Retained: append([]string(nil), s.ingestionRouting.Retained...)}
 }
 
 // ExplicitIngestionRouting distinguishes an operator selection from legacy

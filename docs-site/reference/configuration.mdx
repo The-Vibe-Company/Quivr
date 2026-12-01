@@ -306,6 +306,7 @@ Several ingestion plugins can be pinned together. `ingestion` chooses one for ea
 | --- | --- |
 | `default` | Plugin id for source types without a route. Defaults to `core.ingest` when pinned, or the only ingestion plugin. With several other plugins, name a default. |
 | `routes` | Map of exact source media types to pinned ingestion plugin ids. Invalid targets prevent startup. |
+| `retained` | Pinned ingestion owners kept for historical generations and work. Startup removes their default, source and evaluation assignments, including operator-created routes. Choose a different default owner. |
 | `evaluation` | Map of source media types to lists of additional ingestion plugin ids. They fill independent projections after served enrichment succeeds. Targets must be pinned, distinct and different from that format's served plugin. |
 
 Illustrative routing with both plugins pinned:

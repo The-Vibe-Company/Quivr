@@ -1,12 +1,12 @@
 ---
 title: "Optimize domain search with plugins"
-description: "Pair newsroom.retrieve and tuned text.embed packing with a disciplined, anti-overfit evaluation loop to optimize retrieval and storage without modifying Quivr's core engine."
+description: "Pair newsroom.retrieve and tuned multimodal.embed packing with a disciplined, anti-overfit evaluation loop to optimize retrieval and storage without modifying Quivr's core engine."
 keywords: ["newsroom", "retrieval", "rerank", "chunking", "autoresearch", "weaviate", "evaluation"]
 ---
 
-Quivr ships a general-purpose retrieval plugin (`core.retrieve`) and a configurable hosted embedding plugin (`text.embed`). When a corpus has strong domain structure—such as inverted-pyramid news dispatches, press releases, or editorial archives—you can push precision, recall, and storage efficiency much further using dedicated plugins without touching the core engine.
+Quivr ships a general-purpose retrieval plugin (`core.retrieve`) and a configurable hosted embedding plugin (`multimodal.embed`). When a corpus has strong domain structure—such as inverted-pyramid news dispatches, press releases, or editorial archives—you can push precision, recall, and storage efficiency much further using dedicated plugins without touching the core engine.
 
-This guide explains how to deploy **`newsroom.retrieve`** alongside tuned **`text.embed`** packing, and outlines the disciplined evaluation loop used to build and validate domain search plugins.
+This guide explains how to deploy **`newsroom.retrieve`** alongside tuned **`multimodal.embed`** packing, and outlines the disciplined evaluation loop used to build and validate domain search plugins.
 
 ## Architecture: two tiers on one index
 
@@ -28,9 +28,9 @@ Both retrieval tiers share a single Weaviate vector and lexical index backed by 
 - **Single-container rerankers** (`rerank_parallel_requests: 1`): disables 2-way interleaved HTTP sharding when serving on a single GPU replica.
 - **Adaptive QPP cascade** (`adaptive_cascade: true`): early-exits high-confidence queries at Stage 1 (`$0` rerank cost) when dense/lexical agreement and score margin exceed configured thresholds.
 
-## Storage representation: tuned `text.embed` packing
+## Storage representation: tuned `multimodal.embed` packing
 
-Storage choices compound with retrieval. For inverted-pyramid articles embedded with long-context models such as `google/embeddinggemma-2`, use the reference configuration in `plugins/text-embed/examples/newsroom-embeddinggemma-2.json`:
+Storage choices compound with retrieval. For inverted-pyramid articles embedded with long-context models such as `google/embeddinggemma-2`, use the reference configuration in `plugins/multimodal-embed/examples/newsroom-embeddinggemma-2.json`:
 
 ```json
 {

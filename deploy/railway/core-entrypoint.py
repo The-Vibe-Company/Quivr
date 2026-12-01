@@ -68,9 +68,10 @@ CONNECTORS = [
 ]
 # The configure command emits a model-locked manifest without a provider call.
 # /app is read-only to the runtime user; both files belong in private /tmp.
-HOSTED_MANIFEST = '/tmp/text-embed/quivr-plugin.yaml'
-HOSTED_EMBED = {'id': 'text-embed', 'signing_id': 'text.embed', 'port': 9980, 'api': True,
-                'manifest': HOSTED_MANIFEST, 'secrets': ['AZURE_FOUNDRY_KEY']}
+HOSTED_MANIFEST = '/tmp/multimodal-embed/quivr-plugin.yaml'
+HOSTED_EMBED = {'id': 'multimodal-embed', 'signing_id': 'multimodal.embed', 'port': 9981, 'api': True,
+                'manifest': HOSTED_MANIFEST, 'secrets': ['EMBED_API_KEY'], 'local_queries': True}
+LEGACY_EMBED_ENDPOINT = 'http://127.0.0.1:9980'
 ENCODER_PYTHON = '/opt/query-encoder/venv/bin/python'
 ENCODER_MODEL = '/opt/query-encoder/model'
 ENCODER_LOCK = '/app/third_party/query-encoder/model-lock.json'
@@ -190,9 +191,7 @@ def runtime_connectors(env):
     if selection and env.get('QUIVR_DEMO_CORE_INGEST', '').strip() == '0':
         connectors = [c for c in connectors if c['id'] != 'core-ingest']
     if selection:
-        connectors = connectors + [{**HOSTED_EMBED, 'configuration': selected_hosted_configuration(env),
-                                    'secrets': HOSTED_EMBED['secrets'] if selection == 'cohere' else ['EMBED_API_KEY'],
-                                    'secret_names': {'AZURE_FOUNDRY_KEY': 'EMBED_API_KEY'} if selection == 'cohere' else {}}]
+        connectors = connectors + [{**HOSTED_EMBED, 'configuration': gemma_configuration(env)}]
     if env.get('QUIVR_DEMO_JEV_RERANK') != '1':
         return connectors
     return connectors + [{
@@ -206,13 +205,11 @@ def runtime_connectors(env):
 
 def embedding_selection(env):
     selection = env.get('QUIVR_DEMO_EMBEDDING', '').strip()
-    if selection and selection not in ('gemma', 'cohere'):
-        raise ValueError('QUIVR_DEMO_EMBEDDING must be gemma or cohere')
-    return selection or ('cohere' if env.get('QUIVR_DEMO_HOSTED_EMBED') == '1' else '')
-
-
-def selected_hosted_configuration(env):
-    return gemma_configuration(env) if embedding_selection(env) == 'gemma' else hosted_configuration(env)
+    if selection == 'cohere' or (not selection and env.get('QUIVR_DEMO_HOSTED_EMBED') == '1'):
+        raise ValueError('Legacy hosted embedding selection requires migration to QUIVR_DEMO_EMBEDDING=gemma')
+    if selection and selection != 'gemma':
+        raise ValueError('QUIVR_DEMO_EMBEDDING must be gemma')
+    return selection
 
 
 def encoding_format(env):
@@ -261,28 +258,41 @@ def gemma_configuration(env):
     # Sent only when set: base64 shrinks responses ~75% with identical values (OpenAI format only).
     if encoding_format(env):
         configuration['encoding_format'] = encoding_format(env)
-    # Opt-in image indexing and image queries in a new multimodal space; unset
-    # or 0 keeps the text-only configuration, manifest and space unchanged.
-    if env.get('QUIVR_DEMO_ENABLE_IMAGES') == '1':
-        if private_cpu:
+    if private_cpu:
+        # The bundled CPU endpoint accepts text only.
+        if env.get('QUIVR_DEMO_ENABLE_IMAGES') == '1':
             raise ValueError('QUIVR_DEMO_ENABLE_IMAGES needs the GPU EMBED_URL; the private CPU encoder is text-only')
-        configuration.update(enable_images=True, image_max_edge=512)
+        configuration['enable_images'] = False
     return configuration
 
 
-def hosted_configuration(env):
-    if encoding_format(env) == 'base64':
-        raise ValueError('EMBED_ENCODING_FORMAT=base64 needs QUIVR_DEMO_EMBEDDING=gemma (OpenAI format)')
-    for name in ('AZURE_FOUNDRY_ENDPOINT', 'AZURE_FOUNDRY_KEY'):
-        if not env.get(name, '').strip():
-            raise ValueError('Missing runtime variable: ' + name)
-    return {'format': 'cohere',
-            'base_url': config_url(env, 'AZURE_FOUNDRY_ENDPOINT').rstrip('/') + '/providers/cohere/v2',
-            'auth': 'api-key', 'model': 'Cohere-Embed-V5-Pro', 'dimensions': 1024,
-            # Conservative UTF-8 byte/token bound, not an exact provider token window.
-            'max_tokens_per_segment': 6144,
-            'batch_size': 32, 'max_batch_tokens': 196608, 'max_concurrent_requests': 16,
-            'usd_per_million_tokens': 0.12}
+def legacy_text_embed_pin(env):
+    path = env.get('QUIVR_LEGACY_TEXT_EMBED_PIN', '').strip()
+    if not path:
+        return None
+    if not embedding_selection(env):
+        raise ValueError('QUIVR_LEGACY_TEXT_EMBED_PIN requires QUIVR_DEMO_EMBEDDING=gemma')
+    try:
+        pin = json.loads(pathlib.Path(path).read_text())
+        if not isinstance(pin, dict) or not pin.get('manifest') or not pin.get('endpoint'):
+            raise ValueError()
+    except (OSError, ValueError):
+        raise ValueError('QUIVR_LEGACY_TEXT_EMBED_PIN must point to a readable plugin pin JSON object') from None
+    return pin
+
+
+def legacy_embed_sidecar(env):
+    pin = legacy_text_embed_pin(env)
+    if not pin or pin['endpoint'] != LEGACY_EMBED_ENDPOINT:
+        return []
+    configuration = pin.get('configuration') or {}
+    local_queries = configuration.get('format') == 'openai' and all(
+        configuration.get(key) == ENCODER_IDENTITY[key] for key in ('model', 'model_revision', 'dimensions'))
+    return [{**HOSTED_EMBED, 'id': 'legacy-text-embed', 'signing_id': 'text.embed',
+             'manifest': pin['manifest'], 'port': 9980, 'secrets': ['LEGACY_EMBED_API_KEY'],
+             'secret_names': {'LEGACY_EMBED_API_KEY': 'EMBED_API_KEY'},
+             'binary': 'quivr-multimodal-embed', 'directory': PLUGIN_ROOT / HOSTED_EMBED['id'],
+             'local_queries': local_queries}]
 
 
 def prepare_hosted_manifest(env):
@@ -291,10 +301,10 @@ def prepare_hosted_manifest(env):
     manifest = pathlib.Path(HOSTED_MANIFEST)
     manifest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     configuration = manifest.parent / 'configuration.json'
-    configuration.write_text(json.dumps(selected_hosted_configuration(env)))
+    configuration.write_text(json.dumps(gemma_configuration(env)))
     # Configure needs no credentials. Its errors name fields, never runtime values.
     with manifest.open('w') as output:
-        subprocess.run(['/usr/local/bin/quivr-text-embed', 'configure', str(configuration)],
+        subprocess.run(['/usr/local/bin/quivr-multimodal-embed', 'configure', str(configuration)],
                        stdout=output, check=True,
                        env={'PATH': env.get('PATH', '/usr/local/bin:/usr/bin:/bin')})
 
@@ -363,7 +373,7 @@ OPTIONAL_CORE_SECRETS = ('QUIVR_CREDENTIAL_KEY', 'WEAVIATE_API_KEY', 'QUIVR_ENGI
                          'QUIVR_API_KEYS', 'QUIVR_ADMIN_KEYS', 'QUIVR_TELEMETRY_HEADERS')
 SCOPED_KEY_SECRETS = ('QUIVR_API_KEY', 'QUIVR_OPERATOR_KEY', 'QUIVR_QUEUE_KEY',
                       'QUIVR_ADMIN_KEY', 'QUIVR_DEMO_ADMIN_KEY')
-PLUGIN_SECRETS = ('TYPESAFE_API_KEY', 'AZURE_FOUNDRY_KEY', 'EMBED_API_KEY', 'ALERTS_CLASSIFY_API_KEY')
+PLUGIN_SECRETS = ('TYPESAFE_API_KEY', 'AZURE_FOUNDRY_KEY', 'EMBED_API_KEY', 'LEGACY_EMBED_API_KEY', 'ALERTS_CLASSIFY_API_KEY')
 
 
 def runtime_environment(environ):
@@ -542,7 +552,10 @@ def build_config(env):
     if embedding_selection(env):
         # The default covers every source format after normalization. Keeping
         # core.ingest pinned serves historical generations, not E5 evaluation.
-        config['ingestion'] = {'default': 'text.embed'}
+        config['ingestion'] = {'default': 'multimodal.embed'}
+    if legacy_pin := legacy_text_embed_pin(env):
+        config['plugins'].append(legacy_pin)
+        config['ingestion']['retained'] = ['text.embed']
     if env.get('QUIVR_DEMO_JEV_RERANK') == '1':
         config['retrieval'] = {'profiles': {'default': 'core.retrieve/default', 'deep': 'jev.rerank/deep'}}
     # Optional: the API's public address, from which push instances get their webhook
@@ -585,7 +598,7 @@ def engine_signing_environment(env):
         raise ValueError('Invalid engine plugin signing configuration: duplicate JSON member in QUIVR_ENGINE_PLUGIN_KEYS') from None
     except (ValueError, TypeError):
         raise ValueError('Invalid engine plugin signing configuration') from None
-    for connector in [*runtime_connectors(env), *PLUGINS]:
+    for connector in [*runtime_connectors(env), *legacy_embed_sidecar(env), *PLUGINS]:
         plugin_id = connector.get('signing_id')
         if plugin_id and plugin_id not in keys:
             secret = hmac.new(env['QUIVR_CURSOR_KEY'].encode(),
@@ -601,7 +614,7 @@ def sidecar_commands(env, role='worker', *, signing=None):
     deliveries to, the ingestion plugin it encodes queries with, the retrieval plugin
     that ranks its searches, and the subscription plugins it calls for previews. Its
     environment carries only the secrets that plugin declares (alerts and Jev:
-    TYPESAFE_API_KEY, alerts also ALERTS_CLASSIFY_*, text.embed: EMBED_API_KEY), never the core's.
+    TYPESAFE_API_KEY, alerts also ALERTS_CLASSIFY_*, multimodal.embed: EMBED_API_KEY), never the core's.
 
     The plugins are first-party code under the same user as the worker, not an isolation boundary.
     """
@@ -626,12 +639,12 @@ def sidecar_commands(env, role='worker', *, signing=None):
                          '--threads', str(settings['QUIVR_QUERY_ENCODER_THREADS'])], '/app',
                          encoder_env))
     rings = json.loads((signing or engine_signing_environment(env))['QUIVR_ENGINE_PLUGIN_KEYS'])
-    for connector in runtime_connectors(env):
+    for connector in [*runtime_connectors(env), *legacy_embed_sidecar(env)]:
         if role == 'api' and not (connector.get('push') or connector.get('api')):
             continue
         if role == 'worker' and connector.get('worker') is False:
             continue
-        directory = PLUGIN_ROOT / connector['id']
+        directory = connector.get('directory', PLUGIN_ROOT / connector['id'])
         child = {'PATH': env.get('PATH', '/usr/local/bin:/usr/bin:/bin'),
                  'QUIVR_PLUGIN_HOST': '127.0.0.1', 'QUIVR_PLUGIN_PORT': str(connector['port']),
                  'QUIVR_PLUGIN_MANIFEST': connector.get('manifest', str(directory / 'quivr-plugin.yaml'))}
@@ -639,13 +652,13 @@ def sidecar_commands(env, role='worker', *, signing=None):
             child['QUIVR_PLUGIN_SIGNING_KEYS'] = json.dumps(rings[connector['signing_id']])
         child.update({connector.get('secret_names', {}).get(name, name): env[name]
                       for name in connector.get('secrets', []) if env.get(name, '').strip()})
-        if settings and role == 'api' and connector['id'] == 'text-embed':
+        if settings and connector.get('local_queries'):
             child['QUIVR_HOSTED_QUERY_URL'] = ENCODER_URL + '/v1'
         if 'module' in connector:
             child['PYTHONUNBUFFERED'] = '1'
             argv = [PLUGIN_PYTHON, '-m', connector['module']]
         else:
-            argv = ['/usr/local/bin/quivr-' + connector['id']]
+            argv = ['/usr/local/bin/' + connector.get('binary', 'quivr-' + connector['id'])]
         commands.append((connector['id'], argv, str(directory), child))
     for plugin in PLUGINS:
         if not plugin.get('always') and not plugins_enabled(env):

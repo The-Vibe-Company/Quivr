@@ -50,15 +50,15 @@ func BenchmarkEncodeSegments(b *testing.B) {
 }
 
 // BenchmarkReadIngestionConfiguration measures request decoding with the
-// text-embed plugin's configuration schema and an identical configuration on
+// multimodal-embed plugin's configuration schema and an identical configuration on
 // every call, as the engine sends it.
 func BenchmarkReadIngestionConfiguration(b *testing.B) {
 	// The shipped manifest is JSON and pins each key with const or enum;
 	// the first allowed value of every key is a valid configuration.
-	manifest := "../../../plugins/text-embed/quivr-plugin.yaml"
+	manifest := "../../../plugins/multimodal-embed/quivr-plugin.yaml"
 	raw, err := os.ReadFile(manifest)
 	if err != nil {
-		b.Skip("text-embed plugin files are not available")
+		b.Skip("multimodal-embed plugin files are not available")
 	}
 	var declared struct {
 		Configuration struct {
@@ -85,7 +85,7 @@ func BenchmarkReadIngestionConfiguration(b *testing.B) {
 		b.Fatal(err)
 	}
 	if p.configSch == nil {
-		b.Fatal("text-embed declares no configuration schema")
+		b.Fatal("multimodal-embed declares no configuration schema")
 	}
 	var request map[string]any
 	raw, err = os.ReadFile(filepath.Join(fixtures, "requests/ingestion/segment-and-embed-body-only.json"))

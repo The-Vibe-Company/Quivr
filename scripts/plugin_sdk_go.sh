@@ -86,8 +86,8 @@ for mod in "$root"/plugins/*/go.mod; do
   cd "$dir"
   "$GO" vet ./... && GO="$GO" python3 "$root/scripts/check.py" --go "$PWD"
   "$GO" build -o /dev/null .
-  if [ "$id" = text-embed ]; then
-    python3 "$root/scripts/text_embed_plugin.py" --quivr "$quivr" --out "$work/text-embed"
+  if [ "$id" = multimodal-embed ]; then
+    python3 "$root/scripts/multimodal_embed_plugin.py" --quivr "$quivr" --out "$work/multimodal-embed"
     continue
   fi
   "$quivr" plugin inspect . > "$work/$id-inspect.log"

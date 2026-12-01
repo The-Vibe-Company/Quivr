@@ -12,7 +12,7 @@ DIMENSIONS = 768
 MAX_BODY = 16 * 1024 * 1024  # Fits 64 maximum-size texts even with sixfold JSON escaping.
 MAX_MULTIMODAL_BODY = 16 * 1024 * 1024
 # Packed passages (512 body tokens plus a title) exceed 2 KiB in UTF-8; the
-# model's own 2,048-token window and text.embed's token budget bound the input.
+# model's own 2,048-token window and multimodal.embed's token budget bound the input.
 MAX_TEXT_BYTES = 32 * 1024
 MAX_TEXT_ITEMS = 64
 MAX_IMAGE_ITEMS = 32  # still bounded by MAX_MULTIMODAL_BODY (16 MiB of JSON)

@@ -75,7 +75,7 @@ excluded = [
 "deploy/modal/README.md" = { audience = "functional", kind = "guide", summary = "authenticated Modal inference deployment, embedding migration and reranking" }
 "deploy/railway/autoscaler/README.md" = { audience = "functional", kind = "guide", summary = "scale Railway bulk workers from queue backlog" }
 "deploy/railway/README.md" = { audience = "functional", kind = "guide", summary = "run a hosted single-node evaluation demo" }
-"deploy/railway/hosted-embeddings.md" = { audience = "functional", kind = "guide", summary = "evaluate, fill and switch hosted text embeddings with rollback" }
+"deploy/railway/hosted-embeddings.md" = { audience = "functional", kind = "guide", summary = "rebuild a Corpus into the multimodal embedding space" }
 "docs-site/run-quivr/single-machine.mdx" = { audience = "functional", kind = "guide", summary = "run a complete CPU evaluation stack from one Compose release bundle" }
 "docs-site/run-quivr/scale-quivr.mdx" = { audience = "functional", kind = "concept", summary = "capacity budgets, import lessons and incident checks for operators" }
 "docs-site/run-quivr/dedicated-vector-host.mdx" = { audience = "functional", kind = "guide", summary = "provision an authenticated index VM and rebuild it from stored content" }
@@ -121,7 +121,7 @@ excluded = [
 "plugins/pdf-text/README.md" = { audience = "plugin-author", kind = "guide", summary = "the reference PDF normalizer, one Part per page" }
 "plugins/push-source/README.md" = { audience = "plugin-author", kind = "guide", summary = "an offline instance-token push source and its certification" }
 "plugins/rss/README.md" = { audience = "plugin-author", kind = "guide", summary = "the first-party RSS and Atom connector plugin" }
-"plugins/text-embed/README.md" = { audience = "plugin-author", kind = "concept", summary = "configure hosted text embeddings in OpenAI and Cohere formats" }
+"plugins/multimodal-embed/README.md" = { audience = "plugin-author", kind = "concept", summary = "configure and run the EmbeddingGemma 2 multimodal plugin" }
 "plugins/x-list/README.md" = { audience = "plugin-author", kind = "concept", summary = "the first-party X list connector plugin and its parity tests" }
 "internal/adapters/postgres/AGENTS.md" = { audience = "contributor", kind = "guide", summary = "keep PostgreSQL test contracts at their durable owners" }
 "quivr-search/AGENTS.md" = { audience = "contributor", kind = "guide", summary = "keep demo test contracts at their observable owners" }

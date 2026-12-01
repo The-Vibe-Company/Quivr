@@ -26,7 +26,7 @@ const (
 )
 
 // visualRegionLabels maps the accepted visual_regions values onto the
-// whole-image region labels image ingestion writes (plugins/text-embed). The
+// whole-image region labels image ingestion writes (plugins/multimodal-embed). The
 // visual_crop_* corners are not accepted: Text->Image scoring ignores them
 // (filterNonCropVisualCandidates) and they serve Image->Image only.
 var visualRegionLabels = map[string]string{
