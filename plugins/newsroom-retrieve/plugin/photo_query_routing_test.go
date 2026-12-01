@@ -98,15 +98,16 @@ func TestPhotoQueryTranslationStaysInBM25(t *testing.T) {
 func TestPhotoQueryRoutingChangesFirstStagePreference(t *testing.T) {
 	for _, tc := range []struct {
 		name, text, config, top string
+		dense, lexical          float64
 	}{
-		{"default", "boats moored by the harbour", "", "caption"},
-		{"named", "boats off Port Gray", `,"photo_query_routing_endpoint":"http://translator.example"`, "caption"},
-		{"descriptive", "boats moored by the harbour", `,"photo_query_routing_endpoint":"http://translator.example"`, "visual"},
+		{"default", "boats moored by the harbour", "", "caption", 0.45, 0.55},
+		{"named", "boats off Port Gray", `,"photo_query_routing_endpoint":"http://translator.example"`, "caption", 0.55, 0.45},
+		{"descriptive", "boats moored by the harbour", `,"photo_query_routing_endpoint":"http://translator.example"`, "visual", 0.45, 0.55},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := photoOnlyRequest("", "", "", 2)
 			req.Profile, req.Query.Text, req.Query.Mode = "default", tc.text, "hybrid"
-			req.Configuration = json.RawMessage(`{"fusion":"rrf","dense_weight":0.45,"lexical_weight":0.55,"title_lead_weight":0,"passage_ratio_weight":0,"passage_support_weight":0` + tc.config + "}")
+			req.Configuration = json.RawMessage(fmt.Sprintf(`{"fusion":"rrf","dense_weight":%g,"lexical_weight":%g,"title_lead_weight":0,"passage_ratio_weight":0,"passage_support_weight":0%s}`, tc.dense, tc.lexical, tc.config))
 			req.Served = []quivrplugin.ServedRequest{
 				{Round: 1, RequestIndex: 0, Request: quivrplugin.CandidateRequest{
 					Primitive: quivrplugin.PrimitiveNearVector, QueryText: tc.text, Space: "sp", Filter: textToImageFilter(),
