@@ -1,0 +1,50 @@
+---
+title: "Alerts"
+description: "Check incoming content against keyword or meaning rules and report matches."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/alerts.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it to catch future records that match a rule. Use [search](/guides/search) to look through records already in a collection.
+
+## Before you start
+
+Have a collection with incoming content. Described alerts may need a classifier or TypeSafe credentials.
+
+## Enable it
+
+<Steps>
+  <Step title="Create an alert rule">
+    If the plugin is available, follow [Alerts](/guides/alerts) to choose a rule and create an alert.
+  </Step>
+</Steps>
+
+## Use it
+
+### Watch for a keyword
+
+Follow [Keyword alerts](/guides/keyword-alerts) and add matching content to see the resulting alert.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+Quivr saves a match with evidence for the decision and announces the match on the change feed.
+
+## Limits and troubleshooting
+
+If a described alert is unavailable, check the configured meaning check service and its credentials.
+
+## Related plugins
+
+[RSS and Atom feeds](/plugins/rss) · [EmbeddingGemma 2](/plugins/multimodal-embed)

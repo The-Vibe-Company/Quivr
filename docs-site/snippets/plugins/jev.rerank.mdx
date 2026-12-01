@@ -1,0 +1,64 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "jev.rerank",
+  "version": "1.0.1",
+  "apiRange": ">=0.13.0 <0.14.0",
+  "contributions": [
+    "retrieval"
+  ],
+  "role": "Search",
+  "maturity": "beta",
+  "needs": "TypeSafe API key",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/jev-rerank",
+  "settings": [
+    {
+      "key": "cache_entries",
+      "type": "integer",
+      "required": false
+    },
+    {
+      "key": "candidate_count",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        20,
+        30,
+        50
+      ]
+    },
+    {
+      "key": "ranking",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "noul",
+        "rrf"
+      ]
+    },
+    {
+      "key": "tokenizer_path",
+      "type": "string",
+      "required": false
+    },
+    {
+      "key": "tokenizer_sha256",
+      "type": "string",
+      "required": false
+    },
+    {
+      "key": "trim_tokens",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "128",
+        "256",
+        "full"
+      ]
+    }
+  ],
+  "sources": [],
+  "secrets": [
+    "TYPESAFE_API_KEY"
+  ]
+};

@@ -1,0 +1,33 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "newsml-g2",
+  "version": "0.2.0",
+  "apiRange": ">=0.25.0 <0.26.0",
+  "contributions": [
+    "normalizer"
+  ],
+  "role": "Formats",
+  "maturity": "stable",
+  "needs": "NewsML-G2 XML",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/newsml-g2",
+  "settings": [
+    {
+      "key": "header_paths",
+      "type": "array",
+      "required": false
+    },
+    {
+      "key": "max_input_bytes",
+      "type": "integer",
+      "required": false
+    },
+    {
+      "key": "max_text_bytes",
+      "type": "integer",
+      "required": false
+    }
+  ],
+  "sources": [],
+  "secrets": []
+};

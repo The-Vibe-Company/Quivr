@@ -1,0 +1,33 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "pdf-text",
+  "version": "0.1.0",
+  "apiRange": ">=0.1.0 <0.2.0",
+  "contributions": [
+    "normalizer"
+  ],
+  "role": "Formats",
+  "maturity": "stable",
+  "needs": "PDF with selectable text",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/pdf-text",
+  "settings": [
+    {
+      "key": "include_source",
+      "type": "boolean",
+      "required": false
+    },
+    {
+      "key": "max_page_parts",
+      "type": "integer",
+      "required": false
+    },
+    {
+      "key": "max_text_bytes",
+      "type": "integer",
+      "required": false
+    }
+  ],
+  "sources": [],
+  "secrets": []
+};

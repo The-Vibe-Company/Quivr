@@ -1,0 +1,44 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "core.ingest",
+  "version": "1.0.0",
+  "apiRange": ">=0.8.0 <0.9.0",
+  "contributions": [
+    "ingestion"
+  ],
+  "role": "Embedding",
+  "maturity": "superseded",
+  "needs": "Text Embeddings Inference service",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/core-ingest",
+  "settings": [
+    {
+      "key": "batch_size",
+      "type": "integer",
+      "required": false,
+      "default": 1
+    },
+    {
+      "key": "tei_url",
+      "type": "string",
+      "required": true
+    },
+    {
+      "key": "tokenizer",
+      "type": "object",
+      "required": true
+    },
+    {
+      "key": "tokenizer.model",
+      "type": "string",
+      "required": true
+    },
+    {
+      "key": "tokenizer.python",
+      "type": "string",
+      "required": true
+    }
+  ],
+  "sources": [],
+  "secrets": []
+};

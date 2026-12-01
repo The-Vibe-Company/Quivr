@@ -1,0 +1,50 @@
+---
+title: "EmbeddingGemma 2"
+description: "Use EmbeddingGemma 2 to make text and, with a GPU endpoint, images searchable by meaning."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/multimodal.embed.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it to find content by meaning. Use keyword search when matching the exact words is what matters.
+
+## Before you start
+
+Single Machine supplies a text-only CPU encoder. For images, prepare an authenticated GPU endpoint serving `google/embeddinggemma-2`.
+
+## Enable it
+
+<Steps>
+  <Step title="Configure the embedding endpoint">
+    On Railway, set `EMBED_URL` and `EMBED_API_KEY` and select `gemma` with `QUIVR_DEMO_EMBEDDING`. See [deployment](/run-quivr/deploy).
+  </Step>
+</Steps>
+
+## Use it
+
+### Search by meaning
+
+After indexing content, try a query that describes it in different words from those used in the source.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+The plugin builds a shared search space for text and, when the endpoint supports it, images.
+
+## Limits and troubleshooting
+
+If image indexing is unavailable on Single Machine, check whether the installation still uses the text-only encoder.
+
+## Related plugins
+
+[Core search](/plugins/core-retrieve) · [Image metadata](/plugins/image-metadata)

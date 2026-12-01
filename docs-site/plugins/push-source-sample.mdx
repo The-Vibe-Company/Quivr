@@ -1,0 +1,50 @@
+---
+title: "Push source sample"
+description: "Try sending versioned text records to Quivr with an instance token."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/push-source.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use this sample to try sending records from a script on your development machine. For a provider integration, [write a push source](/plugins/push-source).
+
+## Before you start
+
+Start a local Quivr development stack and have a collection ready for the sample records.
+
+## Enable it
+
+<Steps>
+  <Step title="Create a sample instance">
+    Follow the [offline push example](/run-quivr/receive-pushes#steps) to create an `events` instance and get an instance token.
+  </Step>
+</Steps>
+
+## Use it
+
+### Send a record
+
+Send a title, text, key and revision to the instance’s publish route using the example in the guide.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+The sample stores the supplied title and text using the sender’s key and revision.
+
+## Limits and troubleshooting
+
+If a request is refused, check that the token belongs to the instance whose URL you are calling.
+
+## Related plugins
+
+[Write a push source](/plugins/push-source) · [RSS and Atom feeds](/plugins/rss)

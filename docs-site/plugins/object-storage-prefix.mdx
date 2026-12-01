@@ -1,0 +1,50 @@
+---
+title: "Object storage prefix"
+description: "Collect objects under a bucket prefix and pair metadata files with the media they describe."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/connector.object_storage_prefix.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it to collect individual files under a prefix as they appear. Use the archive source when the files are packaged in ZIP or tar.gz archives.
+
+## Before you start
+
+Have an S3-compatible bucket and prefix. Supply `access_key_id` and `secret_access_key` as instance credentials, plus `session_token` for temporary credentials. The plugin uses the instance credential to list and read objects.
+
+## Enable it
+
+<Steps>
+  <Step title="Create a prefix source">
+    Use the [source setup guide](/guides/connectors) to create an instance of kind `object_storage_prefix`.
+  </Step>
+</Steps>
+
+## Use it
+
+### Pair a file with its metadata
+
+Follow [Pair metadata and media](/guides/sidecar-pairing) if a separate document names the media it describes.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+Objects become records. With pairing configured, a metadata document and its media can become one record.
+
+## Limits and troubleshooting
+
+For backfills, check that your patterns match the objects and your checkpoint mode matches how the objects are written.
+
+## Related plugins
+
+[Object storage archive](/plugins/object-storage-archive) · [Image metadata](/plugins/image-metadata)

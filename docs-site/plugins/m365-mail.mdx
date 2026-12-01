@@ -1,0 +1,50 @@
+---
+title: "Microsoft 365 mail"
+description: "Collect messages and attachments from a Microsoft 365 mailbox."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/connector.m365_mail.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it to collect messages and attachments from an inbox or folder. Use a bucket connector for files that already live in object storage.
+
+## Before you start
+
+Have a Microsoft Graph application and a mailbox the application can read.
+
+## Enable it
+
+<Steps>
+  <Step title="Create a mail source">
+    Follow the [Microsoft 365 setup guide](/guides/microsoft-365) to register the app and put its credentials on the instance.
+  </Step>
+</Steps>
+
+## Use it
+
+### Collect a mailbox folder
+
+Set the instance to collect the folder you need and check the run status after the first poll.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+Quivr receives mail records and their attachments.
+
+## Limits and troubleshooting
+
+Check the app permissions and the mailbox scope if Microsoft Graph refuses access. The local development stack uses a fake Graph API.
+
+## Related plugins
+
+[Object storage prefix](/plugins/object-storage-prefix)

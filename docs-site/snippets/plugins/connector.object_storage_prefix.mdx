@@ -1,0 +1,150 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "connector.object_storage_prefix",
+  "version": "1.1.0",
+  "apiRange": ">=0.26.0 <0.27.0",
+  "contributions": [
+    "connector"
+  ],
+  "role": "Sources",
+  "maturity": "beta",
+  "needs": "S3-compatible storage and credentials",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/object-storage-prefix",
+  "settings": [],
+  "sources": [
+    {
+      "kind": "object_storage_prefix",
+      "settings": [
+        {
+          "key": "allowed_media_types",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "batch_size",
+          "type": "integer",
+          "required": false,
+          "default": 100
+        },
+        {
+          "key": "bucket",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "checkpoint_mode",
+          "type": "string",
+          "required": false,
+          "allowedValues": [
+            "key",
+            "timestamp"
+          ],
+          "default": "key"
+        },
+        {
+          "key": "concurrency",
+          "type": "integer",
+          "required": false,
+          "default": 1
+        },
+        {
+          "key": "endpoint",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "exclude_patterns",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "max_object_bytes",
+          "type": "integer",
+          "required": false,
+          "default": 26214400
+        },
+        {
+          "key": "media_type",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "media_type_by_extension",
+          "type": "object",
+          "required": false
+        },
+        {
+          "key": "object_patterns",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "prefix",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "record_key_pattern",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "region",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "sidecars",
+          "type": "object",
+          "required": false
+        },
+        {
+          "key": "sidecars.ingest_lone_media",
+          "type": "boolean",
+          "required": false,
+          "default": true
+        },
+        {
+          "key": "sidecars.media_patterns",
+          "type": "array",
+          "required": true
+        },
+        {
+          "key": "sidecars.patterns",
+          "type": "array",
+          "required": true
+        },
+        {
+          "key": "sidecars.reference_hosts",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "sidecars.reference_pattern",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "sidecars.wait_seconds",
+          "type": "integer",
+          "required": false,
+          "default": 0
+        },
+        {
+          "key": "skip_oversized",
+          "type": "boolean",
+          "required": false,
+          "default": true
+        },
+        {
+          "key": "source_position_pattern",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "intervalSeconds": 60
+    }
+  ],
+  "secrets": []
+};

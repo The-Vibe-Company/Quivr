@@ -1,0 +1,50 @@
+---
+title: "Jev reranker"
+description: "Use TypeSafe Jev to reorder the best matches from an initial search."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/jev.rerank.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it when you want Jev to refine hybrid search results. Use [Core search](/plugins/core-retrieve) for a single ranking pass.
+
+## Before you start
+
+Get a TypeSafe API key and a collection with working hybrid search.
+
+## Enable it
+
+<Steps>
+  <Step title="Enable the deep profile">
+    Follow [Rerank with Jev](/run-quivr/rerank-with-jev) to configure the plugin and profile.
+  </Step>
+</Steps>
+
+## Use it
+
+### Compare rankings
+
+Run the same query against the default and deep profiles to see how the top results change.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+The deep profile returns the shortlist in reranked order when Jev scores the candidates.
+
+## Limits and troubleshooting
+
+The plugin falls back to hybrid order when the TypeSafe key is absent.
+
+## Related plugins
+
+[HTTP reranker](/plugins/http-rerank) · [Core search](/plugins/core-retrieve)

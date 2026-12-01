@@ -1,0 +1,23 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "push-source",
+  "version": "0.1.0",
+  "apiRange": ">=0.12.0 <1.0.0",
+  "contributions": [
+    "connector"
+  ],
+  "role": "Sources",
+  "maturity": "local only",
+  "needs": "Instance token",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/push-source",
+  "settings": [],
+  "sources": [
+    {
+      "kind": "events",
+      "settings": [],
+      "intervalSeconds": 900
+    }
+  ],
+  "secrets": []
+};

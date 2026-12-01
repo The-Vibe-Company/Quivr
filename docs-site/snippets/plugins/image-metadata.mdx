@@ -1,0 +1,42 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "image-metadata",
+  "version": "0.2.0",
+  "apiRange": ">=0.25.0 <0.26.0",
+  "contributions": [
+    "normalizer"
+  ],
+  "role": "Formats",
+  "maturity": "stable",
+  "needs": "JPEG, PNG or WebP",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/image-metadata",
+  "settings": [
+    {
+      "key": "max_input_bytes",
+      "type": "integer",
+      "required": false,
+      "default": 33554432
+    },
+    {
+      "key": "max_pixels",
+      "type": "integer",
+      "required": false,
+      "default": 40000000
+    },
+    {
+      "key": "thumbnail_max_bytes",
+      "type": "integer",
+      "required": false,
+      "default": 262144
+    },
+    {
+      "key": "thumbnail_max_edge",
+      "type": "integer",
+      "required": false,
+      "default": 512
+    }
+  ],
+  "sources": [],
+  "secrets": []
+};

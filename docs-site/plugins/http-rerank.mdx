@@ -1,0 +1,50 @@
+---
+title: "HTTP reranker"
+description: "Send the top search matches to a TEI- or Cohere-compatible service for reranking."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/http.rerank.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it when you have a TEI- or Cohere-compatible rerank service. Use [Core search](/plugins/core-retrieve) if you want to rank results entirely inside Quivr.
+
+## Before you start
+
+Have a working base search profile, the service URL and an API key if the service needs one.
+
+## Enable it
+
+<Steps>
+  <Step title="Pin the reranker">
+    Follow [Pin a plugin](/run-quivr/pin) and set the rerank service endpoint and protocol.
+  </Step>
+</Steps>
+
+## Use it
+
+### Run a reranked query
+
+Select the plugin’s profile as described in [search profiles](/run-quivr/search-profiles).
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+The plugin uses remote scores to reorder candidates from the base profile.
+
+## Limits and troubleshooting
+
+Check that the endpoint expects the configured protocol and accepts the plugin’s credential.
+
+## Related plugins
+
+[Core search](/plugins/core-retrieve) · [Jev reranker](/plugins/jev-rerank)

@@ -1,0 +1,55 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "connector.m365_mail",
+  "version": "1.0.0",
+  "apiRange": ">=0.4.0 <0.5.0",
+  "contributions": [
+    "connector"
+  ],
+  "role": "Sources",
+  "maturity": "beta",
+  "needs": "Microsoft Graph app credentials",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/m365-mail",
+  "settings": [
+    {
+      "key": "graph_endpoint",
+      "type": "string",
+      "required": false
+    },
+    {
+      "key": "login_endpoint",
+      "type": "string",
+      "required": false
+    }
+  ],
+  "sources": [
+    {
+      "kind": "m365_mail",
+      "settings": [
+        {
+          "key": "backfill_since",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "folder",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "mailbox",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "tenant_id",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "intervalSeconds": 60
+    }
+  ],
+  "secrets": []
+};

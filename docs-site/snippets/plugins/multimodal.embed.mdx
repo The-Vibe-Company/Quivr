@@ -1,0 +1,342 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "multimodal.embed",
+  "version": "1.2.0",
+  "apiRange": ">=0.23.0 <0.24.0",
+  "contributions": [
+    "ingestion"
+  ],
+  "role": "Embedding",
+  "maturity": "stable",
+  "needs": "CPU for text, authenticated GPU endpoint for images",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/multimodal-embed",
+  "settings": [
+    {
+      "key": "auth",
+      "type": "string",
+      "required": true,
+      "allowedValues": [
+        "bearer"
+      ]
+    },
+    {
+      "key": "base_url",
+      "type": "string",
+      "required": true,
+      "allowedValues": [
+        "https://embeddings.example.org/v1"
+      ]
+    },
+    {
+      "key": "batch_size",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        32
+      ]
+    },
+    {
+      "key": "batch_wait_ms",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        25
+      ]
+    },
+    {
+      "key": "body_tokens",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        512
+      ]
+    },
+    {
+      "key": "call_budget_ms",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        90000
+      ]
+    },
+    {
+      "key": "contextual_anchor",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        ""
+      ]
+    },
+    {
+      "key": "dimensions",
+      "type": "integer",
+      "required": true,
+      "allowedValues": [
+        768
+      ]
+    },
+    {
+      "key": "document_prefix",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        ""
+      ]
+    },
+    {
+      "key": "document_template",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "title: {title} | text: {text}"
+      ]
+    },
+    {
+      "key": "dual_lead_segment",
+      "type": "boolean",
+      "required": false,
+      "allowedValues": [
+        false
+      ]
+    },
+    {
+      "key": "enable_images",
+      "type": "boolean",
+      "required": false,
+      "allowedValues": [
+        true
+      ]
+    },
+    {
+      "key": "encoding_format",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "float",
+        ""
+      ]
+    },
+    {
+      "key": "format",
+      "type": "string",
+      "required": true,
+      "allowedValues": [
+        "openai"
+      ]
+    },
+    {
+      "key": "image_max_edge",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        512
+      ]
+    },
+    {
+      "key": "include_title_in_lead",
+      "type": "boolean",
+      "required": false,
+      "allowedValues": [
+        false
+      ]
+    },
+    {
+      "key": "lead_max_tokens",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        0
+      ]
+    },
+    {
+      "key": "max_batch_tokens",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        65536
+      ]
+    },
+    {
+      "key": "max_chunks",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        256
+      ]
+    },
+    {
+      "key": "max_concurrent_requests",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        16
+      ]
+    },
+    {
+      "key": "max_retries",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        2
+      ]
+    },
+    {
+      "key": "max_tokens_per_segment",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        2048
+      ]
+    },
+    {
+      "key": "metric",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "cosine"
+      ]
+    },
+    {
+      "key": "model",
+      "type": "string",
+      "required": true,
+      "allowedValues": [
+        "google/embeddinggemma-2"
+      ]
+    },
+    {
+      "key": "model_revision",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "914f7f89142e33e7"
+      ]
+    },
+    {
+      "key": "normalize_wire_text",
+      "type": "boolean",
+      "required": false,
+      "allowedValues": [
+        false
+      ]
+    },
+    {
+      "key": "overlap_tokens",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        0
+      ]
+    },
+    {
+      "key": "plugin_id",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "multimodal.embed"
+      ]
+    },
+    {
+      "key": "plugin_version",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "1.2.0"
+      ]
+    },
+    {
+      "key": "query_prefix",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        ""
+      ]
+    },
+    {
+      "key": "query_template",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "task: search result | query: {query}"
+      ]
+    },
+    {
+      "key": "rebalance_tail",
+      "type": "boolean",
+      "required": false,
+      "allowedValues": [
+        true
+      ]
+    },
+    {
+      "key": "request_timeout_ms",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        10000
+      ]
+    },
+    {
+      "key": "send_dimensions",
+      "type": "boolean",
+      "required": false,
+      "allowedValues": [
+        true
+      ]
+    },
+    {
+      "key": "tail_min_fraction",
+      "type": "number",
+      "required": false,
+      "allowedValues": [
+        0.25
+      ]
+    },
+    {
+      "key": "title_context_parts",
+      "type": "array or null",
+      "required": false,
+      "allowedValues": [
+        null,
+        []
+      ]
+    },
+    {
+      "key": "title_source",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "title"
+      ]
+    },
+    {
+      "key": "tokenizer",
+      "type": "null",
+      "required": false,
+      "allowedValues": [
+        null
+      ]
+    },
+    {
+      "key": "tokenizer_processes",
+      "type": "integer",
+      "required": false,
+      "allowedValues": [
+        0
+      ]
+    },
+    {
+      "key": "usd_per_million_tokens",
+      "type": "null",
+      "required": false,
+      "allowedValues": [
+        null
+      ]
+    }
+  ],
+  "sources": [],
+  "secrets": [
+    "EMBED_API_KEY"
+  ]
+};

@@ -1,0 +1,86 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "connector.object_storage_archive",
+  "version": "1.1.0",
+  "apiRange": ">=0.19.0 <0.20.0",
+  "contributions": [
+    "connector"
+  ],
+  "role": "Sources",
+  "maturity": "stable",
+  "needs": "S3-compatible storage and credentials",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/object-storage-archive",
+  "settings": [],
+  "sources": [
+    {
+      "kind": "object_storage_archive",
+      "settings": [
+        {
+          "key": "archive_patterns",
+          "type": "array",
+          "required": false
+        },
+        {
+          "key": "batch_size",
+          "type": "integer",
+          "required": false,
+          "default": 100
+        },
+        {
+          "key": "bucket",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "concurrency",
+          "type": "integer",
+          "required": false,
+          "default": 1
+        },
+        {
+          "key": "endpoint",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "media_type",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "member_pattern",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "members_total",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "key": "prefix",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "record_key_pattern",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "region",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "source_position_pattern",
+          "type": "string",
+          "required": false
+        }
+      ],
+      "intervalSeconds": 60
+    }
+  ],
+  "secrets": []
+};

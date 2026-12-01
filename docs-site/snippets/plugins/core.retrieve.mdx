@@ -1,0 +1,39 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "core.retrieve",
+  "version": "1.3.1",
+  "apiRange": ">=0.23.0 <0.24.0",
+  "contributions": [
+    "retrieval"
+  ],
+  "role": "Search",
+  "maturity": "stable",
+  "needs": "Quivr search indexes",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/core-retrieve",
+  "settings": [
+    {
+      "key": "candidate_count",
+      "type": "integer",
+      "required": false
+    },
+    {
+      "key": "dense_weight",
+      "type": "number",
+      "required": false,
+      "default": 0.5
+    },
+    {
+      "key": "hybrid_fusion",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "relative_score",
+        "ranked"
+      ],
+      "default": "relative_score"
+    }
+  ],
+  "sources": [],
+  "secrets": []
+};

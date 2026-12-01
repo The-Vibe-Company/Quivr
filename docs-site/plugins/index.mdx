@@ -1,0 +1,107 @@
+---
+title: "Plugin catalog"
+description: "Find plugins for collecting content, reading files, search and alerts."
+mode: wide
+---
+
+{/* Generated from plugin manifests and scripts/plugin_catalog.toml. Run `make docs-site`. */}
+
+## Compare plugins
+
+A source that comes enabled still needs an instance to tell Quivr what to collect.
+
+| Plugin | Role | Maturity | Needs | Enabled by default |
+| --- | --- | --- | --- | --- |
+| [Microsoft 365 mail](/plugins/m365-mail) | Sources | beta | Microsoft Graph app credentials | Yes (Single Machine and Railway) |
+| [Object storage archive](/plugins/object-storage-archive) | Sources | stable | S3-compatible storage and credentials | Yes (Single Machine, Railway and local dev) |
+| [Object storage prefix](/plugins/object-storage-prefix) | Sources | beta | S3-compatible storage and credentials | Yes (Single Machine and Railway) |
+| [Push source sample](/plugins/push-source-sample) | Sources | local only | Instance token | Yes (Local dev only) |
+| [RSS and Atom feeds](/plugins/rss) | Sources | stable | Feed URL | Yes (Single Machine, Railway and local dev) |
+| [X lists](/plugins/x-list) | Sources | stable | X API bearer token | Yes (Single Machine and Railway) |
+| [Image metadata](/plugins/image-metadata) | Formats | stable | JPEG, PNG or WebP | Yes (Single Machine and Railway) |
+| [NewsML-G2](/plugins/newsml-g2) | Formats | stable | NewsML-G2 XML | Yes (Single Machine and Railway) |
+| [PDF text](/plugins/pdf-text) | Formats | stable | PDF with selectable text | Yes (Single Machine and local dev, optional on Railway) |
+| [EmbeddingGemma 2](/plugins/multimodal-embed) | Embedding | stable | CPU for text, authenticated GPU endpoint for images | Yes (Single Machine (text), Railway when configured) |
+| [Legacy image ingestion](/plugins/crossmodal-image) | Embedding | superseded | Dedicated image routes | No (Manual pin) |
+| [Legacy text ingestion](/plugins/core-ingest) | Embedding | superseded | Text Embeddings Inference service | Yes (Local dev and Railway unless explicitly disabled) |
+| [Core search](/plugins/core-retrieve) | Search | stable | Quivr search indexes | Yes (Single Machine, Railway and local dev) |
+| [HTTP reranker](/plugins/http-rerank) | Search | experimental | Rerank endpoint and credentials if required | No (Manual pin) |
+| [Jev reranker](/plugins/jev-rerank) | Search | beta | TypeSafe API key | No (Opt in on Railway or pin manually) |
+| [Newsroom search](/plugins/newsroom-retrieve) | Search | experimental | Quivr search indexes, optional rerank endpoint | No (Manual pin) |
+| [Alerts](/plugins/alerts) | Alerts | stable | TypeSafe or classifier service for some meaning rules | Yes (Single Machine and local dev, optional on Railway) |
+
+## Sources
+
+<Columns cols={2}>
+  <Card title="Microsoft 365 mail" href="/plugins/m365-mail">
+    Collect messages and attachments from a Microsoft 365 mailbox.
+  </Card>
+  <Card title="Object storage archive" href="/plugins/object-storage-archive">
+    Import files from ZIP or tar.gz archives in an S3-compatible bucket.
+  </Card>
+  <Card title="Object storage prefix" href="/plugins/object-storage-prefix">
+    Collect objects under a bucket prefix and pair metadata files with the media they describe.
+  </Card>
+  <Card title="Push source sample" href="/plugins/push-source-sample">
+    Try sending versioned text records to Quivr with an instance token.
+  </Card>
+  <Card title="RSS and Atom feeds" href="/plugins/rss">
+    Collect entries from an RSS, Atom or JSON Feed into a searchable collection.
+  </Card>
+  <Card title="X lists" href="/plugins/x-list">
+    Collect posts from an X list and withdraw posts that are deleted or made private.
+  </Card>
+</Columns>
+
+## Formats
+
+<Columns cols={2}>
+  <Card title="Image metadata" href="/plugins/image-metadata">
+    Read EXIF, IPTC and XMP metadata from photos and create thumbnails.
+  </Card>
+  <Card title="NewsML-G2" href="/plugins/newsml-g2">
+    Read the text and metadata in IPTC NewsML-G2 news items and messages.
+  </Card>
+  <Card title="PDF text" href="/plugins/pdf-text">
+    Extract selectable text from PDF pages so it can be searched.
+  </Card>
+</Columns>
+
+## Embedding
+
+<Columns cols={2}>
+  <Card title="EmbeddingGemma 2" href="/plugins/multimodal-embed">
+    Use EmbeddingGemma 2 to make text and, with a GPU endpoint, images searchable by meaning.
+  </Card>
+  <Card title="Legacy image ingestion" href="/plugins/crossmodal-image">
+    Keep legacy image pipelines that extract image dimensions and support text-to-image search running.
+  </Card>
+  <Card title="Legacy text ingestion" href="/plugins/core-ingest">
+    Keep text searchable in deployments that still use the legacy text index.
+  </Card>
+</Columns>
+
+## Search
+
+<Columns cols={2}>
+  <Card title="Core search" href="/plugins/core-retrieve">
+    Rank keyword and meaning matches for Quivr’s default search profile.
+  </Card>
+  <Card title="HTTP reranker" href="/plugins/http-rerank">
+    Send the top search matches to a TEI- or Cohere-compatible service for reranking.
+  </Card>
+  <Card title="Jev reranker" href="/plugins/jev-rerank">
+    Use TypeSafe Jev to reorder the best matches from an initial search.
+  </Card>
+  <Card title="Newsroom search" href="/plugins/newsroom-retrieve">
+    Rank articles and photos in news archives with a search profile tuned for both.
+  </Card>
+</Columns>
+
+## Alerts
+
+<Columns cols={2}>
+  <Card title="Alerts" href="/plugins/alerts">
+    Check incoming content against keyword or meaning rules and report matches.
+  </Card>
+</Columns>

@@ -1,0 +1,50 @@
+---
+title: "NewsML-G2"
+description: "Read the text and metadata in IPTC NewsML-G2 news items and messages."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/newsml-g2.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it for IPTC NewsML-G2 news items or messages, such as records in an archive export. Use PDF text for articles supplied as PDF files.
+
+## Before you start
+
+Confirm that the export uses NewsML-G2 XML.
+
+## Enable it
+
+<Steps>
+  <Step title="Enable the news routes">
+    If the plugin is not already pinned, follow [Pin a plugin](/run-quivr/pin) to add it and route the NewsML-G2 media types to it.
+  </Step>
+</Steps>
+
+## Use it
+
+### Import a news archive
+
+Use [Import an archive](/guides/archive-import) to submit the documents with their NewsML-G2 media type.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+Quivr receives searchable text and metadata read from the news document.
+
+## Limits and troubleshooting
+
+Check the media type and XML if the document does not process.
+
+## Related plugins
+
+[Object storage archive](/plugins/object-storage-archive) · [Newsroom search](/plugins/newsroom-retrieve)
