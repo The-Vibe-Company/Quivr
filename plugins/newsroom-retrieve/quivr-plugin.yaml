@@ -40,6 +40,10 @@ configuration:
         type: boolean
         default: true
         description: Request opening lead passages (ordinal 0) from the engine for deep-passage hits (Plugin API 0.21+).
+      photo_query_routing_endpoint:
+        type: string
+        default: ""
+        description: Optional HTTP(S) translation service for English-caption photo scope. Enables photo-specific fusion weights and a supplemental English BM25 leg. The service receives a JSON POST with query and target_language (en), and returns a translation string or an empty string to keep just the native query. Empty disables both behaviours.
       clean_lexical_query:
         type: boolean
         default: true
