@@ -26,7 +26,7 @@ API replicas handle requests while workers handle background jobs. Both use the 
 | S3-compatible storage | Holds original files and derived artifacts. |
 | Plugins | Provide ingestion and retrieval. Add readers, connectors, rerankers and alert evaluators as needed. |
 
-See the [first-party plugin catalog](/plugins) and [pin your plugins](/operate/manage-plugins#pin-a-plugin). Choose how to run [EmbeddingGemma 2](/operate/vector-model) before pinning inference. The engine runs on CPU. The [hosted embedding plugin](/plugins/multimodal-embed) can use CPU inference for text. The shipped [Modal deployment](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/modal/README.md) uses GPU for image embedding and GPU rerankers.
+See the [first-party plugin catalog](/plugins) and [pin your plugins](/operate/manage-plugins#pin-a-plugin). Choose how to run [EmbeddingGemma 2](/operate/vector-model) before pinning inference. The engine runs on CPU. The [embedding plugin](/plugins/multimodal-embed) needs an inference endpoint for document embeddings. The one-machine bundle supplies a CPU text service. Railway can also run an optional local CPU query encoder on the API, while document embeddings still use the configured provider. The shipped [Modal deployment](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/modal/README.md) uses GPU for image embedding and GPU rerankers.
 
 ## Configure the engine
 

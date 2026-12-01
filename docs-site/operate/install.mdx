@@ -39,6 +39,16 @@ docker compose up -d
 
 The installer locks EmbeddingGemma 2, its revision and the `COMPOSE_PROJECT_NAME` that names the persistent volumes. To move to a different EmbeddingGemma 2 revision, start a fresh installation and resend the original documents.
 
+## Size the machine
+
+Use these planning budgets for a trial with three passages per document, one retained version and one compressed 768-dimension vector space. Measure a sample before importing a large collection.
+
+- Up to 10,000 documents: start with 4 vCPUs, 16 GiB RAM and 64 GiB SSD.
+- Up to 100,000 documents: start with 8 vCPUs, 16 GiB RAM and 200 GiB SSD.
+- Around one million documents: budget 16 vCPUs, 32 GiB RAM and 1 TiB SSD, including about 12 GiB RAM for Weaviate.
+
+The small profile reserves 2 GiB of RAM for Weaviate. For the largest tier, set `QUIVR_POSTGRES_MEMORY_MB=4096` and `QUIVR_WEAVIATE_MEMORY_MB=12288` in `.env`, then rerun `python3 setup.py init`. See [capacity planning](./scale.mdx) for storage and rebuild headroom.
+
 ## Prepare for offline use
 
 To prepare the model from an internal mirror, pass `--mirror https://mirror.example.org/models` to `python3 setup.py prepare`. The mirror must preserve the model, revision and file paths and serve identical bytes. For a local snapshot, pass `--source /path/to/snapshot` and use regular files at the locked paths.
@@ -47,14 +57,13 @@ Prepare the model and pull the images on the target host before disconnecting. I
 
 ## Check it worked
 
-For example, inspect the services and optionally start the demo:
+For example, inspect the services:
 
 ```sh
 docker compose ps -a
-docker compose --profile demo up -d
 ```
 
-The `migrate` service should exit with code zero. The API and worker should stay up. The API is at `http://127.0.0.1:8080`, the private admin API at `http://127.0.0.1:8082`, and the optional demo at `http://127.0.0.1:3000`. Use the generated `QUIVR_ADMIN_KEY` from `.env` for `/v0/admin/*`. Read `DEMO_PASSWORD` privately from `.env` to sign in to the demo.
+The `migrate` service should exit with code zero. The API and worker should stay up. To start the optional demo, run `docker compose --profile demo up -d`. The API is at `http://127.0.0.1:8080`, the private admin API at `http://127.0.0.1:8082`, and the optional demo at `http://127.0.0.1:3000`. Use the generated `QUIVR_ADMIN_KEY` from `.env` for `/v0/admin/*`. Read `DEMO_PASSWORD` privately from `.env` to sign in to the demo.
 
 [Add a document](../guides/add-content.mdx) and [search for it](../guides/search.mdx). Wait for the document to become searchable. For semantic or hybrid search, wait for vector enrichment to finish too. Keep the ports on loopback and use an SSH tunnel if you need remote access.
 
