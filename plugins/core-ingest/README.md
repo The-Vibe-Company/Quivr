@@ -1,11 +1,11 @@
 # core.ingest
 
-The first-party ingestion plugin: it cuts every Record Version into windows of
-tokens and embeds each window with `intfloat/multilingual-e5-small`. The engine
-did this itself until THE-777; it now segments and embeds nothing, and the API
-and worker refuse to start without an ingestion plugin. Every stack pins this
-one unless another ingestion plugin is pinned (`scripts/connector_plugin.py`
-`FIRST_PARTY`, Railway `CONNECTORS` in `deploy/railway/core-entrypoint.py`).
+[Operator guide](https://docs.quivr.thevibecompany.co/plugins/core-ingest)
+
+The legacy ingestion plugin cuts Record Versions into token windows and embeds
+them for the existing text index. Standard local development pins it through
+`scripts/connector_plugin.py`. Railway pins it unless hosted EmbeddingGemma 2
+is selected and `QUIVR_DEMO_CORE_INGEST=0` is set.
 
 ## What it does
 

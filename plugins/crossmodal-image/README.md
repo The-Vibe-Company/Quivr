@@ -1,5 +1,7 @@
 # Cross-Modal Image Enrichment and Embedding Plugin
 
+[Operator guide](https://docs.quivr.thevibecompany.co/plugins/crossmodal-image)
+
 First-party Quivr plugin (`crossmodal.image`) that enriches image Blobs and embeds full images or spatial regions into Cross-modal Vector Spaces searchable via natural language.
 
 ## Contributions

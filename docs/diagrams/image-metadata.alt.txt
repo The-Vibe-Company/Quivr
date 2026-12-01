@@ -1,0 +1,1 @@
+Image metadata reads embedded photo captions so you can find a photo by words from its caption.

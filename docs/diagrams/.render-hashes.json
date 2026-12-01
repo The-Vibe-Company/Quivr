@@ -1,8 +1,38 @@
 {
+  "core-ingest": {
+    "core-ingest-dark.png": "7cec13bcd9cedd00564da32b575236de7cff84df5e1c030f655f3ecf363f579a",
+    "core-ingest.png": "eca8eb43b203bec119b8ab0eb033dff379dcb0db1523def5a9254a1501e12eb0",
+    "scene": "02ef6df05c4d1b8e532ddf011fccba08c006a5e853ee764ef5313c94a37a4fbc"
+  },
+  "crossmodal-image": {
+    "crossmodal-image-dark.png": "00208015ae42d9dced62479c5a4647742ba0a6cd2d198cca60e0d5efa0b630ab",
+    "crossmodal-image.png": "37af9995f16cd755c1631f9782f30d049799293be267f1f14f2506f7e93c1cfc",
+    "scene": "523431dd326112f3661cecd48feeb70310dd0b51f84046115c3db18282128c19"
+  },
   "get-started-stack": {
     "get-started-stack-dark.png": "fc97fd9a46fd2626fcbf138705322bd31c677053831a0994dd2ceca75e81307c",
     "get-started-stack.png": "deb823b3466a319da7a40d747a8e31bc283873e14b4325f501f893cca7d59e1c",
     "scene": "3f492f55d5820c8df613e19a8cae6876decce3233c7ae2e1dc12c01d6e70c3b4"
+  },
+  "image-metadata": {
+    "image-metadata-dark.png": "21d77fc76d9590e86ab0218895bf1b3b4c8f0e6caba8cce58b8a0f2de15f4c1a",
+    "image-metadata.png": "5146991a5a7a34171f26e6987190209763230cc6e2dba7d7d12411e31383c567",
+    "scene": "8d45a25a07c280732f243dcba57ac704c5a00abcb9628ba93279e5885e5c2f6b"
+  },
+  "multimodal-embed": {
+    "multimodal-embed-dark.png": "2c921de41c91ac2a48d7312f7e5f3a927fc82803ce8ee8abe66c43f993917bc9",
+    "multimodal-embed.png": "34c5d7dd78f32ce12abc5ed917333eb45990843129669035dcc91349f1811b16",
+    "scene": "1963eb78bf6fac66c11dd44f15fdf09c9745cee1d81c318e5bbf2a3d7cfb5d98"
+  },
+  "newsml-g2": {
+    "newsml-g2-dark.png": "be2a3c700f6470a6535a4546f783180a762f72bb78a9e58f16882c14e5225355",
+    "newsml-g2.png": "bfbb4917f96a0b1a057045788f07999e3cc78b3724dd5dbb4b57d0c0a125de12",
+    "scene": "da6574836b95a5e72893ef69ac555b21f261353103053769cd0067cf8353a127"
+  },
+  "pdf-text": {
+    "pdf-text-dark.png": "18670e20f357b4b49a878d383ee009e2a44983c765dbd2a9c26ef8b259efb986",
+    "pdf-text.png": "1f9696beaedae0c97921d35b2c0dec6d2fb3276b2232035822c703a4bdcb184d",
+    "scene": "d402f98d728a5fb1f27552c3acefdb460e254efa143081dc130c0838627a2fc5"
   },
   "plugin-call": {
     "plugin-call-dark.png": "00d97207237bebdf1e5c63e1dd0713d97b75cd999983d411cf4ed0254a1e3702",

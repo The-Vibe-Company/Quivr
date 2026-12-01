@@ -1,5 +1,7 @@
 # pdf-text
 
+[Operator guide](https://docs.quivr.thevibecompany.co/plugins/pdf-text)
+
 The reference Quivr normalizer. It turns an `application/pdf` Blob into a
 Manifest with one text Part per page, so a PDF is found by the text of its
 pages. It is built with the [Python Plugin SDK](../../sdks/python/README.md),

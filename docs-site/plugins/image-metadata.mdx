@@ -9,42 +9,51 @@ import { plugin } from "/snippets/plugins/image-metadata.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+Image metadata makes caption words available to search.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/image-metadata.png" alt="Image metadata reads embedded photo captions so you can find a photo by words from its caption." />
+  <img className="hidden dark:block" src="/images/diagrams/image-metadata-dark.png" alt="Image metadata reads embedded photo captions so you can find a photo by words from its caption." />
+</Frame>
 
 ## What it does
 
-Use it to search embedded captions and editorial text and display image thumbnails. For meaning-based image search, use [EmbeddingGemma 2](/plugins/multimodal-embed) with an image-capable endpoint.
+A format plugin turns a file into searchable parts. Image metadata reads embedded captions, headlines and other editorial details so you can find a photo by its words. It also makes a thumbnail for display.
 
 ## Before you start
 
-Have a JPEG, PNG or WebP file. Check that the fields you expect to search are embedded in the file.
+Have a JPEG, PNG or WebP file. Check that the caption or keywords are embedded in the file. A description in a separate file needs to be submitted as text.
 
 ## Enable it
 
-<Steps>
-  <Step title="Enable image routes">
-    If your installation does not include the routes, [pin the plugin](/operate/manage-plugins#pin-a-plugin) and route JPEG, PNG and WebP to it.
-  </Step>
-</Steps>
+Single Machine and Railway include routes for `image/jpeg`, `image/png` and `image/webp`. On other deployments, [pin the plugin](/operate/manage-plugins#pin-a-plugin) and add required routes for the formats you use. Each media type can have only one format plugin.
 
 ## Use it
 
 ### Find a photo by caption
 
-Submit the image with its media type, then search for words in its embedded caption once processing finishes.
+1. Follow [Upload a file](/guides/add-content#upload-a-file). Use the image’s media type in both the upload and the document submission.
+2. When the receipt for your submission reports `availability.searchable: true`, use [keyword search](/guides/search#choose-a-mode) (`mode: lexical`) to look for words from the caption. For the [sample JPEG](https://github.com/The-Vibe-Company/quivr/blob/main/plugins/image-metadata/fixtures/harbour.jpg), search for “old harbour wall”.
+3. Use the receipt’s record and version IDs to request the thumbnail from
+   `GET /v0/records/{record_id}/versions/{version_id}/parts/image/content?variant=thumbnail`.
+   You need `content:read` and access to the document. The sample is 96 × 64 pixels and gets only a thumbnail with the defaults.
 
 ## Settings
 
 <PluginSettings plugin={plugin} />
 
+Set `thumbnail_max_edge` to cap the thumbnail’s long edge. The default is 512 pixels. Images keep their aspect ratio and are never enlarged.
+
 ## What it produces
 
-The plugin exposes camera facts as structured metadata and produces an upright JPEG thumbnail. It also attempts a larger preview for images that exceed the configured thumbnail edge when that edge is below 1,024 pixels.
+Quivr keeps the original image and any text the plugin finds in editorial fields. Camera settings and dimensions stay in structured metadata. The plugin renders an upright JPEG thumbnail. It attempts a larger preview only when the original’s long edge exceeds `thumbnail_max_edge` and that setting is below 1,024 pixels.
 
 ## Limits and troubleshooting
 
-For a rejected file, check the byte and pixel limits. If caption terms are missing, inspect the embedded metadata.
+- If a preview is missing, request the thumbnail. Small images and images processed with `thumbnail_max_edge: 1024` get only a thumbnail.
+- If the file is refused, check the media type, byte size and pixel count. The defaults are 32 MiB and 40 million pixels.
+- To find a photo by what it shows, use [the EmbeddingGemma 2 image search recipe](/plugins/multimodal-embed#search-for-the-same-idea-in-different-words).
 
 ## Related plugins
 
-[EmbeddingGemma 2](/plugins/multimodal-embed) · [Object storage prefix](/plugins/object-storage-prefix)
+[EmbeddingGemma 2](/plugins/multimodal-embed) searches images by meaning. [Legacy image ingestion](/plugins/crossmodal-image) overlaps with the JPEG and PNG routes.

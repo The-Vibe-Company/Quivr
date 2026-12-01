@@ -1,5 +1,7 @@
 # Image Metadata Normalizer Plugin
 
+[Operator guide](https://docs.quivr.thevibecompany.co/plugins/image-metadata)
+
 First-party Quivr normalizer (`image-metadata`, Plugin API `0.25.0`). It turns a JPEG, PNG or WebP photo into a Record Version that is searchable from its embedded metadata as soon as it is published, before any visual model runs. It also returns an upright thumbnail and, for larger images, an upright preview, which the engine verifies and stores. This is Slice 1 of [ADR 0010](../../docs/adr/0010-native-multimodal-architecture-on-embeddinggemma-2.md).
 
 ## What it produces

@@ -1,0 +1,1 @@
+Legacy text ingestion turns passages into vectors so you can keep searching the legacy index by meaning.

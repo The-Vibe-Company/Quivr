@@ -1,0 +1,1 @@
+With a GPU endpoint, EmbeddingGemma 2 puts text and images in a shared space for search by meaning.

@@ -9,42 +9,47 @@ import { plugin } from "/snippets/plugins/crossmodal.image.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+The legacy plugin turns images into vectors that a text query can match.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/crossmodal-image.png" alt="The legacy image plugin embeds images or regions so text queries can find them in its index." />
+  <img className="hidden dark:block" src="/images/diagrams/crossmodal-image-dark.png" alt="The legacy image plugin embeds images or regions so text queries can find them in its index." />
+</Frame>
 
 ## What it does
 
-Use this page if you are maintaining an existing image pipeline. Use [EmbeddingGemma 2](/plugins/multimodal-embed) for new image search deployments.
+Legacy image ingestion (`crossmodal.image`) reads image dimensions and lets text queries find images in an existing legacy index. [EmbeddingGemma 2](/plugins/multimodal-embed) supersedes it by making text and images searchable in one shared space. [Image metadata](/plugins/image-metadata) can handle file preparation separately.
 
 ## Before you start
 
-Check which plugin owns each image route before changing the deployment. This plugin and [Image metadata](/plugins/image-metadata) claim some of the same routes.
+Check which collections still use the legacy image index. In the existing deployment’s configuration, check which plugin owns each image route.
 
 ## Enable it
 
-<Steps>
-  <Step title="Inspect the legacy pin">
-    Check the existing pin and image media types in the [plugin configuration](/operate/manage-plugins#pin-a-plugin).
-  </Step>
-</Steps>
+Keep the existing pin and its endpoint available during migration. The legacy plugin can read `image/png`, `image/jpeg` and `image/gif`. Image metadata also reads PNG and JPEG. Give each media type to one plugin only or Quivr rejects the configuration with `route_conflict`. See [Pin a plugin](/operate/manage-plugins#pin-a-plugin) for the route settings.
 
 ## Use it
 
-### Plan a migration
+### Move queries to EmbeddingGemma 2
 
-Use [Vector model](/operate/vector-model) to move search to the EmbeddingGemma 2 plugin.
+1. Keep a few text queries and expected images from the current index so you can compare results.
+2. Prepare the [EmbeddingGemma 2 GPU endpoint](/plugins/multimodal-embed), then follow the [rebuild and switch procedure](/operate/vector-model#fill-and-promote-another-plugin) for the affected collections.
+3. Compare the saved queries on the rebuilt index. In one configuration change, remove the JPEG and PNG routes from the legacy pin and add them to the Image metadata pin. If both pins claim either route, Quivr rejects the configuration at startup with `route_conflict`. Convert incoming GIFs to a supported format such as PNG before retiring the old route.
 
 ## Settings
 
 <PluginSettings plugin={plugin} />
 
+`region_mode` controls whether the existing plugin indexes the full image alone or adds grid crops. Keep the settings used by the index while it serves queries.
+
 ## What it produces
 
-The legacy pipeline extracts image dimensions and provides an image index searchable with text.
+The file-reading step keeps the original image and adds its dimensions and format. The indexing step stores vectors for whole images or regions so a text query can find them.
 
 ## Limits and troubleshooting
 
-Resolve media type route conflicts before changing any pins.
+If startup reports `route_conflict`, check both plugin pins for the named media type. If connecting to an existing legacy index fails, check that its original plugin and endpoint are still reachable.
 
 ## Related plugins
 
-[EmbeddingGemma 2](/plugins/multimodal-embed) · [Image metadata](/plugins/image-metadata)
+[Image metadata](/plugins/image-metadata) extracts captions and creates thumbnails. [EmbeddingGemma 2](/plugins/multimodal-embed) supplies the shared index for text and images.

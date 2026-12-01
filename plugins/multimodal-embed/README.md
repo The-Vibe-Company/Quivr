@@ -1,5 +1,7 @@
 # multimodal.embed
 
+[Operator guide](https://docs.quivr.thevibecompany.co/plugins/multimodal-embed)
+
 `multimodal.embed` packs text passages and embeds text and images with pinned
 `google/embeddinggemma-2`. A Version with both caption or metadata Parts and
 image Blob Parts uses the same 768-dimensional cosine space for all its

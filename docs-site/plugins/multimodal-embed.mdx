@@ -9,42 +9,49 @@ import { plugin } from "/snippets/plugins/multimodal.embed.mdx"
 
 <PluginHeader plugin={plugin} />
 
-{/* Where it sits: diagram slot. */}
+An image-capable GPU endpoint puts text and images in the same search space.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/multimodal-embed.png" alt="With a GPU endpoint, EmbeddingGemma 2 puts text and images in a shared space for search by meaning." />
+  <img className="hidden dark:block" src="/images/diagrams/multimodal-embed-dark.png" alt="With a GPU endpoint, EmbeddingGemma 2 puts text and images in a shared space for search by meaning." />
+</Frame>
 
 ## What it does
 
-Use it to find content by meaning. Use keyword search when matching the exact words is what matters.
+An embedding plugin turns content and queries into vectors, numbers Quivr compares to find similar meanings. EmbeddingGemma 2 (`google/embeddinggemma-2`) is the model this plugin uses and the default in Single Machine. A GPU endpoint lets the same plugin embed text and images in one shared space.
 
 ## Before you start
 
-Single Machine supplies a text-only CPU encoder. For images, prepare an authenticated GPU endpoint serving `google/embeddinggemma-2`.
+[Single Machine](/operate/install) includes a text-only CPU encoder. For image search, have an image-capable GPU endpoint serving `google/embeddinggemma-2` and its bearer key. See the [GPU endpoint setup and checks](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/modal/README.md#serve-embeddinggemma-2). To upload individual JPEG, PNG or WebP files, enable [Image metadata](/plugins/image-metadata) for those formats. If the legacy image plugin owns the JPEG or PNG routes, [move those routes to Image metadata](/plugins/crossmodal-image#move-queries-to-embeddinggemma-2).
 
 ## Enable it
 
-<Steps>
-  <Step title="Configure the embedding endpoint">
-    On Railway, set `EMBED_URL` and `EMBED_API_KEY` and select `gemma` with `QUIVR_DEMO_EMBEDDING`. See [deployment](/operate/deploy).
-  </Step>
-</Steps>
+On the Railway `api`, `worker` and `worker-bulk` services, set `QUIVR_DEMO_EMBEDDING=gemma` and provide `EMBED_URL` and `EMBED_API_KEY`. Use the HTTPS origin for `EMBED_URL`, without a path. The launcher adds `/v1`. Keep the key in the deployment’s secret environment. For a manual installation, see [Run first-party plugin images](/operate/deploy#run-first-party-plugin-images).
 
 ## Use it
 
-### Search by meaning
+### Search for the same idea in different words
 
-After indexing content, try a query that describes it in different words from those used in the source.
+1. [Add a short article](/guides/add-content) about ferries leaving an island. On the GPU setup, also submit a relevant image.
+2. Wait for the collection’s vector index to serve the new content. If you switched an existing collection to this plugin, [rebuild the collection](/operate/vector-model#fill-and-promote-another-plugin) first.
+3. Try “boats departing from an island” in [meaning-based search](/guides/search#choose-a-mode) (`mode: semantic`). Look for the article in the results. For a separate image check on the GPU setup, set `filter.modalities` to `["image"]` on the same search. Look for the photo with `modality: image` in the result.
 
 ## Settings
 
 <PluginSettings plugin={plugin} />
 
+The table describes the checked-in example manifest. Single Machine disables image indexing in its CPU configuration. With a GPU endpoint, the packaged configuration allows both image indexing and image queries.
+
 ## What it produces
 
-The plugin builds a shared search space for text and, when the endpoint supports it, images.
+Quivr can compare a text query with indexed text and, on the GPU setup, indexed images. With the bundled CPU encoder, the index contains text vectors only.
 
 ## Limits and troubleshooting
 
-If image indexing is unavailable on Single Machine, check whether the installation still uses the text-only encoder.
+- If image matches are missing, confirm that your installation uses the GPU endpoint, that image indexing is enabled, and that you submitted image content. On Single Machine’s CPU setup you can still find photos by any caption text that was indexed.
+- If the image filter returns `422 modality_filter_unavailable`, rebuild the affected collection to enable filtering by image.
+- If an existing collection still serves an old index, follow the [rebuild and switch procedure](/operate/vector-model#fill-and-promote-another-plugin) before retiring its previous plugin.
 
 ## Related plugins
 
-[Core search](/plugins/core-retrieve) · [Image metadata](/plugins/image-metadata)
+[Image metadata](/plugins/image-metadata) prepares photo files and captions. [Core search](/plugins/core-retrieve) ranks keyword and meaning matches.
