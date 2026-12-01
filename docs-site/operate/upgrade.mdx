@@ -19,7 +19,7 @@ For the single-machine bundle, stop all services with `docker compose --profile 
 
 ## Upgrade a Compose bundle
 
-Drain active work before moving from a bundle that used SQLite for Temporal. The PostgreSQL-backed bundle creates new Temporal databases in that case.
+Schedule downtime and drain active work before upgrading the bundle. The installer stops and replaces services in place. If you are moving from a bundle that used SQLite for Temporal, the PostgreSQL-backed version creates new Temporal databases.
 
 Verify the new bundle's image digests. Use the new bundle's installer with the path to the existing installation and the new release manifest. For example:
 
@@ -35,7 +35,7 @@ The installer keeps the existing project settings, stops API, worker and demo se
 
 Use this sequence for a deployment that can run overlapping instances. A rolling upgrade requires version and plugin compatibility throughout the overlap.
 
-1. Run the new `quivr migrate`. It applies additive changes and prepares shared dependencies. If it times out on a database lock, let the conflicting work finish before retrying.
+1. Run the new migrator with `QUIVR_CONFIG=/path/to/new-config.json quivr migrate`, substituting the new deployment JSON path. It applies additive changes and prepares shared dependencies. If it times out on a database lock, let the conflicting work finish before retrying.
 2. Start the new workers. Wait for readiness, then send SIGTERM to the previous workers and wait for them to drain and exit.
 3. Start the new API instances. Send traffic to each once its private `/readyz` returns HTTP 204, then drain the previous instances.
 
@@ -57,7 +57,7 @@ After an upgrade that changes queue totals, keep a current API or worker running
 
 ## Enable parallel imports
 
-For an upgrade from before the parallel journal was introduced, first run a version that supports both modes on all replicas. Drain and retire every writer that only supports legacy mode. Check `quivr journal status`, then run `quivr journal activate --previous-writers-retired` and confirm it reports `parallel: true`. Keep both versions in your rollback window compatible with parallel mode.
+For an upgrade from before the parallel journal was introduced, first run a version that supports both modes on all replicas. Drain and retire every writer that only supports legacy mode. Check `quivr journal status`, then run `quivr journal activate --previous-writers-retired` and confirm it reports `parallel: true`. Keep both versions in your rollback window compatible with parallel mode. Once parallel mode is active, rolling back to a binary from before it was introduced is unsafe.
 
 To return to legacy numbering, retire every writer that predates the two-mode release and run `quivr journal legacy --writers-drained`. A timeout leaves the previous mode active. Use `quivr journal status` to confirm the result.
 
@@ -69,7 +69,7 @@ For a logical restore to a new PostgreSQL cluster, stop every Quivr API and work
 Reset deletes stored content, workflows and index data. Confirm the target and backup before proceeding.
 </Warning>
 
-- **Release bundle.** From its directory, check the project name in `.env` and review the services with `docker compose --profile demo ps -a`. To discard that bundle's data and model cache, run `docker compose --profile demo down --volumes`. Run `python3 setup.py prepare` before starting it again.
+- **Release bundle.** From its directory, check the project name in `.env` and review the services with `docker compose --profile demo ps -a`. To discard that bundle's data and model cache, run `docker compose --profile demo down --volumes`. Run `python3 setup.py prepare` before starting it again. If a previous SQLite-backed Temporal bundle left an old volume behind, verify it is no longer needed and remove that exact volume separately. For example, substitute the project name from `.env` in `docker volume rm "<project>-temporal-data"`.
 - **Repository Compose or Railway deployment.** Start from the matching [installation declaration](https://github.com/The-Vibe-Company/quivr/tree/main/deploy/examples) and fill in the identifiers for your dedicated environment. For example, run `python3 deploy/reset.py -f /path/to/installation.json` from the checkout to preview. After reviewing the scope, repeat it with `--confirm --deployment-name "Example evaluation"`, replacing the quoted name with the exact declared deployment name.
 
 ## Next
