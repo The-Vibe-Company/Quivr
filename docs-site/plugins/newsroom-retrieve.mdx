@@ -1,0 +1,50 @@
+---
+title: "Newsroom search"
+description: "Rank articles and photos in news archives with a search profile tuned for both."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/newsroom.retrieve.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it when a news archive holds articles and photos and needs tuning for both. Use [Core search](/plugins/core-retrieve) for general-purpose ranking.
+
+## Before you start
+
+Prepare an indexed news collection and identify metadata fields that can help distinguish articles from photos. To find photos by visual meaning, configure [EmbeddingGemma 2](/plugins/multimodal-embed) with an image-capable endpoint and serve an index that includes images.
+
+## Enable it
+
+<Steps>
+  <Step title="Pin the newsroom profile">
+    Follow [Optimize newsroom search](/plugins/optimize-newsroom-search) to add the plugin and configure its profile.
+  </Step>
+</Steps>
+
+## Use it
+
+### Try a newsroom query
+
+Compare sample queries for articles and images against the default search profile.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+The plugin returns ranked archive results, with optional second-pass reranking.
+
+## Limits and troubleshooting
+
+If a type of content is hard to find, check whether the documents supply the fields the profile expects.
+
+## Related plugins
+
+[Core search](/plugins/core-retrieve) · [NewsML-G2](/plugins/newsml-g2)

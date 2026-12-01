@@ -1,0 +1,71 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "alerts",
+  "version": "0.4.0",
+  "apiRange": ">=0.10.0 <0.11.0",
+  "contributions": [
+    "subscription"
+  ],
+  "role": "Alerts",
+  "maturity": "stable",
+  "needs": "TypeSafe or classifier service for some meaning rules",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/alerts",
+  "settings": [
+    {
+      "key": "described",
+      "type": "object",
+      "required": false
+    },
+    {
+      "key": "described.joint_b",
+      "type": "number",
+      "required": false
+    },
+    {
+      "key": "described.joint_wc",
+      "type": "number",
+      "required": false
+    },
+    {
+      "key": "described.joint_wz",
+      "type": "number",
+      "required": false
+    },
+    {
+      "key": "described.stage1_gate_threshold",
+      "type": "number",
+      "required": false
+    },
+    {
+      "key": "described.threshold",
+      "type": "number",
+      "required": false
+    },
+    {
+      "key": "fields",
+      "type": "object",
+      "required": false
+    },
+    {
+      "key": "text_roles",
+      "type": "array",
+      "required": false
+    },
+    {
+      "key": "vectors",
+      "type": "object",
+      "required": false
+    },
+    {
+      "key": "vectors.thresholds",
+      "type": "object",
+      "required": false
+    }
+  ],
+  "sources": [],
+  "secrets": [
+    "ALERTS_CLASSIFY_API_KEY",
+    "TYPESAFE_API_KEY"
+  ]
+};

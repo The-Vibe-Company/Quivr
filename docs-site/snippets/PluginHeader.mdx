@@ -1,0 +1,8 @@
+<div className="flex flex-wrap items-center gap-2 my-4">
+  <span><Badge color="blue">{plugin.role}</Badge></span>
+  <span><Badge color="gray">{plugin.maturity}</Badge></span>
+  <span><Badge color="gray">{"v" + plugin.version}</Badge></span>
+  <span><Badge color="gray">{"Needs " + plugin.needs}</Badge></span>
+</div>
+
+<a href={plugin.source}>View plugin source</a> · Plugin ID <code>{plugin.id}</code> · Plugin API <code>{plugin.apiRange}</code>

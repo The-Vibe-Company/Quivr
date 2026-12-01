@@ -1,0 +1,91 @@
+---
+title: "RSS and Atom feeds"
+description: "Collect entries from an RSS, Atom or JSON Feed into a searchable collection."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/connector.rss.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+The feed supplies entries, the RSS plugin turns them into records, and Quivr indexes those records for search and alerts.
+
+## What it does
+
+Use RSS when a publisher exposes a feed and you want Quivr to collect new or edited entries as they appear. The plugin reads RSS (including RDF), Atom and JSON Feed. For a complete archive or original files, use an [archive source](/plugins/object-storage-archive). Feed entries carry links and enclosure references. Collection stops at the feed document.
+
+## Before you start
+
+- Have an HTTP or HTTPS feed URL and a Corpus to collect into.
+- Use an API key with `connectors:read`, `connectors:write`, `content:read` and `search:query` for that Corpus. Set `QUIVR_API_URL`, `QUIVR_API_KEY` and `CORPUS_ID` for the examples.
+- For a protected feed, get its username and password or bearer token. Store it as an instance credential rather than putting it in the URL.
+
+## Enable it
+
+<Steps>
+  <Step title="Check that RSS is available">
+    Look for the `rss` kind in `GET /v0/connector-kinds`. Single Machine, Railway and local development include it. On a custom installation, [pin the RSS plugin](/run-quivr/pin) first.
+  </Step>
+  <Step title="Choose a namespace">
+    Use a stable source namespace for this feed in the Corpus. Give different feeds different namespaces so entries with the same ID stay separate.
+  </Step>
+</Steps>
+
+## Use it
+
+### Collect a public feed
+
+Create one instance per feed. Replace the example URL with the address of the feed document.
+
+```bash
+curl --fail-with-body -sS "$QUIVR_API_URL/v0/connectors" \
+  -H "Authorization: Bearer $QUIVR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d @- <<EOF
+{
+  "idempotency_key": "city-news-feed",
+  "corpus_id": "$CORPUS_ID",
+  "source_namespace": "city-news",
+  "kind": "rss",
+  "config": {"url": "https://example.org/feed.xml"}
+}
+EOF
+```
+
+Save the returned `connector_id`. After the first poll, [search the Corpus](/guides/search) for words in a recent entry’s title.
+
+### Collect a protected feed
+
+Set `credential.secret` when you create the instance. Use an object with `username` and `password` for HTTP Basic authentication, or an object with `token` for bearer authentication. Follow [Collect from a source](/guides/connectors) to rotate the credential or check the instance’s health.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+Unless you set `honor_ttl` to `false`, the plugin respects the feed’s requested minimum wait between polls, up to one hour. The deployment’s minimum interval also applies. The `allow_private_addresses` pin setting defaults to `false`. Use it only in isolated development or test environments.
+
+## What it produces
+
+Each entry becomes a searchable record with its title and body. The body uses the full content when supplied and falls back to the summary. The record keeps available feed metadata such as the link, authors, dates, categories and enclosure references.
+
+RSS GUIDs and Atom IDs identify entries. When the feed supplies neither an ID nor a link, the plugin derives a key from the entry’s title and text. A change to an entry with the same key creates a new version. Entries that age out of the feed stay in Quivr.
+
+## Limits and troubleshooting
+
+A fetch has a 20-second timeout, can follow up to five redirects and reads at most 10 MiB. The plugin considers the first 1,000 entries per feed. It uses the feed’s ETag and last-modified value when available to avoid processing an unchanged feed.
+
+| Symptom | What to check |
+| --- | --- |
+| `malformed_feed` | Confirm the URL opens the feed document. Many sites publish the feed at a separate URL from the article listing. |
+| `unauthorized` or `forbidden` | Check the instance credential and confirm it can read the feed. |
+| `address_not_allowed` | Use a publicly reachable feed. Private, loopback and link-local addresses are refused by default. |
+| New entries arrive late | Check the instance schedule and the feed’s TTL. If the publisher permits more frequent polling, set `honor_ttl` to `false`. |
+
+## Related plugins
+
+- [Object storage archive](/plugins/object-storage-archive) for a historical collection.
+- [X lists](/plugins/x-list) for posts from an X list.
+- [Alerts](/plugins/alerts) to get notified when new entries match a rule.

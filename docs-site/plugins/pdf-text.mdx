@@ -1,0 +1,52 @@
+---
+title: "PDF text"
+description: "Extract selectable text from PDF pages so it can be searched."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/pdf-text.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it for PDFs with embedded text. Run OCR before ingestion if a PDF contains only scanned page images.
+
+## Before you start
+
+Check that you can select and copy text from the PDF.
+
+## Enable it
+
+<Steps>
+  <Step title="Enable the PDF route">
+    If your installation does not already enable PDF text, [pin it](/run-quivr/pin) and route `application/pdf` to it.
+  </Step>
+</Steps>
+
+## Use it
+
+### Search a PDF
+
+Submit the file as `application/pdf` and search for a phrase from one of its pages.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+The plugin keeps up to 64 page text parts by default. Set `max_page_parts` from 1 to 64. `max_text_bytes` defaults to 131,072 and accepts 1,024 to 262,144 bytes. Set `include_source` to `false` to omit the source reference. It defaults to `true`.
+
+## What it produces
+
+Text is extracted page by page, with settings for how much text to keep and whether to retain a reference to the source PDF.
+
+## Limits and troubleshooting
+
+If a page yields no text, check whether it needs OCR.
+
+## Related plugins
+
+[Image metadata](/plugins/image-metadata) · [NewsML-G2](/plugins/newsml-g2)

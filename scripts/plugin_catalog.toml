@@ -1,0 +1,157 @@
+# Keys match the directories in plugins/. Manifest data is generated separately.
+# "enabled_by_default" means the plugin is pinned in at least one install listed in "availability".
+# A pinned source still needs an instance, and a pinned alert plugin still needs a rule.
+
+[rss]
+name = "RSS and Atom feeds"
+role = "Sources"
+summary = "Collect entries from an RSS, Atom or JSON Feed into a searchable collection."
+maturity = "stable"
+needs = "Feed URL"
+enabled_by_default = true
+availability = "Single Machine, Railway and local dev"
+
+[x-list]
+name = "X lists"
+role = "Sources"
+summary = "Collect posts from an X list and withdraw posts that are deleted or made private."
+maturity = "stable"
+needs = "X API bearer token"
+enabled_by_default = true
+availability = "Single Machine and Railway"
+
+[m365-mail]
+name = "Microsoft 365 mail"
+role = "Sources"
+summary = "Collect messages and attachments from a Microsoft 365 mailbox."
+maturity = "beta"
+needs = "Microsoft Graph app credentials"
+enabled_by_default = true
+availability = "Single Machine and Railway"
+
+[object-storage-archive]
+name = "Object storage archive"
+role = "Sources"
+summary = "Import files from ZIP or tar.gz archives in an S3-compatible bucket."
+maturity = "stable"
+needs = "S3-compatible storage and credentials"
+enabled_by_default = true
+availability = "Single Machine, Railway and local dev"
+
+[object-storage-prefix]
+name = "Object storage prefix"
+role = "Sources"
+summary = "Collect objects under a bucket prefix and pair metadata files with the media they describe."
+maturity = "beta"
+needs = "S3-compatible storage and credentials"
+enabled_by_default = true
+availability = "Single Machine and Railway"
+
+[push-source]
+slug = "push-source-sample"
+name = "Push source sample"
+role = "Sources"
+summary = "Try sending versioned text records to Quivr with an instance token."
+maturity = "local only"
+needs = "Instance token"
+enabled_by_default = true
+availability = "Local dev only"
+
+[pdf-text]
+name = "PDF text"
+role = "Formats"
+summary = "Extract selectable text from PDF pages so it can be searched."
+maturity = "stable"
+needs = "PDF with selectable text"
+enabled_by_default = true
+availability = "Single Machine and local dev, optional on Railway"
+
+[newsml-g2]
+name = "NewsML-G2"
+role = "Formats"
+summary = "Read the text and metadata in IPTC NewsML-G2 news items and messages."
+maturity = "stable"
+needs = "NewsML-G2 XML"
+enabled_by_default = true
+availability = "Single Machine and Railway"
+
+[image-metadata]
+name = "Image metadata"
+role = "Formats"
+summary = "Read EXIF, IPTC and XMP metadata from photos and create thumbnails."
+maturity = "stable"
+needs = "JPEG, PNG or WebP"
+enabled_by_default = true
+availability = "Single Machine and Railway"
+
+[multimodal-embed]
+name = "EmbeddingGemma 2"
+role = "Embedding"
+summary = "Use EmbeddingGemma 2 to make text and, with a GPU endpoint, images searchable by meaning."
+maturity = "stable"
+needs = "CPU for text, authenticated GPU endpoint for images"
+enabled_by_default = true
+availability = "Single Machine (text), Railway when configured"
+
+[core-ingest]
+name = "Legacy text ingestion"
+role = "Embedding"
+summary = "Keep text searchable in deployments that still use the legacy text index."
+maturity = "superseded"
+needs = "Text Embeddings Inference service"
+enabled_by_default = true
+availability = "Local dev and Railway unless explicitly disabled"
+
+[crossmodal-image]
+name = "Legacy image ingestion"
+role = "Embedding"
+summary = "Keep legacy image pipelines that extract image dimensions and support text-to-image search running."
+maturity = "superseded"
+needs = "Dedicated image routes"
+enabled_by_default = false
+availability = "Manual pin"
+
+[core-retrieve]
+name = "Core search"
+role = "Search"
+summary = "Rank keyword and meaning matches for Quivr’s default search profile."
+maturity = "stable"
+needs = "Quivr search indexes"
+enabled_by_default = true
+availability = "Single Machine, Railway and local dev"
+
+[jev-rerank]
+name = "Jev reranker"
+role = "Search"
+summary = "Use TypeSafe Jev to reorder the best matches from an initial search."
+maturity = "beta"
+needs = "TypeSafe API key"
+enabled_by_default = false
+availability = "Opt in on Railway or pin manually"
+
+[http-rerank]
+name = "HTTP reranker"
+role = "Search"
+summary = "Send the top search matches to a TEI- or Cohere-compatible service for reranking."
+maturity = "experimental"
+needs = "Rerank endpoint and credentials if required"
+enabled_by_default = false
+availability = "Manual pin"
+
+[newsroom-retrieve]
+name = "Newsroom search"
+role = "Search"
+summary = "Rank articles and photos in news archives with a search profile tuned for both."
+maturity = "experimental"
+needs = "Quivr search indexes, optional rerank endpoint"
+enabled_by_default = false
+availability = "Manual pin"
+
+[alerts]
+name = "Alerts"
+role = "Alerts"
+summary = "Check incoming content against keyword or meaning rules and report matches."
+maturity = "stable"
+needs = "TypeSafe or classifier service for some meaning rules"
+enabled_by_default = true
+availability = "Single Machine and local dev, optional on Railway"

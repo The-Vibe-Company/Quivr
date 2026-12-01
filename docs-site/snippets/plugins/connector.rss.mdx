@@ -1,0 +1,40 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "connector.rss",
+  "version": "1.0.0",
+  "apiRange": ">=0.3.1 <0.4.0",
+  "contributions": [
+    "connector"
+  ],
+  "role": "Sources",
+  "maturity": "stable",
+  "needs": "Feed URL",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/rss",
+  "settings": [
+    {
+      "key": "allow_private_addresses",
+      "type": "boolean",
+      "required": false
+    }
+  ],
+  "sources": [
+    {
+      "kind": "rss",
+      "settings": [
+        {
+          "key": "honor_ttl",
+          "type": "boolean",
+          "required": false
+        },
+        {
+          "key": "url",
+          "type": "string",
+          "required": true
+        }
+      ],
+      "intervalSeconds": 300
+    }
+  ],
+  "secrets": []
+};

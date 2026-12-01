@@ -1,0 +1,98 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "crossmodal.image",
+  "version": "1.0.0",
+  "apiRange": ">=0.20.0 <0.21.0",
+  "contributions": [
+    "ingestion",
+    "normalizer"
+  ],
+  "role": "Embedding",
+  "maturity": "superseded",
+  "needs": "Dedicated image routes",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/crossmodal-image",
+  "settings": [
+    {
+      "key": "auth",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "none",
+        "bearer",
+        "api-key"
+      ],
+      "default": "none"
+    },
+    {
+      "key": "backend",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "builtin",
+        "http"
+      ],
+      "default": "builtin"
+    },
+    {
+      "key": "base_url",
+      "type": "string",
+      "required": false,
+      "requiredWhen": [
+        {
+          "key": "backend",
+          "value": "http"
+        }
+      ]
+    },
+    {
+      "key": "grid_cols",
+      "type": "integer",
+      "required": false,
+      "default": 2
+    },
+    {
+      "key": "grid_rows",
+      "type": "integer",
+      "required": false,
+      "default": 2
+    },
+    {
+      "key": "max_image_bytes",
+      "type": "integer",
+      "required": false,
+      "default": 10485760
+    },
+    {
+      "key": "model",
+      "type": "string",
+      "required": false
+    },
+    {
+      "key": "query_request_timeout_ms",
+      "type": "integer",
+      "required": false,
+      "default": 4000
+    },
+    {
+      "key": "region_mode",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "full",
+        "grid"
+      ],
+      "default": "full"
+    },
+    {
+      "key": "request_timeout_ms",
+      "type": "integer",
+      "required": false,
+      "default": 15000
+    }
+  ],
+  "sources": [],
+  "secrets": [
+    "CROSSMODAL_API_KEY"
+  ]
+};

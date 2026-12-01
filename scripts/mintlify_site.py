@@ -11,6 +11,8 @@ them, run `make docs-site` instead:
     reference/mcp.mdx               docs/reference/mcp.md, from `make generate`
     reference/plugin-manifest.mdx   contracts/plugins/v0/plugin-manifest.schema.json
     reference/plugin-protocol.mdx   the operation, error and fixture schemas of contracts/plugins/v0/
+    plugins/index.mdx               plugin catalog from manifests and scripts/plugin_catalog.toml
+    snippets/plugins/*.mdx           data for the plugin pages
 
 `make docs` (scripts/docs.py) runs `check`, which fails when:
 
@@ -18,6 +20,7 @@ them, run `make docs-site` instead:
     site-navigation      a page is missing from docs.json, or docs.json names a missing page
     site-link            a root-relative link or image of a page does not resolve
     site-configuration   a configuration key of the engine is missing from reference/configuration.mdx
+    site-plugin-catalog  catalog entries, plugin pages or the Plugins tab disagree
 
     python3 scripts/mintlify_site.py      # regenerate the generated files (make docs-site)
 
@@ -33,6 +36,7 @@ import re
 import sys
 
 import docs
+import plugin_catalog
 
 SITE = 'docs-site'
 CONTRACT = 'contracts/http/v0/openapi.yaml'
@@ -626,6 +630,7 @@ def render(root, spec=True):
         files['reference/plugin-protocol.mdx'] = plugin_protocol(root)
     for source, published in sorted(site.images.items()):
         files[published] = (root / source).read_bytes()
+    files.update(plugin_catalog.render(root))
     if spec:
         files[SPEC] = bundle(root)
     return files
@@ -694,6 +699,8 @@ def check(root):
     regenerate = f'run `make docs-site` and commit the result; never edit a generated file by hand'
     try:
         files = render(root)
+    except plugin_catalog.CatalogError as error:
+        return [(plugin_catalog.CATALOG, 'site-plugin-catalog', str(error), 'fix the catalog or manifest')]
     except ModuleNotFoundError as error:
         return [(SITE, 'stale-docs-site', f'cannot generate the site to compare it ({error})',
                  'install the pinned tools with `pip install -r contracts/http/v0/checks/requirements.txt`')]
@@ -706,6 +713,8 @@ def check(root):
     except (OSError, ValueError) as error:
         return problems + [(f'{SITE}/docs.json', 'site-navigation', f'cannot read docs.json ({error})',
                             'restore a valid docs.json')]
+    problems.extend((f'{SITE}/{path}', 'site-plugin-catalog', message, fix)
+                    for path, message, fix in plugin_catalog.check(root, out, config, files))
     listed = set(_navigation(config.get('navigation', {})))
     pages = site_pages(root)
     for page in pages:
@@ -755,8 +764,12 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--root', default=str(docs.ROOT))
     args = parser.parse_args(argv)
-    for name in write(args.root):
-        print(f'wrote {SITE}/{name}')
+    try:
+        for name in write(args.root):
+            print(f'wrote {SITE}/{name}')
+    except plugin_catalog.CatalogError as error:
+        print(f'{plugin_catalog.CATALOG}: [site-plugin-catalog] {error}', file=sys.stderr)
+        return 1
     problems = check(args.root)
     for path, rule, message, fix in problems:
         print(f'{path}: [{rule}] {message}. Fix: {fix}.')

@@ -1,0 +1,96 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "connector.x_list",
+  "version": "1.1.0",
+  "apiRange": ">=0.12.0 <0.13.0",
+  "contributions": [
+    "connector"
+  ],
+  "role": "Sources",
+  "maturity": "stable",
+  "needs": "X API bearer token",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/x-list",
+  "settings": [
+    {
+      "key": "allow_short_recheck",
+      "type": "boolean",
+      "required": false,
+      "default": false
+    },
+    {
+      "key": "api_endpoint",
+      "type": "string",
+      "required": false
+    }
+  ],
+  "sources": [
+    {
+      "kind": "x_list",
+      "settings": [
+        {
+          "key": "backfill_since",
+          "type": "string",
+          "required": false
+        },
+        {
+          "key": "list_id",
+          "type": "string",
+          "required": true
+        },
+        {
+          "key": "max_reads_per_day",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "key": "recheck_interval_seconds",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "key": "recheck_window_seconds",
+          "type": "integer",
+          "required": false
+        },
+        {
+          "key": "webhook",
+          "type": "object",
+          "required": false
+        },
+        {
+          "key": "webhook.enabled",
+          "type": "boolean",
+          "required": false,
+          "default": false
+        },
+        {
+          "key": "webhook.max_rule_length",
+          "type": "integer",
+          "required": false,
+          "default": 512
+        },
+        {
+          "key": "webhook.max_rules",
+          "type": "integer",
+          "required": false,
+          "default": 1000
+        },
+        {
+          "key": "webhook.poll_interval_seconds",
+          "type": "integer",
+          "required": false,
+          "default": 900
+        },
+        {
+          "key": "webhook.resync_interval_seconds",
+          "type": "integer",
+          "required": false,
+          "default": 900
+        }
+      ],
+      "intervalSeconds": 120
+    }
+  ],
+  "secrets": []
+};

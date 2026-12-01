@@ -1,0 +1,50 @@
+---
+title: "Object storage archive"
+description: "Import files from ZIP or tar.gz archives in an S3-compatible bucket."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/connector.object_storage_archive.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it to import files packaged in ZIP or tar.gz archives. Use the prefix source for files stored individually in a bucket.
+
+## Before you start
+
+Put the finished archives under a bucket prefix. Have credentials that can list the prefix and read the archive objects.
+
+## Enable it
+
+<Steps>
+  <Step title="Create an archive source">
+    Follow [Import an archive](/guides/archive-import) to create an `object_storage_archive` instance for the bucket and prefix.
+  </Step>
+</Steps>
+
+## Use it
+
+### Import selected archive members
+
+Set `media_type` for the files and use `archive_patterns` or `member_pattern` to select the archive objects or the files within them.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+Matching files inside the archives become records with their original content.
+
+## Limits and troubleshooting
+
+Keep the archive objects immutable. Check the prefix and patterns if expected files are missing.
+
+## Related plugins
+
+[Object storage prefix](/plugins/object-storage-prefix) · [NewsML-G2](/plugins/newsml-g2)

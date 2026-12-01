@@ -1,0 +1,103 @@
+{/* Generated from the plugin manifest and scripts/plugin_catalog.toml. Run make docs-site. */}
+
+export const plugin = {
+  "id": "http.rerank",
+  "version": "0.1.0",
+  "apiRange": ">=0.17.0 <0.21.0",
+  "contributions": [
+    "retrieval"
+  ],
+  "role": "Search",
+  "maturity": "experimental",
+  "needs": "Rerank endpoint and credentials if required",
+  "source": "https://github.com/The-Vibe-Company/quivr/tree/main/plugins/http-rerank",
+  "settings": [
+    {
+      "key": "base_profile",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "core.retrieve/default",
+        "core.retrieve/deep"
+      ],
+      "default": "core.retrieve/default"
+    },
+    {
+      "key": "candidate_count",
+      "type": "integer",
+      "required": false,
+      "default": 50
+    },
+    {
+      "key": "endpoint",
+      "type": "string",
+      "required": true
+    },
+    {
+      "key": "fallback_on_error",
+      "type": "boolean",
+      "required": false,
+      "default": true
+    },
+    {
+      "key": "include_title",
+      "type": "boolean",
+      "required": false,
+      "default": true
+    },
+    {
+      "key": "max_doc_chars",
+      "type": "integer",
+      "required": false,
+      "default": 4000
+    },
+    {
+      "key": "model",
+      "type": "string",
+      "required": false,
+      "requiredWhen": [
+        {
+          "key": "protocol",
+          "value": "cohere"
+        }
+      ]
+    },
+    {
+      "key": "protocol",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "tei",
+        "cohere"
+      ],
+      "default": "tei"
+    },
+    {
+      "key": "ranking",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "rerank_only",
+        "rrf",
+        "linear"
+      ],
+      "default": "rerank_only"
+    },
+    {
+      "key": "rerank_weight",
+      "type": "number",
+      "required": false,
+      "default": 0.7
+    },
+    {
+      "key": "timeout_ms",
+      "type": "integer",
+      "required": false,
+      "default": 2500
+    }
+  ],
+  "sources": [],
+  "secrets": [
+    "RERANKER_API_KEY"
+  ]
+};

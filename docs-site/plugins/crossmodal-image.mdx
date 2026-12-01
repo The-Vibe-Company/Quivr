@@ -1,0 +1,50 @@
+---
+title: "Legacy image ingestion"
+description: "Keep legacy image pipelines that extract image dimensions and support text-to-image search running."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/crossmodal.image.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use this page if you are maintaining an existing image pipeline. Use [EmbeddingGemma 2](/plugins/multimodal-embed) for new image search deployments.
+
+## Before you start
+
+Check which plugin owns each image route before changing the deployment. This plugin and [Image metadata](/plugins/image-metadata) claim some of the same routes.
+
+## Enable it
+
+<Steps>
+  <Step title="Inspect the legacy pin">
+    Check the existing pin and image media types in the [plugin configuration](/run-quivr/pin).
+  </Step>
+</Steps>
+
+## Use it
+
+### Plan a migration
+
+Use [Try and switch a vector model](/run-quivr/switch-a-vector-model) to move search to the EmbeddingGemma 2 plugin.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+The legacy pipeline extracts image dimensions and provides an image index searchable with text.
+
+## Limits and troubleshooting
+
+Resolve media type route conflicts before changing any pins.
+
+## Related plugins
+
+[EmbeddingGemma 2](/plugins/multimodal-embed) · [Image metadata](/plugins/image-metadata)

@@ -1,0 +1,50 @@
+---
+title: "Legacy text ingestion"
+description: "Keep text searchable in deployments that still use the legacy text index."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/core.ingest.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it to keep an existing legacy text index searchable during a migration. Use [EmbeddingGemma 2](/plugins/multimodal-embed) for new indexes.
+
+## Before you start
+
+Check which existing indexes still depend on the legacy plugin and whether their embedding service is still reachable.
+
+## Enable it
+
+<Steps>
+  <Step title="Keep the existing pin">
+    Leave the plugin and its service available while any collection still uses its index.
+  </Step>
+</Steps>
+
+## Use it
+
+### Migrate a collection
+
+Use [Try and switch a vector model](/run-quivr/switch-a-vector-model) to index existing collections with EmbeddingGemma 2, compare searches and switch the active plugin.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+The plugin provides text segments and the vectors needed to search the legacy index.
+
+## Limits and troubleshooting
+
+Check that old indexes are no longer serving before retiring the service.
+
+## Related plugins
+
+[EmbeddingGemma 2](/plugins/multimodal-embed) · [Core search](/plugins/core-retrieve)

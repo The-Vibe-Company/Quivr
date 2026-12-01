@@ -1,0 +1,50 @@
+---
+title: "Image metadata"
+description: "Read EXIF, IPTC and XMP metadata from photos and create thumbnails."
+---
+
+import PluginHeader from "/snippets/PluginHeader.mdx"
+import { PluginSettings } from "/snippets/PluginSettings.jsx"
+import { plugin } from "/snippets/plugins/image-metadata.mdx"
+
+<PluginHeader plugin={plugin} />
+
+{/* Where it sits: diagram slot. */}
+
+## What it does
+
+Use it to search embedded captions and editorial text and display image thumbnails. For meaning-based image search, use [EmbeddingGemma 2](/plugins/multimodal-embed) with an image-capable endpoint.
+
+## Before you start
+
+Have a JPEG, PNG or WebP file. Check that the fields you expect to search are embedded in the file.
+
+## Enable it
+
+<Steps>
+  <Step title="Enable image routes">
+    If your installation does not include the routes, [pin the plugin](/run-quivr/pin) and route JPEG, PNG and WebP to it.
+  </Step>
+</Steps>
+
+## Use it
+
+### Find a photo by caption
+
+Submit the image with its media type, then search for words in its embedded caption once processing finishes.
+
+## Settings
+
+<PluginSettings plugin={plugin} />
+
+## What it produces
+
+The plugin exposes camera facts as structured metadata and produces an upright JPEG thumbnail. It also attempts a larger preview for images that exceed the configured thumbnail edge when that edge is below 1,024 pixels.
+
+## Limits and troubleshooting
+
+For a rejected file, check the byte and pixel limits. If caption terms are missing, inspect the embedded metadata.
+
+## Related plugins
+
+[EmbeddingGemma 2](/plugins/multimodal-embed) · [Object storage prefix](/plugins/object-storage-prefix)

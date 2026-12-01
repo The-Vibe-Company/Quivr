@@ -163,6 +163,59 @@
         ]
       },
       {
+        "tab": "Plugins",
+        "groups": [
+          {
+            "group": "Catalog",
+            "pages": [
+              "plugins/index"
+            ]
+          },
+          {
+            "group": "Sources",
+            "pages": [
+              "plugins/m365-mail",
+              "plugins/object-storage-archive",
+              "plugins/object-storage-prefix",
+              "plugins/push-source-sample",
+              "plugins/rss",
+              "plugins/x-list"
+            ]
+          },
+          {
+            "group": "Formats",
+            "pages": [
+              "plugins/image-metadata",
+              "plugins/newsml-g2",
+              "plugins/pdf-text"
+            ]
+          },
+          {
+            "group": "Embedding",
+            "pages": [
+              "plugins/multimodal-embed",
+              "plugins/crossmodal-image",
+              "plugins/core-ingest"
+            ]
+          },
+          {
+            "group": "Search",
+            "pages": [
+              "plugins/core-retrieve",
+              "plugins/http-rerank",
+              "plugins/jev-rerank",
+              "plugins/newsroom-retrieve"
+            ]
+          },
+          {
+            "group": "Alerts",
+            "pages": [
+              "plugins/alerts"
+            ]
+          }
+        ]
+      },
+      {
         "tab": "Reference",
         "groups": [
           {
@@ -258,26 +311,6 @@
     {
       "source": "/plugins/run-a-connector-plugin",
       "destination": "/run-quivr/pin"
-    },
-    {
-      "source": "/plugins/alerts",
-      "destination": "/run-quivr/catalog"
-    },
-    {
-      "source": "/plugins/core-ingest",
-      "destination": "/run-quivr/catalog"
-    },
-    {
-      "source": "/plugins/pdf-text",
-      "destination": "/run-quivr/catalog"
-    },
-    {
-      "source": "/plugins/rss",
-      "destination": "/run-quivr/catalog"
-    },
-    {
-      "source": "/plugins/x-list",
-      "destination": "/run-quivr/catalog"
     },
     {
       "source": "/sdks/go",
