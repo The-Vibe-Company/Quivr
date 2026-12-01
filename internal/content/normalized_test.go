@@ -342,15 +342,21 @@ func TestMaterializeWithoutAnOutcome(t *testing.T) {
 		quarantine   string
 		builtin      bool
 		conflict     bool
+		companion    bool
 	}{
 		"withdrawn":           {supersession: supersession{withdrawn: true}, routes: routes{"text/markdown": true}, mediaType: "text/markdown", conflict: true},
 		"superseded":          {supersession: supersession{superseded: true}, routes: routes{"text/markdown": true}, mediaType: "text/markdown", quarantine: "normalization_superseded"},
 		"route removed, text": {routes: routes{}, mediaType: "text/markdown", builtin: true},
-		"route removed, pdf":  {routes: routes{}, mediaType: "application/pdf", quarantine: "normalizer_unrouted"},
+		// The built-in path describes no Companion: it is published bare.
+		"route removed, text with a companion": {routes: routes{}, mediaType: "text/markdown", builtin: true, companion: true},
+		"route removed, pdf":                   {routes: routes{}, mediaType: "application/pdf", quarantine: "normalizer_unrouted"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			repo := routedWork()
 			repo.work.Command.Content.MediaType = tc.mediaType
+			if tc.companion {
+				repo.work.Command.Companions = []content.Part{{Key: "media", Role: content.CompanionRole, Content: content.Text{Kind: "blob", BlobID: "blob_jpg", MediaType: "image/jpeg", BlobSHA256: content.Hash([]byte("pixels"))}}}
+			}
 			source := markdownBlob()
 			source.MediaType = tc.mediaType
 			service := content.Service{Submissions: repo, Receipts: repo, RecordStore: repo, Versions: repo, Materialization: repo, Blobs: stubBlobs{data: markdownBytes}, BlobSource: stubSource{verified: source}, Routes: tc.routes, Normalizations: normalizations{}, Supersession: tc.supersession}
@@ -374,9 +380,91 @@ func TestMaterializeWithoutAnOutcome(t *testing.T) {
 				if p.Quarantine != nil || len(p.Parts) != 1 || p.Parts[0].Role != "body" {
 					t.Fatalf("publication %+v", p)
 				}
+				if got := len(p.BlobParts); tc.companion && (got != 1 || p.BlobParts[0].Key != "media" || p.BlobParts[0].BlobID != "blob_jpg") || !tc.companion && got != 0 {
+					t.Fatalf("Blob Parts %+v", p.BlobParts)
+				}
 			}
 		})
 	}
 }
 
 var _ corpus.Scope
+
+type blobsByID map[string]content.VerifiedBlob
+
+func (b blobsByID) VerifiedBlob(_ context.Context, _, id string) (content.VerifiedBlob, error) {
+	if v, ok := b[id]; ok {
+		return v, nil
+	}
+	return content.VerifiedBlob{}, content.ErrUnverifiedBlob
+}
+
+// Companions are submitted input (ADR 0011): verified like the source Blob,
+// recorded in its provenance and part of the Version identity. Only a routed
+// Blob may carry them.
+func TestCompanionsAreVerifiedSubmittedInput(t *testing.T) {
+	pixels := []byte("jpeg pixels")
+	blobs := blobsByID{"blob_md": markdownBlob(), "blob_jpg": {ID: "blob_jpg", MediaType: "image/jpeg", Blob: content.Blob{Key: "org/jpg", SHA256: content.Hash(pixels), Size: int64(len(pixels))}}}
+	companion := func(key, role, id, mediaType string) content.Part {
+		return content.Part{Key: key, Role: role, Content: content.Text{Kind: "blob", BlobID: id, MediaType: mediaType}}
+	}
+	media := companion("media", content.CompanionRole, "blob_jpg", "image/jpeg")
+	accept := func(c content.Command) (content.Command, error) {
+		repo := &stubRepository{}
+		service := content.Service{Submissions: repo, Receipts: repo, RecordStore: repo, Versions: repo, Materialization: repo, Blobs: stubBlobs{data: markdownBytes}, BlobSource: blobs, Routes: routes{"text/markdown": true}}
+		_, err := service.Accept(context.Background(), scope(), c)
+		return repo.accepted, err
+	}
+	c := routedCommand("text/markdown")
+	c.Companions = []content.Part{media}
+	got, err := accept(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Companions) != 1 || got.Companions[0].Content.BlobSHA256 != content.Hash(pixels) {
+		t.Fatalf("companion not kept as a verified reference: %+v", got.Companions)
+	}
+	if ids, _ := got.Provenance["source_blob_ids"].([]any); len(ids) != 2 || ids[0] != "blob_md" || ids[1] != "blob_jpg" {
+		t.Fatalf("provenance %+v", got.Provenance)
+	}
+	alone, err := accept(routedCommand("text/markdown"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := got
+	other.Companions = []content.Part{got.Companions[0]}
+	other.Companions[0].Content.BlobSHA256 = content.Hash([]byte("other pixels"))
+	if d := content.Digest(got); d == content.Digest(alone) || d == content.Digest(other) {
+		t.Fatal("the digest ignores the companion or its checksum")
+	}
+
+	plainText := routedCommand("text/plain")
+	plainText.Companions = []content.Part{media}
+	text := content.Command{Key: "text", Source: c.Source, Content: content.Text{Kind: "text", Text: "x"}, Companions: []content.Part{media}}
+	manifest := content.Command{Key: "manifest", Source: c.Source, Content: content.Text{Kind: "manifest"}, Manifest: &content.Manifest{Parts: []content.Part{{Key: "body", Role: "body", Content: content.Text{Kind: "text", Text: "x"}}}}, Companions: []content.Part{media}}
+	with := func(parts ...content.Part) content.Command {
+		c := routedCommand("text/markdown")
+		c.Companions = parts
+		return c
+	}
+	for name, tc := range map[string]struct {
+		command content.Command
+		want    error
+	}{
+		"unrouted text Blob":  {plainText, content.ErrUnsupported},
+		"inline text":         {text, content.ErrUnsupported},
+		"manifest":            {manifest, content.ErrUnsupported},
+		"another role":        {with(companion("media", "image", "blob_jpg", "image/jpeg")), content.ErrInvalid},
+		"the source key":      {with(companion("source", content.CompanionRole, "blob_jpg", "image/jpeg")), content.ErrInvalid},
+		"a repeated key":      {with(media, media), content.ErrInvalid},
+		"another media type":  {with(companion("media", content.CompanionRole, "blob_jpg", "image/png")), content.ErrUnverifiedBlob},
+		"an unknown Blob":     {with(companion("media", content.CompanionRole, "blob_missing", "image/jpeg")), content.ErrUnverifiedBlob},
+		"more than the bound": {with(companion("a", content.CompanionRole, "blob_jpg", "image/jpeg"), companion("b", content.CompanionRole, "blob_jpg", "image/jpeg"), companion("c", content.CompanionRole, "blob_jpg", "image/jpeg"), companion("d", content.CompanionRole, "blob_jpg", "image/jpeg"), companion("e", content.CompanionRole, "blob_jpg", "image/jpeg")), content.ErrUnsupported},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := accept(tc.command); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+}

@@ -202,6 +202,19 @@ class Connectors(unittest.TestCase):
                 reply = self.invoke()
                 self.assert_error(reply, 500, "invalid_response")
                 self.assertIn("attachment-only input", reply.body["message"])
+        # A companion beside the source needs Plugin API 0.26.0, and is encoded there.
+        companion = json.loads((fixtures / "attachment-only-companion.json").read_text())
+        self.register(lambda request: companion)
+        reply = self.invoke()
+        self.assert_error(reply, 500, "invalid_response")
+        self.assertIn("require Plugin API 0.26.0", reply.body["message"])
+        manifest["compatibility"]["plugin_api"] = ">=0.26.0 <0.27.0"
+        self.path.write_text(yaml.safe_dump(manifest))
+        self.plugin = Plugin(self.path)
+        self.register(lambda request: companion)
+        reply = self.invoke()
+        self.assertEqual(reply.status, 200, reply.body)
+        self.assertEqual([a["role"] for a in reply.body["items"][0]["attachments"]], ["source", "companion"])
 
     def test_fetch_ordered_record_flag_is_optional_version_gated_and_still_validates_items(self):
         fixtures = REPO / "contracts/plugins/v0/fixtures"

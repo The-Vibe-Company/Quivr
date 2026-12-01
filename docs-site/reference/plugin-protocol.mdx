@@ -9,7 +9,7 @@ The HTTP routes a plugin serves, with every field of their JSON bodies, the erro
 
 ## Plugin API versions
 
-Latest Plugin API: `0.25.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3.1`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`, `0.10.0`, `0.11.0`, `0.12.0`, `0.13.0`, `0.14.0`, `0.15.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`, `0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`, `0.24.0`, `0.25.0`.
+Latest Plugin API: `0.26.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3.1`, `0.4.0`, `0.5.0`, `0.6.0`, `0.7.0`, `0.8.0`, `0.9.0`, `0.10.0`, `0.11.0`, `0.12.0`, `0.13.0`, `0.14.0`, `0.15.0`, `0.16.0`, `0.17.0`, `0.18.0`, `0.19.0`, `0.20.0`, `0.21.0`, `0.22.0`, `0.23.0`, `0.24.0`, `0.25.0`, `0.26.0`.
 
 | Feature | Since |
 | --- | --- |
@@ -47,6 +47,7 @@ Latest Plugin API: `0.25.0`. Supported versions: `0.1.0`, `0.2.0`, `0.3.0`, `0.3
 | Opt-in keyword match operator on bm25 and hybrid candidate requests | `0.24.0` |
 | embed_query target modalities of a text query from a modality-filtered candidate request | `0.24.0` |
 | Common metadata persons: the people shown in the media, on plugin output and retrieval candidates | `0.25.0` |
+| Companion attachments beside a connector's source attachment, published as Blob Parts of the normalized Version | `0.26.0` |
 
 ## Trace context
 
@@ -377,7 +378,7 @@ Since Plugin API 0.3. Fetch one page of new or changed source items after the ch
 | `items[].record_key` | string | yes | Stable source identity within the Source Namespace. 1 to 1024 characters. |
 | `items[].revision` | string | no | Identifies the item content; absent derives it from the content. Set it when the item has attachments, so an unchanged item is recognised before anything is downloaded. 1 to 256 characters. |
 | `items[].source_position` | string | no | Optional monotonic Source Position. 1 to 256 characters. |
-| `items[].content` | `TextContent` (shared Manifest schema) or object | no | Text or a Manifest. A connector Manifest carries no Blob Parts: binary Parts are attachments. Since Plugin API 0.15, absent or empty text parts submit the verified Blob for normalization only with exactly one attachment whose key and role are source, no parent_key or Part extensions, and no relations. |
+| `items[].content` | `TextContent` (shared Manifest schema) or object | no | Text or a Manifest. A connector Manifest carries no Blob Parts: binary Parts are attachments. Since Plugin API 0.15, absent or empty text parts submit the verified Blob for normalization only with exactly one attachment whose key and role are source, no parent_key or Part extensions, and no relations. Since Plugin API 0.26, up to 4 attachments with role companion and their own keys may follow the source attachment; the normalized Version publishes each as a Blob Part (ADR 0011). |
 | `items[].extensions` | `Extensions` (shared Manifest schema) | no | Record Version extensions, in namespaces the plugin declares or the reserved quivr.metadata namespace (schema version 1). |
 | `items[].withdraw` | boolean | no | true asks for a Tombstone instead of a new version, for example a post deleted at the source. |
 | `items[].attachments` | array of object | no | At most 64 items. |

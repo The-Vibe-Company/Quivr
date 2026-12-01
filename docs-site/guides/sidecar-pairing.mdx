@@ -1,0 +1,105 @@
+---
+title: "Pair media files with metadata documents"
+description: "Ingest a photo and the separate document that describes it as one Record, in either arrival order."
+keywords: ["sidecar", "metadata document", "companion", "object storage", "photo", "re-ingest"]
+---
+
+Some sources deliver a photo as two objects in one bucket: the media file
+(JPEG, PNG or WebP), and a metadata document that describes it, such as a
+NewsML-G2 picture item. Usually the media file carries no caption of its own,
+and the document only names the media file by URL. Collected one object at a
+time, they become two Records: one has pixels but no caption, the other has a
+caption but no pixels.
+
+With `sidecars`, the `object_storage_prefix` connector turns each pair into
+one Record. The current Version of that Record has:
+
+- the document's description: title, caption, subjects and
+  `common_metadata.persons`, from the normalizer routed for the document;
+- the media file as the `media` Blob Part, with its dimensions, thumbnail and
+  preview from the normalizer routed for the image. Multimodal embeddings and
+  the visual reranker use it like any image.
+
+## Before you start
+
+You need an engine that serves Plugin API 0.26 and the
+`connector.object_storage_prefix` plugin 1.1 or later. Pin a normalizer for the
+document's media type, for example `newsml-g2`, and one for the image types,
+for example `image-metadata`. The storage credential needs `ListBucket` on the
+prefix and `GetObject` on its objects. Quivr never reads another bucket or
+host, and plugins never receive the credential.
+
+## Configure the connector
+
+Use the [connector creation workflow](/guides/connectors#create-an-instance)
+with kind `object_storage_prefix`. This example uses synthetic names; replace
+them with your own:
+
+```json
+{
+  "bucket": "example-photos",
+  "prefix": "feed/",
+  "region": "eu-west-3",
+  "checkpoint_mode": "timestamp",
+  "media_type_by_extension": {".xml": "application/vnd.iptc.g2.newsitem+xml"},
+  "record_key_pattern": "/([^/]+?)(?:_[a-z]+\\.jpg|-[0-9]+\\.xml)$",
+  "sidecars": {
+    "patterns": ["feed/20*/**/*.xml"],
+    "reference_pattern": "<remoteContent[^>]*\\shref=\"([^\"]+)\"",
+    "media_patterns": ["feed/binary/**"],
+    "wait_seconds": 900
+  }
+}
+```
+
+- `patterns` selects the metadata documents. `media_patterns` selects the
+  objects a document may attach. Both must also be objects the connector
+  collects (`prefix`, `object_patterns`, `exclude_patterns`).
+- `reference_pattern` is a Go regular expression with one capture group. It is
+  matched against the document's bytes, and each capture is a reference.
+  References to other hosts, such as renditions on a CDN, are ignored. A
+  reference counts only when it is a relative path, `s3://<bucket>/<key>`, or
+  an http(s) URL of this bucket: on `endpoint`, on Amazon S3, or on a host you
+  list in `reference_hosts`. The URL path is decoded once, so a key that
+  contains `%2F` appears as `%252F` in the URL.
+- `record_key_pattern` must give the media file and its document the same
+  Record Key. The paired Record uses the media file's key. In the example,
+  `feed/binary/abc_hr.jpg` and `feed/2026/01/02/03/abc-1.xml` both give `abc`.
+- `wait_seconds` is how long a document waits when its media file is not in
+  the bucket yet. Use it for live feeds where the document can land first.
+
+## What happens in each order
+
+| Arrival | Result |
+| --- | --- |
+| Media file, then document | The media file is ingested alone, then the paired Version replaces it. |
+| Document, then media file | The document waits in the connector checkpoint. When the file appears, the pair is ingested once. |
+| Media file without a document | It is ingested alone, as without `sidecars`. |
+| Document whose media file never arrives | After `wait_seconds`, it is ingested alone under the media file's Record Key. |
+| Document that names no file of the bucket | It is ingested as an ordinary object, under its own key. |
+
+The paired item's Source Position is placed above any position of a lone media
+file, so re-reading the bucket never makes the image-only Version current
+again. Collecting the same objects again changes nothing. A changed document
+or media file becomes a new Version. The instance's health diagnostics count
+`pairs_done`, `documents_alone` and `documents_waiting`.
+
+## Re-ingest an existing collection
+
+Records collected before `sidecars` was set keep their keys: one Record per
+document and one per media file. An instance's configuration is fixed, so
+create a new one:
+
+1. Create a Connector Instance with the `sidecars` configuration, in a new
+   Corpus or a new `source_namespace`, with `checkpoint_mode: "key"` and
+   `work_queue: "bulk"`. With key order, every pair is found whichever object
+   is listed first.
+2. Wait until its health shows the end of the prefix (`page_cut` is
+   `prefix_end`, with `more` false).
+3. Point searches and alerts at the new Corpus. Then disable the old instance
+   and withdraw or delete its Records.
+
+To keep the same Corpus and `source_namespace`, first withdraw the Records
+keyed by a document that names a media file of the bucket: paired items never
+reuse those keys, and a withdrawn key cannot be ingested again. The new
+instance then corrects each media file's Record into its paired Version.

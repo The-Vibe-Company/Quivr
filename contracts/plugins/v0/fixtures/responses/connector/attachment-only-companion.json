@@ -1,0 +1,30 @@
+{
+  "items": [
+    {
+      "record_key": "photos/harbour.jpg",
+      "revision": "sha256:pair-1",
+      "source_position": "1000000000000000000000000000001",
+      "content": {
+        "kind": "manifest"
+      },
+      "attachments": [
+        {
+          "key": "source",
+          "role": "source",
+          "media_type": "application/vnd.iptc.g2.newsitem+xml",
+          "ref": "metadata/harbour.xml"
+        },
+        {
+          "key": "media",
+          "role": "companion",
+          "media_type": "image/jpeg",
+          "ref": "photos/harbour.jpg"
+        }
+      ]
+    }
+  ],
+  "checkpoint": {
+    "member": 1
+  },
+  "more": false
+}

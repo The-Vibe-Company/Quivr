@@ -44,6 +44,31 @@ def main(out):
             'body': PNG_BYTES,
         },
     ]
+    # Sidecar pairing: a metadata document names its photo by URL; a second
+    # photo has no document. They live under their own prefix.
+    objects += [
+        {
+            'key': 'wire/meta/harbour-1.xml',
+            'etag': '"etag-doc-1"',
+            'mtime': '2026-01-10T10:10:00Z',
+            'content_type': 'application/xml',
+            'body': b'',
+        },
+        {
+            'key': 'wire/photos/harbour.png',
+            'etag': '"etag-photo-1"',
+            'mtime': '2026-01-10T10:09:00Z',
+            'content_type': 'image/png',
+            'body': PNG_BYTES,
+        },
+        {
+            'key': 'wire/photos/lone.png',
+            'etag': '"etag-photo-2"',
+            'mtime': '2026-01-10T10:11:00Z',
+            'content_type': 'image/png',
+            'body': PNG_BYTES,
+        },
+    ]
     by_key = {o['key']: o for o in objects}
 
     class Source(BaseHTTPRequestHandler):
@@ -109,6 +134,12 @@ def main(out):
     server = ThreadingHTTPServer(('127.0.0.1', 0), Source)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     endpoint = f'http://127.0.0.1:{server.server_port}'
+    by_key['wire/meta/harbour-1.xml']['body'] = (
+        '<newsItem><contentSet>'
+        '<remoteContent href="https://cdn.example.org/harbour.png"/>'
+        f'<remoteContent href="{endpoint}/synthetic-prefix/wire/photos/harbour.png"/>'
+        '</contentSet></newsItem>'
+    ).encode()
     key_fixture = out / 'prefix-key.json'
     key_fixture.write_text(json.dumps({
         'description': 'Synthetic S3 prefix stream with key checkpoint across text, XML and image objects',
@@ -157,10 +188,37 @@ def main(out):
             ],
         },
     }) + '\n')
+    sidecar_fixture = out / 'prefix-sidecar.json'
+    sidecar_fixture.write_text(json.dumps({
+        'description': 'Synthetic S3 prefix pairing a metadata document with the photo it names, beside a photo without one',
+        'connector': {
+            'kind': 'object_storage_prefix',
+            'config': {
+                'bucket': 'synthetic-prefix',
+                'prefix': 'wire/',
+                'region': 'us-east-1',
+                'endpoint': endpoint,
+                'checkpoint_mode': 'key',
+                'batch_size': 10,
+                'sidecars': {
+                    'patterns': ['wire/meta/**'],
+                    'reference_pattern': '<remoteContent[^>]*\\shref="([^"]+)"',
+                    'media_patterns': ['wire/photos/**'],
+                },
+            },
+        },
+        'credential': {'access_key_id': 'prefix-certify-key', 'secret_access_key': 'prefix-certify-secret'},
+        'max_pages': 5,
+        'expect': {
+            'pages': [
+                {'record_keys': ['photos/harbour.png', 'photos/lone.png'], 'more': False},
+            ],
+        },
+    }) + '\n')
     stopped = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopped.set())
-    print(key_fixture, ts_fixture, flush=True)
+    print(key_fixture, ts_fixture, sidecar_fixture, flush=True)
     stopped.wait()
     server.shutdown()
 

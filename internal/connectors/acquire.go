@@ -593,9 +593,14 @@ func (a Acquirer) submit(ctx context.Context, org string, rc runContext, item It
 	// Part metadata that would be lost when converted to a Blob command.
 	rawInput := len(item.Attachments) > 0 && (item.Manifest == nil || len(item.Manifest.Parts) == 0)
 	if rawInput {
-		at := item.Attachments[0]
-		if len(item.Attachments) != 1 || item.Manifest != nil && len(item.Manifest.Relations) != 0 || at.Key != "source" || at.Role != "source" || at.ParentKey != "" || len(at.Extensions) != 0 {
-			return 0, content.Receipt{}, fmt.Errorf("%w: attachment-only input requires one source attachment without relations, a parent or Part extensions", content.ErrUnsupported)
+		// Companions (Plugin API 0.26.0) are admitted here by shape only: the
+		// fetch page check already refused them from older connectors.
+		shapes := make([]content.RawInputAttachment, len(item.Attachments))
+		for i, at := range item.Attachments {
+			shapes[i] = content.RawInputAttachment{Key: at.Key, Role: at.Role, ParentKey: at.ParentKey, Extensions: len(at.Extensions) != 0}
+		}
+		if err := content.CheckRawInput(shapes, true); err != nil || item.Manifest != nil && len(item.Manifest.Relations) != 0 {
+			return 0, content.Receipt{}, fmt.Errorf("%w: attachment-only input requires one source attachment, then only companion attachments, without relations, a parent or Part extensions", content.ErrUnsupported)
 		}
 	}
 	if item.Manifest != nil && len(item.Manifest.Relations) > 0 {
@@ -611,6 +616,7 @@ func (a Acquirer) submit(ctx context.Context, org string, rc runContext, item It
 	}
 	key := KeyPrefix + content.StableID("item", inst.ID, item.RecordKey, revision)
 	manifest := item.Manifest
+	var companions []content.Part
 	var stored int64
 	if len(item.Attachments) > 0 {
 		// The key embeds the revision, so only this exact revision is skipped;
@@ -657,12 +663,14 @@ func (a Acquirer) submit(ctx context.Context, org string, rc runContext, item It
 		if rawInput {
 			// Submit the verified source Blob through the existing normalizer
 			// path; accepting it as a Manifest would bypass normalization.
+			// Companions travel beside it (ADR 0011).
 			item.Content, manifest = m.Parts[0].Content, nil
+			companions = m.Parts[1:]
 		} else {
 			manifest = &m
 		}
 	}
-	c := content.Command{ConnectorInstanceID: inst.ID, Key: key, Source: source, Revision: revision, Position: item.Position, Content: item.Content, Manifest: manifest, Extensions: item.Extensions, Provenance: map[string]any{"producer": inst.ID, "producer_version": inst.Kind + "/" + ConnectorVersion}}
+	c := content.Command{ConnectorInstanceID: inst.ID, Key: key, Source: source, Revision: revision, Position: item.Position, Content: item.Content, Manifest: manifest, Companions: companions, Extensions: item.Extensions, Provenance: map[string]any{"producer": inst.ID, "producer_version": inst.Kind + "/" + ConnectorVersion}}
 	if c.Manifest != nil {
 		c.Content = content.Text{Kind: "manifest"}
 	}

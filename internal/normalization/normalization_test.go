@@ -587,6 +587,9 @@ func TestOptionalRouteFallsBackToTheBuiltinTextPath(t *testing.T) {
 	f := optionalSetup(t, func(int) (int, any) {
 		return 422, map[string]any{"code": "bad_input", "message": "no", "retryable": false}
 	})
+	// The built-in path describes no Companion: it is published bare.
+	media := content.Part{Key: "media", Role: content.CompanionRole, Content: content.Text{Kind: "blob", BlobID: "blob_jpg", MediaType: "image/jpeg", BlobSHA256: content.Hash([]byte("pixels"))}}
+	f.repo.work.Command.Companions = []content.Part{media}
 	if err := f.service.Normalize(context.Background(), "org_a", "receipt_1"); err != nil {
 		t.Fatal(err)
 	}
@@ -595,7 +598,7 @@ func TestOptionalRouteFallsBackToTheBuiltinTextPath(t *testing.T) {
 		t.Fatalf("outcome %+v", got)
 	}
 	var m content.Manifest
-	if err := json.Unmarshal(f.blobs.objects[got.Manifest.Key], &m); err != nil || len(m.Parts) != 1 || m.Parts[0].Role != "body" || m.Parts[0].Content.Text != string(input) {
+	if err := json.Unmarshal(f.blobs.objects[got.Manifest.Key], &m); err != nil || len(m.Parts) != 2 || m.Parts[0].Role != "body" || m.Parts[0].Content.Text != string(input) || m.Parts[1].Key != media.Key || m.Parts[1].Content != media.Content {
 		t.Fatalf("fallback manifest %+v %v", m, err)
 	}
 	// Unavailability still retries on an optional route.

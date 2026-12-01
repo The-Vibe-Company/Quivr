@@ -45,6 +45,7 @@ const (
 	CodeAttachmentsUnsupported           = "attachments_unsupported"
 	CodeSubmissionConcurrencyUnsupported = "submission_concurrency_unsupported"
 	CodeAttachmentOnlyUnsupported        = "attachment_only_unsupported"
+	CodeCompanionsUnsupported            = "companions_unsupported"
 	CodeOrderedRecordsUnsupported        = "ordered_records_unsupported"
 	// CodeAttachmentTooLarge: an exact attachment size above the effective
 	// attachments.max_bytes.
@@ -194,6 +195,9 @@ func CheckConnectorOutput(ctx context.Context, raw []byte, requestCheckpoint jso
 		if len(item.Attachments) > 0 && json.Unmarshal(item.Content, &manifest) == nil && manifest.Kind == "manifest" && len(manifest.Parts) == 0 && !ResolveAPI(api).Speaks(FeatureConnectorAttachmentOnly) {
 			issues = append(issues, Issue{Code: CodeAttachmentOnlyUnsupported, Path: fmt.Sprintf("/items/%d/content/parts", index), Message: "attachment-only Manifests require Plugin API " + FeatureSince(FeatureConnectorAttachmentOnly)})
 		}
+		if hasCompanion(item.Attachments) && json.Unmarshal(item.Content, &manifest) == nil && manifest.Kind == "manifest" && len(manifest.Parts) == 0 && !ResolveAPI(api).Speaks(FeatureCompanionAttachments) {
+			issues = append(issues, Issue{Code: CodeCompanionsUnsupported, Path: fmt.Sprintf("/items/%d/attachments", index), Message: "companion attachments beside a source attachment require Plugin API " + FeatureSince(FeatureCompanionAttachments)})
+		}
 	}
 	issues = append(issues, pushStatusIssues(page.Push, m)...)
 	return append(issues, checkItems(ctx, page.Items, m, ordered && page.AllowRepeatedRecordKeys != nil && *page.AllowRepeatedRecordKeys)...)
@@ -263,9 +267,12 @@ func checkConnectorItem(ctx context.Context, item ConnectorItem, validator *decl
 			return &Issue{Code: CodeSchema, Path: "/content", Message: err.Error()}
 		}
 		if len(manifest.Parts) == 0 && len(item.Attachments) > 0 {
-			at := item.Attachments[0]
-			if len(item.Attachments) != 1 || len(manifest.Relations) != 0 || at.Key != "source" || at.Role != "source" || at.ParentKey != "" || len(at.Extensions) != 0 {
-				return &Issue{Code: CodeInvalidItem, Path: "/attachments", Message: "attachment-only input requires exactly one attachment with key and role source, no parent or Part extensions, and no relations"}
+			shapes := make([]content.RawInputAttachment, len(item.Attachments))
+			for i, at := range item.Attachments {
+				shapes[i] = content.RawInputAttachment{Key: at.Key, Role: at.Role, ParentKey: at.ParentKey, Extensions: len(at.Extensions) != 0}
+			}
+			if content.CheckRawInput(shapes, true) != nil || len(manifest.Relations) != 0 {
+				return &Issue{Code: CodeInvalidItem, Path: "/attachments", Message: fmt.Sprintf("attachment-only input requires one attachment with key and role source first, then at most %d attachments with role companion and their own keys (Plugin API 0.26.0), no parent or Part extensions, and no relations", content.MaxCompanions)}
 			}
 		}
 		declared := len(manifest.Parts)
@@ -300,6 +307,16 @@ func checkConnectorItem(ctx context.Context, item ConnectorItem, validator *decl
 		return &issue
 	}
 	return nil
+}
+
+// hasCompanion reports whether an item carries a companion attachment.
+func hasCompanion(attachments []ConnectorAttachment) bool {
+	for _, at := range attachments {
+		if at.Role == content.CompanionRole {
+			return true
+		}
+	}
+	return false
 }
 
 func attachmentSizeIssue(attachments []ConnectorAttachment, limit int64) *Issue {

@@ -25,6 +25,11 @@ type checkpoint struct {
 	LastModified   string `json:"last_modified,omitempty"`
 	ObjectsDone    int64  `json:"objects_done"`
 	ObjectsSkipped int64  `json:"objects_skipped"`
+	// Sidecar pairing: documents paired with or emitted without their media
+	// file, and documents waiting for it.
+	PairsDone      int64         `json:"pairs_done,omitempty"`
+	DocumentsAlone int64         `json:"documents_alone,omitempty"`
+	Pending        []pendingPair `json:"pending,omitempty"`
 }
 
 type objectRef struct {
@@ -181,6 +186,14 @@ func decodeCheckpoint(req *quivrplugin.FetchRequest, c prefixConfig) (checkpoint
 	if cp.LastKey != "" && !strings.HasPrefix(cp.LastKey, c.Prefix) {
 		return cp, time.Time{}, quivrplugin.SourceError("invalid_checkpoint", "checkpoint last_key is outside the configured prefix")
 	}
+	if cp.PairsDone < 0 || cp.DocumentsAlone < 0 || len(cp.Pending) > maxPending {
+		return cp, time.Time{}, quivrplugin.SourceError("invalid_checkpoint", "prefix checkpoint is invalid")
+	}
+	for _, w := range cp.Pending {
+		if _, err := time.Parse(time.RFC3339Nano, w.Since); err != nil || w.ETag == "" || !c.isDocument(w.Document) || !c.acceptsKey(w.Document) || !c.isMedia(w.Media) {
+			return cp, time.Time{}, quivrplugin.SourceError("invalid_checkpoint", "a pending sidecar of the checkpoint is invalid for this configuration")
+		}
+	}
 	var afterTime time.Time
 	if cp.LastModified != "" {
 		t, err := time.Parse(time.RFC3339Nano, cp.LastModified)
@@ -257,6 +270,15 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 	var cached int64
 	cut := "prefix_end"
 	processed := 0
+	pairs := &pairing{c: c, store: store, cp: &cp, now: req.Now, page: page, cache: newCache, cached: &cached, paired: map[string]bool{}}
+	if pairs.now.IsZero() {
+		pairs.now = time.Now()
+	}
+	if c.Sidecars != nil {
+		if err := pairs.resolvePending(ctx); err != nil {
+			return nil, err
+		}
+	}
 	for i, obj := range candidates {
 		if err := ctx.Err(); err != nil {
 			return nil, quivrplugin.TransientError("prefix_cancelled", "prefix listing was interrupted")
@@ -277,7 +299,19 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 			processed = i + 1
 			continue
 		}
-		if len(page.Items) > 0 && cached+obj.Size > maxPageBytes {
+		if pairs.paired[obj.Key] {
+			// Attached to a document of this page already.
+			cp.ObjectsSkipped++
+			advanceCheckpoint(&cp, c.CheckpointMode, obj)
+			processed = i + 1
+			continue
+		}
+		reserve := int64(0)
+		if c.isDocument(obj.Key) {
+			// Room for the media file the document may attach.
+			reserve = c.MaxObjectBytes
+		}
+		if len(page.Items) > 0 && cached+obj.Size+reserve > maxPageBytes {
 			cut = "page_bytes"
 			break
 		}
@@ -331,6 +365,17 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 			processed = i + 1
 			continue
 		}
+		if c.isDocument(obj.Key) {
+			handled, err := pairs.document(ctx, object{key: obj.Key, etag: obj.ETag, mediaType: mt, data: data})
+			if err != nil {
+				return nil, err
+			}
+			if handled {
+				advanceCheckpoint(&cp, c.CheckpointMode, obj)
+				processed = i + 1
+				continue
+			}
+		}
 		recordKey, pos, err := c.identity(obj.Key, cp.ObjectsDone+1)
 		if err != nil {
 			return nil, err
@@ -378,6 +423,11 @@ func (p *PrefixConnector) Fetch(ctx context.Context, req *quivrplugin.FetchReque
 		"page_items":      len(page.Items),
 		"page_bytes":      cached,
 		"page_cut":        cut,
+	}
+	if c.Sidecars != nil {
+		page.Diagnostics["pairs_done"] = cp.PairsDone
+		page.Diagnostics["documents_alone"] = cp.DocumentsAlone
+		page.Diagnostics["documents_waiting"] = len(cp.Pending)
 	}
 
 	session.mu.Lock()

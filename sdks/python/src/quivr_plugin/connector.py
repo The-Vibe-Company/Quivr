@@ -237,6 +237,15 @@ def _extensions_problems(manifest: LoadedManifest, extensions: Any, prefix: str)
     return problems
 
 
+# MAX_COMPANIONS bounds the companion attachments that may follow the source
+# attachment of raw input (Plugin API 0.26.0).
+MAX_COMPANIONS = 4
+
+
+def _api(version: str) -> tuple[int, ...]:
+    return tuple(map(int, version.split(".")))
+
+
 def _manifest_problems(manifest: LoadedManifest, content: dict[str, Any], prefix: str,
                        attachments: list[dict[str, Any]]) -> list[str]:
     """Apply the engine's structural Manifest checks to a connector item.
@@ -251,11 +260,17 @@ def _manifest_problems(manifest: LoadedManifest, content: dict[str, Any], prefix
     if not parts and not attachments:
         problems.append(f"{prefix}/parts: the Manifest needs at least one Part or attachment")
     if not parts and attachments:
-        attachment = attachments[0]
-        if (len(attachments) != 1 or content.get("relations") or attachment.get("key") != "source"
-                or attachment.get("role") != "source" or attachment.get("parent_key")
-                or attachment.get("extensions")):
-            problems.append(f"{prefix}: attachment-only input requires exactly one attachment with key and role source, no parent or Part extensions, and no relations")
+        attachment, companions = attachments[0], attachments[1:]
+        keys_seen = {"source"}
+        shaped = not (content.get("relations") or attachment.get("key") != "source"
+                      or attachment.get("role") != "source" or len(companions) > MAX_COMPANIONS)
+        for companion in companions:
+            shaped = shaped and companion.get("role") == "companion" and companion.get("key") not in keys_seen
+            keys_seen.add(companion.get("key"))
+        if not shaped or any(a.get("parent_key") or a.get("extensions") for a in attachments):
+            problems.append(f"{prefix}: attachment-only input requires one attachment with key and role source first, then at most {MAX_COMPANIONS} attachments with role companion and their own keys, no parent or Part extensions, and no relations")
+        elif companions and _api(manifest.plugin_api) < _api(FEATURE_SINCE["companion_attachments"]):
+            problems.append(f"{prefix}/attachments: companion attachments require Plugin API " + FEATURE_SINCE["companion_attachments"])
     if not parts and attachments and tuple(map(int, manifest.plugin_api.split("."))) < tuple(map(int, FEATURE_SINCE["connector_attachment_only"].split("."))):
         problems.append(f"{prefix}/parts: attachment-only Manifests require Plugin API " + FEATURE_SINCE["connector_attachment_only"])
     if len(parts) + len(attachments) > 256:

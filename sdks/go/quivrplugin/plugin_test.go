@@ -257,6 +257,37 @@ func TestTypedPageCarriesNewConnectorFieldsOnSupportedAPI(t *testing.T) {
 			}
 		})
 	}
+	// A companion beside the source needs Plugin API 0.26.0, and is encoded there.
+	raw, err = os.ReadFile(filepath.Join(fixtures, "responses/connector/attachment-only-companion.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var companion pageJSON
+	if err := json.Unmarshal(raw, &companion); err != nil {
+		t.Fatal(err)
+	}
+	if _, problem := plugin.encodePage(&Page{AllowRepeatedRecordKeys: true, Items: companion.Items}); !strings.Contains(problem, "require Plugin API 0.26.0") {
+		t.Fatalf("a 0.15 plugin encoded a companion attachment: %q", problem)
+	}
+	current := strings.Replace(string(readFile(t, path)), `plugin_api: ">=0.15.0 <0.16.0"`, `plugin_api: ">=0.26.0 <0.27.0"`, 1)
+	if err := os.WriteFile(path, []byte(current), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if plugin, err = New(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, problem := plugin.encodePage(&Page{Items: companion.Items}); problem != "" {
+		t.Fatalf("a 0.26 plugin refused a companion attachment: %q", problem)
+	}
+}
+
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
 }
 
 func TestFetchOrderedRecordFlagIsOptionalVersionGatedAndStillValidatesItems(t *testing.T) {

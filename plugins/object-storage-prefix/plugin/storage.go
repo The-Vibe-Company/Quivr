@@ -211,10 +211,19 @@ func (s *storage) listAfterTimestamp(ctx context.Context, afterTime time.Time, a
 }
 
 func (s *storage) get(ctx context.Context, key, etag string, maxBytes int64) ([]byte, string, error) {
+	data, contentType, _, err := s.read(ctx, key, etag, maxBytes)
+	return data, contentType, err
+}
+
+// read is get that also returns the ETag; an empty etag reads the current
+// object without a precondition.
+func (s *storage) read(ctx context.Context, key, etag string, maxBytes int64) ([]byte, string, string, error) {
 	in := &s3.GetObjectInput{
-		Bucket:  aws.String(s.cfg.Bucket),
-		Key:     aws.String(key),
-		IfMatch: aws.String(etag),
+		Bucket: aws.String(s.cfg.Bucket),
+		Key:    aws.String(key),
+	}
+	if etag != "" {
+		in.IfMatch = aws.String(etag)
 	}
 	p, err := s.client.GetObject(ctx, in)
 	if err != nil {
@@ -222,25 +231,32 @@ func (s *storage) get(ctx context.Context, key, etag string, maxBytes int64) ([]
 		if errors.As(err, &api) {
 			switch api.ErrorCode() {
 			case "NoSuchKey", "NotFound":
-				return nil, "", errObjectMissing
+				return nil, "", "", errObjectMissing
 			case "PreconditionFailed":
-				return nil, "", errObjectChanged
+				return nil, "", "", errObjectChanged
 			}
 		}
-		return nil, "", storageError(err)
+		return nil, "", "", storageError(err)
 	}
 	defer p.Body.Close()
-	if gotETag := aws.ToString(p.ETag); gotETag != "" && gotETag != etag {
-		return nil, "", errObjectChanged
+	gotETag := aws.ToString(p.ETag)
+	if etag != "" && gotETag != "" && gotETag != etag {
+		return nil, "", "", errObjectChanged
+	}
+	if etag == "" && (gotETag == "" || len(gotETag) > 256) {
+		return nil, "", "", quivrplugin.SourceError("unsupported_object_identity", "object storage returned no usable ETag")
+	}
+	if etag != "" {
+		gotETag = etag
 	}
 	data, err := io.ReadAll(io.LimitReader(p.Body, maxBytes+1))
 	if err != nil {
-		return nil, "", quivrplugin.TransientError("storage_unavailable", "object download did not complete")
+		return nil, "", "", quivrplugin.TransientError("storage_unavailable", "object download did not complete")
 	}
 	if int64(len(data)) > maxBytes {
-		return nil, "", errObjectTooLarge
+		return nil, "", "", errObjectTooLarge
 	}
-	return data, aws.ToString(p.ContentType), nil
+	return data, aws.ToString(p.ContentType), gotETag, nil
 }
 
 func (s *storage) close() { s.transport.CloseIdleConnections() }

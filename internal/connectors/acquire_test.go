@@ -771,8 +771,18 @@ func TestAttachmentOnlyInputSubmitsAVerifiedSourceBlob(t *testing.T) {
 		name         string
 		change       func(*Item)
 		reject, skip bool
+		companion    bool
 	}{
 		{name: "source blob"},
+		{name: "companion beside the source", companion: true, change: func(item *Item) {
+			item.Attachments = append(item.Attachments, Attachment{Key: "media", Role: content.CompanionRole, MediaType: "image/jpeg", Ref: "raw:media"})
+		}},
+		{name: "companion comes after the source", reject: true, change: func(item *Item) {
+			item.Attachments = append([]Attachment{{Key: "media", Role: content.CompanionRole, MediaType: "image/jpeg", Ref: "raw:media"}}, item.Attachments...)
+		}},
+		{name: "companion parent cannot be lost", reject: true, change: func(item *Item) {
+			item.Attachments = append(item.Attachments, Attachment{Key: "media", ParentKey: "source", Role: content.CompanionRole, MediaType: "image/jpeg", Ref: "raw:media"})
+		}},
 		{name: "multiple sources", reject: true, change: func(item *Item) {
 			at := item.Attachments[0]
 			at.Key = "other"
@@ -802,6 +812,7 @@ func TestAttachmentOnlyInputSubmitsAVerifiedSourceBlob(t *testing.T) {
 			}
 			a, runs, ingest, src := exchangingAcquirer(t, func() []Item { return []Item{item} })
 			src.bytes["raw:member"] = sourceBytes
+			src.bytes["raw:media"] = "jpeg pixels"
 			if tc.skip {
 				src.skip = &AttachmentDescription{Skip: "source_not_available"}
 				item.Attachments[0].SHA256 = ""
@@ -824,6 +835,14 @@ func TestAttachmentOnlyInputSubmitsAVerifiedSourceBlob(t *testing.T) {
 			command := ingest.accepted[0]
 			if command.Content.Kind != "blob" || command.Content.MediaType != "application/xml" || command.Manifest != nil || src.storage.blobs[command.Content.BlobID] != sourceBytes {
 				t.Fatalf("normalizer did not receive the verified source Blob: command=%+v verified bytes=%v", command, src.storage.blobs)
+			}
+			if got := len(command.Companions); got != map[bool]int{false: 0, true: 1}[tc.companion] {
+				t.Fatalf("companions %+v", command.Companions)
+			} else if got == 1 {
+				p := command.Companions[0]
+				if p.Key != "media" || p.Role != content.CompanionRole || p.Content.Kind != "blob" || p.Content.MediaType != "image/jpeg" || src.storage.blobs[p.Content.BlobID] != "jpeg pixels" {
+					t.Fatalf("companion %+v is not the verified Blob of the media file", p)
+				}
 			}
 			if command.Source != (content.Source{CorpusID: "corpus_1", Namespace: "wire", RecordKey: "document.xml"}) || command.Revision != "revision-1" || command.Position != "3" || !IsConnectorKey(command.Key) {
 				t.Fatalf("source identity lost: %+v", command)
