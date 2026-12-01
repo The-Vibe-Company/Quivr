@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
@@ -248,67 +249,59 @@ const stageEnrichLatency = 100 * stageRunLatency
 
 // Stage 1 must keep admitting receipts while Stage 2 cannot finish.
 func TestStage1NotBlockedByStage2(t *testing.T) {
-	const receipts = 64
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	var suite testsuite.WorkflowTestSuite
-	env := suite.NewTestWorkflowEnvironment()
-	env.SetTestTimeout(10 * time.Second)
-	env.SetWorkerOptions(worker.Options{BackgroundActivityContext: ctx})
-	enrichment := &heldEnrichment{
-		stageSteps: &stageSteps{enriched: map[string]bool{}, released: map[string]bool{}},
-		started:    make(chan struct{}),
-		release:    make(chan struct{}),
-		ready:      make(chan string, receipts),
-	}
-	registerIngestionBatches(env, enrichment, enrichment)
-	batch := content.DispatchBatch{ID: "batch", WorkQueue: workqueue.Live}
-	for i := range receipts {
-		batch.Receipts = append(batch.Receipts, content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)})
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		env.ExecuteWorkflow(ingestionBatchWorkflow, batch)
-	}()
-	release := sync.OnceFunc(func() { close(enrichment.release) })
-	defer func() {
-		select {
-		case <-done:
-		default:
-			env.CancelWorkflow()
-			cancel()
-			release()
-			<-done
+	synctest.Test(t, func(t *testing.T) {
+		const receipts = 64
+		var suite testsuite.WorkflowTestSuite
+		suite.SetLogger(sdklog.NewStructuredLogger(slog.New(slog.DiscardHandler)))
+		env := suite.NewTestWorkflowEnvironment()
+		enrichment := &heldEnrichment{
+			stageSteps: &stageSteps{enriched: map[string]bool{}, released: map[string]bool{}},
+			started:    make(chan struct{}),
+			release:    make(chan struct{}),
+			ready:      make(chan string, receipts),
 		}
-	}()
-
-	seen := make(map[string]bool, receipts)
-	for range receipts {
-		select {
-		case id := <-enrichment.ready:
+		registerIngestionBatches(env, enrichment, enrichment)
+		batch := content.DispatchBatch{ID: "batch", WorkQueue: workqueue.Live}
+		for i := range receipts {
+			batch.Receipts = append(batch.Receipts, content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)})
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			env.ExecuteWorkflow(ingestionBatchWorkflow, batch)
+		}()
+		// Let every runnable receipt advance while enrichment is held. If
+		// enrichment owns Stage-1 slots, the remaining receipts cannot run.
+		synctest.Wait()
+		seen := make(map[string]bool, receipts)
+		for len(enrichment.ready) > 0 {
+			id := <-enrichment.ready
 			if seen[id] {
-				t.Fatalf("receipt %s ran twice", id)
+				t.Errorf("receipt %s ran twice", id)
 			}
 			seen[id] = true
-		case <-done:
-			t.Fatalf("batch finished before enrichment was released: %v", env.GetWorkflowError())
-		case <-ctx.Done():
-			t.Fatalf("only %d/%d receipts reached retrieval readiness while enrichment was held", len(seen), receipts)
 		}
-	}
+		if len(seen) != receipts {
+			t.Errorf("only %d/%d receipts reached retrieval readiness while enrichment was held", len(seen), receipts)
+		}
+		select {
+		case <-done:
+			t.Errorf("batch finished before enrichment was released: %v", env.GetWorkflowError())
+		default:
+		}
 
-	release()
-	<-done
-	if err := env.GetWorkflowError(); err != nil {
-		t.Fatal(err)
-	}
-	if len(enrichment.enriched) != receipts || len(enrichment.released) != receipts || len(enrichment.violations) != 0 {
-		t.Fatalf("enriched %d, released %d, violations %v", len(enrichment.enriched), len(enrichment.released), enrichment.violations)
-	}
-	if enrichment.peakEnrich > ingestionEnrichConcurrency {
-		t.Fatalf("peak concurrent enrichment %d exceeds its bound %d", enrichment.peakEnrich, ingestionEnrichConcurrency)
-	}
+		close(enrichment.release)
+		<-done
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatal(err)
+		}
+		if len(enrichment.enriched) != receipts || len(enrichment.released) != receipts || len(enrichment.violations) != 0 {
+			t.Fatalf("enriched %d, released %d, violations %v", len(enrichment.enriched), len(enrichment.released), enrichment.violations)
+		}
+		if enrichment.peakEnrich > ingestionEnrichConcurrency {
+			t.Fatalf("peak concurrent enrichment %d exceeds its bound %d", enrichment.peakEnrich, ingestionEnrichConcurrency)
+		}
+	})
 }
 
 type heldEnrichment struct {
