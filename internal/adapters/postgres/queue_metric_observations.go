@@ -53,9 +53,7 @@ const lockQueueMetricStripesSQL = `
 const reconcileQueueMetricKeysSQL = `
  WITH mode AS MATERIALIZED (SELECT ` + parallelJournalSQL + ` AS parallel),
  keys AS MATERIALIZED (SELECT k.source,k.org,k.work_id,k.sequence FROM (` + queueMetricKeyArraysSQL + `) k CROSS JOIN mode WHERE NOT mode.parallel),
- ` + reconcileQueueMetricMembershipSQL
-
-const reconcileQueueMetricMembershipSQL = `desired AS MATERIALIZED (
+ desired AS MATERIALIZED (
   SELECT k.source,k.org,k.work_id,k.sequence,r.record_id,r.accepted_at AS admitted_at,false AS erroring
   FROM keys k
   JOIN LATERAL (

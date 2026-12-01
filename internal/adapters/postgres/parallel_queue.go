@@ -213,13 +213,23 @@ func reconcileParallelQueueRecords(ctx context.Context, tx pgx.Tx, dirty []paral
 		return err
 	}
 
-	// Keep these as separate statements in one exchange. The observation reads
-	// need fresh READ COMMITTED snapshots after the aggregate locks, and each
-	// statement sees the preceding updates before the revision is acknowledged.
+	// Use separate statements in the same exchange so each observation reads
+	// a fresh snapshot after the locks and sees the preceding updates.
+	observations := &pgx.Batch{}
+	queueRecordCanonicalObservations(observations, orgs, records, true)
+	observations.Queue(forceParallelQueueSQL(queueRecordObservationSQL[2]), orgs, records)
+	if err := tx.SendBatch(ctx, observations).Close(); err != nil {
+		return err
+	}
+
+	metricKeys, err := collectParallelQueueMetricKeys(ctx, tx, orgs, records)
+	if err != nil {
+		return err
+	}
 	batch := &pgx.Batch{}
-	queueRecordCanonicalObservations(batch, orgs, records, true)
-	batch.Queue(forceParallelQueueSQL(queueRecordObservationSQL[2]), orgs, records)
-	batch.Queue(reconcileParallelQueueMetricsSQL, orgs, records)
+	if len(metricKeys) > 0 {
+		batch.Queue(forceParallelQueueSQL(reconcileQueueMetricKeysSQL), parallelQueueMetricArgs(metricKeys)...)
+	}
 	queueCorpusRecordObservations(batch, orgs, records)
 
 	ackOrgs := make([]string, 0, len(dirty))
@@ -293,9 +303,10 @@ func lockParallelQueueAggregates(ctx context.Context, tx pgx.Tx, organizations [
 
 // Only pending receipts/intents can enter the metric, and prior memberships
 // supply the keys to remove. The partial indexes avoid walking terminal history.
-const reconcileParallelQueueMetricsSQL = `WITH targets AS MATERIALIZED (
+func collectParallelQueueMetricKeys(ctx context.Context, tx pgx.Tx, organizations, records []string) ([]queueMetricKey, error) {
+	rows, err := tx.Query(ctx, `WITH targets AS MATERIALIZED (
  SELECT DISTINCT organization,record_id FROM unnest($1::text[],$2::text[]) keys(organization,record_id)
-), candidate_keys AS (
+), keys AS (
  SELECT 'ingestion'::text AS source,r.organization,r.id AS work_id,0::bigint AS sequence
  FROM targets t JOIN ingestion_receipts r ON (r.organization,r.record_id)=(t.organization,t.record_id) AND r.state='pending'
  UNION ALL
@@ -312,6 +323,31 @@ const reconcileParallelQueueMetricsSQL = `WITH targets AS MATERIALIZED (
   SELECT source,organization,work_id,sequence FROM queue_metric_items
   WHERE (source,organization,record_id)=(sources.source,t.organization,t.record_id) OFFSET 0
  ) i ON true
-), keys AS MATERIALIZED (
- SELECT DISTINCT source,organization AS org,work_id,sequence FROM candidate_keys
- ), ` + reconcileQueueMetricMembershipSQL
+)
+ SELECT DISTINCT source,organization,work_id,sequence FROM keys
+ ORDER BY source,organization,work_id,sequence`, organizations, records)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make([]queueMetricKey, 0)
+	for rows.Next() {
+		var key queueMetricKey
+		if err = rows.Scan(&key.source, &key.org, &key.id, &key.sequence); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	return keys, rows.Err()
+}
+
+func parallelQueueMetricArgs(keys []queueMetricKey) []any {
+	sources := make([]string, len(keys))
+	orgs := make([]string, len(keys))
+	ids := make([]string, len(keys))
+	sequences := make([]int64, len(keys))
+	for i, key := range keys {
+		sources[i], orgs[i], ids[i], sequences[i] = key.source, key.org, key.id, key.sequence
+	}
+	return []any{sources, orgs, ids, sequences}
+}
