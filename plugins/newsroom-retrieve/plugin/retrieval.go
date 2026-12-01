@@ -130,6 +130,7 @@ type configuration struct {
 	RelevanceCutoffConf    float64  `json:"relevance_cutoff_conf"`
 	RelevanceCutoffMinKeep int      `json:"relevance_cutoff_min_keep"`
 	RelevanceCutoffFill    bool     `json:"relevance_cutoff_fill"`
+	RelevanceFillMinPrefix int      `json:"relevance_fill_min_prefix"`
 	RelevanceFillMinScore  *float64 `json:"relevance_fill_min_score"`
 	TailDropGap            float64  `json:"tail_drop_gap"`
 
@@ -433,6 +434,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	}
 	if cfg.RelevanceFillMinScore != nil && !(*cfg.RelevanceFillMinScore >= -30 && *cfg.RelevanceFillMinScore <= 30) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "relevance_fill_min_score must be between -30 and 30")
+	}
+	if cfg.RelevanceFillMinPrefix < 0 || cfg.RelevanceFillMinPrefix > maxCandidates {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "relevance_fill_min_prefix must be between 0 and 400")
 	}
 	if cfg.RerankMultimodalDepthPolicy == "" {
 		cfg.RerankMultimodalDepthPolicy = multimodalDepthFixed

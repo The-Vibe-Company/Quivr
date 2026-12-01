@@ -450,6 +450,12 @@ configuration:
         type: boolean
         default: false
         description: Opt in to filling a shortened deep result up to the requested limit with remaining candidates from the returned fast page, in fast order. Preserves the surviving deep prefix and leaves empty results empty.
+      relevance_fill_min_prefix:
+        type: integer
+        minimum: 0
+        maximum: 400
+        default: 0
+        description: Minimum number of surviving deep Records required for cutoff fill. 0 disables the prefix gate.
       relevance_fill_min_score:
         type: number
         minimum: -30

@@ -609,6 +609,9 @@ func finalizeDeepCutoffsWithVLM(
 }
 
 func (cfg configuration) gateFillPage(eligible, fastPage []*recordBundle) []*recordBundle {
+	if len(eligible) < cfg.RelevanceFillMinPrefix {
+		return nil
+	}
 	if cfg.RelevanceFillMinScore != nil && len(eligible) > 0 {
 		top := eligible[0]
 		if !top.HasRerankScore || top.RerankScore < *cfg.RelevanceFillMinScore {

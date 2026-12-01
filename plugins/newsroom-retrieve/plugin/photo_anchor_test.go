@@ -115,7 +115,7 @@ func TestAnchoredPhotoRerankComposition(t *testing.T) {
 			if len(prefix) == 0 || len(prefix) >= count {
 				t.Fatalf("composition fixture needs a short anchored result, got %v", prefix)
 			}
-			cutoffReq.Configuration = json.RawMessage(cutoff + `,"relevance_cutoff_fill":true,"relevance_fill_min_score":-30}`)
+			cutoffReq.Configuration = json.RawMessage(cutoff + `,"relevance_cutoff_fill":true,"relevance_fill_min_prefix":1,"relevance_fill_min_score":-30}`)
 			want := append(slices.Clone(prefix), slices.DeleteFunc(slices.Clone(fast), func(id string) bool {
 				return slices.Contains(prefix, id)
 			})...)
