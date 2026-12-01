@@ -636,6 +636,10 @@ configuration:
         type: boolean
         default: false
         description: Opt-in aspect verification on VLM requests (false keeps the request body byte-identical; endpoints older than aspect verification reject the key). When true, an "<entity> <descriptor>" query sends its aspects, derived with casing evidence from the whole rerank window, with the aspect_verify opt-in (honoured when the endpoint's MM_ASPECT_VERIFY ceiling allows it), and the conditional VLM skip never applies to it. Deploy the endpoint first.
+      rerank_photo_constraint_verification:
+        type: boolean
+        default: false
+        description: Add subject and modifier VLM checks for up to eight captioned photos when a query explicitly combines visual constraints. A failed check preserves the original VLM result. Uses the existing endpoint request format.
       visual_regions:
         type: array
         minItems: 1

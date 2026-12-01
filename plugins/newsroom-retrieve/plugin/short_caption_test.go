@@ -2,6 +2,7 @@ package plugin
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -707,7 +708,7 @@ func TestMultimodalAspectsUseTheRerankWindowAsEvidence(t *testing.T) {
 // is confident; weak and short captions are flagged and bridged image-only;
 // the captionless strong visual match survives the cutoffs and junk does not.
 func TestAllKnobsOnComposition(t *testing.T) {
-	const query = "Lena Varga portrait"
+	const query = "lena varga portrait in a studio"
 	long := "Singer Lena Varga poses for a portrait in her studio, photographed for the spring culture supplement."
 	unrelated := "Fishermen mend their nets on the quay at dawn before the ferry leaves for the islands today."
 	for _, space := range []string{"logit", "prob"} {
@@ -734,10 +735,13 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				"rerank_top_k":20,"rerank_multimodal_top_k":20,"rerank_parallel_requests":1,"rerank_band_start":0,"rerank_band_end":0,
 				"dense_view_mode":"none","lexical_view_mode":"none",
 				"rerank_multimodal_weak_caption":true,"rerank_multimodal_aspects":true,
+				"rerank_photo_constraint_verification":true,"entity_gate_skip_lowercase":true,
 				"rerank_multimodal_depth_policy":"disagreement","rerank_multimodal_rescue_floor":0.45,
 				"visual_reserve_k":6,"rerank_visual_protect_tau":1.0,"rerank_visual_protect":0.65,"rerank_visual_protect_source":"visual_only",
 				"rerank_photo_rich_runes":140,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":-30,"abstention_logit_floor":-2.0,
-				"genre_prior_weight":0.6,"entity_gate_strength":1.0,"split_visual_joint_buckets":true%s%s}`,
+				"rerank_query_snippets":true,"rerank_metadata_header":true,
+				"genre_prior_weight":0.6,"entity_gate_strength":1.0,"entity_gate_mode":"multi","entity_gate_proximity":0.35,
+				"split_visual_joint_buckets":true%s%s}`,
 				tei.srv.URL, mm.srv.URL, space, gap, championShortCaption)
 			mkPhoto := func(idx int, vis float64, caption string) quivrplugin.Candidate {
 				id := fmt.Sprintf("P%03d", idx)
@@ -800,8 +804,8 @@ func TestAllKnobsOnComposition(t *testing.T) {
 			if again := run(); !reflect.DeepEqual(again, got) {
 				t.Fatalf("non-deterministic ranking: %v vs %v", got, again)
 			}
-			if mm.calls() != 2 {
-				t.Fatalf("aspects are requested: the VLM must run on every search (calls=%d)", mm.calls())
+			if mm.calls() != 6 {
+				t.Fatalf("expected the full-query VLM and both checks on each search, got %d calls", mm.calls())
 			}
 			body := mm.bodies[0]
 			if _, ok := body["aspects"]; !ok {
@@ -815,6 +819,22 @@ func TestAllKnobsOnComposition(t *testing.T) {
 			}
 			if weak != 3 { // "Lena Varga." (short), captionless, "Market stalls." (short + generic)
 				t.Fatalf("weak_caption flags = %d, want 3: %v", weak, body["documents"])
+			}
+			captionlessImage := base64.StdEncoding.EncodeToString(visCands[2].Thumbnail.Data)
+			for i, instruction := range photoConstraintInstructions {
+				check := mm.bodies[i+1]
+				if check["query"] != query || check["instruction"] != instruction {
+					t.Fatalf("verifier did not use the full query and its own instruction: %v", check)
+				}
+				docs := check["documents"].([]any)
+				if len(docs) != len(visCands)-1 {
+					t.Fatalf("verifier received %d photos, want %d", len(docs), len(visCands)-1)
+				}
+				for _, doc := range docs {
+					if doc.(map[string]any)["image_base64"] == captionlessImage {
+						t.Fatal("verifier received the captionless photo")
+					}
+				}
 			}
 			set := map[string]bool{}
 			for _, id := range got {

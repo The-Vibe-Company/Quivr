@@ -151,6 +151,8 @@ type configuration struct {
 	// byte-identical for endpoints that reject unknown keys).
 	RerankMultimodalWeakCaption bool `json:"rerank_multimodal_weak_caption"`
 	RerankMultimodalAspects     bool `json:"rerank_multimodal_aspects"`
+	// Extra VLM checks for captioned photos on explicitly compositional queries.
+	RerankPhotoConstraintVerification bool `json:"rerank_photo_constraint_verification"`
 	// Short-caption image-only routing, image-only bridge, VLM/text blend and
 	// captionless VLM weight (opt-in; see short_caption.go).
 	RerankMultimodalShortCapIORunes      int      `json:"rerank_multimodal_short_cap_io_runes"`
@@ -1833,6 +1835,14 @@ func (r retriever) applyDeepRerankWithState(
 					vlmScored[b] = true
 				}
 				vlmImageOnly = mmRes.imageOnly
+			}
+			meta.Requests += mmRes.verificationRequests
+			if mmRes.verificationErr != nil {
+				meta.MultimodalFallback = "error"
+				if errors.Is(mmRes.verificationErr, errMultimodalTimeout) {
+					meta.MultimodalFallback = "timeout"
+				}
+				mmTag = "mm_fallback=" + meta.MultimodalFallback
 			}
 		}
 	}

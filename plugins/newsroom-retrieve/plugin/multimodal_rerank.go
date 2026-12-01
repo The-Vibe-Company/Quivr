@@ -169,6 +169,10 @@ type multimodalResult struct {
 	margins   map[*recordBundle]float64
 	imageOnly map[*recordBundle]bool
 	err       error
+
+	constraintPenalties  map[*recordBundle]float64
+	verificationRequests int
+	verificationErr      error
 }
 
 // startMultimodalRerank scores photos on the VLM endpoint in the background,
@@ -198,7 +202,11 @@ func (r retriever) startMultimodalRerank(ctx context.Context, cfg configuration,
 				imgOnly[b] = true
 			}
 		}
-		ch <- multimodalResult{margins: out, imageOnly: imgOnly}
+		result := multimodalResult{margins: out, imageOnly: imgOnly}
+		if cfg.RerankPhotoConstraintVerification && hasExplicitPhotoConstraints(query) {
+			result.constraintPenalties, result.verificationRequests, result.verificationErr = r.verifyPhotoConstraints(callCtx, cfg, query, photos)
+		}
+		ch <- result
 	}()
 	return ch
 }
@@ -409,7 +417,7 @@ func decodeMultimodalModes(raw []byte, n int) []string {
 // Every replaced photo is marked MultimodalScored.
 func applyMultimodalResult(cfg configuration, scored []*recordBundle, scores []float64, res multimodalResult) int {
 	margins := res.margins
-	n := overlayMultimodalMargins(cfg, scored, scores, margins, res.imageOnly)
+	n := overlayMultimodalMargins(cfg, scored, scores, res)
 	if n > 0 {
 		for _, b := range scored {
 			if _, ok := margins[b]; ok {
@@ -420,7 +428,8 @@ func applyMultimodalResult(cfg configuration, scored []*recordBundle, scores []f
 	return n
 }
 
-func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, margins map[*recordBundle]float64, imageOnly map[*recordBundle]bool) int {
+func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores []float64, res multimodalResult) int {
+	margins, imageOnly, penalties := res.margins, res.imageOnly, res.constraintPenalties
 	if len(margins) == 0 || len(scored) != len(scores) {
 		return 0
 	}
@@ -442,11 +451,12 @@ func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores 
 	if cfg.multimodalBridgeEnabled() {
 		for _, i := range idx {
 			b := scored[i]
+			margin := margins[b] - penalties[b]
 			if imageOnly[b] && cfg.multimodalIOBridgeEnabled() {
-				scores[i] = cfg.RerankMultimodalIOScale*margins[b] + cfg.RerankMultimodalIOBias
+				scores[i] = cfg.RerankMultimodalIOScale*margin + cfg.RerankMultimodalIOBias
 				continue
 			}
-			bridged := cfg.RerankMultimodalScale*margins[b] + cfg.RerankMultimodalBias
+			bridged := cfg.RerankMultimodalScale*margin + cfg.RerankMultimodalBias
 			if cfg.multimodalBlendEnabled() && !imageOnly[b] {
 				bridged = cfg.RerankMultimodalAlpha*bridged + (1-cfg.RerankMultimodalAlpha)*scores[i]
 			}
@@ -456,7 +466,8 @@ func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores 
 	}
 	if len(idx) == len(scored) && cfg.RerankScoreSpace == "logit" {
 		for _, i := range idx {
-			scores[i] = margins[scored[i]]
+			b := scored[i]
+			scores[i] = margins[b] - penalties[b]
 		}
 		return len(idx)
 	}
@@ -476,7 +487,9 @@ func overlayMultimodalMargins(cfg configuration, scored []*recordBundle, scores 
 		tSD = vSD // the text model could not separate them: keep the VLM's own spread
 	}
 	for j, i := range idx {
-		scores[i] = tMean + tSD*(vlm[j]-vMean)/vSD
+		// Anchor the mapping on the original VLM distribution so verification
+		// cannot change the mapped scores of other photos in this window.
+		scores[i] = tMean + tSD*(vlm[j]-vMean-penalties[scored[i]])/vSD
 	}
 	return len(idx)
 }
