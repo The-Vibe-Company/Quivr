@@ -522,10 +522,10 @@ configuration:
         maximum: 2
         default: 0
         description: With entity_gate_mode "multi", the extra penalty (in units of entity_gate_strength) for a Record that does not hold adjacent query terms within 3 content tokens of each other, scaled by the share of such pairs it breaks; pairs every or no Record holds are ignored. 0 disables it.
-      entity_gate_skip_lowercase:
+      entity_gate_skip_descriptive:
         type: boolean
         default: false
-        description: Skip term and proximity penalties on queries without uppercase letters.
+        description: Skip term and proximity penalties on lowercase queries and on sentence-case queries whose leading capital has no supporting named-entity casing in the rerank window.
       near_dup_jaccard:
         type: number
         minimum: 0

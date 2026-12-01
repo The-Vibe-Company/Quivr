@@ -736,7 +736,7 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				"dense_view_mode":"none","lexical_view_mode":"none",
 				"rerank_multimodal_instruction":"Judge the entire photo query.",
 				"rerank_multimodal_weak_caption":true,"rerank_multimodal_aspects":true,
-				"rerank_photo_constraint_verification":true,"entity_gate_skip_lowercase":true,
+				"rerank_photo_constraint_verification":true,"entity_gate_skip_descriptive":true,
 				"rerank_multimodal_depth_policy":"disagreement","rerank_multimodal_rescue_floor":0.45,
 				"visual_reserve_k":6,"rerank_visual_protect_tau":1.0,"rerank_visual_protect":0.65,"rerank_visual_protect_source":"visual_only",
 				"rerank_photo_rich_runes":140,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":-30,"abstention_logit_floor":-2.0,

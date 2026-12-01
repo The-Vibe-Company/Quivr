@@ -232,13 +232,39 @@ func bundleEvidenceText(b *recordBundle) string {
 // entityGate returns the configured entity gate penalties of the reranked
 // head (nil when the gate does not apply).
 func (c configuration) entityGate(query string, head []*recordBundle) []float64 {
-	if c.EntityGateSkipLowercase && strings.IndexFunc(query, unicode.IsUpper) < 0 {
+	if c.EntityGateSkipDescriptive && c.EntityGateStrength > 0 && !entityGateHasName(query, head) {
 		return nil
 	}
 	if c.EntityGateMode == entityGateMulti {
 		return multiEntityGatePenalties(query, head, c.EntityGateStrength, c.EntityGateProximity)
 	}
 	return entityGatePenalties(query, head, c.EntityGateStrength)
+}
+
+// A lone leading capital can be sentence casing. Require independent casing
+// evidence for that word while retaining the existing gate for queries that
+// capitalize content words later in the query.
+func entityGateHasName(query string, head []*recordBundle) bool {
+	if strings.IndexFunc(query, unicode.IsUpper) < 0 {
+		return false
+	}
+	words := splitAspectWords(query)
+	if len(words) == 0 {
+		return false
+	}
+	for _, word := range words[1:] {
+		if word.capital && word.content() {
+			return true
+		}
+	}
+	if !words[0].capital || !words[0].content() {
+		return false
+	}
+	evidence := aspectEvidence{capital: map[string]int{}, lower: map[string]int{}}
+	for _, b := range head {
+		evidence.scan(bundleEvidenceText(b))
+	}
+	return evidence.nameLike(words[0].stems)
 }
 
 const (

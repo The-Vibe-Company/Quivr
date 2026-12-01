@@ -192,9 +192,9 @@ type configuration struct {
 	CARZJointSigma          float64 `json:"carz_joint_sigma"`
 
 	// Entity gate variant and phrase proximity (opt-in beyond "single").
-	EntityGateMode          string  `json:"entity_gate_mode"`
-	EntityGateProximity     float64 `json:"entity_gate_proximity"`
-	EntityGateSkipLowercase bool    `json:"entity_gate_skip_lowercase"`
+	EntityGateMode            string  `json:"entity_gate_mode"`
+	EntityGateProximity       float64 `json:"entity_gate_proximity"`
+	EntityGateSkipDescriptive bool    `json:"entity_gate_skip_descriptive"`
 
 	// Pre-rerank near-duplicate folding (opt-in: 0 disables it).
 	NearDupJaccard float64 `json:"near_dup_jaccard"`
@@ -1564,7 +1564,7 @@ type rerankExecMeta struct {
 	Requests      int
 	PartialReason string
 	// MultimodalDocs counts photos scored by the multimodal reranker;
-	// MultimodalFallback is set when its call failed and the text margins
+	// MultimodalFallback is set when a VLM request failed and earlier margins
 	// were kept; MultimodalSkipped is set when the conditional VLM skip fired.
 	MultimodalDocs     int
 	MultimodalFallback string

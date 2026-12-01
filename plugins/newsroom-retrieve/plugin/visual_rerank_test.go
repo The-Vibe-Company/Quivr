@@ -181,10 +181,10 @@ func TestEntityGatePenalizesGenericOnlyMatches(t *testing.T) {
 	}
 }
 
-func TestEntityGateSkipLowercase(t *testing.T) {
+func TestEntityGateSkipDescriptive(t *testing.T) {
 	head := []*recordBundle{
 		photoWithCaption("a", "A blue delivery truck by the harbour."),
-		photoWithCaption("b", "A red delivery truck by the harbour."),
+		photoWithCaption("b", "A red delivery truck driven by Lena Varga."),
 		photoWithCaption("c", "A red bicycle by the harbour."),
 	}
 	for _, mode := range []string{"single", "multi"} {
@@ -194,20 +194,23 @@ func TestEntityGateSkipLowercase(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			optIn, err := readConfig(json.RawMessage(base + `,"entity_gate_skip_lowercase":true}`))
+			optIn, err := readConfig(json.RawMessage(base + `,"entity_gate_skip_descriptive":true}`))
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got := legacy.entityGate("red truck", head); len(got) == 0 {
 				t.Fatal("omitting the knob must retain the legacy gate")
 			}
-			if got := optIn.entityGate("red truck", head); got != nil {
-				t.Fatalf("lowercase query got penalties %v", got)
+			for _, query := range []string{"red truck", "Red truck", "A red truck"} {
+				if got := optIn.entityGate(query, head); got != nil {
+					t.Fatalf("descriptive query %q got penalties %v", query, got)
+				}
 			}
-			// A capitalized term still goes through the configured gate.
-			got := optIn.entityGate("Red truck", head)
-			if len(got) != len(head) || got[0] == 0 || got[1] != 0 {
-				t.Fatalf("capitalized query got penalties %v", got)
+			for _, query := range []string{"Varga truck", "truck Varga"} {
+				got := optIn.entityGate(query, head)
+				if len(got) != len(head) || got[0] == 0 || got[1] != 0 {
+					t.Fatalf("named query %q got penalties %v", query, got)
+				}
 			}
 		})
 	}
