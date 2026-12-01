@@ -684,7 +684,7 @@ func (s *Store) modalityFilter(ctx context.Context, routes []retrieval.Route, mo
 // projected. Item anchors have no region and are never filtered. Every routed
 // collection declares the property first, since Weaviate rejects a filter on
 // an unknown one; a generation that never wrote labels then keeps everything
-// under an exclusion and nothing under an inclusion.
+// under an exclusion or an empty-string inclusion.
 func (s *Store) regionFilter(ctx context.Context, routes []retrieval.Route, include, exclude []string, kind string) (filter, error) {
 	if kind == "item" || len(include)+len(exclude) == 0 {
 		return filter{}, nil
@@ -700,7 +700,15 @@ func (s *Store) regionFilter(ctx context.Context, routes []retrieval.Route, incl
 	}
 	operands := make([]filter, 0, 1+len(exclude))
 	if len(include) > 0 {
-		operands = append(operands, containsAny(regionLabelProperty, include))
+		included := containsAny(regionLabelProperty, include)
+		if slices.Contains(include, "") {
+			included = withoutLabel()
+			labels := slices.DeleteFunc(slices.Clone(include), func(label string) bool { return label == "" })
+			if len(labels) > 0 {
+				included = or(containsAny(regionLabelProperty, labels), included)
+			}
+		}
+		operands = append(operands, included)
 	}
 	for _, label := range exclude {
 		operands = append(operands, notEqual(regionLabelProperty, label))

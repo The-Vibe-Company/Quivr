@@ -125,7 +125,8 @@ type Request struct {
 	// projected modalities refuses it until rebuilt.
 	Modalities []string
 	// RegionLabels, when set, keeps only segments whose image region label
-	// is one of these; ExcludeRegionLabels drops segments whose label is one
+	// is one of these. An empty string selects segments without a label.
+	// ExcludeRegionLabels drops segments whose label is one
 	// of those and keeps segments without a label, including objects
 	// projected before region labels were (Plugin API 0.24). The projection
 	// applies both before ranking, so a visual leg can skip localized crops

@@ -90,7 +90,8 @@ type CandidateFilter struct {
 	Modalities []string `json:"modalities,omitempty"`
 	// RegionLabels keeps segments with one of these image region labels;
 	// ExcludeRegionLabels drops them and keeps unlabelled segments (Plugin
-	// API 0.24).
+	// API 0.24). An empty string in RegionLabels selects segments without
+	// a label (Plugin API 0.27).
 	RegionLabels        []string `json:"region_labels,omitempty"`
 	ExcludeRegionLabels []string `json:"exclude_region_labels,omitempty"`
 }

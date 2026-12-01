@@ -1,0 +1,12 @@
+{
+  "segments": [
+    {"part_key":"caption","start":0,"end":30,"source_ranges":[{"part_key":"caption","start":0,"end":30}],"source_separator":"\n\n","vectors":{},"modality":"text","provenance":{"input_tokens":38,"model":"google/embeddinggemma-2","packing":"paragraphs","token_estimate":true}},
+    {"part_key":"image","start":0,"end":0,"vectors":{},"region":{"coordinate_system":"normalized_bbox","x":0,"y":0,"width":1,"height":1,"image_width":640,"image_height":480},"modality":"image"},
+    {"part_key":"image","start":0,"end":0,"vectors":{},"region":{"coordinate_system":"normalized_bbox","x":0,"y":0,"width":0.7,"height":0.7,"image_width":640,"image_height":480,"label":"visual_crop_tl"},"modality":"image"},
+    {"part_key":"image","start":0,"end":0,"vectors":{},"region":{"coordinate_system":"normalized_bbox","x":0.3,"y":0,"width":0.7,"height":0.7,"image_width":640,"image_height":480,"label":"visual_crop_tr"},"modality":"image"},
+    {"part_key":"image","start":0,"end":0,"vectors":{},"region":{"coordinate_system":"normalized_bbox","x":0,"y":0.3,"width":0.7,"height":0.7,"image_width":640,"image_height":480,"label":"visual_crop_bl"},"modality":"image"},
+    {"part_key":"image","start":0,"end":0,"vectors":{},"region":{"coordinate_system":"normalized_bbox","x":0.3,"y":0.3,"width":0.7,"height":0.7,"image_width":640,"image_height":480,"label":"visual_crop_br"},"modality":"image"},
+    {"part_key":"image","start":0,"end":0,"vectors":{},"region":{"coordinate_system":"normalized_bbox","x":0,"y":0,"width":1,"height":1,"image_width":640,"image_height":480,"label":"joint"},"modality":"image"}
+  ],
+  "visual_request": {"primitive":"near_vector","query_text":"lighthouse shore","space":"image-space","k":100,"filter":{"modalities":["image"],"region_labels":["joint","visual_full",""]}}
+}

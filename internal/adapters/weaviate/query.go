@@ -52,6 +52,14 @@ func or(operands ...filter) filter {
 	return filter{operator: pb.Filters_OPERATOR_OR, children: operands}
 }
 
+// withoutLabel matches an absent label on existing projections, without
+// requiring a null-state index. The inclusive range covers every indexed
+// field token, including the empty token from whitespace-only labels.
+func withoutLabel() filter {
+	hasLabel := filter{operator: pb.Filters_OPERATOR_GREATER_THAN_EQUAL, field: regionLabelProperty, jsonKey: "valueText", value: ""}
+	return filter{operator: pb.Filters_OPERATOR_NOT, children: []filter{hasLabel}}
+}
+
 func containsAny(field string, values []string) filter {
 	return filter{operator: pb.Filters_OPERATOR_CONTAINS_ANY, field: field, jsonKey: "valueText", value: values}
 }
@@ -66,6 +74,8 @@ func graphOperator(op pb.Filters_Operator) string {
 		return "And"
 	case pb.Filters_OPERATOR_OR:
 		return "Or"
+	case pb.Filters_OPERATOR_NOT:
+		return "Not"
 	case pb.Filters_OPERATOR_CONTAINS_ANY:
 		return "ContainsAny"
 	case pb.Filters_OPERATOR_GREATER_THAN_EQUAL:

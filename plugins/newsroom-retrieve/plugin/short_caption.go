@@ -26,9 +26,8 @@ const (
 )
 
 // visualRegionLabels maps the accepted visual_regions values onto the
-// whole-image region labels image ingestion writes (plugins/text-embed). The
-// visual_crop_* corners are not accepted: Text->Image scoring ignores them
-// (filterNonCropVisualCandidates) and they serve Image->Image only.
+// labels for whole-image and joint segments. Corner crops are excluded from
+// Text->Image scoring when non-crop candidates exist (filterNonCropVisualCandidates).
 var visualRegionLabels = map[string]string{
 	"full":        "visual_full",
 	"visual_full": "visual_full",
@@ -87,14 +86,18 @@ func validateShortCaption(cfg *configuration) error {
 
 // textToImageVisualFilter is the filter of a Text->Image visual leg (Path B
 // and the Path C visual leg). With visual_regions set it keeps only those
-// region labels (segments without a label are dropped too); otherwise it is
-// textToImageFilter. Image->Image legs never use it, so crops keep serving
-// localized image queries.
+// regions. Full-frame multimodal-embed segments have no label, so selecting
+// visual_full also includes unlabeled images. Otherwise it is textToImageFilter.
+// Image->Image legs keep crops for localized image queries.
 func (c configuration) textToImageVisualFilter() *quivrplugin.CandidateFilter {
 	if len(c.VisualRegions) == 0 {
 		return textToImageFilter()
 	}
-	return &quivrplugin.CandidateFilter{Modalities: []string{"image"}, RegionLabels: slices.Clone(c.VisualRegions)}
+	labels := slices.Clone(c.VisualRegions)
+	if slices.Contains(labels, "visual_full") {
+		labels = append(labels, "")
+	}
+	return &quivrplugin.CandidateFilter{Modalities: []string{"image"}, RegionLabels: labels}
 }
 
 // shortCaptionImageOnly reports whether rerank_multimodal_short_cap_io_runes
