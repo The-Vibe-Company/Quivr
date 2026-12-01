@@ -35,7 +35,7 @@ const (
 // over a tenth of the effective lifetime, so a pool never reconnects at once.
 const poolJitterShare = 10
 
-func (cfg Config) poolConfig() (*pgxpool.Config, error) {
+func (cfg Config) poolConfig(role string) (*pgxpool.Config, error) {
 	if cfg.Postgres.MaxConnections < 0 {
 		return nil, badConfig(configInvalid, "postgres.max_connections", "postgres.max_connections must be positive, or zero for URL/driver sizing")
 	}
@@ -60,6 +60,10 @@ func (cfg Config) poolConfig() (*pgxpool.Config, error) {
 	// A transaction-local SET after allocating an event cannot bound the time
 	// already spent in its transaction. PostgreSQL 17 enforces this at the server.
 	pool.ConnConfig.RuntimeParams["transaction_timeout"] = strconv.FormatInt(timeout.Milliseconds(), 10)
+	// Attribute idle connections and long transactions to the owning command.
+	if _, named := pool.ConnConfig.RuntimeParams["application_name"]; !named {
+		pool.ConnConfig.RuntimeParams["application_name"] = "quivr-" + role
+	}
 	applyPoolDefaults(pool, cfg.DatabaseURL)
 	return pool, nil
 }
