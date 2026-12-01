@@ -1,34 +1,23 @@
-# Issue tracker: Linear
+# Issue tracker: OpenBoard
 
-Specs, decision maps, and implementation tickets for this repository live in Linear. Use the configured Linear integration for all tracker operations.
+Use OpenBoard for every unit of agent work, including research, prototyping and implementation. See the [fleet workflow](fleet-workflow.md#openboard-mandatory-for-every-pr) for the configured board and channel, leases and PR hand-off.
 
-## Location
+## Work on a task
 
-- **Workspace:** The Vibe Company (`thevibecompany`)
-- **Quivr V2 parent investigation:** [`THE-531`](https://linear.app/thevibecompany/issue/THE-531/investigation-et-planification-profonde-technique-du-projet)
-- **Repository:** [`The-Vibe-Company/quivr`](https://github.com/The-Vibe-Company/quivr)
+1. Use the assigned task or create one in the configured channel if none exists. Claim it with `ob tasks claim <id> --lease 3600`, then read its spec and thread with `ob read <id>`.
+2. Before starting, use `ob reply <id> "<update>"` to record the objective, intended outcome and assumptions you will test.
+3. After each substantive iteration, reply in the task thread with what you did, links to evidence, results against the objective and the next decision or step with its rationale. Include failed attempts and remaining uncertainty when they affect the decision.
+4. Add `OpenBoard #<id>` to the PR body and reply to the task with the PR URL.
 
-New Quivr V2 specs and tickets must be created as sub-issues of `THE-531` when the hierarchy fits. Otherwise, relate them explicitly to `THE-531` and keep them in the same Linear project as the parent issue.
+## Tracker operations used by skills
 
-## Conventions
+- **Publish to the issue tracker.** Create tasks with `ob tasks create <channel> "<description>"`. Publish approved implementation slices in dependency order. Give each slice observable acceptance criteria, link its source spec or decision, and use `--needs <id>` for prerequisites.
+- **Fetch the relevant ticket.** Read the OpenBoard task and its thread with `ob read <id>`. A supplied Linear issue can provide roadmap context if accessible. Continue from the OpenBoard task when Linear access is missing.
+- **Record a decision.** Reply to its OpenBoard task with the decision, rationale and evidence. Link related tasks or the decision map from the reply.
 
-- **Create an issue:** create it in The Vibe Company workspace, associate it with the same project as `THE-531`, and attach it to `THE-531` as a sub-issue or explicit relation.
-- **Read an issue:** fetch its full description, labels, relations, sub-issues, and comments before acting.
-- **Comment on an issue:** add the result as a Linear comment; do not replace useful historical context in the description.
-- **Apply or remove labels:** use the mapping in `docs/agents/triage-labels.md`.
-- **Express blocking:** use Linear's native blocking and blocked-by relations. Text in the issue body may summarize dependencies, but it is not the source of truth.
-- **Close work:** move only the issue being completed to the team's completed state. Do not close or modify its parent automatically.
-- **Reference code:** include the repository URL and, once available, the pull request or commit URL.
+## Roadmap and dashboard
 
-## When a skill says "publish to the issue tracker"
-
-Create a Linear issue following the conventions above. A spec becomes its own issue under or related to `THE-531`; implementation tickets become sub-issues of that spec when appropriate and remain traceable to `THE-531`.
-
-Apply the `ready-for-agent` label only when the output is fully specified and can be picked up in a fresh agent session.
-
-## When a skill says "fetch the relevant ticket"
-
-Resolve the supplied Linear identifier or URL, then read the complete issue, comments, parent, sub-issues, labels, and blocking relations.
+Humans maintain roadmap specs in Linear. See [the dashboard conventions](../../AGENTS.md#implementation-dashboard) when maintaining those entries.
 
 ## Spec and ticket format
 
@@ -76,26 +65,10 @@ Rules for the **In short** section:
 - **Length:** stay under about 120 words.
 - **Keep it true:** when the scope or a decision changes, update this section in the same edit.
 
-## Ticket decomposition
-
-`/to-tickets` publishes tickets in dependency order, blockers first. Every ticket must:
-
-- deliver a narrow, verifiable vertical slice;
-- name its parent spec and retain a relation to `THE-531`;
-- use native blocked-by relations for genuine prerequisites;
-- receive `ready-for-agent` only after the breakdown is approved.
-
-Do not close or rewrite the source spec or `THE-531` while publishing its tickets.
-
 ## Wayfinding operations
 
-Used by `/wayfinder` if the project enters another genuinely foggy decision phase.
+Use an OpenBoard thread for the decision map. Keep notes, decisions and open questions in that thread.
 
-- **Map:** one Linear issue related to `THE-531`, labelled `wayfinder:map`, containing Notes, Decisions so far, and Fog.
-- **Decision ticket:** a sub-issue of the map, labelled by type (`wayfinder:research`, `wayfinder:prototype`, `wayfinder:grilling`, or `wayfinder:task`).
-- **Blocking:** Linear's native blocked-by relation is canonical.
-- **Frontier:** open, unassigned child issues whose blockers are all completed, in map order.
-- **Claim:** assign the frontier issue to the agent or driving developer before starting work.
-- **Resolve:** record the decision in a comment, complete the ticket, and add a concise result with a link under Decisions so far in the map.
-
-The map and its parent `THE-531` remain open until a human explicitly decides otherwise.
+- Create a task for each research, prototype, discussion or implementation decision, and link it from the map. Use `--needs <id>` for prerequisites.
+- Choose a ready task in map order and claim it before work. Record the result and evidence in the task thread and link the decision from the map. Tasks with PRs follow the fleet hand-off.
+- Keep the map open until a human decides to close it.
