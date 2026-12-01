@@ -15,6 +15,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -133,6 +134,116 @@ func TestDurableEmbeddingConflictAndAtomicEnrichment(t *testing.T) {
 		t.Fatal("unpaired provenance", h, err)
 	}
 }
+
+// TestEnrichedHitKeepsItsArtifactInEverySearchMode owns the search contract
+// that an enriched segment reports its embedding artifact and vector space
+// whichever primitive found it (OpenBoard #8133). Hydration once skipped the
+// embedding lookup for candidates no near_vector leg asked for, so the same
+// segment lost both fields on hybrid and lexical hits while semantic hits,
+// which require them, kept them. The index and ranker are stubs; routing,
+// coverage, hydration and the candidate routing between them are real.
+func TestEnrichedHitKeepsItsArtifactInEverySearchMode(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	pool := rebuildAdapterPool(t, ctx)
+	store := contentStores(pool)
+	org := "adapter-hit-artifact-" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	scope := corpus.Scope{Organization: org, Actions: []string{"corpora:write", "content:write", "content:read", "search:query"}, Corpora: []string{"*"}}
+	c, _, err := (corpus.Service{Store: postgres.Store{Pool: pool}}).Create(ctx, scope, corpus.CreateInput{Key: "artifact", Name: "Artifact"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := content.Service{Submissions: store, Receipts: store, RecordStore: store, Versions: store, Materialization: store, Baseline: store, Embeddings: store}
+	cmd := content.Command{Key: "artifact", Source: content.Source{CorpusID: c.ID, Namespace: "adapter", RecordKey: "artifact"}, Content: content.Text{Kind: "text", Text: "ferries to Corsica"}}
+	receipt, err := service.Accept(ctx, scope, cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, _, err := store.Work(ctx, org, receipt.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := content.Blob{Key: "fixture/artifact-text", SHA256: "artifact-text", Size: 18}
+	if err = store.Publish(ctx, work, publication(text, content.Blob{Key: "fixture/artifact-manifest", SHA256: "artifact-manifest", Size: 2})); err != nil {
+		t.Fatal(err)
+	}
+	v := content.Version{ID: work.VersionID, RecordID: work.RecordID, Manifest: content.ManifestFor(cmd)}
+	// An engine-owned recipe matches the engine-owned space the default
+	// generation serves, so coverage counts the segment as vector-served.
+	seg, err := content.PluginSegmentation(org, v, "fixture.windows@1", json.RawMessage(`{}`), []content.SegmentInput{{PartKey: "body", End: 18}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = service.SaveSegmentation(ctx, org, v, seg); err != nil {
+		t.Fatal(err)
+	}
+	g, err := store.Generation(ctx, org, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	space := content.VectorSpace{ID: g.SpaceID}
+	if err = pool.QueryRow(ctx, `SELECT manifest,(manifest->>'dimensions')::integer FROM vector_spaces WHERE id=$1`, g.SpaceID).Scan(&space.Manifest, &space.Dimensions); err != nil {
+		t.Fatal(err)
+	}
+	artifact := content.Embedding{Organization: org, SegmentID: seg.Segments[0].ID}
+	if err = saveFixtureEmbedding(ctx, store, &artifact, space); err != nil {
+		t.Fatal(err)
+	}
+	if err = service.Promote(ctx, org, seg, g); err != nil {
+		t.Fatal(err)
+	}
+	if err = store.CommitEnrichment(ctx, org, seg, g, []content.Embedding{artifact}); err != nil {
+		t.Fatal(err)
+	}
+	search := retrieval.Service{Routing: store, Registry: store, Content: service,
+		Projection: coverageIndex{candidate: content.Candidate{SegmentID: seg.Segments[0].ID, GenerationID: g.ID}},
+		Ranker:     primitiveRanker{space: g.SpaceID}, Embedder: unitQueryEmbedder{space: space}}
+	search.Content.Blobs = &objectMemory{objects: map[string][]byte{text.Key: []byte("ferries to Corsica")}}
+	for _, mode := range []string{"lexical", "semantic", "hybrid"} {
+		result, err := search.Search(ctx, scope, retrieval.Request{Query: "ferries", Mode: mode, CorpusIDs: []string{c.ID}})
+		if err != nil || len(result.Hits) != 1 {
+			t.Errorf("%s search of enriched Version %s: %+v, %v; want its one segment", mode, v.ID, result, err)
+			continue
+		}
+		if h := result.Hits[0]; h.Segment.ID != seg.Segments[0].ID || h.EmbeddingID != artifact.ID || h.SpaceID != g.SpaceID {
+			t.Errorf("%s hit on segment %s has artifact %q in space %q; want artifact %s in space %s of generation %s", mode, h.Segment.ID, h.EmbeddingID, h.SpaceID, artifact.ID, g.SpaceID, g.ID)
+		}
+	}
+}
+
+// primitiveRanker asks for one candidate with the request core.retrieve
+// sends for the search's mode, then ranks what it was served.
+type primitiveRanker struct{ space string }
+
+func (primitiveRanker) Manifest() *plugins.Manifest { return coverageRanker{}.Manifest() }
+
+func (primitiveRanker) Configuration() json.RawMessage { return json.RawMessage(`{}`) }
+
+func (r primitiveRanker) Round(ctx context.Context, request plugins.SearchRequest) ([]byte, error) {
+	if request.Round > 1 {
+		return coverageRanker{}.Round(ctx, request)
+	}
+	candidate := plugins.CandidateRequest{Primitive: plugins.PrimitiveBM25, QueryText: request.Query.Text, Field: plugins.FieldSource, K: 1}
+	switch request.Query.Mode {
+	case "semantic":
+		candidate = plugins.CandidateRequest{Primitive: plugins.PrimitiveNearVector, QueryText: request.Query.Text, Space: r.space, K: 1}
+	case "hybrid":
+		alpha := 0.5
+		candidate = plugins.CandidateRequest{Primitive: plugins.PrimitiveHybrid, QueryText: request.Query.Text, Space: r.space, Field: plugins.FieldSource, Alpha: &alpha, Fusion: plugins.FusionRelativeScore, K: 1}
+	}
+	return json.Marshal(map[string]any{"requests": []plugins.CandidateRequest{candidate}})
+}
+
+// unitQueryEmbedder encodes every query as the same unit vector of space.
+type unitQueryEmbedder struct{ space content.VectorSpace }
+
+func (e unitQueryEmbedder) Embed(context.Context, string) ([]float32, error) {
+	vector := make([]float32, e.space.Dimensions)
+	vector[0] = 1
+	return vector, nil
+}
+
+func (e unitQueryEmbedder) Space() content.VectorSpace { return e.space }
 
 // A late embedding commit settles withdrawn work without attaching vectors
 // or claiming that enrichment became available.
