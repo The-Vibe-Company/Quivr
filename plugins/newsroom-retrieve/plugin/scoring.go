@@ -571,6 +571,12 @@ func recordKey(c quivrplugin.Candidate) string {
 }
 
 func joinUniqueTrimmed(lists ...[]string) string {
+	return joinUniqueTrimmedSep(", ", lists...)
+}
+
+// joinUniqueTrimmedSep is joinUniqueTrimmed with a custom separator; [PERSONS]
+// uses "; " because a name may itself hold a comma ("Kerry, John").
+func joinUniqueTrimmedSep(sep string, lists ...[]string) string {
 	seen := map[string]bool{}
 	var out []string
 	for _, list := range lists {
@@ -583,7 +589,7 @@ func joinUniqueTrimmed(lists ...[]string) string {
 			out = append(out, s)
 		}
 	}
-	return strings.Join(out, ", ")
+	return strings.Join(out, sep)
 }
 
 // looksLikeFilename reports whether s is a bare media filename (for example
@@ -655,6 +661,13 @@ func photoCaptionRunes(b *recordBundle) int {
 	return utf8.RuneCountInString(caption)
 }
 
+// photoPersonsCap bounds the [PERSONS] line, label included: a fifth of the
+// surrogate, at least 40 runes (two typical names fit at maxChars 200) and at
+// most 300 like the title.
+func photoPersonsCap(maxChars int) int {
+	return min(300, max(40, maxChars/5))
+}
+
 // photoNoCaptionMarker is the reranker document of a photo Record without any
 // caption, title or structured metadata. It keeps the photo out of the text
 // surrogate path (which would label it a deep body excerpt) and gives the
@@ -664,6 +677,7 @@ const photoNoCaptionMarker = "[PHOTO] (no caption)"
 // buildPhotoSurrogate formats a compact photo-aware surrogate for image Records:
 //
 //	[TITLE] ...
+//	[PERSONS] a; b
 //	[CAPTION] ...
 //	[LOCATION] ...
 //	[DATE] ...
@@ -677,14 +691,21 @@ const photoNoCaptionMarker = "[PHOTO] (no caption)"
 // caption, title or metadata return photoNoCaptionMarker so they never fall
 // through to the text surrogate. Returns ("", false) only for non-photo
 // Records.
+//
+// [PERSONS] lists CommonMetadata.Persons, the people the photo shows (IPTC
+// PersonInImage, Plugin API 0.25), so the rerankers can tell who is shown from
+// who the caption only mentions. It is capped at photoPersonsCap runes and
+// counted before the caption budget, so caption truncation never removes it.
+// Without persons the surrogate is byte-identical to the one before 0.25.
 func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
 	if b == nil || !b.HasBestSeg || maxChars <= 0 || b.effectiveModality() != "image" {
 		return "", false
 	}
 	title, caption := photoTitleAndCaption(b)
 
-	var location, dateStr, topics, author string
+	var location, dateStr, topics, author, persons string
 	if m := b.CommonMetadata; m != nil {
+		persons = joinUniqueTrimmedSep("; ", m.Persons)
 		location = joinUniqueTrimmed(m.Place, m.Country)
 		if t, ok := parsePublishedAt(m); ok {
 			dateStr = t.UTC().Format("2006-01-02")
@@ -695,13 +716,16 @@ func buildPhotoSurrogate(b *recordBundle, maxChars int) (string, bool) {
 		author = joinUniqueTrimmed(m.Author)
 	}
 
-	if title == "" && caption == "" && location == "" && dateStr == "" && topics == "" && author == "" {
+	if title == "" && caption == "" && persons == "" && location == "" && dateStr == "" && topics == "" && author == "" {
 		return truncateRunes(photoNoCaptionMarker, maxChars), true
 	}
 
 	var sections []string
 	if title != "" {
 		sections = append(sections, "[TITLE] "+truncateRunes(title, min(300, max(1, maxChars/4))))
+	}
+	if persons != "" {
+		sections = append(sections, truncateRunes("[PERSONS] "+persons, photoPersonsCap(maxChars)))
 	}
 	lineCap := max(24, maxChars/8)
 	var tailSections []string

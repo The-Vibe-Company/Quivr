@@ -1,6 +1,6 @@
 # `newsroom.retrieve` — High-Performance Editorial Retrieval Plugin
 
-`newsroom.retrieve` (`0.5.0`) is a standalone, certified Quivr retrieval plugin (Plugin API `>=0.24.0 <0.25.0`) designed for inverted-pyramid newsroom archives and multimodal text+image corpora at million-document scale. **Best-performing settings are enabled by default**—operators only override knobs when opting out for lower latency or GPU cost, or when enabling deeper candidate pools (up to `400` per leg), visual query prefixes, or live-news recency decay. Pure-text corpora (where no served space indexes `"image"`, or when `scope.modalities` is `["text"]`) preserve exact v0.2.0 text-only behaviour.
+`newsroom.retrieve` (`0.5.0`) is a standalone, certified Quivr retrieval plugin (Plugin API `>=0.25.0 <0.26.0`) designed for inverted-pyramid newsroom archives and multimodal text+image corpora at million-document scale. **Best-performing settings are enabled by default**—operators only override knobs when opting out for lower latency or GPU cost, or when enabling deeper candidate pools (up to `400` per leg), visual query prefixes, or live-news recency decay. Pure-text corpora (where no served space indexes `"image"`, or when `scope.modalities` is `["text"]`) preserve exact v0.2.0 text-only behaviour.
 
 ## Profiles
 

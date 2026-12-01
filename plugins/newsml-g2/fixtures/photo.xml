@@ -19,6 +19,8 @@
     <by>Example Photographer</by>
     <creditline>Example Photo Desk</creditline>
     <subject qcode="medtop:17000000"/>
+    <subject type="cpnat:person" qcode="person:jane-example"><name>Jane Example</name></subject>
+    <subject type="cpnat:person" uri="urn:example:person:john-sample"><name>John Sample</name></subject>
     <located type="cpnat:geoArea" uri="urn:example:place:east-pier"><name>East Pier</name><broader type="cpnat:geoArea" qcode="iso3166-1a2:FR"><name>France</name></broader></located>
     <keyword>lighthouse</keyword>
     <keyword>harbour</keyword>

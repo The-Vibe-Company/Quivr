@@ -32,6 +32,9 @@ MAX_EXTENSIONS_BYTES = 65536
 MAX_NAMESPACE_BYTES = 12 * 1024
 MAX_COMMON_BYTES = 24 * 1024
 MAX_CONTEXT_BYTES = 256
+# common_metadata.persons bounds (Plugin API 0.25).
+MAX_PERSONS = 32
+MAX_PERSON_CHARS = 256
 _UNSAFE_HREF_SCHEMES = ('javascript:', 'vbscript:', 'data:', 'file:')
 _QUARANTINE_ROLE_SUBSTRINGS = (
     'comment',
@@ -418,6 +421,24 @@ def _metadata(item, language):
     return result
 
 
+def _is_person_subject(node):
+    kind = node.attrib.get('type', '').strip().lower()
+    return kind == 'cpnat:person' or kind.endswith('/cpnature/person')
+
+
+def _depicted_persons(item):
+    """Names of the cpnat:person subjects of a picture item, bounded like the shared contract."""
+    persons = []
+    for node in item.findall('contentMeta/subject', {'': NAR}):
+        if not _is_person_subject(node):
+            continue
+        # One person, one name: the first non-empty name of the concept.
+        name = next((text for child in node.findall(_tag('name')) if (text := _text(child))), '')
+        if name := name[:MAX_PERSON_CHARS]:
+            persons.append(name)
+    return list(dict.fromkeys(persons))[:MAX_PERSONS]
+
+
 def _common_metadata(item, document):
     """Bound the shared filter view; complete values remain in source metadata."""
     def bounded(value):
@@ -428,6 +449,10 @@ def _common_metadata(item, document):
 
     is_picture = _is_picture(item)
     result = {'source_type': 'photo' if is_picture else 'news_item'}
+    # Depicted persons (Plugin API 0.25) come from the person subjects of a
+    # picture only: a text item's subjects are people it mentions, not shows.
+    if is_picture and (persons := _depicted_persons(item)):
+        result['persons'] = persons
     if language := bounded(document.get('language', '')):
         result['language'] = language
     date_fields = ('content_created', 'first_created', 'version_created') if is_picture else ('first_created', 'version_created')
