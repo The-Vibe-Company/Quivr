@@ -1,4 +1,9 @@
 {
+  "get-started-stack": {
+    "get-started-stack-dark.png": "2f224ce1de77ce73375ade0604a6582b81410c8fddd368d65f21530a4a79d675",
+    "get-started-stack.png": "cd6411d35345e8823673b3d1bd396f930a60165ac520518e0c9bb351ab350960",
+    "scene": "7d2f7987e482509daa7d84a44ca7bb7620ec190b7550e9fd08e13bc99f583e3f"
+  },
   "plugin-call": {
     "plugin-call-dark.png": "00d97207237bebdf1e5c63e1dd0713d97b75cd999983d411cf4ed0254a1e3702",
     "plugin-call.png": "d75fc594e6694d2b14dd05ca0cc3636cecf3414c654289e834fad38c7a48c5cd",

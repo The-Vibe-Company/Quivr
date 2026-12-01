@@ -1,24 +1,26 @@
 ---
 title: "Run your first search"
-description: "Add an article to Quivr, find it by keyword and meaning, then set up an alert."
+description: "Add a short article and find it by keyword and by meaning."
 keywords: ["first search", "local stack"]
 ---
 
-[Launch Quivr](/get-started/launch-quivr) and export the local API address and key in this shell. In this tutorial, you add a short article and find it with Quivr's HTTP API using `curl`.
+Add one article to Quivr, then find it twice. First search for a word in the article, then describe the same idea in your own words.
 
-## Add and search an article
+[Launch Quivr](/get-started/launch-quivr) and keep its API address and key in this shell as `QUIVR_API_URL` and `QUIVR_API_KEY`. You need `curl`, `jq` and a key with `corpora:read`, `corpora:write`, `content:read`, `content:write` and `search:query` access. The local launch paths give you that key.
 
 <Steps>
-<Step title="Create a Corpus">
+<Step title="Create a collection">
 
-A Corpus is a collection of articles you search together. Create one:
+A collection groups documents you want to search together. The API calls it a Corpus. Create a collection named News.
 
 {/* runnable */}
 ```bash
-curl -s -X POST "$QUIVR_API_URL/v0/corpora" \
+curl -fsS -X POST "$QUIVR_API_URL/v0/corpora" \
   -H "Authorization: Bearer $QUIVR_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"name": "News", "idempotency_key": "quickstart-news"}' | jq '{corpus_id, name}'
+  -d @- <<EOF | jq '{corpus_id, name}'
+{"name": "News", "idempotency_key": "quickstart-news"}
+EOF
 ```
 
 {/* output */}
@@ -26,29 +28,34 @@ curl -s -X POST "$QUIVR_API_URL/v0/corpora" \
 {"corpus_id": "{{CORPUS_ID}}", "name": "News"}
 ```
 
-Keep its identifier for the next steps:
+Replace `<corpus_id>` with the value returned above.
 
 ```bash
-export CORPUS_ID=<the corpus_id above>
+export CORPUS_ID='<corpus_id>'
 ```
-
-Every request that creates something carries an `idempotency_key`. Send the same request again and you get the same Corpus back, never a second one.
 
 </Step>
 <Step title="Add an article">
 
-Each article is a Record. `namespace` says where it comes from and `record_key` is its identity there:
+Send the article as plain text. Quivr calls each document a Record. The `namespace` names the source in the collection and the `record_key` identifies the article in that source.
 
 {/* runnable */}
 ```bash
-curl -s -X POST "$QUIVR_API_URL/v0/records" \
+curl -fsS -X POST "$QUIVR_API_URL/v0/records" \
   -H "Authorization: Bearer $QUIVR_API_KEY" \
   -H "Content-Type: application/json" \
   -d @- <<EOF | jq '{receipt_id}'
 {
   "idempotency_key": "quickstart-eclipse",
-  "source": {"corpus_id": "$CORPUS_ID", "namespace": "news", "record_key": "eclipse"},
-  "content": {"kind": "text", "text": "A total solar eclipse crossed the Pacific on Tuesday, turning day into night for four minutes."}
+  "source": {
+    "corpus_id": "$CORPUS_ID",
+    "namespace": "news",
+    "record_key": "eclipse"
+  },
+  "content": {
+    "kind": "text",
+    "text": "A total solar eclipse crossed the Pacific on Tuesday, turning day into night for four minutes."
+  }
 }
 EOF
 ```
@@ -58,32 +65,44 @@ EOF
 {"receipt_id": "{{RECEIPT_ID}}"}
 ```
 
-```bash
-export RECEIPT_ID=<the receipt_id above>
-```
+Quivr returns a receipt when it accepts the article. Replace `<receipt_id>` with the returned value so you can check when it becomes searchable.
 
-Quivr answers as soon as the article is stored safely, with an Ingestion Receipt. Processing happens in the background. Read the Receipt until its `state` is `resolved`, usually within a second:
+```bash
+export RECEIPT_ID='<receipt_id>'
+```
 
 {/* runnable retry */}
 ```bash
-curl -s "$QUIVR_API_URL/v0/ingestion-receipts/$RECEIPT_ID" \
-  -H "Authorization: Bearer $QUIVR_API_KEY" | jq '{state, outcome, record_id}'
+curl -fsS "$QUIVR_API_URL/v0/ingestion-receipts/$RECEIPT_ID" \
+  -H "Authorization: Bearer $QUIVR_API_KEY" \
+  | jq '{state, outcome, record_id, searchable: .availability.searchable}'
 ```
 
 {/* output */}
 ```json
-{"state": "resolved", "outcome": "created", "record_id": "{{RECORD_ID}}"}
+{
+  "state": "resolved",
+  "outcome": "created",
+  "record_id": "{{RECORD_ID}}",
+  "searchable": true
+}
 ```
 
+Run the receipt command again until `searchable` is `true`.
+
 </Step>
-<Step title="Search by keyword">
+<Step title="Find the word eclipse">
+
+Use `lexical` mode to find the word `eclipse` in the News collection.
 
 {/* runnable retry */}
 ```bash
-curl -s -X POST "$QUIVR_API_URL/v0/search" \
+curl -fsS -X POST "$QUIVR_API_URL/v0/search" \
   -H "Authorization: Bearer $QUIVR_API_KEY" \
   -H "Content-Type: application/json" \
-  -d @- <<EOF | jq '{items: [.items[] | {record_id, part_key, excerpt: .excerpt.text}]}'
+  -d @- <<EOF | jq '{
+    items: [.items[] | {record_id, part_key, excerpt: .excerpt.text}]
+  }'
 {"query": "eclipse", "corpus_ids": ["$CORPUS_ID"], "mode": "lexical"}
 EOF
 ```
@@ -94,20 +113,24 @@ EOF
   "excerpt": "A total solar eclipse crossed the Pacific on Tuesday, turning day into night for four minutes."}]}
 ```
 
-Each hit names the Record and the Part it comes from, and its excerpt is an exact slice of the stored text, so you can always cite where a result comes from.
+The hit gives you the article's ID, the section it matched, and the text from that section.
 
 </Step>
-<Step title="Search by meaning">
+<Step title="Find the same idea">
 
-The worker also turns each article into vectors, a few seconds after it arrives. Search with words the article does not contain:
+Use `semantic` mode to search by meaning with the phrase `the moon blocked the sun`.
 
 {/* runnable retry */}
 ```bash
-curl -s -X POST "$QUIVR_API_URL/v0/search" \
+curl -fsS -X POST "$QUIVR_API_URL/v0/search" \
   -H "Authorization: Bearer $QUIVR_API_KEY" \
   -H "Content-Type: application/json" \
   -d @- <<EOF | jq '{items: [.items[] | {record_id}]}'
-{"query": "the moon blocked the sun", "corpus_ids": ["$CORPUS_ID"], "mode": "semantic"}
+{
+  "query": "the moon blocked the sun",
+  "corpus_ids": ["$CORPUS_ID"],
+  "mode": "semantic"
+}
 EOF
 ```
 
@@ -116,118 +139,23 @@ EOF
 {"items": [{"record_id": "{{RECORD_ID}}"}]}
 ```
 
-Without `mode`, a search is `hybrid`: it combines keywords and meaning.
-
-</Step>
-<Step title="Get alerted on a topic">
-
-An alert has two parts. A Saved Query holds what to look for, here any article that mentions a library or a museum:
-
-{/* runnable */}
-```bash
-curl -s -X POST "$QUIVR_API_URL/v0/saved-queries" \
-  -H "Authorization: Bearer $QUIVR_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d @- <<EOF | jq '{saved_query_id, version_id: .current_version.version_id}'
-{
-  "idempotency_key": "quickstart-culture", "name": "Libraries and museums",
-  "definition": {
-    "corpus_ids": ["$CORPUS_ID"], "retrieval_profile": "default", "temporal_policy": "from_activation",
-    "expression": {"kind": "keywords", "match": {"any": [{"term": "library"}, {"term": "museum"}]}}
-  }
-}
-EOF
-```
-
-{/* output */}
-```json
-{"saved_query_id": "{{SAVED_QUERY_ID}}", "version_id": "{{SAVED_QUERY_VERSION_ID}}"}
-```
-
-```bash
-export SAVED_QUERY_ID=<the saved_query_id above> SAVED_QUERY_VERSION_ID=<the version_id above>
-```
-
-A Subscription turns it on. It names the plugin that decides each match, here the keyword rules of the first-party `alerts` plugin, and where to send notifications:
-
-{/* runnable */}
-```bash
-curl -s -X POST "$QUIVR_API_URL/v0/subscriptions" \
-  -H "Authorization: Bearer $QUIVR_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d @- <<EOF | jq '{subscription_id, enabled}'
-{
-  "idempotency_key": "quickstart-culture-alert", "name": "Libraries and museums",
-  "saved_query_id": "$SAVED_QUERY_ID", "saved_query_version_id": "$SAVED_QUERY_VERSION_ID",
-  "evaluator": {"plugin_id": "alerts", "version": "0.4.0", "configuration": {}},
-  "destination_id": "$QUIVR_DESTINATION"
-}
-EOF
-```
-
-{/* output */}
-```json
-{"subscription_id": "{{SUBSCRIPTION_ID}}", "enabled": true}
-```
-
-```bash
-export SUBSCRIPTION_ID=<the subscription_id above>
-```
-
-The alert watches articles that arrive from now on. Add one that matches:
-
-{/* runnable */}
-```bash
-curl -s -X POST "$QUIVR_API_URL/v0/records" \
-  -H "Authorization: Bearer $QUIVR_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d @- <<EOF | jq '{receipt_id}'
-{
-  "idempotency_key": "quickstart-library",
-  "source": {"corpus_id": "$CORPUS_ID", "namespace": "news", "record_key": "library"},
-  "content": {"kind": "text", "text": "A new public library opens downtown next week, with a reading room for children."}
-}
-EOF
-```
-
-{/* output */}
-```json
-{"receipt_id": "..."}
-```
-
-Within seconds the alert catches it. Each catch is a Match, with evidence that says why:
-
-{/* runnable retry */}
-```bash
-curl -s "$QUIVR_API_URL/v0/matches?subscription_id=$SUBSCRIPTION_ID" \
-  -H "Authorization: Bearer $QUIVR_API_KEY" | jq '{items: [.items[] | {record_id, explanation: .evidence.explanation}]}'
-```
-
-{/* output */}
-```json
-{"items": [{"record_id": "...", "explanation": "Matched \"library\" in body."}]}
-```
-
-Quivr also sends each Match as a signed webhook to the destination. The local stack's destination delivers nowhere, so here you read Matches through the API.
+Look for the same article ID. While Quivr prepares the article for meaning search, you may see an empty list or an HTTP `422` (`unsupported_search`). Give the background worker a moment to finish and run the search again.
 
 </Step>
 </Steps>
 
 ## What you built
 
-You ran the whole engine on your machine: durable ingestion, keyword and semantic search with exact excerpts, and an alert decided by a plugin. `make down` stops the stack and keeps its data; `make reset` deletes it. The requests above use fixed idempotency keys, so to run them again from scratch, `make reset` first.
+You have a collection with one searchable article. You can leave it in place and rerun the same requests. The request keys (`idempotency_key`) let Quivr return the same collection and receipt when you send the same requests again.
 
-<CardGroup cols={2}>
-<Card title="How Quivr works" icon="book-open" href="/overview/how-quivr-works">
-The few ideas behind what you just did: Corpus, Record, Version, search and alerts.
-</Card>
-<Card title="Build your first plugin" icon="puzzle" href="/plugins/first-plugin">
-Teach Quivr to read a new file format, and search it.
-</Card>
-<Card title="Add content" icon="file-plus" href="/guides/add-content">
-Send batches and files, correct and withdraw articles.
-</Card>
-<Card title="Keyword alerts" icon="bell" href="/guides/alerts#keyword-alerts">
-Write alert queries and read what matched.
-</Card>
+<CardGroup cols={3}>
+  <Card title="Connect a source" icon="plug" href="/guides/connect-a-source">
+    Bring in new documents automatically.
+  </Card>
+  <Card title="Set an alert" icon="bell" href="/guides/alerts">
+    Get notified when a new document matches a topic.
+  </Card>
+  <Card title="Browse plugins" icon="puzzle-piece" href="/plugins">
+    See which sources, file formats and search tools you can add.
+  </Card>
 </CardGroup>
