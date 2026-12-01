@@ -131,6 +131,9 @@ else:
     raise ValueError('MM_PREFIX_CACHE must be 0/off or 1/on')
 MM_PREFIX_CACHE = '1' if MM_PREFIX_CACHE_ENABLED else '0'
 MM_IMAGE_MAX_EDGE = core.mm_image_max_edge_from_env(os.environ)
+PAIRED_IMAGE_EMBEDDINGS = os.environ.get('PAIRED_IMAGE_EMBEDDINGS', '0')
+if PAIRED_IMAGE_EMBEDDINGS not in ('0', '1'):
+    raise ValueError('PAIRED_IMAGE_EMBEDDINGS must be 0 or 1')
 MIN_CONTAINERS, MAX_CONTAINERS = core.validate_container_limits(
     int(os.environ.get('INFERENCE_MIN_CONTAINERS', '1')),
     int(os.environ.get('INFERENCE_MAX_CONTAINERS', '1')))
@@ -148,6 +151,7 @@ DEPLOY_ENV = {
     'MM_RERANKER_MODEL': MM_RERANKER_MODEL,
     'MM_PREFIX_CACHE': MM_PREFIX_CACHE,
     'MM_IMAGE_MAX_EDGE': str(MM_IMAGE_MAX_EDGE),
+    'PAIRED_IMAGE_EMBEDDINGS': PAIRED_IMAGE_EMBEDDINGS,
     # Preserve raw overrides and let the core supply defaults for omitted keys.
     **{key: os.environ[key] for key in (
         'MM_ASPECT_VERIFY',
@@ -805,6 +809,13 @@ class Inference:
             return None
         return features
 
+    def _prepare_embedding_pair(self, payloads):
+        pure = self._preprocess('image', [item['image'] for item in payloads])
+        joint = self._preprocess('joint', self._embed_payloads('joint', payloads))
+        if pure is None or joint is None:
+            raise RuntimeError('paired embeddings require direct multimodal preprocessing')
+        return pure, joint
+
     def _prefetch_slice(self, modality, payloads):
         """CPU thread: preprocess and pin a queued embed slice while the GPU runs the previous one.
 
@@ -813,6 +824,8 @@ class Inference:
         errors still reach the request from the same place. `None` features are kept as a miss.
         """
         with self.preprocess_lock:
+            if modality == 'paired':
+                return _pin_memory(self._prepare_embedding_pair(payloads))
             features = self._preprocess(modality, self._embed_payloads(modality, payloads))
         if features is None:
             raise LookupError('no prefetched features')  # inline path decides: encode() fallback
@@ -1185,8 +1198,64 @@ class Inference:
         finally:
             core.close_mm_images(request)
 
+    def _embed_paired_slice(self, payloads, prepared):
+        import numpy as np
+        import torch
+        from types import SimpleNamespace
+
+        if prepared is None:
+            with self.preprocess_lock:
+                prepared = self._prepare_embedding_pair(payloads)
+        pure, joint = prepared
+        vision_inputs = ('pixel_values', 'image_position_ids')
+        for name in vision_inputs:
+            left, right = pure[name], joint[name]
+            if (left.shape != right.shape or left.shape[0] != len(payloads)
+                    or left.dtype != right.dtype or not torch.equal(left, right)):
+                raise RuntimeError('paired image processor inputs differ')
+        pure = _to_cuda_bf16(pure)
+        joint = _to_cuda_bf16({name: value for name, value in joint.items() if name not in vision_inputs})
+        joint.update({name: pure[name] for name in vision_inputs})
+
+        # All model forwards run on the single scheduler CUDA thread. Scope the
+        # projected features and override to these two synchronous forwards.
+        model = self.embedder[0].model
+        original = model.get_image_features
+        prior_override = vars(model).get('get_image_features')
+        projected = None
+        calls = 0
+
+        def reuse(pixels, positions, **kwargs):
+            nonlocal projected, calls
+            if (calls == 2 or pixels is not pure['pixel_values'] or positions is not pure['image_position_ids']
+                    or kwargs != {'return_dict': True}):
+                raise RuntimeError('unexpected paired vision invocation')
+            calls += 1
+            if projected is not None:
+                return SimpleNamespace(pooler_output=projected)
+            output = original(pixels, positions, **kwargs)
+            projected = output.pooler_output
+            return output
+
+        model.get_image_features = reuse
+        try:
+            pure_vectors = self._normalize_embeddings(pure, len(payloads))
+            joint_vectors = self._normalize_embeddings(joint, len(payloads))
+        finally:
+            if prior_override is None:
+                del model.get_image_features
+            else:
+                model.get_image_features = prior_override
+        if calls != 2:
+            raise RuntimeError('unexpected number of paired vision calls')
+        if not np.isfinite(pure_vectors).all() or not np.isfinite(joint_vectors).all():
+            raise RuntimeError('non-finite paired embeddings')
+        return [(p.tobytes(), j.tobytes()) for p, j in zip(pure_vectors, joint_vectors, strict=True)]
+
     def _embed_slice(self, modality, payloads, prepared=None):
         import numpy as np
+        if modality == 'paired':
+            return self._embed_paired_slice(payloads, prepared)
         payloads = self._embed_payloads(modality, payloads)
         vectors = self._forward_bf16(modality, payloads, prepared)
         if vectors is None:
@@ -1211,14 +1280,17 @@ class Inference:
         sentence-transformers build cannot preprocess the multimodal payloads, in which case the
         caller falls back to `encode`.
         """
-        import numpy as np
-        import torch
         features = prepared if prepared is not None else self._preprocess_inline(modality, payloads)
         if features is None:
             return None
-        features = _to_cuda_bf16(features)
+        return self._normalize_embeddings(_to_cuda_bf16(features), len(payloads))
+
+    def _normalize_embeddings(self, features, count):
+        import numpy as np
+        import torch
+
         embeddings = self.embedder(features)['sentence_embedding']
-        if embeddings.shape != (len(payloads), core.emb.DIMENSIONS):
+        if embeddings.shape != (count, core.emb.DIMENSIONS):
             raise RuntimeError('unexpected embedding shape')
         embeddings = torch.nn.functional.normalize(embeddings.float(), p=2, dim=1, eps=1e-12)
         return np.ascontiguousarray(embeddings.cpu().numpy(), dtype='<f4')
@@ -1469,4 +1541,5 @@ def web():
                            reranker_revision=RERANKER_REVISION,
                            mm_reranker_model=MM_RERANKER_MODEL if MM_RERANKER_ENABLED else None,
                            mm_reranker_revision=MM_RERANKER_REVISION,
-                           mm_image_max_edge=MM_IMAGE_MAX_EDGE)
+                           mm_image_max_edge=MM_IMAGE_MAX_EDGE,
+                           paired_embeddings=PAIRED_IMAGE_EMBEDDINGS == '1')

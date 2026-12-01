@@ -625,9 +625,10 @@ class FakeBackend:
 
 class AppTestCase(unittest.IsolatedAsyncioTestCase):
     async def call(self, path, body=None, *, method='POST', backend=None, token=f'Bearer {TOKEN}', raw=None,
-                   headers=()):
+                   headers=(), paired_embeddings=False):
         backend = backend or FakeBackend()
-        app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev')
+        app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev',
+                              paired_embeddings=paired_embeddings)
         messages = []
         payload = json.dumps(body).encode() if raw is None else raw
 
@@ -649,6 +650,25 @@ class AppTestCase(unittest.IsolatedAsyncioTestCase):
 
 class EmbeddingsRouteTest(AppTestCase):
     body = {'model': emb.MODEL, 'dimensions': 768, 'input': ['alpha', 'beta']}
+
+    async def test_opt_in_full_frame_pairs_keep_pure_joint_order(self):
+        path = '/v1/embeddings-paired'
+        image = {'type': 'image_base64', 'media_type': 'image/jpeg',
+                 'data': base64.b64encode(b'\xff\xd8\xff').decode(), 'text': 'caption <|image|>'}
+        body = {'model': emb.MODEL, 'input': [image, image]}
+        pairs = [(unit_vector(1), unit_vector(2)), (unit_vector(3), unit_vector(4))]
+        backend = FakeBackend(vectors=pairs)
+        status, _, _, _ = await self.json_call(path, body, backend=backend)
+        self.assertEqual(status, 404)
+        self.assertEqual(backend.calls, [])
+        status, answer, _, _ = await self.json_call(path, body, backend=backend, paired_embeddings=True)
+        self.assertEqual(status, 200)
+        self.assertEqual([row['embedding'] for row in answer['data']], [row for pair in pairs for row in pair])
+        self.assertEqual([row['index'] for row in answer['data']], [0, 1, 2, 3])
+        self.assertTrue(all(item['paired_full_frame'] for item in backend.calls[0][1]))
+        status, _, _, _ = await self.json_call(path, self.body, backend=backend, paired_embeddings=True)
+        self.assertEqual(status, 400)
+        self.assertEqual(len(backend.calls), 1)
 
     async def test_base64_is_little_endian_float32_and_matches_float_exactly(self):
         vectors = [unit_vector(1), unit_vector(2)]

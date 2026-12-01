@@ -13,7 +13,8 @@
       "call_budget_ms",
       "batch_wait_ms",
       "max_retries",
-      "encoding_format"
+      "encoding_format",
+      "paired_image_vision_reuse"
     ],
     "schema": {
       "additionalProperties": false,
@@ -62,6 +63,9 @@
         },
         "format": {
           "const": "openai"
+        },
+        "paired_image_vision_reuse": {
+          "const": false
         },
         "image_max_edge": {
           "const": 512

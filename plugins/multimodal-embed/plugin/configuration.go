@@ -76,6 +76,9 @@ type configuration struct {
 	// (Region.Label = "joint") per eligible image Blob Part when the Record
 	// carries editorial text. Strictly opt-in (default false).
 	EmitJointImageVector bool `json:"emit_joint_image_vector,omitempty"`
+	// PairedImageVisionReuse requires an inference server with embeddings-paired
+	// enabled. It shares one source image between the full and joint outputs.
+	PairedImageVisionReuse bool `json:"paired_image_vision_reuse,omitempty"`
 	// ImageCropMode optionally emits additional pure-visual corner crop
 	// segments per eligible image Blob Part for cropped Image-to-Image search.
 	// Strictly opt-in (default ""; allowed: "", "none", "quads_70").
@@ -263,6 +266,9 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if !c.EnableImages && c.ImageMaxEdge != 0 {
 		return c, fmt.Errorf("image_max_edge requires enable_images")
 	}
+	if c.PairedImageVisionReuse && (!c.EnableImages || !c.EmitJointImageVector || c.Format != "openai") {
+		return c, fmt.Errorf("paired_image_vision_reuse requires OpenAI image and joint embedding")
+	}
 	if !c.EnableImages && c.EmitJointImageVector {
 		return c, fmt.Errorf("emit_joint_image_vector requires enable_images")
 	}
@@ -380,12 +386,13 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	// Keep optional packing fields valid in schema even when serialized with
 	// omitempty zero values so explicit default keys pass additionalProperties: false.
 	for k, def := range map[string]any{
-		"overlap_tokens":        0,
-		"lead_max_tokens":       0,
-		"include_title_in_lead": false,
-		"contextual_anchor":     "",
-		"normalize_wire_text":   false,
-		"dual_lead_segment":     false,
+		"overlap_tokens":            0,
+		"lead_max_tokens":           0,
+		"include_title_in_lead":     false,
+		"contextual_anchor":         "",
+		"normalize_wire_text":       false,
+		"dual_lead_segment":         false,
+		"paired_image_vision_reuse": false,
 	} {
 		if _, ok := props[k]; !ok {
 			props[k] = map[string]any{"const": def}
@@ -411,7 +418,7 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	if c.EnableImages {
 		description = "Text passages and images embedded in a shared vector space."
 	}
-	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": description, "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
+	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": description, "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format", "paired_image_vision_reuse"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
 	return json.MarshalIndent(m, "", "  ")
 }
 

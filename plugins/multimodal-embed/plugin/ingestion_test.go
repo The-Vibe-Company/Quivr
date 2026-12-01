@@ -440,7 +440,7 @@ func TestSpaceIdentityAndConfigurationBinding(t *testing.T) {
 	if len(declared.Secrets) != 1 || declared.Secrets[0].Name != "EMBED_API_KEY" || !declared.Secrets[0].Required {
 		t.Fatalf("provider-neutral credential declaration: %+v", declared.Secrets)
 	}
-	want := []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format"}
+	want := []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format", "paired_image_vision_reuse"}
 	slices.Sort(want)
 	slices.Sort(declared.Configuration.ExecutionKeys)
 	if !slices.Equal(declared.Configuration.ExecutionKeys, want) {

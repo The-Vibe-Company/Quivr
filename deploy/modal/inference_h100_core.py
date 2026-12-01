@@ -1533,8 +1533,10 @@ class InferenceFrontend:
                 image = next(prepared)
                 if 'text' in item:
                     # `text` first keeps the prompt tokens right after <bos> (the legacy contract).
-                    entries.append(('joint', {'text': item['text'], 'image': image},
-                                    next(counts) + IMAGE_TOKEN_ESTIMATE))
+                    paired = item.get('paired_full_frame', False)
+                    vision_tokens = IMAGE_TOKEN_ESTIMATE * (2 if paired else 1)
+                    entries.append(('paired' if paired else 'joint', {'text': item['text'], 'image': image},
+                                    next(counts) + vision_tokens))
                 else:
                     entries.append(('image', image, IMAGE_TOKEN_ESTIMATE))
             future = self._scheduler.submit_embed(lane, entries)
@@ -1729,7 +1731,7 @@ class ModalBackend:
 
 def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision,
                mm_reranker_model=None, mm_reranker_revision=None, mm_image_max_edge=None,
-               mm_weak_caption_image_only=None):
+               mm_weak_caption_image_only=None, paired_embeddings=False):
     """Authenticate, validate on CPU, then hand whole requests to `backend` in one call each.
 
     `backend` provides `async embed(items, lane)`, `async rerank(request)`,
@@ -1748,6 +1750,8 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
     expected = ('Bearer ' + token).encode()
     routes = {'/health': 'GET', '/metrics': 'GET', '/v1/embeddings': 'POST',
               '/rerank': 'POST', '/v1/classify': 'POST', MM_RERANK_ROUTE: 'POST'}
+    if paired_embeddings:
+        routes['/v1/embeddings-paired'] = 'POST'
 
     async def app(scope, receive, send):
         if scope['type'] == 'lifespan':
@@ -1792,6 +1796,8 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
                       'modalities': ['text', 'image'], 'lanes': [lane.name for lane in Lane]}
             if mm_reranker_model is not None:
                 health['mm_reranker'] = {'model': mm_reranker_model, 'revision': mm_reranker_revision}
+            if paired_embeddings:
+                health['paired_embeddings'] = True
             await reply(200, health)
             return
         if path == MM_RERANK_ROUTE and mm_reranker_model is None:
@@ -1806,8 +1812,11 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             await respond(200, text.encode(), METRICS_CONTENT_TYPE)
             return
 
-        limit = {'/v1/embeddings': emb.MAX_MULTIMODAL_BODY, '/rerank': rr.MAX_BODY,
-                 '/v1/classify': MAX_CLASSIFY_BODY, MM_RERANK_ROUTE: MM_MAX_BODY}[path]
+        paired = path == '/v1/embeddings-paired'
+        embedding = paired or path == '/v1/embeddings'
+        limit = emb.MAX_MULTIMODAL_BODY if embedding else {
+            '/rerank': rr.MAX_BODY, '/v1/classify': MAX_CLASSIFY_BODY, MM_RERANK_ROUTE: MM_MAX_BODY,
+        }[path]
         try:
             raw = bytearray()
             while True:
@@ -1821,8 +1830,13 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
                 if not message.get('more_body', False):
                     break
             parsed = json.loads(raw, object_pairs_hook=emb.unique_members)
-            if path == '/v1/embeddings':
+            if embedding:
                 items = emb.request_inputs(parsed)
+                if paired:
+                    if any(item['type'] != 'image_base64' or 'text' not in item for item in items):
+                        raise InvalidRequest('input')
+                    for item in items:
+                        item['paired_full_frame'] = True
                 encoding_format = emb.request_encoding_format(parsed)
                 header = [value for name, value in headers if name.lower() == PRIORITY_HEADER]
                 if len(header) > 1:
@@ -1845,9 +1859,15 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             return
 
         try:
-            if path == '/v1/embeddings':
+            if embedding:
                 vectors = await backend.embed(request, int(lane))
-                result = emb.response_vectors(vectors, len(request), encoding_format)
+                count = len(request)
+                if paired:
+                    if len(vectors) != count or any(len(pair) != 2 for pair in vectors):
+                        raise RuntimeError('unexpected paired embedding count')
+                    vectors = [vector for pair in vectors for vector in pair]
+                    count *= 2
+                result = emb.response_vectors(vectors, count, encoding_format)
             elif path == '/rerank':
                 margins = await backend.rerank(request)
                 result = rr.response_ranks(margins, request) if margins is not None else None
@@ -1866,11 +1886,15 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             return
         except Exception:
             # Dependency errors may contain inputs; never return or log their payloads.
-            await error(503, {'/v1/embeddings': 'encoding_failed', '/rerank': 'reranking_failed',
-                              MM_RERANK_ROUTE: 'reranking_failed'}.get(path, 'classification_failed'))
+            code = 'encoding_failed' if embedding else {
+                '/rerank': 'reranking_failed', MM_RERANK_ROUTE: 'reranking_failed',
+            }.get(path, 'classification_failed')
+            await error(503, code)
             return
         if result is None:
-            await error(400, 'input_too_long', {'/rerank': 'texts', MM_RERANK_ROUTE: 'documents'}.get(path, 'article'))
+            param = {'/v1/embeddings-paired': 'input', '/rerank': 'texts',
+                     MM_RERANK_ROUTE: 'documents'}.get(path, 'article')
+            await error(400, 'input_too_long', param)
             return
         await reply(200, result)
 

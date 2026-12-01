@@ -208,6 +208,16 @@ type imageInput struct {
 	mediaType string
 	data      []byte
 	text      string
+	paired    bool
+}
+
+// imageOutputWidth is two only for the pure/joint paired route. All inputs
+// in a provider request share the same route.
+func imageOutputWidth(images []imageInput) int {
+	if len(images) > 0 && images[0].paired {
+		return 2
+	}
+	return 1
 }
 
 // imageTokenEstimate is the usage logged for an image when the provider
@@ -228,7 +238,13 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 		}
 		return nil, quivrplugin.TerminalIngestError("provider_credentials", "EMBED_API_KEY is required")
 	}
-	return p.send(ctx, imageRequestBody(c, images), "/embeddings", len(images), mode, invocations, admitted, imageTokenEstimate*len(images))
+	width := imageOutputWidth(images)
+	path := "/embeddings"
+	if width == 2 {
+		path = "/embeddings-paired"
+	}
+	count := len(images) * width
+	return p.send(ctx, imageRequestBody(c, images), path, count, mode, invocations, admitted, imageTokenEstimate*count)
 }
 
 // imageRequestBody is the OpenAI /embeddings body for images.
