@@ -11,13 +11,13 @@ Run the API, worker, bundled plugins and storage on one Linux machine. This setu
 
 - Linux amd64, Docker Engine with Compose 2.24 or newer, and Python 3.12.
 - A local SSD. Start with 16 GiB RAM and four vCPUs for a small trial.
-- A [GitHub release](https://github.com/The-Vibe-Company/quivr/releases) with a `quivr-compose-VERSION.tar.gz` asset. The bundle pins image digests and the CPU text encoder for EmbeddingGemma 2 (`google/embeddinggemma-2`).
+- A Compose release bundle, which pins image digests and the CPU text encoder for EmbeddingGemma 2 (`google/embeddinggemma-2`).
 
 Allow HTTPS to the image registries and Hugging Face during setup. For a restricted network, see [Prepare for offline use](#prepare-for-offline-use).
 
 ## Start the stack
 
-Extract the bundle and change into the extracted directory.
+Download `quivr-compose-VERSION.tar.gz` from the assets of a [GitHub release](https://github.com/The-Vibe-Company/quivr/releases) that includes it. Extract the bundle and change into the extracted directory.
 
 To import an existing API key before initialization, use `python3 setup.py init --secret-file QUIVR_API_KEY=/protected/api-key`. Use a private, regular file containing 64 lowercase hexadecimal characters and give it mode `0600`. Initialization keeps credentials already recorded in `.env`.
 
@@ -58,7 +58,7 @@ The `migrate` service should exit with code zero. The API and worker should stay
 
 ## Retry a failed migration
 
-Inspect `docker compose logs migrate` privately and fix the reported problem. For example, remove the exited migrator with `docker compose rm -f migrate`, then rerun `docker compose up -d`. Preserve the data volumes.
+Inspect `docker compose logs migrate` privately and fix the reported problem. If you edited `.env`, rerun `python3 setup.py init` to regenerate `compose.yaml`. Remove the exited migrator with `docker compose rm -f migrate` and rerun `docker compose up -d`. Preserve the data volumes.
 
 ## Run Quivr behind TLS
 
