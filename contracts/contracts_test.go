@@ -98,6 +98,8 @@ func TestCommonMetadataSchema(t *testing.T) {
 	for name, raw := range map[string]string{
 		"all fields":         `{"language":"en","published_at":"2026-09-28T10:00:00Z","source_type":"rss","source":"https://example.org/feed","author":["Ada"],"subjects":["science"],"tags":["news"],"country":["FR"],"place":["Paris"]}`,
 		"all fields omitted": `{}`,
+		"persons":            `{"source_type":"image","persons":["Jane Example","` + strings.Repeat("é", 256) + `"]}`,
+		"32 persons":         `{"persons":[` + strings.Repeat(`"x",`, 31) + `"x"]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := schema.Validate(decode(t, raw)); err != nil {
@@ -106,14 +108,19 @@ func TestCommonMetadataSchema(t *testing.T) {
 		})
 	}
 	for name, raw := range map[string]string{
-		"unknown key":      `{"unknown":"value"}`,
-		"invalid calendar": `{"published_at":"2026-02-30T12:00:00Z"}`,
-		"leap second":      `{"published_at":"2026-01-01T12:00:60Z"}`,
-		"empty language":   `{"language":""}`,
-		"empty tag":        `{"tags":[""]}`,
-		"invalid date":     `{"published_at":"not-a-date"}`,
-		"long string":      `{"source":"` + strings.Repeat("x", 201) + `"}`,
-		"too many tags":    `{"tags":["x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x"]}`,
+		"unknown key":       `{"unknown":"value"}`,
+		"invalid calendar":  `{"published_at":"2026-02-30T12:00:00Z"}`,
+		"leap second":       `{"published_at":"2026-01-01T12:00:60Z"}`,
+		"empty language":    `{"language":""}`,
+		"empty tag":         `{"tags":[""]}`,
+		"invalid date":      `{"published_at":"not-a-date"}`,
+		"long string":       `{"source":"` + strings.Repeat("x", 201) + `"}`,
+		"too many persons":  `{"persons":[` + strings.Repeat(`"x",`, 32) + `"x"]}`,
+		"long person":       `{"persons":["` + strings.Repeat("é", 257) + `"]}`,
+		"empty person":      `{"persons":[""]}`,
+		"non-string person": `{"persons":[42]}`,
+		"persons object":    `{"persons":"Jane Example"}`,
+		"too many tags":     `{"tags":["x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x","x"]}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			if err := schema.Validate(decode(t, raw)); err == nil {

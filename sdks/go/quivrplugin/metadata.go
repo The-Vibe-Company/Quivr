@@ -24,6 +24,10 @@ type CommonMetadata struct {
 	Tags        []string `json:"tags,omitempty"`
 	Country     []string `json:"country,omitempty"`
 	Place       []string `json:"place,omitempty"`
+	// Persons names the people shown in the media (Plugin API 0.25), such as
+	// IPTC PersonInImage: never people only mentioned in the text. Emit it only
+	// from a plugin whose plugin_api range starts at 0.25.0 or later.
+	Persons []string `json:"persons,omitempty"`
 }
 
 // CommonMetadataExtension builds the reserved extension using only the
@@ -53,25 +57,45 @@ func CommonMetadataExtension(metadata CommonMetadata) Extension {
 	putList("tags", metadata.Tags)
 	putList("country", metadata.Country)
 	putList("place", metadata.Place)
+	if persons := boundedList(metadata.Persons, maxCommonMetadataPersons, maxCommonMetadataPersonRunes); len(persons) > 0 {
+		data["persons"] = persons
+	}
 	boundCommonMetadataJSON(data)
 	return Extension{SchemaVersion: CommonMetadataVersion, Data: data}
 }
 
+// Common metadata bounds: most strings hold 200 runes and lists 50 values;
+// persons holds 32 names of 256 runes.
+const (
+	maxCommonMetadataRunes       = 200
+	maxCommonMetadataValues      = 50
+	maxCommonMetadataPersons     = 32
+	maxCommonMetadataPersonRunes = 256
+)
+
 func boundedMetadataString(value string) string {
+	return boundedString(value, maxCommonMetadataRunes)
+}
+
+func boundedString(value string, maxRunes int) string {
 	value = strings.TrimSpace(value)
 	runes := []rune(value)
-	if len(runes) > 200 {
-		runes = runes[:200]
+	if len(runes) > maxRunes {
+		runes = runes[:maxRunes]
 	}
 	return string(runes)
 }
 
 func boundedMetadataList(values []string) []string {
-	out := make([]string, 0, min(len(values), 50))
+	return boundedList(values, maxCommonMetadataValues, maxCommonMetadataRunes)
+}
+
+func boundedList(values []string, maxValues, maxRunes int) []string {
+	out := make([]string, 0, min(len(values), maxValues))
 	for _, value := range values {
-		if value = boundedMetadataString(value); value != "" {
+		if value = boundedString(value, maxRunes); value != "" {
 			out = append(out, value)
-			if len(out) == 50 {
+			if len(out) == maxValues {
 				break
 			}
 		}
@@ -88,7 +112,8 @@ func boundedMetadataList(values []string) []string {
 // size check in every connector.
 const commonMetadataJSONBudget = 8 << 10
 
-var commonMetadataListKeys = [...]string{"author", "subjects", "tags", "country", "place"}
+// Persons is trimmed last: it is the only list that names who is shown.
+var commonMetadataListKeys = [...]string{"author", "subjects", "tags", "country", "place", "persons"}
 
 func boundCommonMetadataJSON(data map[string]any) {
 	for commonMetadataJSONSize(data) > commonMetadataJSONBudget {

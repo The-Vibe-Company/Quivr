@@ -256,6 +256,39 @@ func (c CandidateRequest) EffectiveFusion() string {
 	return c.Fusion
 }
 
+// commonMetadataPersons is the common metadata key Plugin API 0.25 added
+// (depicted_persons).
+const commonMetadataPersons = "persons"
+
+// CandidateCommonMetadata returns the stored common metadata object a retrieval
+// plugin may receive on a candidate. A plugin whose range admits a Plugin API
+// before 0.25 validates common metadata with additionalProperties false, so
+// persons is removed for it; an object left empty is omitted. Metadata that is
+// not a JSON object passes through unchanged for the candidate encoder to judge.
+func CandidateCommonMetadata(m *Manifest, raw json.RawMessage) json.RawMessage {
+	// Without "persons" or an escape sequence the object cannot hold that key.
+	if len(raw) == 0 || (!bytes.Contains(raw, []byte(commonMetadataPersons)) && bytes.IndexByte(raw, '\\') < 0) ||
+		m.SupportsDepictedPersons() {
+		return raw
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+		return raw
+	}
+	if _, ok := fields[commonMetadataPersons]; !ok {
+		return raw
+	}
+	delete(fields, commonMetadataPersons)
+	if len(fields) == 0 {
+		return nil
+	}
+	out, err := json.Marshal(fields)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
 // Candidate is one served candidate: an authorized, current segment.
 type Candidate struct {
 	SegmentID       string          `json:"segment_id"`

@@ -74,6 +74,40 @@ func TestPersonsShownFromIPTCExtension(t *testing.T) {
 	}
 }
 
+// The two PersonInImage names reach common_metadata.persons (Plugin API 0.25)
+// through the normalizer response and round-trip through the SDK type. Names
+// the caption only mentions never do.
+func TestCommonMetadataPersonsFromPersonInImage(t *testing.T) {
+	packet := `<rdf:Description xmlns:dc="` + nsDC + `" xmlns:Iptc4xmpExt="` + nsIPTCExt + `">` +
+		`<dc:description><rdf:Alt><rdf:li xml:lang="x-default">Barack Obama greets John Kerry at the harbour.</rdf:li></rdf:Alt></dc:description>` +
+		`<Iptc4xmpExt:PersonInImage><rdf:Bag><rdf:li>Jane Example</rdf:li><rdf:li>John Sample</rdf:li></rdf:Bag></Iptc4xmpExt:PersonInImage></rdf:Description>`
+	data := makeJPEG(t, fillImage(8, 6, gray), xmpSegment(xmpPacket(packet)))
+	h, err := inspectImage(data, "image/jpeg", defaultMaxPixels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := &quivrplugin.NormalizerRequest{Input: quivrplugin.NormalizerInput{BlobID: "blob-1", MediaType: "image/jpeg"}}
+	r := buildResponse(req, extractMetadata(data, h))
+	common := r.Extensions[quivrplugin.CommonMetadataNamespace]
+	if b, _ := json.Marshal(common.Data["persons"]); string(b) != `["Jane Example","John Sample"]` {
+		t.Fatalf("common_metadata.persons %s", b)
+	}
+	var wire quivrplugin.CommonMetadata
+	if b, err := json.Marshal(common.Data); err != nil || json.Unmarshal(b, &wire) != nil || strings.Join(wire.Persons, "|") != "Jane Example|John Sample" {
+		t.Fatalf("persons do not round-trip: %+v (%v)", wire, err)
+	}
+
+	noPersons := makeJPEG(t, fillImage(8, 6, gray), xmpSegment(xmpPacket(`<rdf:Description xmlns:dc="`+nsDC+`">`+
+		`<dc:description><rdf:Alt><rdf:li xml:lang="x-default">Barack Obama greets John Kerry at the harbour.</rdf:li></rdf:Alt></dc:description></rdf:Description>`)))
+	h, err = inspectImage(noPersons, "image/jpeg", defaultMaxPixels)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := buildResponse(req, extractMetadata(noPersons, h)).Extensions[quivrplugin.CommonMetadataNamespace].Data["persons"]; ok {
+		t.Fatalf("caption names became persons: %v", got)
+	}
+}
+
 // The metadata Part carries editorial facts only: no repeat of the title or
 // caption Parts and no camera, exposure or file facts. A photo with camera
 // facts only has no metadata Part, so it pairs no text with its pixels.

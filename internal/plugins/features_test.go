@@ -36,6 +36,7 @@ func TestPluginAPIFeatureIntroductions(t *testing.T) {
 		{plugins.FeatureMultimodalIngestion, "0.19.0", "0.20.0"},
 		{plugins.FeatureDeepCandidatePools, "0.20.0", "0.21.0"},
 		{plugins.FeatureRichRetrievalCandidates, "0.20.0", "0.21.0"},
+		{plugins.FeatureDepictedPersons, "0.24.0", "0.25.0"},
 	} {
 		t.Run(string(tc.feature), func(t *testing.T) {
 			if got := plugins.FeatureSince(tc.feature); got != tc.since {
@@ -96,6 +97,8 @@ func TestManifestFeatureGatesOnlyForStrictNewRanges(t *testing.T) {
 			[]func(*plugins.Manifest) bool{(*plugins.Manifest).SupportsRichRetrievalCandidates, (*plugins.Manifest).SupportsDeepCandidatePools}},
 		{"multimodal retrieval", ">=0.23.0 <0.24.0", ">=0.7.0 <0.23.0", ">=0.22.0 <0.24.0",
 			[]func(*plugins.Manifest) bool{(*plugins.Manifest).SupportsMultimodalRetrieval, (*plugins.Manifest).SupportsMultimodalQuery}},
+		{"depicted persons", ">=0.25.0 <0.26.0", ">=0.24.0 <0.25.0", ">=0.24.0 <0.26.0",
+			[]func(*plugins.Manifest) bool{(*plugins.Manifest).SupportsDepictedPersons}},
 	} {
 		for apiRange, want := range map[string]bool{gate.newRange: true, gate.old: false, gate.wide: false, "not-a-range": false} {
 			m := &plugins.Manifest{Compatibility: plugins.Compatibility{PluginAPI: apiRange}}

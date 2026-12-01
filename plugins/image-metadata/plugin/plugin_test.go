@@ -185,7 +185,7 @@ func TestNormalizeOverHTTP(t *testing.T) {
 				t.Fatalf("metadata text\n%s\nwant\n%s", got, wantText)
 			}
 			common := r.Extensions[quivrplugin.CommonMetadataNamespace].Data
-			wantCommon := `{"author":["Example Photographer"],"country":["Example Country"],"place":["Old Town","Example City","Example Region"],"published_at":"2024-05-01T18:30:00+02:00","source":"Example Archive","source_type":"image","tags":["Harbour","dusk","Boats"]}`
+			wantCommon := `{"author":["Example Photographer"],"country":["Example Country"],"persons":["Jane Example","John Sample"],"place":["Old Town","Example City","Example Region"],"published_at":"2024-05-01T18:30:00+02:00","source":"Example Archive","source_type":"image","tags":["Harbour","dusk","Boats"]}`
 			if b, _ := json.Marshal(common); string(b) != wantCommon {
 				t.Fatalf("common metadata %s", b)
 			}

@@ -1284,6 +1284,7 @@ class CommonMetadata(Model):
     tags: list[str] | None = None
     country: list[str] | None = None
     place: list[str] | None = None
+    persons: list[str] | None = None
 
 
 @dataclass(kw_only=True)
