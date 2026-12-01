@@ -1,0 +1,3 @@
+A TLS proxy fronts the API. API and worker replicas share PostgreSQL, Temporal, Weaviate, S3 storage and plugins.
+
+A TLS proxy accepts application traffic and forwards it to Quivr's API. API replicas serve search and writes. Worker replicas process background jobs. The two roles scale independently and use the same backing services.

@@ -159,6 +159,11 @@
     "quivr-pipeline.png": "0caf72bc76635093131c4b5e1a7a8fc8b1009ba1d6b153360befd01ba4c17d15",
     "scene": "39fe97e8d9fa39cd5c0a2e15acc3ce4561416e43935cab1f9e63468e07f40e86"
   },
+  "quivr-production": {
+    "quivr-production-dark.png": "e4cab0e9a2fbabfffbac47ec4e9b0a75e03c13a96f1e12bf6d486cd41bbeb174",
+    "quivr-production.png": "0b50336bb35b462da06b5fc4abc3a6fc883f611e0536b3913735f7174aab1132",
+    "scene": "e2c25bb630d2053e7203ceabeea271705cb8793555ebd282e40a7f5bb1440780"
+  },
   "vector-index-timeline": {
     "scene": "d9ca1d7334a0bfaf57b9c7aa59dd6874d4af9e66cf2d8d844ada74649939b820",
     "vector-index-timeline-dark.png": "2a7b5e1e64a341f7d9595d6328aa7fc23fda25ce7c5d187211ecebcbb673c37a",
