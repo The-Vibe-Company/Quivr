@@ -150,22 +150,6 @@ An IP allowlist restricts sender addresses; a rate bucket limits how quickly an 
 
 Quivr runs freshness and replay before schema validation, then IP and rate admission; only your plugin verifies the provider's cryptographic signature.
 
-```mermaid
-flowchart TD
-    B[Quivr checks sender access and route]
-    B --> C{Signed POST?}
-    C -- Yes --> D[Quivr checks age and replay]
-    C -- No --> E[Quivr validates JSON/schema]
-    D --> E
-    E --> F[Quivr checks sender IP]
-    F --> G[Quivr uses cache or rate limit]
-    G -- Uncached --> H[Plugin verifies signature<br/>or answers challenge]
-    G -- Cached --> I[Quivr audits and replies]
-    H -- Accepted POST --> J[Quivr ingests items]
-    J --> I
-    H -- GET or refusal --> I
-```
-
 1. Quivr recognizes a supplied bearer, checks a recognized API key's push permission and bounds the request.
 2. It loads the enabled instance, checks API key Organization and Corpus scope, resolves the route and checks its authentication, including an instance token.
 3. Signed POSTs require one signature header, check any timestamp's age and reserve signature and delivery-key fingerprints to refuse replays. GET challenges skip these guards.

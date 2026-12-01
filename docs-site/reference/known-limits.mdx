@@ -1,17 +1,17 @@
 ---
 title: "Known limits"
-description: "What Quivr 2.0 does not do yet, the size limits you can hit, and the trade-offs to know before you run it."
+description: "Check supported formats, request and search limits, webhook delivery, and installation constraints."
 keywords: ["limits", "limitations", "not supported", "OCR", "multimodal", "size limits", "platforms"]
 ---
 
-This page lists what Quivr 2.0 does not do, and the limits you are most likely to meet. [Versions and compatibility](/reference/compatibility) says what stays stable across 2.x releases.
+Check the limits you are most likely to meet when adding documents, searching, or running an installation. [Versions and compatibility](/reference/compatibility) says what stays stable across 2.x releases.
 
 ## What Quivr does not do
 
 - **Audio and video.** No shipped plugin searches audio or video contents. [Image search](/guides/search-images) requires an image-capable deployment.
 - **Scanned PDFs.** The [PDF reader](/plugins/pdf-text) extracts selectable text and has no optical character recognition (OCR). Run OCR before ingestion to make scanned pages searchable.
 - **Microsoft 365 mail.** Search covers the subject and body. The connector can store attachment files, but their text is not extracted for mail search.
-- **Files it can read.** Text files (`text/*`) are read directly. Other file types need a reader plugin; Quivr ships one for PDF. Anything else is refused.
+- **Files it can read.** Text files (`text/*`) are read directly. Other file types need a reader plugin. Quivr ships readers for [PDF](/plugins/pdf-text), [NewsML-G2](/plugins/newsml-g2) and [image metadata](/plugins/image-metadata).
 - **No user accounts, quotas or billing.** Quivr is an engine: an API key belongs to an organization, not to a person. Your application manages its users, their limits and what they pay.
 - **No emails or push notifications to people.** Quivr records matches and can send webhooks to your system; telling people is your application's job.
 - **Alerts do not look back.** An alert judges documents that become searchable after it is switched on. A [preview](/guides/alerts) shows what it would have caught among recent documents, but there is no way to run it over the past.
@@ -26,7 +26,7 @@ This page lists what Quivr 2.0 does not do, and the limits you are most likely t
 | One uploaded file | 1 GiB, uploaded within 15 minutes |
 | Text indexed for one version | 256 KiB and 64 `title` or `body` pieces, with the first-party ingestion plugin |
 | One search | up to 16 collections, 50 results, no pagination |
-| One query | 8,192 characters; for meaning search, also the model's limit (256 tokens with the default model) |
+| One query | 8,192 characters. For meaning search, `core.ingest` refuses queries over 256 tokens with `422 query_too_long`. The [multimodal plugin](/plugins/multimodal-embed) uses its configured input limit. |
 | Searches running at once | Adaptive per API process (starts at 64, scales 4–128 with a short bounded queue); excess is shed with a retryable error and `Retry-After` |
 
 A version over the indexing limits is stored and readable, but not searchable; its receipt says which limit it hit. [Add content](/guides/add-content#limits) and [Search](/guides/search) give the details.

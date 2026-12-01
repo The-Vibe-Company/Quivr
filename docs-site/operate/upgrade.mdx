@@ -39,6 +39,10 @@ Use this sequence for a deployment that can run overlapping instances. A rolling
 2. Start the new workers. Wait for readiness. If the release notes identify work the new workers cannot resume, let the previous workers finish it. Then send SIGTERM to the previous workers and wait for them to drain and exit.
 3. Start the new API instances. Send traffic to each once its private `/readyz` returns HTTP 204, then drain the previous instances. A 204 can arrive while performance indexes are still building. If you need those indexes at handover, wait for `X-Quivr-Index-Setup: ready` before routing traffic.
 
+### Drain legacy ingestion before retiring workers
+
+If the installation still has legacy Temporal work, keep a compatible worker serving both the `live` and `bulk` queues. This worker also polls `quivr-content-v0`. Keep it running until every active history on that legacy queue finishes. Before retiring the last compatible worker, also confirm that PostgreSQL has no rows with `legacy_workflow = true` in `ingestion_outbox` or `ingestion_batches`. Check the queue and tables on the old deployment before applying the contract migration that drops those columns. For supported starting versions, see [Versions and compatibility](/reference/compatibility#upgrading).
+
 ## Check it worked
 
 Check the API and worker [readiness probes](/operate/deploy#check-that-it-is-ready), ingest a document, and confirm it appears in search. With the new deployment file selected in `QUIVR_CONFIG`, run `quivr storage status` to check the PostgreSQL schema. Use the [index setup diagnostics](#diagnose-migration-and-index-setup) if the schema or indexes are still pending.

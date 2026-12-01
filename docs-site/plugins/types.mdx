@@ -49,7 +49,7 @@ run:
   command: [python3, -m, csv_rows]
 ```
 
-Quivr never sends the file inline: the request carries a short-lived signed URL, its size and its SHA-256. An answer Quivr rejects, or a `TerminalError`, quarantines the Version with a diagnostic; a plugin that is down only delays it. Walk through one in [Build your first plugin](/plugins/first-plugin).
+Quivr never sends the file inline: the request carries a short-lived signed URL, its size and its SHA-256. An answer Quivr rejects, or a `TerminalError`, quarantines the Version with a diagnostic; a plugin that is down only delays it. Walk through one in [Build your first plugin](/build/first-plugin).
 
 ## Connector
 
@@ -219,7 +219,7 @@ Any language that serves HTTP can implement the protocol. Two SDKs handle routin
 ## Next
 
 <CardGroup cols={2}>
-<Card title="Build your first plugin" icon="hammer" href="/plugins/first-plugin">
+<Card title="Build your first plugin" icon="hammer" href="/build/first-plugin">
 A normalizer from an empty folder to a local Quivr.
 </Card>
 <Card title="Pin a plugin" icon="pin" href="/operate/manage-plugins#pin-a-plugin">

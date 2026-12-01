@@ -1,3 +1,3 @@
 A backfill fills the existing index. A rebuild prepares and validates a replacement, then switches search to it.
 
-Backfill fills missing vectors. Switching search to the filled space is a separate step. Rebuild uses stored content and artifacts, then activates the validated replacement.
+Backfill fills missing vectors. Promote the filled space only when switching to a new served space of the same plugin. Rebuild uses stored content and artifacts, then activates the validated replacement.

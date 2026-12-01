@@ -1,129 +1,55 @@
 # Quivr
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Ask DeepWiki](https://deepwiki.com/badge.svg)](https://deepwiki.com/The-Vibe-Company/quivr)
 
-**An open-source engine for content that keeps arriving: store it, search it, and get
-alerted when something new matches a topic you follow.**
+Quivr is an open-source engine that turns incoming documents and images into search
+and alerts. Send content through the HTTP API or connect a source and let Quivr
+collect it. Plugins read file formats, prepare content for search and check new
+documents against your alert rules.
 
-You send Quivr documents (news articles, emails, posts, PDFs), or let it collect them
-from RSS feeds, Microsoft 365 mailboxes and X lists. Quivr keeps every version, makes
-each document searchable within seconds, and checks it against your saved alerts. Your
-application talks to Quivr over an HTTP API; Quivr has no user interface of its own.
+Search runs when you ask. Alerts check new content as it becomes searchable.
 
-Quivr is developed by [The Vibe Company](https://www.thevibecompany.co), the AI agency
-created by the Quivr team.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs-site/images/diagrams/quivr-pipeline-dark.png">
+  <img src="docs-site/images/diagrams/quivr-pipeline.png" alt="A flow from source connectors through normalizers and embedding to a shared index for search and alerts.">
+</picture>
 
-> **Status: Quivr 2.** From 2.0.0 on, the HTTP API (`/v0`) stays compatible across
-> 2.x releases and upgrades keep your data in place; see
-> [Versions and compatibility](https://docs.quivr.thevibecompany.co/reference/compatibility)
-> and [Known limits](https://docs.quivr.thevibecompany.co/reference/known-limits).
+## Launch Quivr
 
-## What you can do with it
-
-- **Collect content** you send one by one or in batches, or that Quivr pulls from
-  sources on a schedule. Files such as PDFs are read by plugins.
-- **Search** by keywords, by meaning, or both. Every result points to the exact passage,
-  document and version it comes from, so you can always cite it. Search up to 16
-  corpora together. New corpora have their own partitions in the search index.
-- **Follow a topic.** Save an alert such as `"harbour strike" AND (ferry OR port)`, or a
-  plain-language description, and Quivr records every new document that matches, with
-  the reason. Your application reads the matches or receives them as signed webhooks.
-- **Keep history.** A correction becomes a new version; the old one stays readable. A
-  withdrawn document leaves search at once, and alerts that caught it are told.
-- **Plug in your own logic.** File formats, sources, embedding models, ranking and alert
-  rules are plugins: small HTTP services you can replace, in any language.
-- **Opt in to source and record visibility** for delegated reads with
-  `visibility_mode: enforce`. [Configure delegated access](https://docs.quivr.thevibecompany.co/reference/configuration#delegated-reads).
-- **Audit access and changes.** List or export sensitive actions and permission refusals
-  by actor, and enable auditing for reads and searches through configuration.
-- **Let AI agents use it.** `quivr mcp` lets an agent search Quivr and quote what it
-  finds, with the source of every passage.
-- **Use your own database.** Quivr runs with a non-superuser login on
-  [DBA-managed PostgreSQL 17](https://docs.quivr.thevibecompany.co/operate/deploy#use-dba-managed-postgresql).
-
-Self-hosted processes accept credentials from dedicated environment variables or mounted
-files. [Secret bindings](https://docs.quivr.thevibecompany.co/reference/configuration#secret-bindings)
-
-## How it works
-
-```mermaid
-flowchart LR
-    sources[Sources and<br/>your application] -->|documents| api[Quivr API]
-    api --> store[(PostgreSQL + object storage<br/>every version, kept safely)]
-    store --> worker[Quivr worker]
-    worker <-->|read, cut, embed,<br/>rank, judge alerts| plugins[Plugins]
-    worker --> index[(Search index)]
-    app[Your application] <-->|search, alerts, changes| api
-```
-
-Quivr confirms a document only once it is stored, then processes it in the background:
-an outage delays processing but never loses what was confirmed. The search index can
-always be rebuilt from storage. [How Quivr works](https://docs.quivr.thevibecompany.co/overview/how-quivr-works)
-explains the parts and the guarantees.
-
-## Try it
-
-You need Linux on x86_64 or a Mac with Apple Silicon, Docker with Compose v2, the Go
-version in [`go.mod`](go.mod), Python 3.12 with `venv`, and `jq`. The first start
-downloads about 1 GB.
+For a local checkout, use Linux x86-64 or macOS on Apple Silicon. Install Git,
+Make, Docker with Compose v2, the Go version in [go.mod](go.mod), Python 3.12
+with `venv`, `curl` and `jq`. On macOS, enable x86-64 emulation for the
+embedding container in Docker Desktop.
 
 ```bash
-git clone https://github.com/The-Vibe-Company/quivr.git && cd quivr
-make dev                 # start Quivr and its dependencies in Docker
-eval "$(make -s env)"    # point this shell at the API, with a local key
+git clone https://github.com/The-Vibe-Company/quivr.git
+cd quivr
+make dev
+eval "$(make -s env)"
 ```
 
-Then follow the [Run your first search](https://docs.quivr.thevibecompany.co/get-started/first-search): create a
-collection, add an article, find it by keyword and by meaning, and get alerted on a
-topic, in about fifteen minutes. `make demo` adds a web app on top, at
-http://127.0.0.1:5183 ([`quivr-search/`](quivr-search/README.md)).
-
-To install Quivr on a server from published images, without a checkout, see
-[Run Quivr on one machine](https://docs.quivr.thevibecompany.co/operate/install).
+[Run your first search](https://docs.quivr.thevibecompany.co/get-started/first-search)
+to add an article and find a passage. Run `make down` to stop the stack and keep
+its data. For published images and cloud deployment, see
+[Launch Quivr](https://docs.quivr.thevibecompany.co/get-started/launch-quivr).
 
 ## Documentation
 
-Everything is on [docs.quivr.thevibecompany.co](https://docs.quivr.thevibecompany.co):
-
-| If you want to… | Start with |
+| Tab | Start here |
 | --- | --- |
-| Understand Quivr | [Product tour](https://docs.quivr.thevibecompany.co/), then [How Quivr works](https://docs.quivr.thevibecompany.co/overview/how-quivr-works) |
-| Build an application on it | [Run your first search](https://docs.quivr.thevibecompany.co/get-started/first-search), then the guides under *Guides* |
-| Install and operate it | [Install Quivr](https://docs.quivr.thevibecompany.co/operate/install) |
-| Write a plugin | [Build a plugin](https://docs.quivr.thevibecompany.co/build/overview), then [Build your first plugin](https://docs.quivr.thevibecompany.co/build/first-plugin) |
-| Look up an endpoint, command or setting | [Reference](https://docs.quivr.thevibecompany.co/reference/api) |
-
-The site's source is [`docs-site/`](docs-site/). Documentation for people changing this
-repository is listed on [the contributor start page](docs/start/contributor.md).
-
-## Repository layout
-
-```text
-cmd/quivr/       the single quivr binary: api, worker, migrate, plugin tools, search, mcp
-internal/        the engine, one Go package per domain module
-contracts/       the HTTP API (OpenAPI) and plugin protocol contracts
-sdks/            Go and Python kits for writing plugins
-plugins/         first-party plugins: alerts, sources, PDF, ingestion, retrieval…
-client/          Go client generated from the HTTP contract
-migrations/      PostgreSQL migrations
-deploy/          Compose, Railway and image build files
-quivr-search/    demo web app built on the public API
-docs-site/       the documentation site
-docs/            contributor docs, decisions (docs/adr/) and dated records (docs/dated/)
-scripts/         local stack, checks and measurement tooling
-```
+| [Overview](https://docs.quivr.thevibecompany.co/) | Tour the engine and see what happens to content as it arrives. |
+| [Get started](https://docs.quivr.thevibecompany.co/get-started/launch-quivr) | Start Quivr and run a search. |
+| [Guides](https://docs.quivr.thevibecompany.co/guides/add-content) | Add content, connect a source or watch a topic. |
+| [Plugins](https://docs.quivr.thevibecompany.co/plugins/index) | Choose plugins for your installation. |
+| [Operate](https://docs.quivr.thevibecompany.co/operate/install) | Install, secure and maintain Quivr. |
+| [Build a plugin](https://docs.quivr.thevibecompany.co/build/overview) | Extend Quivr with your own plugin. |
+| [Reference](https://docs.quivr.thevibecompany.co/reference/configuration) | Look up settings, commands and API fields. |
 
 ## Contributing
 
-Read [`AGENTS.md`](AGENTS.md) for the rules and [`CONTEXT.md`](CONTEXT.md) for the
-domain vocabulary, then [the contributor start page](docs/start/contributor.md). Run
-`make check` (about two minutes, no Docker) before pushing; `make verify` runs the
-end-to-end journeys on an isolated stack. Pull request titles follow Commitizen, for
-example `feat(ingestion): accept record versions`.
+Start with the [contributor guide](docs/start/contributor.md) and
+[repository instructions](AGENTS.md). See [SECURITY.md](SECURITY.md) to report
+a vulnerability privately.
 
-Report security issues privately: see [`SECURITY.md`](SECURITY.md).
-
-## License
-
-MIT — see [LICENSE](LICENSE).
+Quivr is developed by [The Vibe Company](https://www.thevibecompany.co) and
+released under the [MIT License](LICENSE).

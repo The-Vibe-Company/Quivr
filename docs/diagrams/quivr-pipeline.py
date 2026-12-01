@@ -52,7 +52,7 @@ def draw(output):
         scene,
         frame,
         str(output),
-        alt="Quivr collects, prepares and indexes content so you can search it or get alerts about new matches.",
+        alt="A flow from source connectors through normalizers and embedding to a shared index for search and alerts.",
         long=(
             "Connectors collect content, normalizers read its formats, and the embedding plugin turns "
             "it into vectors for the index. Search retrieves and can rerank indexed results when you "

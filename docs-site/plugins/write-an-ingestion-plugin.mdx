@@ -1,14 +1,14 @@
 ---
 title: "Write an ingestion plugin"
-description: "Decide how Quivr cuts articles into passages and embeds them, with your own model, and move a Corpus onto it."
+description: "Cut documents into passages, encode them with EmbeddingGemma 2, and move a Corpus onto your ingestion plugin."
 keywords: ["ingestion", "embedding", "segmentation", "vector space", "go sdk", "rebuild"]
 ---
 
-An ingestion plugin decides how each Version's text is cut into passages (segments) and turned into vectors, and encodes search queries with the same model. Quivr keeps the index, the registry of vector spaces, rebuilds, access control and withdrawals. This page starts from the SDK's sample, which embeds by hashing words, so you can replace its model with yours.
+An ingestion plugin decides how each Version's text is cut into passages (segments) and turned into vectors, and encodes search queries with the same model. Quivr keeps the index, the registry of vector spaces, rebuilds, access control and withdrawals. Start from the SDK's protocol sample. Its word hashes are test data. Use EmbeddingGemma 2 (`google/embeddinggemma-2`) for the document and query vectors you serve.
 
 ## Prerequisites
 
-- Go 1.26 or later, a `quivr` checkout in `$QUIVR_REPO`, and the `quivr` command on your `PATH` ([Build your first plugin](/plugins/first-plugin) shows how).
+- Go 1.26 or later, a `quivr` checkout in `$QUIVR_REPO`, and the `quivr` command on your `PATH` ([Build your first plugin](/build/first-plugin) shows how).
 - To move existing Corpora onto the plugin, an API key with the `projections:rebuild` and `operations:read` actions.
 
 ## Steps
@@ -50,7 +50,7 @@ run:
   command: [go, run, .]
 ```
 
-Bump a space's `version` whenever its vectors change: a new model, new weights, a new input template. Quivr treats `acme.embedder.base@2` as a new space and never mixes its vectors with those of version 1. Declare several spaces to compare models: a deployment serves search from one and indexes the others for evaluation.
+Bump a space's `version` whenever its vectors change: for example, a new model revision or input template. Quivr treats `acme.embedder.base@2` as a new space and never mixes its vectors with those of version 1. Declare several spaces to compare encoding settings: a deployment serves search from one and indexes the others for evaluation.
 
 </Step>
 <Step title="Implement the two operations">
@@ -60,11 +60,11 @@ Bump a space's `version` whenever its vectors change: a new model, new weights, 
 - `SegmentAndEmbed` receives the Version's text Parts and the spaces to fill. It returns segments in reading order, each with the Part key, `start` and `end` offsets in Unicode code points, and one vector per requested space. It may add a `LexicalText`, indexed for keyword search while excerpts keep the source text, and a `Provenance` map.
 - `EmbedQuery` returns the vector of one search query in one space. A search waits for it, within `query_timeout_ms`.
 
-Replace `hashWords` with a call to your model. Both methods must be deterministic: rebuilds reuse stored segments and vectors, and Quivr refuses a different answer for the same Version. When a Version arrives, Quivr first asks for the segments alone, with no spaces, so the article is searchable by keyword even while your model is down; it asks for the vectors afterwards. Return the same segments both times.
+Replace the test helper `hashWords` with a call to your EmbeddingGemma 2 endpoint. Both methods must be deterministic: rebuilds reuse stored segments and vectors, and Quivr refuses a different answer for the same Version. When a Version arrives, Quivr first asks for the segments alone, with no spaces, so the article is searchable by keyword even while your encoder is down; it asks for the vectors afterwards. Return the same segments both times.
 
-Return `quivrplugin.RetryableIngestError` when your model is unavailable: the Version waits and is retried. Return `TerminalIngestError` for content you can never handle: the Version is blocked with `ingestion_refused`, and its diagnostic shows your error's code and message, so say in plain words why, such as `no_indexable_text`.
+Return `quivrplugin.RetryableIngestError` when your encoder is unavailable so Quivr retries. Use `TerminalIngestError` for content the plugin cannot handle. A terminal error during initial segmentation blocks the Version with `ingestion_refused`. During vector enrichment, it blocks enrichment with `derivation_conflict` and the Version stays searchable by keyword. Give the error a code such as `no_indexable_text` and a message that explains the problem.
 
-A call that runs past `timeout_ms` (at most 5 minutes) is cancelled and retried, and after three such calls the Version's enrichment stops. If your model is slow on long Versions, keep the vectors you already computed and return a retryable error before the deadline: the next call resumes instead of starting over.
+A call that runs past `timeout_ms` (at most 5 minutes) is cancelled and retried, and after three such calls the Version's enrichment stops. If encoding is slow on long Versions, keep the vectors you already computed and return a retryable error before the deadline: the next call resumes instead of starting over.
 
 </Step>
 <Step title="Certify it">
@@ -122,3 +122,8 @@ The response lists the Corpus's spaces with their owner, their role (`served` or
 | Enrichment is blocked with `derivation_conflict` | The segments returned with vectors differ from those first returned alone, or the plugin answered the request for vectors with a terminal error. |
 | Enrichment is blocked with `enrichment_timeout` | Three calls for the Version ran past `timeout_ms`. The Version stays searchable by keyword. |
 | Searches fail with `422 query_too_long` | `embed_query` refused the query with the code `query_too_long`; its message, such as `query exceeds 256 tokens`, is returned to the client. |
+
+## Next
+
+- [Test and publish your plugin](/build/test-and-publish).
+- [Operate spaces and rebuild a collection](/operate/vector-model).

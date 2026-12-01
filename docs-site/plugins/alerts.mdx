@@ -24,7 +24,7 @@ A saved query describes what you want to watch and which collections to watch. A
 
 ## Before you start
 
-Use a searchable collection (Corpus) that your API key is allowed to access. The key needs `monitoring:write` to create or preview alerts and `monitoring:read` to read matches and delivery history. A vector is the stored representation Quivr uses to compare the meaning of a description and a document.
+Use a searchable collection (Corpus). Your API key needs `monitoring:write` to create or preview alerts and `monitoring:read` to read matches and delivery history. It also needs a grant for the watched collection. A request that targets an ungranted collection can return `403 Forbidden`. A vector is the stored representation Quivr uses to compare the meaning of a description and a document.
 
 | Rule kind | What you need |
 | --- | --- |
@@ -51,7 +51,7 @@ Both combined kinds require `match`, `description` and `meaning_check`. Set `mea
 
 ### Preview a rule and watch for new matches
 
-Start with the harbour rule in [Keyword alerts](/guides/alerts#keyword-alerts). Before you switch it on, send the proposed saved query as `definition` and the alert's `evaluator` to `POST /v0/subscription-previews`. Inspect `matches` and evidence from recent eligible documents. The `not_ready` count tells you how many documents are still waiting for inputs. Check `complete` to see whether the preview ran out of time. The preview saves nothing and creates no deliveries.
+Start with the harbour rule in [Keyword alerts](/guides/alerts#keyword-alerts). Before you switch it on, send the proposed saved query as `definition` and the alert's `evaluator` to `POST /v0/subscription-previews`. The preview checks recent searchable versions you can access in the watched collections. It skips withdrawn documents and versions held after a failure. Inspect `matches` for the documents that matched and the evidence for each. `not_ready` counts documents for which the rule could not decide yet. Check `complete` to see whether the preview ran out of time. The preview saves nothing and creates no deliveries.
 
 Then create the saved query and subscription as shown in the guide. Add a matching document after activation and list its stored match. Delete the subscription when you're done testing.
 
