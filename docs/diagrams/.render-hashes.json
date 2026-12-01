@@ -1,4 +1,9 @@
 {
+  "plugin-call": {
+    "plugin-call-dark.png": "00d97207237bebdf1e5c63e1dd0713d97b75cd999983d411cf4ed0254a1e3702",
+    "plugin-call.png": "d75fc594e6694d2b14dd05ca0cc3636cecf3414c654289e834fad38c7a48c5cd",
+    "scene": "af9e38575048190c2e450b889f5e207d422906ccca0f6f3ff89a72ab00f329fd"
+  },
   "quivr-pipeline": {
     "quivr-pipeline-dark.png": "fbd4b6cb508e080a93aab660dda38b9b1eaa4ad6b5f65fa43df3d32267e26f86",
     "quivr-pipeline.png": "0caf72bc76635093131c4b5e1a7a8fc8b1009ba1d6b153360befd01ba4c17d15",

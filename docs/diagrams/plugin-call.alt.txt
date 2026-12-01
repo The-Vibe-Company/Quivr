@@ -1,0 +1,3 @@
+A readiness probe checks health. Quivr checks discovery against the pinned manifest before sending a contribution request.
+
+Readiness probes use GET /v0/health. Quivr checks GET /v0/discovery against the pinned manifest before it sends a contribution POST and the plugin runs its handler.

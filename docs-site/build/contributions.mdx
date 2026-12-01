@@ -1,8 +1,42 @@
 ---
 title: "Plugin contributions"
-description: "See the work each contribution type handles and what it returns."
+description: "Choose the job your plugin will do and see what Quivr sends and expects back."
 ---
 
-This reference will map each contribution type to its inputs, outputs and implementation guide. See [Plugin types](/plugins/types) for the existing contracts at a glance.
+A Contribution is a job your plugin declares in `quivr-plugin.yaml`. Choose the job based on the input your plugin needs and the answer it can return. A single plugin can declare more than one of these five jobs.
 
-A **contribution** is a job a plugin declares in its manifest. The **pipeline plan** records which plugin serves each job. A **projection** is the index’s rebuildable copy of stored content.
+## Normalizer
+
+Quivr sends a reference to one uploaded file, called a Blob. The plugin reads it and returns a Manifest, the list of named Parts and relationships that describes that file. A Part can contain text or refer to Blob bytes.
+
+**Example.** A CSV normalizer reads a `text/csv` Blob and returns one text Part per row. A search hit for “chess” can then point to `row-2`. [Build the CSV reader](/build/first-plugin).
+
+## Connector
+
+Quivr sends a checkpoint, the position saved on the last fetch, together with the source's configuration and credentials. The plugin returns a page of items with stable keys and revisions, plus the next checkpoint. A connector kind can also declare that it accepts pushed deliveries.
+
+**Example.** An RSS connector polls a feed, returns each new article with a stable key and revision, and tells Quivr where the next poll can resume. [Write a connector](/plugins/write-a-connector).
+
+## Ingestion
+
+Quivr sends a stored revision of a record (a Record Version) and the vector spaces it wants populated. The plugin returns segments with searchable text, source provenance and vectors for the requested spaces. It also encodes queries in those spaces so the vectors are comparable.
+
+**Example.** An ingestion plugin splits a library article into passages, embeds them with `google/embeddinggemma-2` and uses the same model to encode a visitor's query. [Write an ingestion plugin](/plugins/write-an-ingestion-plugin).
+
+## Retrieval
+
+Quivr sends a query, a search profile and the candidates already found in earlier rounds. In each round the plugin asks the engine for more candidates or returns a final ranking of candidates it received. The profile specifies the budget for the search.
+
+**Example.** A harbour search asks for keyword and vector candidates in the first round, then promotes passages that rank highly in both lists. [Build the Go search plugin](/build/first-plugin) or [write a retrieval plugin](/plugins/write-a-retrieval-plugin).
+
+## Subscription
+
+Quivr sends one Record Version with a batch of alert expressions. Each expression belongs to a Subscription, which asks Quivr to evaluate a saved query against new content. The plugin returns one decision per expression: `match`, `no_match` or `not_ready`. A match can include evidence drawn from the record's Parts.
+
+**Example.** An alert rule checks an article for “harbour strike” and returns a match with the Part key and the text span where the phrase occurs. [Write an alert rule](/plugins/write-an-alert-rule).
+
+## Next
+
+- [Plugin manifest](/reference/plugin-manifest) lists the fields each Contribution declares.
+- [Plugin protocol](/reference/plugin-protocol) defines the HTTP requests, responses and errors.
+- [Test and publish](/build/test-and-publish) takes your implementation to a deployment.
