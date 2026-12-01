@@ -1,5 +1,26 @@
 # Changelog
 
+## [2.13.0](https://github.com/The-Vibe-Company/quivr/compare/v2.12.0...v2.13.0) (2026-12-01)
+
+
+### Features
+
+* **plugins:** Plugin API 0.25.0 depicted persons in CommonMetadata ([#4213](https://github.com/The-Vibe-Company/quivr/issues/4213)) ([453853c](https://github.com/The-Vibe-Company/quivr/commit/453853cc3a66a137006869365b23c26acac57415))
+* **retrieval:** add short-caption image-only routing, image-only bridge and T2I region filter ([#4212](https://github.com/The-Vibe-Company/quivr/issues/4212)) ([ae306a8](https://github.com/The-Vibe-Company/quivr/commit/ae306a855893287dd26b1b0617e3bcdcf8e76f54))
+
+
+### Bug Fixes
+
+* **ci:** remove recurring age-download and ingestion test flakes at the root ([#4218](https://github.com/The-Vibe-Company/quivr/issues/4218)) ([3713010](https://github.com/The-Vibe-Company/quivr/commit/371301086f2b86f97770bec2c317c0fc67c0fba4))
+* **modal:** forward every inference core env knob into the GPU container ([#4211](https://github.com/The-Vibe-Company/quivr/issues/4211)) ([e11fe3c](https://github.com/The-Vibe-Company/quivr/commit/e11fe3c6e4b2867d00a6092c02cfc1291dafaaf0))
+* **modal:** per-request opt-in and echo for score-changing VLM modes ([#4214](https://github.com/The-Vibe-Company/quivr/issues/4214)) ([ce666b6](https://github.com/The-Vibe-Company/quivr/commit/ce666b66d650ac66deb54b041fc91b463950c484))
+* **weaviate:** gate modality-gap fan-out on ready centroids and harden sampling ([#4215](https://github.com/The-Vibe-Company/quivr/issues/4215)) ([d6ccf95](https://github.com/The-Vibe-Company/quivr/commit/d6ccf9594eb754f83ef0092ec90fdb72ed44b3f1))
+
+
+### Performance Improvements
+
+* **weaviate:** enable RQ-8 full-precision rescoring and live HNSW recall knobs ([#4216](https://github.com/The-Vibe-Company/quivr/issues/4216)) ([5f263d6](https://github.com/The-Vibe-Company/quivr/commit/5f263d64c81c7e851acefea0bb4b30ec3b40131b))
+
 ## [2.12.0](https://github.com/The-Vibe-Company/quivr/compare/v2.11.0...v2.12.0) (2026-12-01)
 
 
