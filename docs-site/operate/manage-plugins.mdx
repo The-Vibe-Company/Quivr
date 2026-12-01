@@ -283,13 +283,9 @@ Receipts already pinned to the previous recipe keep that pin. If their results a
 
 ## Promote an evaluation plugin
 
-For a plugin already active in `ingestion.evaluation`, follow [Try and switch a vector model](/operate/vector-model). It covers filling every Corpus across the deployment, comparing search results, activating the evaluation registration, migrating meaning alerts and rolling back. Activation moves the previous owner into evaluation, so keep it running to fill new documents while rollback remains necessary.
+For a plugin already active in `ingestion.evaluation`, [fill its vector space](/operate/vector-model#fill-a-vector-space) before activating it. Activation moves the previous owner into evaluation. Keep it running to fill new documents while you still need the option to roll back.
 
 Pending Versions retain their original work pins. A separate job, pinned to the new plan, produces the new owner's projection before publishing the Version. Until then, the previous current Version remains searchable. Late results and refusals from the old owner cannot advance currentness or quarantine the new served path.
-
-## Upgrade an alert rule
-
-[Move Subscriptions to the new rule](#upgrade-an-alert-rule) after activating it. The old rule keeps evaluating its pinned Subscriptions; stopping it early leaves evaluations retrying.
 
 ## Fill a new vector space
 

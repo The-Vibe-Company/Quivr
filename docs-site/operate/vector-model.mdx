@@ -37,7 +37,7 @@ Worker replicas, engine worker slots and provider concurrency are separate contr
 
 ## Fill a vector space
 
-A new embedding model enters as an evaluation space of your ingestion plugin. Documents ingested from then on get vectors in it, but the ones you already have do not. A backfill fills that space for a Corpus's past documents, at low priority, and a promotion then makes search use it. You can also backfill a second plugin selected in `ingestion.evaluation`; it creates its own segments from each document's canonical Parts. See [Configuration](/reference/configuration#ingestion-routing) for the selection and [Upgrade or switch a plugin](/operate/manage-plugins#promote-an-evaluation-plugin) for promotion.
+A new vector space can enter as an evaluation space of your ingestion plugin. Documents ingested from then on get vectors in it, but the ones you already have do not. A backfill fills that space for a Corpus's past documents, at low priority, and a promotion then makes search use it. You can also backfill a second plugin selected in `ingestion.evaluation`; it creates its own segments from each document's canonical Parts. See [Configuration](/reference/configuration#ingestion-routing) for the selection and [Upgrade or switch a plugin](/operate/manage-plugins#promote-an-evaluation-plugin) for promotion.
 
 ### Backfill prerequisites
 
@@ -132,7 +132,7 @@ The new space is `served` and covers every segment produced by its owner. Semant
 
 ### Fill and promote another plugin
 
-To change the plugin that produces segments and vectors, follow [Try and switch a vector model](/operate/vector-model). That guide owns the second-plugin setup, deployment-wide fill, comparison, registration activation, alert migration and rollback. The space promotion above changes models within one owner; it does not select a different plugin for a format.
+To change which plugin produces segments and vectors for a format, first fill its space, then [promote the evaluation plugin](/operate/manage-plugins#promote-an-evaluation-plugin).
 
 ### Go back to the previous space
 
@@ -244,5 +244,5 @@ Delete the local `query-version.json` and `subscription-version.json` files. Sto
 
 ### Meaning alert migration next
 
-- [Try and switch a vector model](#backfill-check-it-worked) to finish checking the switch.
+- [Check vector coverage](#backfill-check-it-worked) to finish checking the switch.
 - [Upgrade an alert rule](/operate/manage-plugins#upgrade-an-alert-rule) to move alerts to a new version of the alerts plugin, a separate task.

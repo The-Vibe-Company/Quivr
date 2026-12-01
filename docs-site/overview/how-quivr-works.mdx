@@ -4,7 +4,7 @@ description: "The parts of a Quivr installation, the path a document takes throu
 keywords: ["architecture", "guarantees", "durability", "idempotency", "worker", "plugins", "how it works"]
 ---
 
-This page explains what happens inside Quivr, for readers who want to trust it before they build on it. You do not need it to follow the [Quickstart](/get-started/first-search).
+Quivr stores each version of a document and prepares it for search and alerts. Follow one document through the services that do that work.
 
 ## The parts
 
@@ -67,7 +67,7 @@ flowchart TD
 
 1. **Stored, then confirmed.** The API writes the article to PostgreSQL and object storage, and only then answers with a receipt. Everything after this happens in the background.
 2. **Read.** Plain text needs no reading. A file such as a PDF goes to a reader plugin that extracts its text.
-3. **Cut into passages.** The ingestion plugin cuts the text into passages. As soon as they are in the index, the article is searchable by keyword, once the index has processed those passages.
+3. **Cut into passages.** The ingestion plugin cuts the text into passages. The article becomes searchable by keyword once the passages are indexed.
 4. **Checked against alerts.** Each saved alert's rule decides whether the article matches. A match is recorded with its reason.
 5. **Searchable by meaning.** The ingestion plugin computes a vector for each passage, a list of numbers that captures what it means. Once they are in the index, searches by meaning find the article too. Alerts that judge by meaning are asked again at this point.
 6. **Told to your application.** Every step that matters is published in the change feed, which your application can follow, and a match can also be sent as a webhook.

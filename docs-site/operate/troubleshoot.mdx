@@ -132,7 +132,7 @@ release existing holds.
 
 For a stranded Corpus rebuild, cancel its Operation and wait for cancellation to
 finish. Start a new rebuild with `POST /v0/corpora/{corpus_id}/rebuilds` under the
-active plan, following [Switch a vector model](/operate/vector-model).
+active plan, following [Vector model](/operate/vector-model).
 Then follow the dry-run and reprocess steps above with the same Corpus id and
 `code: pinned_plugin_unavailable`. Use fresh idempotency keys and confirm that
 the rebuilt Corpus and recovered Versions are searchable.

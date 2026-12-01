@@ -119,7 +119,7 @@ separately for SQL performance analysis.
 
 Supply the database URL, storage credentials, a stable cursor signing key and scoped API keys through the [secret bindings](/reference/configuration#secret-bindings). Give `plugins:admin` only to operator keys. [Pin a plugin](/operate/manage-plugins#pin-a-plugin) shows how to add a plugin.
 
-[Choose an embedding model](/operate/vector-model) before pinning inference. For historical collection, follow [Run a large import](/operate/scale#run-a-large-import) to budget PostgreSQL, Weaviate and provider capacity, select bulk workers and monitor backlog.
+[Vector model](/operate/vector-model) before pinning inference. For historical collection, follow [Run a large import](/operate/scale#run-a-large-import) to budget PostgreSQL, Weaviate and provider capacity, select bulk workers and monitor backlog.
 
 A change to this file takes effect when the processes restart. Plugin changes made through the API, such as activating a new version, apply while Quivr runs; see [Upgrade or switch a plugin](/operate/manage-plugins).
 

@@ -176,7 +176,7 @@ Worker restarts resume durable work; a tracking lease is a short-lived record of
 
 ## Model changes and rebuilds
 
-Plan the model and packing recipe before importing. Replacing the served configuration's model identity or segmentation recipe requires rebuilding existing documents; compatible additional evaluation spaces can use backfill and promotion instead. [Choose an embedding model](./vector-model.mdx#know-which-changes-need-a-rebuild) owns that distinction.
+Plan the model and packing recipe before importing. Replacing the served configuration's model identity or segmentation recipe requires rebuilding existing documents; compatible additional evaluation spaces can use backfill and promotion instead. [Vector model](./vector-model.mdx#know-which-changes-need-a-rebuild) owns that distinction.
 
 After a served-space replacement, new documents can be found by keyword while vector enrichment reports `rebuild_required`. Semantic or hybrid queries requiring an incompatible served space can return `422`, including a query across several Corpora when one is incompatible. Inspect the error and rebuild Operation; keyword availability does not prove vector readiness.
 
@@ -297,7 +297,7 @@ The database reserve is a planning assumption, not a claim that every rebuild du
 
 - [Run a large import](#run-a-large-import).
 - [Scale workers on backlog](./deploy.mdx#scale-workers-on-backlog).
-- [Choose an embedding model](./vector-model.mdx).
+- [Vector model](./vector-model.mdx).
 
 ## Run the vector index on a dedicated host
 
@@ -429,7 +429,7 @@ The configuration fragments below are examples, not deployment runs. Merge them 
 
 #### 1. Finish model changes before importing
 
-[Choose an embedding model](./vector-model.mdx) and pin its exact configuration first. Replacing the served owner or its configuration requires a Corpus rebuild when the vector-space identity changes. Until the replacement activates, new documents can become searchable by keywords while their vector enrichment reports `rebuild_required`; their vectors serve after the rebuild and subsequent processing complete.
+[Vector model](./vector-model.mdx) and pin its exact configuration first. Replacing the served owner or its configuration requires a Corpus rebuild when the vector-space identity changes. Until the replacement activates, new documents can become searchable by keywords while their vector enrichment reports `rebuild_required`; their vectors serve after the rebuild and subsequent processing complete.
 
 For a plugin that adds a new evaluation space with compatible stored cuts, use [backfill and space promotion](./vector-model.mdx#fill-a-vector-space) instead. Complete the applicable [model-switch procedure](./vector-model.mdx), wait for rebuild activation or backfill and promotion, and verify vector coverage and semantic search. Plan this before a large import: model preparation and importing together consume the same provider, storage and indexing capacity. Keep previous registrations reachable while their pinned work drains.
 
