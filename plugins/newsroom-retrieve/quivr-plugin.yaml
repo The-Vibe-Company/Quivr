@@ -450,6 +450,11 @@ configuration:
         type: boolean
         default: false
         description: Opt in to filling a shortened deep result up to the requested limit with remaining candidates from the returned fast page, in fast order. Preserves the surviving deep prefix and leaves empty results empty.
+      relevance_fill_min_score:
+        type: number
+        minimum: -30
+        maximum: 30
+        description: Optional minimum score in rerank_score_space for the first surviving deep Record before photo anchoring. When set, cutoff fill requires that Record to have a reranker score at or above this minimum.
       abstention_logit_floor:
         type: number
         minimum: -30

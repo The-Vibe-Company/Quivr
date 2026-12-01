@@ -396,9 +396,20 @@ func TestDeepCutoffFill(t *testing.T) {
 				if got := run(poolRequest(tei.srv.URL, config+fill, tc.layout, tc.scope, limit)); !slices.Equal(got, want) {
 					t.Fatalf("deep hit followed by remaining fast candidates: got %v, want %v", got, want)
 				}
+				if got := run(poolRequest(tei.srv.URL, config+fill+`,"relevance_fill_min_score":0.5`, tc.layout, tc.scope, limit)); !slices.Equal(got, want) {
+					t.Fatalf("top hit above fill threshold must allow backfill: got %v, want %v", got, want)
+				}
+				threshold := 7
+				if space == "prob" {
+					threshold = 1
+				}
+				gate := fmt.Sprintf(`,"relevance_fill_min_score":%d`, threshold)
+				if got := run(poolRequest(tei.srv.URL, config+fill+gate, tc.layout, tc.scope, limit)); !slices.Equal(got, want[:1]) {
+					t.Fatalf("top hit below fill threshold must leave the deep prefix: got %v, want %v", got, want[:1])
+				}
 
 				rejectAll := newSigmoidTEI(t, func(string) float64 { return -8 })
-				if got := run(poolRequest(rejectAll.srv.URL, config+fill, tc.layout, tc.scope, limit)); len(got) != 0 {
+				if got := run(poolRequest(rejectAll.srv.URL, config+fill+gate, tc.layout, tc.scope, limit)); len(got) != 0 {
 					t.Fatalf("rejected query must still abstain with fill enabled, got %v", got)
 				}
 			})

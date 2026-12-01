@@ -608,6 +608,16 @@ func finalizeDeepCutoffsWithVLM(
 	return applyRelevanceCutoffWithVLM(bundles, cfg, rawVLM, pinned)
 }
 
+func (cfg configuration) gateFillPage(eligible, fastPage []*recordBundle) []*recordBundle {
+	if cfg.RelevanceFillMinScore != nil && len(eligible) > 0 {
+		top := eligible[0]
+		if !top.HasRerankScore || top.RerankScore < *cfg.RelevanceFillMinScore {
+			return nil
+		}
+	}
+	return fastPage
+}
+
 // fillShortDeepResults keeps the eligible deep prefix and fills from the
 // returned fast page. An empty ranking is the cutoff's abstention decision.
 func fillShortDeepResults(eligible, fastPage []*recordBundle, limit int) []*recordBundle {

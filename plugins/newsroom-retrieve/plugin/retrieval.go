@@ -130,6 +130,7 @@ type configuration struct {
 	RelevanceCutoffConf    float64  `json:"relevance_cutoff_conf"`
 	RelevanceCutoffMinKeep int      `json:"relevance_cutoff_min_keep"`
 	RelevanceCutoffFill    bool     `json:"relevance_cutoff_fill"`
+	RelevanceFillMinScore  *float64 `json:"relevance_fill_min_score"`
 	TailDropGap            float64  `json:"tail_drop_gap"`
 
 	// Multimodal (photo + caption) VLM reranking (opt-in: an empty endpoint
@@ -430,6 +431,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if !(cfg.TailDropGap >= 0 && cfg.TailDropGap <= 50) {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "tail_drop_gap must be between 0 and 50")
 	}
+	if cfg.RelevanceFillMinScore != nil && !(*cfg.RelevanceFillMinScore >= -30 && *cfg.RelevanceFillMinScore <= 30) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "relevance_fill_min_score must be between -30 and 30")
+	}
 	if cfg.RerankMultimodalDepthPolicy == "" {
 		cfg.RerankMultimodalDepthPolicy = multimodalDepthFixed
 	}
@@ -663,7 +667,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 					}
 				}
 				eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, pinned)
-				return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit), req.Limit), nil
+				return rankTopBundles(fillShortDeepResults(eligible, cfg.gateFillPage(eligible, fastPage), req.Limit), req.Limit), nil
 			}
 		}
 
@@ -689,6 +693,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	eligible := finalizeDeepCutoffsWithVLM(ctx, req, cfg, bundles, rawVLM, nil)
+	fastPage = cfg.gateFillPage(eligible, fastPage)
 	if len(photoAnchors) > 0 {
 		eligible = orderAnchoredPhotos(eligible, photoAnchors, rawVLM, cfg.RerankPhotoRankBound)
 	}
