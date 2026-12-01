@@ -94,9 +94,9 @@ An existing alert (a Subscription) keeps its saved rule version when you activat
 
 ## Retire alert evaluations
 
-If a rule build cannot be restored, inspect pending work with `GET /v0/admin/subscriptions/evaluation-backlog`. To close eligible evaluations with an `evaluator_unavailable` error, dry-run `POST /v0/admin/subscriptions/evaluation-retirements` with `key`, `plugin_id`, `version`, `reason` and `dry_run: true`. Use `plugins:admin` with grants for the affected Corpora.
+If a rule build cannot be restored, inspect pending work with `GET /v0/admin/subscriptions/evaluation-backlog`. To close pending evaluations marked `evaluator_unavailable` whose leases have expired, dry-run `POST /v0/admin/subscriptions/evaluation-retirements` with `key`, `plugin_id`, `version`, `reason` and `dry_run: true`. Use `plugins:admin` with grants for the affected Corpora.
 
-Confirm the selected items before sending `dry_run: false`. Retirement gives up potential matches from those evaluations. Save the receipt and use a fresh `key` for every later batch. Check remaining alert and work counts in the registry before retiring the process. See the [API reference](/reference/api) for the migration and retirement request fields.
+Review the preview, then send `dry_run: false`. A preview does not reserve its key, so you can reuse that key if it is still unused for a real batch. Retirement gives up potential matches from those evaluations. Save the receipt and use a fresh `key` for each real batch. Reusing a key returns the earlier receipt for the same request or gives `409 idempotency_conflict` if the request changed. Check remaining alert and work counts in the registry before retiring the process. See the [API reference](/reference/api) for the migration and retirement request fields.
 
 ## Next
 

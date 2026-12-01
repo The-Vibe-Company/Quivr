@@ -10,24 +10,7 @@ A plugin is a separate web service that Quivr calls over HTTP. Quivr hands it a 
 
 On this page, a passage is a short piece of a document, and a vector is a list of numbers that captures what a passage means, so Quivr can find passages close in meaning to a search.
 
-Quivr does the bookkeeping that must work the same for everyone, and asks plugins for the decisions that depend on your content:
-
-```mermaid
-flowchart TD
-    engine["Quivr keeps documents, versions, access rules, schedules and retries"]
-    engine <-->|"sends jobs, receives answers"| jobs
-    subgraph jobs["Jobs a plugin can do"]
-        direction TB
-        collect["Collect items from a source"]
-        read["Read files"]
-        embed["Split text and turn it into vectors"]
-        rank["Rank search results"]
-        alert["Check alerts"]
-        collect ~~~ read ~~~ embed ~~~ rank ~~~ alert
-    end
-```
-
-In words: Quivr keeps your documents, their earlier versions, who may read them, and the schedules and retries of all its work. It asks plugins what a source published, how to read a file, how to cut and compare text, which passages answer a search, and which alerts a document matches.
+Quivr keeps documents, versions, access rules, schedules and retries. It asks plugins to make decisions that depend on your content.
 
 <span id="contributions" />Each job is one plugin type:
 
@@ -51,26 +34,12 @@ These checks cannot tell whether an answer is right. A plugin that reads the wro
 
 Quivr sends alerts as webhooks: HTTP requests to an address in your system, your webhook receiver.
 
-You run Quivr and every plugin. Quivr sends your plugins what their job needs, and a plugin may send it on to an outside service:
-
-```mermaid
-flowchart TD
-    app["Your application"] -->|"documents<br/>and searches"| quivr
-    sources["Sources: feeds,<br/>mailboxes, partners"] -->|"pushed<br/>items"| quivr
-    quivr["Quivr API and worker,<br/>with its database,<br/>files and index"]
-    sources -->|"items a plugin<br/>collects"| plugins
-    quivr -->|"alerts:<br/>identifiers only"| receiver["Your webhook<br/>receiver"]
-    quivr -->|"documents<br/>and searches"| plugins["Plugins you run"]
-    plugins -->|"collected items<br/>and job answers"| quivr
-    plugins -.->|"optional: text to<br/>embed, check or rank"| models["External<br/>model service"]
-```
-
-In words:
+You run Quivr and every plugin. Quivr sends each plugin what its job needs. A plugin can also send content to an outside service.
 
 1. Your application sends documents and searches to Quivr's API. Sources can also push items to the same API.
 2. Quivr's API and worker keep everything in their own database, file storage and search index. If you use a managed service for one of these, your documents are stored there.
 3. Quivr sends plugins what their job needs: document text, a short-lived link to a file, or a search. Plugins return their answers to Quivr. A connector calls its source itself and returns the items it collected to Quivr.
-4. A plugin may call an external model service, such as a hosted embedding model or a classifier, and send it text.
+4. A plugin may call an external model service, such as a hosted EmbeddingGemma 2 endpoint or a classifier, and send it text.
 5. Alerts go to your webhook receiver as identifiers, without document text. Your receiver reads the match or the document through the API if it needs more.
 
 | Part | Who runs it, and what it receives |
@@ -112,7 +81,7 @@ Any language that serves HTTP can implement a plugin, and the Python and Go SDKs
 <Card title="Plugin types" icon="shapes" href="/plugins/types">
 What each type does, when Quivr calls it, and the rules every plugin follows.
 </Card>
-<Card title="Build your first plugin" icon="hammer" href="/plugins/first-plugin">
+<Card title="Build your first plugin" icon="hammer" href="/build/first-plugin">
 From an empty folder to a plugin that makes a new file format searchable.
 </Card>
 </CardGroup>

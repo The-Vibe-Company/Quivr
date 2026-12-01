@@ -27,7 +27,7 @@ def draw(output):
 
     design.station(scene, 64, 205, 336, 120, "Backfill", "Existing index", size=32)
     design.station(scene, 490, 205, 389, 120, "Add vectors", "Fill older documents", size=32)
-    design.station(scene, 970, 205, 465, 120, "Check coverage", "Switch if needed", size=32)
+    design.station(scene, 970, 205, 465, 120, "Check coverage", "Promote if needed", size=32)
     scene.arrow(412, 265, 478, 265, Palette.MID, 3)
     scene.arrow(891, 265, 958, 265, Palette.MID, 3)
 
@@ -42,7 +42,7 @@ def draw(output):
         frame,
         str(output),
         alt="A backfill fills the existing index. A rebuild prepares and validates a replacement, then switches search to it.",
-        long="Backfill fills missing vectors. Switching search to the filled space is a separate step. Rebuild uses stored content and artifacts, then activates the validated replacement.",
+        long="Backfill fills missing vectors. Promote the filled space only when switching to a new served space of the same plugin. Rebuild uses stored content and artifacts, then activates the validated replacement.",
     )
 
 

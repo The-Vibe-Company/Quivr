@@ -1,6 +1,6 @@
 ---
 title: "Optimize domain search with plugins"
-description: "Pair newsroom.retrieve and tuned multimodal.embed packing with a disciplined, anti-overfit evaluation loop to optimize retrieval and storage without modifying Quivr's core engine."
+description: "Configure Newsroom search and EmbeddingGemma 2 for articles, then measure search quality, latency and storage."
 keywords: ["newsroom", "retrieval", "rerank", "chunking", "autoresearch", "weaviate", "evaluation"]
 ---
 
@@ -8,29 +8,37 @@ Quivr ships a general-purpose retrieval plugin (`core.retrieve`) and a configura
 
 This guide explains how to deploy **`newsroom.retrieve`** alongside tuned **`multimodal.embed`** packing, and outlines the disciplined evaluation loop used to build and validate domain search plugins.
 
-## Architecture: two tiers on one index
+## Two search profiles on one index
 
-Both retrieval tiers share a single Weaviate vector and lexical index backed by one embedding space (for example `google/embeddinggemma-2`, 768d):
+Both retrieval tiers share a single Weaviate vector and lexical index backed by one embedding space (`google/embeddinggemma-2`, 768 dimensions):
 
-| Tier | Profile | Query-time GPU | Target latency | What it runs |
-| --- | --- | --- | --- | --- |
-| **Fast ($0)** | `newsroom.retrieve/default` | None | `< 150 ms` | Ungrouped `near_vector` + stopword/elision-cleaned `bm25` (up to `400` candidates/leg, `include_lead: true`), boilerplate-stripped multi-view legs (`question` view on by default), min-max convex fusion (`0.65 / 0.35`), editorial aboutness signals using explicit `title`, `passage_ordinal`/`total_passages`, and hydrated `lead_passage`, plus default-safe `CommonMetadata` facet overlap and date-mention alignment. |
-| **Deep (Open-Source)** | `newsroom.retrieve/deep` | Open-source cross-encoder (e.g. `Qwen3-Reranker-4B`, Apache-2.0) | `2–6 s` | Builds inverted-pyramid multi-passage surrogates (`[TITLE] + [LEAD] + [MATCHED DEEP PASSAGE]` using explicit `title` and hydrated `lead_passage` on deep hits, `rerank_top_k: 50`, up to `400`), by default scores in unsaturated logit margin space (`raw_score`) with per-query Z-score fusion (configurable via `rerank_score_space` and `rerank_ranking`), runs Recall Band `31–80` with `2` concurrent shards, stitches the tail to preserve `Recall@50`, and falls back gracefully to Stage 1 on error. |
+| Profile | What it runs |
+| --- | --- |
+| `newsroom.retrieve/default` | Combines keyword and vector candidates with signals from the headline, lead passage and matching metadata. |
+| `newsroom.retrieve/deep` | Optional reranking of article and photo candidates via `rerank_endpoint`. The full tier scores up to `rerank_top_k` candidates (default 50) and can extend scoring into its limit-gated Recall Band. By default it blends logit margins with the initial scores using Z-score fusion. |
 
-### High-performance defaults (opt-out to lighten)
+### Configure deep reranking
 
-`newsroom.retrieve` (`0.3.1`, Plugin API `0.23.0`) ships with the highest-performing settings enabled out of the box so operators do not need to tune dozens of parameters. To trade recall for lower latency or GPU cost—or opt into deeper pools and live-news recency—override selectively:
+Set `rerank_endpoint` to have the service score the query against each shortlisted candidate’s text. With the default `rerank_visual_mode: "rerank_all"`, this includes photo candidates, using text such as their captions. Image-to-image searches skip this pass. With the endpoint unset, the profile uses the initial ranking.
+
+- **Recall Band.** On the full tier, `rerank_band_start` and `rerank_band_end` define the ranks the band can reorder. The defaults are 30 and 80, so the band covers ranks 31 through 80. The full tier can score extra candidates if the band extends beyond the main rerank window and the requested `limit` is greater than the band start.
+- **Score space.** The default `rerank_score_space: "logit"` reads margins from `raw_score` when the endpoint includes them. It converts probabilities to log-odds when the endpoint returns only probabilities.
+- **Fusion.** The default `rerank_ranking: "zscore"` standardizes the rerank scores and blends them with the initial search scores.
+
+### Tune candidate generation and reranking
+
+Change one setting at a time and [measure its effect](/operate/measure-search).
 
 - **Disable secondary query views** (`dense_view_mode: "none"`, `lexical_view_mode: "none"`): reduces Round 1 to 2 legs (one dense, one BM25) when remote query-encoding latency dominates.
 - **Tune candidate pool depth & lead hydration** (`dense_k` / `lexical_k` / `rerank_top_k` / `rerank_band_end` up to `400`, `include_lead: false` to skip lead hydration): widen recall on long archives or turn off `include_lead` to minimize hydration work.
 - **Metadata & temporal signals** (`metadata_overlap_weight: 0.08`, `date_alignment_weight: 0.06`, `recency_weight: 0` with `recency_half_life_days: 30`): set any weight to `0` to disable, or raise `recency_weight` above `0` on breaking-news feeds for deterministic pool-relative freshness decay.
 - **Disable Recall Band or shrink `rerank_top_k`** (`rerank_band_end: 0`, `rerank_top_k: 30`): lowers cross-encoder GPU tokens per query while keeping top-30 logit/Z-score reranking and tail stitching.
 - **Single-container rerankers** (`rerank_parallel_requests: 1`): disables 2-way interleaved HTTP sharding when serving on a single GPU replica.
-- **Adaptive QPP cascade** (`adaptive_cascade: true`): early-exits high-confidence queries at Stage 1 (`$0` rerank cost) when dense/lexical agreement and score margin exceed configured thresholds.
+- **Adaptive QPP cascade** (`adaptive_cascade: true`): early-exits high-confidence queries before calling the reranker when dense/lexical agreement and score margin exceed configured thresholds.
 
 ## Storage representation: tuned `multimodal.embed` packing
 
-Storage choices compound with retrieval. For inverted-pyramid articles embedded with long-context models such as `google/embeddinggemma-2`, use the reference configuration in `plugins/multimodal-embed/examples/newsroom-embeddinggemma-2.json`:
+Storage choices compound with retrieval. For inverted-pyramid articles embedded with `google/embeddinggemma-2`, use the reference configuration in `plugins/multimodal-embed/examples/newsroom-embeddinggemma-2.json`:
 
 ```json
 {
@@ -100,3 +108,8 @@ When adapting a plugin to a new domain, follow a strict anti-overfit loop:
 3. **Test one hypothesis per run against a keep/discard gate.** Keep a change only if it beats the current champion by a meaningful margin without regressing human gold grades or blowing the latency or storage budget.
 4. **Run public generalization guardrails before shipping.** Evaluate finalists on public datasets such as `miracl-fr` and `xpqa-fr` via `scripts/eval/run.py` to confirm zero regression outside your target domain.
 5. **Confirm once on locked `heldout` and certify the plugin contract.** Run `go test -race ./...`, `quivr plugin inspect .`, and `quivr plugin test .` before opening a pull request.
+
+## Next
+
+- [Configure Newsroom search](/plugins/newsroom-retrieve).
+- [Compare searches on your own content](/operate/measure-search).

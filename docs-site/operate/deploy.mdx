@@ -80,7 +80,7 @@ To confirm which release is running, check the startup log for the version and r
 
 Repeat a [search](/guides/search) in lexical, semantic and hybrid modes during an import. Compare the response's `usage.phases.index_query_ms` with the `weaviate.request` spans for its `X-Trace-ID`. The spans end at response headers. The API timing includes reading and decoding the response and selecting passages. Compare search latency and import throughput before changing [index capacity](/operate/scale).
 
-The keyword leg of lexical and hybrid search has bounded candidate and passage scans. The item-keyword path can refill once at twice the initial candidate depth, up to 2,400 candidates. If many candidates lack passages from the active ingestion plugin, search can return fewer matches than requested or change hybrid ordering.
+The keyword leg of lexical and hybrid search caps the main passage scan at 2,400 passage objects per candidate round. Requests that fetch passage text have a 16 MiB response limit per window. The search can refill once at twice the initial candidate depth, up to 2,400 candidates. These bounds can omit matches and change hybrid ordering, especially when many candidates lack passages from the active ingestion plugin.
 
 ## Scale workers on backlog
 
@@ -90,7 +90,7 @@ Workers can serve `live`, `bulk`, or both queues. Separate them to give live wor
 
 The experimental `quivr-autoscaler` polls the queue API and adjusts one target service. Run one controller per target and set replica bounds based on dependency capacity. Set `QUIVR_QUEUE_URL` to the full private `/v0/admin/queues` endpoint. Set `QUIVR_QUEUE_KEY` to a dedicated key, distinct from API and operator keys, with only `queues:read` and `corpora: ["*"]`. See [API key scopes](/reference/configuration#api-keys).
 
-On Kubernetes, set `QUIVR_AUTOSCALER_BACKEND=kubernetes` and `QUIVR_AUTOSCALER_KUBERNETES_DEPLOYMENT` to the Deployment name. Run the autoscaler in the same namespace and grant its service account `get` and `patch` on `deployments/scale` for that target only. For Railway, follow the [autoscaler setup](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/railway/autoscaler/README.md).
+For Railway, follow the [autoscaler setup](https://github.com/The-Vibe-Company/quivr/blob/main/deploy/railway/autoscaler/README.md).
 
 ## Next
 

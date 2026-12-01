@@ -12,7 +12,8 @@ A [vector space](/overview/glossary#search) is the set of compatible vectors for
 | Change | Action |
 | --- | --- |
 | Batch, concurrency or other execution settings | Keep the recipe and index under the conditions below. |
-| Add an evaluation space alongside the served one | Backfill past documents. Check coverage before switching search. |
+| Add an evaluation space from the same plugin | Backfill past documents. Check coverage, then promote the space if it should serve search. |
+| Evaluate a different ingestion plugin | [Backfill its space and activate the plugin](#fill-and-promote-another-plugin) when it should serve search. |
 | Change passage boundaries, the served space's identity, or index compression | Rebuild existing collections (Corpora). |
 
 ## Tune execution without changing the model

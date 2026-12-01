@@ -53,7 +53,9 @@ Use the same collection, query and mode from the [search guide](/guides/search).
 | --- | --- |
 | [Jev reranker](/plugins/jev-rerank) | Paid TypeSafe Jev service over Core search's hybrid results. |
 | [HTTP reranker](/plugins/http-rerank) | A scoring model you choose, behind a TEI- or Cohere-compatible endpoint. |
-| [Newsroom search](/plugins/newsroom-retrieve) | The `deep` profile can rerank its own shortlist through an endpoint you configure. |
+| [Newsroom search](/plugins/newsroom-retrieve) | Optional reranking in `deep` uses the configured `rerank_endpoint`. |
+
+Newsroom search skips text reranking for lexical and image-to-image searches. Set `rerank_visual_mode: skip_rerank` to also skip it when `scope.modalities` contains only `image`.
 
 ## Settings
 
