@@ -218,13 +218,21 @@ type multimodalDocument struct {
 
 // multimodalRequest is the POST /v1/rerank-multimodal body. Aspects is set
 // only with rerank_multimodal_aspects, for "<entity> <descriptor>" queries
-// (see multimodalAspects and multimodalRequestAspects).
+// (see multimodalAspects and multimodalRequestAspects), together with the
+// AspectVerify opt-in. WeakCaptionImageOnly is the request-level opt-in to
+// image-only scoring of weak_caption documents
+// (rerank_multimodal_weak_caption). The endpoint only honours each opt-in when
+// its env ceiling allows it (MM_ASPECT_VERIFY, MM_WEAK_CAPTION_IMAGE_ONLY), and
+// echoes the outcome; without them the body is the pre-handshake one, byte for
+// byte.
 type multimodalRequest struct {
-	Query       string               `json:"query"`
-	Instruction string               `json:"instruction"`
-	Documents   []multimodalDocument `json:"documents"`
-	RawScore    bool                 `json:"raw_score"`
-	Aspects     []multimodalAspect   `json:"aspects,omitempty"`
+	Query                string               `json:"query"`
+	Instruction          string               `json:"instruction"`
+	Documents            []multimodalDocument `json:"documents"`
+	RawScore             bool                 `json:"raw_score"`
+	Aspects              []multimodalAspect   `json:"aspects,omitempty"`
+	AspectVerify         bool                 `json:"aspect_verify,omitempty"`
+	WeakCaptionImageOnly bool                 `json:"weak_caption_image_only,omitempty"`
 }
 
 // buildMultimodalRequest builds the VLM request for query and photos, with the
@@ -252,11 +260,13 @@ func buildMultimodalRequest(cfg configuration, query string, photos []*recordBun
 	}
 	query = truncateUTF8Bytes(query, maxMultimodalQueryBytes)
 	return multimodalRequest{
-		Query:       query,
-		Instruction: instruction,
-		Documents:   docs,
-		RawScore:    true,
-		Aspects:     aspects,
+		Query:                query,
+		Instruction:          instruction,
+		Documents:            docs,
+		RawScore:             true,
+		Aspects:              aspects,
+		AspectVerify:         len(aspects) > 0,
+		WeakCaptionImageOnly: cfg.RerankMultimodalWeakCaption && cfg.multimodalSendCaption(),
 	}
 }
 
@@ -284,8 +294,9 @@ func weakPhotoCaption(b *recordBundle, queryStems map[string]bool) bool {
 
 // callMultimodalReranker posts the photos to the VLM endpoint and returns their
 // yes/no logit margins in photo order, and which photos were scored on their
-// image alone: those the endpoint reports in "image" mode when every result
-// carries a mode, else (older endpoints) those sent without text.
+// image alone: those the endpoint reports in "image_only" (a weak caption it
+// dropped) or "image" (sent without text) mode when every result carries a
+// mode, else (older endpoints) those sent without text.
 func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration, query string, photos []*recordBundle, aspects []multimodalAspect) ([]float64, []bool, error) {
 	mmReq := buildMultimodalRequest(cfg, query, photos, aspects)
 	body, err := json.Marshal(mmReq)
@@ -299,7 +310,7 @@ func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration
 	imageOnly := make([]bool, len(photos))
 	for i := range imageOnly {
 		if modes != nil {
-			imageOnly[i] = modes[i] == "image"
+			imageOnly[i] = modes[i] == "image_only" || modes[i] == "image"
 		} else {
 			imageOnly[i] = mmReq.Documents[i].Text == ""
 		}

@@ -621,11 +621,11 @@ configuration:
       rerank_multimodal_weak_caption:
         type: boolean
         default: false
-        description: Opt-in weak_caption hint on VLM documents (false keeps the request body byte-identical; endpoints older than the hint reject the key). When true and captions are sent (rerank_multimodal_send_caption), a photo whose caption is under 80 runes (or absent) and whose title, caption, place, country, subjects, tags and author share no content word with the query (or, with rerank_multimodal_short_cap_io_runes, whose caption has at most that many runes) is flagged so an endpoint deployed with MM_WEAK_CAPTION_IMAGE_ONLY=on scores it on its pixels alone. Deploy the endpoint first.
+        description: Opt-in weak_caption hint on VLM documents (false keeps the request body byte-identical; endpoints older than the hint reject the key). When true and captions are sent (rerank_multimodal_send_caption), a photo whose caption is under 80 runes (or absent) and whose title, caption, place, country, subjects, tags and author share no content word with the query (or, with rerank_multimodal_short_cap_io_runes, whose caption has at most that many runes) is flagged and the request opts in with weak_caption_image_only, so an endpoint whose MM_WEAK_CAPTION_IMAGE_ONLY ceiling allows it scores the photo on its pixels alone (mode image_only). Deploy the endpoint first.
       rerank_multimodal_aspects:
         type: boolean
         default: false
-        description: Opt-in aspect verification on VLM requests (false keeps the request body byte-identical; endpoints older than aspect verification reject the key). When true, an "<entity> <descriptor>" query sends its aspects, derived with casing evidence from the whole rerank window, and the conditional VLM skip never applies to it. Deploy the endpoint first.
+        description: Opt-in aspect verification on VLM requests (false keeps the request body byte-identical; endpoints older than aspect verification reject the key). When true, an "<entity> <descriptor>" query sends its aspects, derived with casing evidence from the whole rerank window, with the aspect_verify opt-in (honoured when the endpoint's MM_ASPECT_VERIFY ceiling allows it), and the conditional VLM skip never applies to it. Deploy the endpoint first.
       visual_regions:
         type: array
         minItems: 1
@@ -657,7 +657,7 @@ configuration:
         minimum: 0
         maximum: 30
         default: 0
-        description: Opt-in affine bridge for image-only VLM margins (0 uses rerank_multimodal_scale for them too; requires rerank_multimodal_scale > 0). Above 0, a margin m of a photo the VLM scored on its image alone (reported mode image, or sent without text) becomes rerank_multimodal_io_scale * m + rerank_multimodal_io_bias, as image-only logits have their own scale.
+        description: Opt-in affine bridge for image-only VLM margins (0 uses rerank_multimodal_scale for them too; requires rerank_multimodal_scale > 0). Above 0, a margin m of a photo the VLM scored on its image alone (reported mode image_only or image, or sent without text) becomes rerank_multimodal_io_scale * m + rerank_multimodal_io_bias, as image-only logits have their own scale.
       rerank_multimodal_io_bias:
         type: number
         minimum: -30

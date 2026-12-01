@@ -45,8 +45,9 @@ type mmServer struct {
 	score    func(photo int) float64
 	authSeen []string
 	// weakImageOnly mimics an endpoint deployed with
-	// MM_WEAK_CAPTION_IMAGE_ONLY=on: weak_caption documents report mode
-	// "image". Documents without text always do.
+	// MM_WEAK_CAPTION_IMAGE_ONLY=on: when the request opts in with
+	// weak_caption_image_only, weak_caption documents report mode
+	// "image_only". Documents without text report "image".
 	weakImageOnly bool
 	// noModes mimics an older endpoint whose results carry no mode.
 	noModes bool
@@ -83,8 +84,10 @@ func newMMServer(t *testing.T, score func(photo int) float64) *mmServer {
 			out[i] = map[string]any{"index": i, "score": 0.5, "raw_score": margin}
 			if !noModes {
 				out[i]["mode"] = "image_text"
-				if text, _ := doc["text"].(string); text == "" || (weakImageOnly && doc["weak_caption"] == true) {
+				if text, _ := doc["text"].(string); text == "" {
 					out[i]["mode"] = "image"
+				} else if weakImageOnly && body["weak_caption_image_only"] == true && doc["weak_caption"] == true {
+					out[i]["mode"] = "image_only"
 				}
 			}
 		}
@@ -414,27 +417,34 @@ func TestMultimodalRequestGoldens(t *testing.T) {
 		want        string
 	}{
 		{
-			// No entity aspect and no weak caption: the body is the pre-aspect shape, byte for byte.
+			// No entity aspect and no weak caption: no aspects, aspect_verify or
+			// weak_caption keys; only the request-level image-only opt-in.
 			name: "without aspects", query: "harbour storm", cfg: cfg,
+			captions: []string{"Storm waves hit the harbour wall at night, flooding the quay and the old fish market."},
+			want:     `{"query":"harbour storm",` + instruction + `,"documents":[{"text":"[CAPTION] Storm waves hit the harbour wall at night, flooding the quay and the old fish market.","image_base64":"/9j/4GpwZWcA"}],"raw_score":true,"weak_caption_image_only":true}`,
+		},
+		{
+			// Flags off (the default): the pre-handshake body, byte for byte.
+			name: "without aspects, flags off", query: "harbour storm", cfg: off,
 			captions: []string{"Storm waves hit the harbour wall at night, flooding the quay and the old fish market."},
 			want:     `{"query":"harbour storm",` + instruction + `,"documents":[{"text":"[CAPTION] Storm waves hit the harbour wall at night, flooding the quay and the old fish market.","image_base64":"/9j/4GpwZWcA"}],"raw_score":true}`,
 		},
 		{
 			name: "weak caption flagged", query: "harbour storm", cfg: cfg,
 			captions: []string{"Storm over the harbour.", "A view."},
-			want:     `{"query":"harbour storm",` + instruction + `,"documents":[{"text":"[CAPTION] Storm over the harbour.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A view.","image_base64":"/9j/4GpwZWcB","weak_caption":true}],"raw_score":true}`,
+			want:     `{"query":"harbour storm",` + instruction + `,"documents":[{"text":"[CAPTION] Storm over the harbour.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A view.","image_base64":"/9j/4GpwZWcB","weak_caption":true}],"raw_score":true,"weak_caption_image_only":true}`,
 		},
 		{
 			name: "with aspects", query: "Lena Varga portrait", cfg: cfg,
 			captions: []string{"Singer Lena Varga poses for a portrait in her studio.", "A portrait of a fisherman at dawn."},
-			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"text":"[CAPTION] Singer Lena Varga poses for a portrait in her studio.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A portrait of a fisherman at dawn.","image_base64":"/9j/4GpwZWcB"}],"raw_score":true,"aspects":[{"text":"Lena Varga","role":"entity"},{"text":"portrait","role":"descriptor"}]}`,
+			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"text":"[CAPTION] Singer Lena Varga poses for a portrait in her studio.","image_base64":"/9j/4GpwZWcA"},{"text":"[CAPTION] A portrait of a fisherman at dawn.","image_base64":"/9j/4GpwZWcB"}],"raw_score":true,"aspects":[{"text":"Lena Varga","role":"entity"},{"text":"portrait","role":"descriptor"}],"aspect_verify":true,"weak_caption_image_only":true}`,
 		},
 		{
 			// Without captions there is no text to weigh: no weak flag, aspects still come from the evidence.
 			name: "captions off", query: "Lena Varga portrait",
 			cfg:      mmConfig(t, "https://text.example.invalid/rerank", "https://mm.example.invalid/v1/rerank-multimodal", `,"rerank_multimodal_send_caption":false`+flags),
 			captions: []string{"Singer Lena Varga poses for a portrait.", "A view."},
-			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"image_base64":"/9j/4GpwZWcA"},{"image_base64":"/9j/4GpwZWcB"}],"raw_score":true,"aspects":[{"text":"Lena Varga","role":"entity"},{"text":"portrait","role":"descriptor"}]}`,
+			want:     `{"query":"Lena Varga portrait",` + instruction + `,"documents":[{"image_base64":"/9j/4GpwZWcA"},{"image_base64":"/9j/4GpwZWcB"}],"raw_score":true,"aspects":[{"text":"Lena Varga","role":"entity"},{"text":"portrait","role":"descriptor"}],"aspect_verify":true}`,
 		},
 		{
 			// Flags off (the default): a weak caption sends no weak_caption key.
