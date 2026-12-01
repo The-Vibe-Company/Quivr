@@ -17,16 +17,20 @@ import os
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 DROP = {"id", "index", "seed", "version", "versionNonce", "updated", "boundElements", "frameId", "link", "locked",
         "autoResize", "lastCommittedPoint", "isDeleted", "containerId", "elbowed", "baseFontSize", "labelPosition",
-        "polygon"}
+        "polygon", "startBinding", "endBinding"}
 CHUNK = 90
 
 
 class Client:
     def __init__(self, endpoint):
+        url = urllib.parse.urlsplit(endpoint)
+        if url.scheme != "https" or not url.hostname:
+            sys.exit("The Excalidraw+ endpoint must use HTTPS")
         self.endpoint = endpoint
         self.key = os.environ.get("EXCALIDRAW_API_KEY")
         if not self.key:
@@ -39,8 +43,8 @@ class Client:
                            "params": {"name": name, "arguments": args}}).encode()
         for attempt in range(6):
             req = urllib.request.Request(self.endpoint, data=body, method="POST", headers={
-                "Authorization": f"Bearer {self.key}", "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream"})
+                "Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+            req.add_unredirected_header("Authorization", f"Bearer {self.key}")
             try:
                 with urllib.request.urlopen(req, timeout=180) as r:
                     raw = r.read().decode()

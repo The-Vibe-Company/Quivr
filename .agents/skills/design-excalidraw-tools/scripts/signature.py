@@ -255,7 +255,7 @@ def hero(S, x, y, w, h, word, kicker=None, body=None, fill=None, drawing=None, w
     box["customData"] = {"hero": True}
     pad = max(32, w * 0.07)
     cy = y + pad
-    tx = x + pad if align == "left" else x + w / 2
+    tx = {"left": x + pad, "center": x + w / 2, "right": x + w - pad}[align]
     if kicker:
         k = hand(S, tx, cy, kicker, 24, sub, align=align)
         cy += k["height"] + 4
@@ -434,7 +434,7 @@ def takeaway(S, x, y, text, mark=None, size=28, align="left"):
 def sparks(S, cx, cy, r=24, n=3, color=None, start=-170, spread=80):
     """Three short strokes radiating from a corner of the hero: 'this is the good part'. Decor."""
     for i in range(n):
-        a = math.radians(start + i * spread / (n - 1))
+        a = math.radians(start + i * spread / (n - 1) if n > 1 else start + spread / 2)
         x1, y1 = cx + math.cos(a) * r, cy + math.sin(a) * r
         x2, y2 = cx + math.cos(a) * (r + 22), cy + math.sin(a) * (r + 22)
         e = S.line(x1, y1, [[0, 0], [x2 - x1, y2 - y1]], color or P.INK, 3)
@@ -449,16 +449,16 @@ def whisper(S, F, text):
 
 
 # ------------------------------------------------------------------------------------------------ delivery
-def finish(S, F, out, alt=None, long=None):
-    """Write the scene (page already painted) and, when alt is given, <out>.alt.txt with the alt text (<= 125
-    characters) and the long description (what leads to what, in reading order)."""
+def finish(S, F, out, alt, long=None):
+    """Write the scene and its required alt text, with an optional long description."""
+    if not alt.strip():
+        raise ValueError("A diagram needs alt text")
+    if len(alt) > 125:
+        K.warn(f"alt text is {len(alt)} characters. Put details beyond 125 characters in the long description")
     S.dump(out, background=P.CANVAS if hasattr(P, "CANVAS") else "#ffffff")
-    if alt:
-        if len(alt) > 125:
-            K.warn(f"alt text is {len(alt)} characters; keep it under 125 and put the rest in the long description")
-        base = out[:-len(".excalidraw")] if out.endswith(".excalidraw") else out
-        with open(base + ".alt.txt", "w", encoding="utf-8") as f:
-            f.write(f"{alt}\n")
-            if long:
-                f.write("\n" + long.strip() + "\n")
+    base = out[:-len(".excalidraw")] if out.endswith(".excalidraw") else out
+    with open(base + ".alt.txt", "w", encoding="utf-8", newline="\n") as f:
+        f.write(f"{alt}\n")
+        if long:
+            f.write("\n" + long.strip() + "\n")
     return out

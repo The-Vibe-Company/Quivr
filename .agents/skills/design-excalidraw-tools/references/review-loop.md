@@ -8,9 +8,17 @@ Run reviews after the first clean screenshot, in parallel, read-only. One or two
 
 ```python
 import json, sys
-d = json.load(open(sys.argv[1]))
-for e in sorted([e for e in d["elements"] if e["type"] == "text"], key=lambda e: (round(e["y"] / 30), e["x"])):
-    print(e["text"].replace("\n", " / "))
+with open(sys.argv[1], encoding="utf-8") as scene:
+    elements = json.load(scene)["elements"]
+texts = sorted((e for e in elements if e["type"] == "text" and not e.get("isDeleted")), key=lambda e: e["y"])
+rows = []
+for text in texts:
+    if not rows or text["y"] - rows[-1][0]["y"] > 8:
+        rows.append([])
+    rows[-1].append(text)
+for row in rows:
+    for text in sorted(row, key=lambda e: e["x"]):
+        print(text["text"].replace("\n", " / "))
 ```
 
 ## Persona briefs (adapt names and domain)

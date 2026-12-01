@@ -277,7 +277,7 @@ def bars(S, x, y, w, h, values=(0.45, 0.7, 0.55, 0.95), color=None):
 @_tagged
 def answer(S, x, y, w, h, tags=("source 1", "source 2"), tag_fill=None, lines=3, fill=None):
     """Reply card (speech-bubble rectangle) with text lines and small source tags. Tags share a row when they fit,
-    otherwise they stack; the card grows to hold them and the whole doodle stays inside (x, y, w, h)."""
+    otherwise they stack. The helper reduces the text lines to fit the given bounds and warns if the tags still overflow."""
     from excalikit import text_size, CHIP_PX
     size = 12 if h < 110 else 13
     tag_w = [S.text_size(t, size)[0] + 2 * CHIP_PX for t in tags]

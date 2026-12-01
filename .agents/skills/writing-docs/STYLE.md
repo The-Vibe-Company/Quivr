@@ -81,7 +81,7 @@ Use one diagram for one claim. Put a sentence with the takeaway just before it. 
   </Frame>
   ```
 
-- Build a plugin and Reference may also use Mermaid for small sequence or state diagrams. Use `sequenceDiagram` or `stateDiagram-v2`, with up to nine participants or states. Mintlify supplies the light and dark themes. Follow the diagram with a short text alternative.
+- Build a plugin and Reference may also use Mermaid for small sequence or state diagrams. Use `sequenceDiagram` or `stateDiagram-v2`, with up to nine participants or states. Mintlify supplies the light and dark themes. Keep `%%{init}%%`, `style` and `classDef` colour overrides out of the diagram. Follow the diagram with a short text alternative.
 
 ## Readable on a phone
 

@@ -56,9 +56,9 @@ S.list_card(LIST_X, LIST_Y, LIST_W, LIST_H, "Helpers", [("code", "Write code"), 
 for y in ly:
     S.arrow(LEAD_X + LEAD_W + ARROW_GAP, y + LEAD_H / 2, LIST_X - ARROW_GAP, y + LEAD_H / 2, P.INK, 2)
 QY, QH = ROW - 18, 4 * LEAD_STEP + 16
-S.window_card(QX, QY, QW, QH, "Prioritised queue", [(("image", "play"), P.RED_SOFT if MOOD == "mono" else "#ff8787"),
-              (("image", "play"), "#ffd43b" if MOOD != "mono" else P.STONE),
-              (("image", "play"), "#8ce99a" if MOOD != "mono" else P.LINE)])
+S.window_card(QX, QY, QW, QH, "Prioritised queue", [(("image", "play"), P.RED_SOFT if MOOD == "mono" else P.RED),
+              (("image", "play"), P.YELLOW if MOOD != "mono" else P.STONE),
+              (("image", "play"), P.GREEN if MOOD != "mono" else P.LINE)])
 S.arrow(LIST_X + LIST_W + ARROW_GAP, MID, QX - ARROW_GAP, MID, P.INK, 2)
 
 # the human, the gate, the outcome ----------------------------------------------------------------------------------------

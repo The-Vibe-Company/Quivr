@@ -758,9 +758,10 @@ def main():
         c = container(t)
         if c is not None:
             cb = bbox(c)
-            if tb[2] > cb[2] - 4 or tb[3] > cb[3] - 2:
+            overflow = max(tb[2] - (cb[2] - 4), tb[3] - (cb[3] - 2))
+            if overflow > 0:
                 overflowing.append(t["id"])
-                errors.append(f"overflow: '{label(t)}' leaves its box by {max(tb[2] - cb[2], tb[3] - cb[3]) + 4:.0f}px")
+                errors.append(f"overflow: '{label(t)}' extends {overflow:.0f}px into or beyond its box padding")
         else:
             for b in boxes:
                 bb = bbox(b)

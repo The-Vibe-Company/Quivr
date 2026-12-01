@@ -37,9 +37,9 @@ for i, q in enumerate(["QUARTER 1", "QUARTER 2", "QUARTER 3", "QUARTER 4"]):
 # phases under the labels -----------------------------------------------------------------------------------------
 PY = Y + 52
 S.rect(at(0), PY, at(1.6) - 8, 48, P.ACCENT_BG, P.ACCENT_SOFT, 1)
-S.text(at(0) + 16, PY + 14, "Pilot · two teams", 16, P.ACCENT)
+S.text(at(0) + 16, PY + 14, "Pilot · two teams", 17, P.ACCENT)
 S.rect(at(1.6), PY, at(4) - at(1.6), 48, P.LANE, P.LINE, 1)
-S.text(at(1.6) + 16, PY + 14, "Rollout · every team, two at a time", 16, P.MID)
+S.text(at(1.6) + 16, PY + 14, "Rollout · every team, two at a time", 17, P.MID)
 
 # milestones: one row, the decision is the loud one ---------------------------------------------------------------
 MS = [(0.3, "Kick-off", "scope, pilot teams"), (0.95, "First measure", "baseline vs pilot"),

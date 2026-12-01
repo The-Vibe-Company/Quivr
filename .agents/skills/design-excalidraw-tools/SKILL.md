@@ -1,6 +1,6 @@
 ---
 name: design-excalidraw-tools
-description: Design beautiful, art-directed Excalidraw diagrams that explain anything — flows, architectures, timelines, before/after, concept maps, loops, posters, illustrated explainers, agent and system maps, flashcards, LinkedIn or slide visuals — with taste by default (a claim title with a highlighter, one hero, grey context, hand margin notes, fixed formats like 16:9 or 4:5) in eight styles (signature house look in six colour moods by default, corporate, editorial, sketch, playful, whiteboard, dark, mono), from a Python script, linted for layout and taste, rendered, judged and delivered with alt text. Use it whenever someone asks for an Excalidraw diagram, a schéma, a whiteboard drawing, a visual explanation or a visual for a post or slide, or wants a diagram prettier or more striking, even without saying "Excalidraw". Prefer it over hand-writing Excalidraw JSON. Not for slide decks, Mermaid, numeric charts or UI mockups.
+description: Design beautiful, art-directed Excalidraw diagrams that explain anything — flows, architectures, timelines, before/after, concept maps, loops, posters, illustrated explainers, agent and system maps, flashcards, LinkedIn or slide visuals — with taste by default (a claim title with a highlighter, one hero, grey context, hand margin notes, fixed formats like 16:9 or 4:5) in eight styles (signature house look in six colour moods by default, corporate, editorial, sketch, playful, whiteboard, night, mono), from a Python script, linted for layout and taste, rendered, judged and delivered with alt text. Use it whenever someone asks for an Excalidraw diagram, a schéma, a whiteboard drawing, a visual explanation or a visual for a post or slide, or wants a diagram prettier or more striking, even without saying "Excalidraw". Prefer it over hand-writing Excalidraw JSON. Not for slide decks, Mermaid, numeric charts or UI mockups.
 ---
 
 # Design beautiful Excalidraw diagrams
@@ -29,7 +29,7 @@ If you cannot name a hero, the content probably holds two messages: make two dia
 
 Name the shape of the content (a sequence, a split, a loop, a centre with parts, a hierarchy, a comparison, two axes, time, a journey, a system of actors, key figures, a catalogue), then pick a page plan (`hero-right`, `hero-left`, `hero-top`, `path`, `split`, `ring`, `zoom`, `stack`, in `references/art-direction.md`) and the devices that make the shape visible (`references/composition.md`: lines merging, a numbered path, twin panels, a zoom inset, over-and-under links, fan-out, mock-ups, icons on actors, pictograms...). At most three devices.
 
-You have freedom here. The plans are starting grids, the examples and `assets/gallery/` are the bar for finish, not templates: compose for your content, and copy a layout only when the content has exactly its shape. `references/recipes.md` holds validated rules for recurring types (flow, tracks, architecture, stack, timeline, before / after, hub, poster, explainer, flashcards, process map, agent system, cycle). `references/design-principles.md` holds grid, spacing, type, colour and arrow rules.
+You have freedom here. The plans are starting grids, the examples show the expected finish: compose for your content, and copy a layout only when the content has exactly its shape. `references/recipes.md` holds validated rules for recurring types (flow, tracks, architecture, stack, timeline, before / after, hub, poster, explainer, flashcards, process map, agent system, cycle). `references/design-principles.md` holds grid, spacing, type, colour and arrow rules.
 
 ## 3. Keep the house look unless asked otherwise
 
@@ -84,7 +84,7 @@ Deliver the `.excalidraw` file, the generator script beside it, the render (scen
 ## References
 
 - `references/art-direction.md` — the brief, ten moves, formats, page plans, three reading depths, accessibility pass, the taste judge.
-- `references/composition.md` — compose from the content's shape: layouts, devices, combining, inventing safely; `assets/gallery/` as the bar.
+- `references/composition.md` — compose from the content's shape: layouts, devices, combining, inventing safely and example generators.
 - `references/styles.md` — the eight styles, how to choose, colour moods, brand colours.
 - `references/design-principles.md` — grid, spacing, hierarchy, typography, colour, arrows, density, the beauty checklist.
 - `references/recipes.md` — rules for recurring diagram types and the kit calls that build them.

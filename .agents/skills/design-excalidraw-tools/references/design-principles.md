@@ -24,8 +24,8 @@ composition · arrows · density · styles · beauty checklist.
 
 ## Spacing scale
 
-Use only these values (from `palettes.SPACE`) for paddings, gaps and offsets. The kit's own tokens sit on the same
-scale (`PAD` 16, `GAP` 8, `ARROW_GAP` 6, `RADIUS` 12).
+Use the `palettes.SPACE` scale for ordinary layout. The kit has separate geometry tokens for arrow clearance
+(`ARROW_GAP` 6) and corner radius (`RADIUS` 12). See Arrows for lane-specific spacing.
 
 | Token | px | Use |
 |---|---|---|
@@ -84,10 +84,10 @@ passes WCAG AA (4.5:1) on canvas, white, paper, lane and its own tint — the gr
 | ink | `INK` | `#212529` | `#2d2926` | `#1b2030` | titles, main arrows, the one loud fill |
 | on_dark | `ON_DARK` | `#ced4da` | `#d8cfc3` | `#c9cdd8` | secondary text on an ink fill |
 | accent | `ACCENT` | `#6741d9` violet | `#bb3f0d` terracotta | `#1d4ed8` cobalt | the thing that matters |
-| bad | `RED` | `#c92a2a` | `#a3213f` crimson | `#b83729` | problems, failure paths, what disappears |
+| bad | `RED` | `#c92a2a` | `#7d3a6e` plum | `#b83729` | problems, failure paths, what disappears |
 | good | `GREEN` | `#287d39` | `#3a7535` | `#2b7349` | targets, improvements |
 | wait | `ORANGE` | `#b8470a` | `#8c6017` ochre | `#955400` | waiting, in progress |
-| open | `YELLOW` / `YELLOW_TXT` | `#fab005` / `#806600` | `#e0a800` / `#7a5a00` | `#d4a106` / `#6f5400` | open questions (always dashed) |
+| open | `YELLOW` / `YELLOW_TXT` | `#f0b400` / `#806600` | `#e0a800` / `#7a5a00` | `#1b2030` / `#1b2030` | open questions (always dashed) |
 | cat1 | `BLUE` | `#1864ab` | `#3c6c96` | `#4a5d82` | first category family |
 | cat2 | `TEAL` | `#087c59` | `#47725f` | `#5c6b4f` | second category family |
 
@@ -95,8 +95,7 @@ Each hue also has a `_bg` tint (fills) and a `_soft` tint (borders of tinted box
 `assets/palettes.py`.
 
 - **clean** — default; slides, documentation, anything shared outside the team.
-- **warm** — default with `--hand`; workshops, explainers, posts. The accent is warm, so its "bad" is crimson, not red,
-  to stay distinguishable from it.
+- **warm** — default with `--hand`; workshops, explainers, posts. Plum distinguishes problem markers from the warm accent.
 - **ink** — posters and one-page summaries; near-monochrome navy ink with a single cobalt pen.
 
 The Excalidraw+ screenshot renders the scene on white whatever the file's background; every palette is tuned to read
@@ -185,7 +184,7 @@ Run it on the render, not on the code. Every box must be ticked before delivery.
 - [ ] Header block at 0 / 56 / ~148; footer line 40 below the last block, legend left, provenance right.
 - [ ] Every edge sits on the grid; same-role boxes share a size; gaps are equal and bigger than paddings.
 - [ ] No box is more than half empty; no connector runs across the canvas where it could be read as a divider.
-- [ ] Only scale values for sizes (36 / 20 / 18 / 16 / 14 / 13 / 12, 56 for one hero figure), nothing under 12.
+- [ ] Use the type scale above, including 56 px for a hero figure. Keep all text at 12 px or above.
 - [ ] Neutrals + one accent + at most two semantic hues; each colour named once (legend or coloured header).
 - [ ] Text contrast passes (lint `contrast`); no grey lighter than the palette's `grey`.
 - [ ] Strokes 1 / 2 / 3 used as specified; one radius; solid fills.

@@ -91,8 +91,8 @@ for it, keep the margins.
 | Depth | What | How it is encoded |
 |---|---|---|
 | 3 seconds | the claim and the hero | the two biggest things on the canvas, the only highlighter, the hero colour |
-| 30 seconds | the main path: 3-6 named steps, families or parts and how they connect | 18-22 px labels, full-contrast strokes, numbered badges, lines in their meaning colour |
-| 3 minutes | subs, numbers with units, notes, sources, edge cases | 14-16 px (never under the format's minimum), grey, at the periphery or under the element they belong to; the voice notes |
+| 30 seconds | the main path: 3-6 named steps, families or parts and how they connect | 18–22 px labels or the format minimum if higher, full-contrast strokes, numbered badges, lines in their meaning colour |
+| 3 minutes | subs, numbers with units, notes, sources, edge cases | 14–16 px or the format minimum if higher, grey, at the periphery or under the element they belong to; the voice notes |
 
 Nothing from depth 3 sits inside the main path; nothing from depth 1 is repeated in depth 2.
 

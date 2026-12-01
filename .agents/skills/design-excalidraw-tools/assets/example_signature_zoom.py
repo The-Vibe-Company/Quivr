@@ -70,7 +70,7 @@ S.connect(w, ok, "done", color=P.GREY, sw=2, size=16)
 
 loop_y = row_y + row_h + 44
 S.return_loop(w[0] + 40, row_y + row_h + g, q[0] + q[2] - 34, row_y + row_h + g, loop_y,
-              "fails? retried, up to 3 times", color=P.MID, sw=2, size=16)
+              "fails? retried, up to 2 times", color=P.MID, sw=2, size=16)
 
 dlq_h = 186
 dlq = S.window_card(ix + 150, iy + ih - dlq_h, iw - 150, dlq_h, "Dead-letter queue", [(("warning",), P.RED),
@@ -87,12 +87,12 @@ G.margin_note(S, ix0 + 20, iy0 + ih0 + 18, "fix the bug, then replay them", repl
 
 G.whisper(S, F, "Illustrative architecture")
 G.finish(S, F, args.out,
-         alt="Diagram: a web app's job queue, zoomed in: failed jobs are retried 3 times, then kept in a dead-letter "
+         alt="Diagram: a web app's job queue, zoomed in: failed jobs are retried up to twice, then kept in a dead-letter "
              "queue.",
          long="""1. Left, small and grey: the whole system. Web app to API to Queue to Workers to Database; the API
    also reads a Cache.
 2. A dashed ring circles the Queue and the Workers; the inset on the right (largest) shows inside them.
-3. Inside: Queue to Worker; when the job is done it is saved. When it fails, it goes back in line, up to 3 times.
+3. Inside: Queue to Worker; when the job is done it is saved. When it fails, it goes back in line, up to twice.
 4. On the 3rd failure the job moves to the dead-letter queue, where failed jobs wait; a dashed path replays them
    into the queue.
 5. Note under the inset, on the replay path: fix the bug, then replay them.""")

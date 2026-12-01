@@ -7,7 +7,7 @@ Brief
   Voice     one hand note on the most surprising support
   Format    slide 16:9 · plan hero-right
   Depths    3 s: title + hero · 30 s: the two lines · 3 min: subs under each station, the note
-  Colour    mood coral: coral = the goal; teal / raspberry = the two families (labelled on the lines, no legend)
+  Colour    mood coral: coral = the goal; teal / blue = the two families (labelled on the lines, no legend)
 
     python example_signature_hub.py --out hub.excalidraw [--style signature|corporate|night|mono|...] [--format slide]
 """

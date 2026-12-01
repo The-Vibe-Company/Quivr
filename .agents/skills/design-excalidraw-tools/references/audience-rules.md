@@ -16,7 +16,7 @@ Contents: words · numbers · provenance · tone · hygiene · footer.
 Every number carries its unit, its statistic and its population:
 
 - working days vs calendar days (`j ouvrés` / `j cal.`), never mixed silently in one bar;
-- median vs mean; medians of steps do not add up to the median of the whole — when you need an additive breakdown, use the mean of "typical" items around the median and say so in the caption;
+- median vs mean; medians of steps do not add up to the median of the whole — when you need an additive breakdown, use per-step means from the same population and label them as means in the caption;
 - counts vs load: do not compare a share of tickets with a share of capacity; compare like with like (points with capacity, tickets with tickets);
 - sample vs population (`32 of 44, sample`);
 - the date of a figure when it is old (`Q1 2025: …`).

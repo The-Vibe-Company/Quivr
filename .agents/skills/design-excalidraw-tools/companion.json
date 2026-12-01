@@ -15,7 +15,7 @@
           "Sketch gets its own notebook palette (graphite, blue ballpoint, lime highlighter) instead of near-duplicating the signature colours.",
           "Drawings inside an ink hero switch their free-standing strokes to a light line (robot antenna, magnifier handle, bulb rays, chart axis).",
           "Doodle highlights follow the diagram's highlighter colour.",
-          "Signature examples each wear a different mood; the social example's margin note no longer invents a claim; gallery gains signature_moods.png.",
+          "Signature examples each wear a different mood; the social example's margin note no longer invents a claim; the upstream gallery gains signature_moods.png.",
           "Docs: Signature moods table in styles.md, mood line in the art-direction brief, hero-colour wording instead of yellow-only rules."
         ]
       },
@@ -36,7 +36,7 @@
         "date": "2026-11-09",
         "changes": [
           "Free composition: references/composition.md (compose from the content's shape: layouts per shape, devices to borrow, combining, inventing safely) and SKILL.md step 2 rewritten: examples and gallery are references for finish and devices, not templates.",
-          "assets/gallery/: 13 reference pictures across shapes and styles, including three compositions invented by test agents (ring loop, permissions map, 3 x 3 grid).",
+          "Upstream assets/gallery/ (omitted in Quivr): 13 reference pictures across shapes and styles, including three compositions invented by test agents (ring loop, permissions map, 3 x 3 grid).",
           "Layouts beyond a row: ring(), grid(), cycle(), arc_arrow(), matrix(); new example_cycle.py.",
           "fan_out() corners are true quarter circles; readability rule for wide canvases."
         ]

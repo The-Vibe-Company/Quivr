@@ -65,6 +65,8 @@ function parseArgs(argv) {
   }
   if (!o.in) usage("--in is required");
   if (!(o.scale > 0 && o.scale <= 8)) usage("--scale must be in (0, 8]");
+  if (!Number.isFinite(o.padding) || o.padding < 0) usage("--padding must be a non-negative number");
+  if (!Number.isFinite(o.timeout) || o.timeout <= 0) usage("--timeout must be a positive number of seconds");
   o.out = o.out || o.in.replace(/\.excalidraw(\.json)?$/, "") + ".png";
   return o;
 }

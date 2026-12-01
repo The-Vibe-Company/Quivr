@@ -1,6 +1,6 @@
 # Composition: references, not templates
 
-The examples in `assets/` and the pictures in `assets/gallery/` show a level of finish and a set of devices. They are
+The examples in `assets/` show a level of finish and a set of devices. They are
 not templates. Every diagram starts from its own message and content, and its layout is composed for them: borrow
 the devices that serve the message, invent the arrangement. Copy an example's layout only when the content has
 exactly that shape (a fifth "two tracks, one gate" process is a flow-tracks diagram; a story about a loop is not).
@@ -17,7 +17,7 @@ Contents: how to compose · layout shapes · devices · combining · inventing s
    a page plan of the frame (`signature.plan()`, `references/art-direction.md`) so the hero lands on a third.
 4. **Pick at most three devices** for the secondary shape and the emphasis. More devices make noise.
 5. **Sketch the grid in constants** (columns, rows, radius, gaps), then build. Look at the render, then at one or
-   two pictures in `assets/gallery/` at the same zoom: is yours as calm, aligned and readable? Fix what is not.
+   two renders from the example generators at the same zoom: is yours as calm, aligned and readable? Fix what is not.
 
 ## Layout shapes
 
@@ -73,7 +73,7 @@ When no layout above fits, invent one, then hold it to the same bar:
 - Build it on a grid of named constants; same-role boxes share a size.
 - Prefer kit components over raw shapes, so styles, fonts and lint keep working; add raw `rect` / `line` / `curve`
   only for what is genuinely new.
-- Lint `--strict`, render, look at the thumbnail and at 100 %, compare with two gallery pictures. If the new shape
+- Lint `--strict`, render, look at the thumbnail and at 100 %, compare with two example renders. If the new shape
   needs an explanation, it is not working yet: simplify or fall back to a known layout.
 - A new layout that worked well is worth keeping: note it in the generator's docstring (message, shape, devices)
   so it can be reused as a reference later.
@@ -83,11 +83,11 @@ When no layout above fits, invent one, then hold it to the same bar:
 Calm alignment on a grid; gaps bigger than paddings; one loud thing; colour that means something or stays neutral;
 short labels in the user's words; links that never cross a label or a box; nothing touching, nothing floating; a
 footer that says what is illustrative; text readable at the size the picture will be shown (labels 14+, body 16+
-when the canvas is wider than about 1600 px, since it will be scaled down). The gallery pictures are the bar.
+when the canvas is wider than about 1600 px, since it will be scaled down).
 
-## Gallery (`assets/gallery/`)
+## Upstream gallery
 
-Look at two of these at the size yours will be shown. They are the bar for calm and finish, not layouts to copy.
+The upstream gallery is omitted from this vendored copy. Render the closest example generators to compare their layouts and details.
 
 | Picture | Shape | What to notice |
 |---|---|---|
@@ -95,8 +95,8 @@ Look at two of these at the size yours will be shown. They are the bar for calm 
 | `signature_path.png` | sequence (signature, lavender) | numbered step cards, the answer as the hero, a bracket naming three steps, takeaway with highlighter |
 | `signature_split.png` | before / after (signature, mint) | twin columns at identical positions, ghosts for what is gone, the payoff as a huge hero |
 | `signature_social.png` | loop, 4:5 for a phone (signature, sun) | 30 px+ text, the closing moment as the hero on top, the loop as a track under it |
-| `signature_zoom.png` | architecture with one part that matters (signature, sky) |
-| `signature_moods.png` | the six moods on one diagram | same composition in sun, coral, mint, sky, lavender, red-pen: only the hero, highlighter and voice colours change | overview small and grey, dashed ring, the inset as the hero, colour only on the failure path |
+| `signature_zoom.png` | architecture with one part that matters (signature, sky) | overview small and grey, dashed ring, an inset hero and colour on the failure path |
+| `signature_moods.png` | the six moods on one diagram | same composition in sun, coral, mint, sky, lavender, red-pen: only the hero, highlighter and voice colours change |
 | `agent_system-whiteboard.png` | system of actors | pastel per role, fan-out, queue mock-up, curves over and under the row |
 | `ring-loop-whiteboard.png` | loop that closes on the same actor | numbered markers on a circle, the closing arc in the accent |
 | `permissions-map-corporate.png` | centre with parts and a boundary | read on the left, write on the right, the forbidden zone as a dashed band |
