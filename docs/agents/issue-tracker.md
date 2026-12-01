@@ -1,23 +1,23 @@
 # Issue tracker: OpenBoard
 
-Use OpenBoard for every unit of agent work, including research, prototyping and implementation. Tasks live in the `quivr` channel at `https://openboard.thevibecompany.co/api/tvc/main`. See the [fleet workflow](fleet-workflow.md) for leases and PR hand-off.
+Use OpenBoard for every unit of agent work, including research, prototyping and implementation. See the [fleet workflow](fleet-workflow.md#openboard-mandatory-for-every-pr) for the configured board and channel, leases and PR hand-off.
 
 ## Work on a task
 
-1. Use the assigned task or create one in `quivr` if none exists. Claim it with `ob tasks claim <id> --lease 3600`, then read its spec and thread with `ob read <id>`.
+1. Use the assigned task or create one in the configured channel if none exists. Claim it with `ob tasks claim <id> --lease 3600`, then read its spec and thread with `ob read <id>`.
 2. Before starting, use `ob reply <id> "<update>"` to record the objective, intended outcome and assumptions you will test.
 3. After each substantive iteration, reply in the task thread with what you did, links to evidence, results against the objective and the next decision or step with its rationale. Include failed attempts and remaining uncertainty when they affect the decision.
 4. Add `OpenBoard #<id>` to the PR body and reply to the task with the PR URL.
 
 ## Tracker operations used by skills
 
-- **Publish to the issue tracker.** Create tasks with `ob tasks create quivr "<description>"`. Publish approved implementation slices in dependency order. Give each slice observable acceptance criteria, link its source spec or decision, and use `--needs <id>` for prerequisites.
+- **Publish to the issue tracker.** Create tasks with `ob tasks create <channel> "<description>"`. Publish approved implementation slices in dependency order. Give each slice observable acceptance criteria, link its source spec or decision, and use `--needs <id>` for prerequisites.
 - **Fetch the relevant ticket.** Read the OpenBoard task and its thread with `ob read <id>`. A supplied Linear issue can provide roadmap context if accessible. Continue from the OpenBoard task when Linear access is missing.
 - **Record a decision.** Reply to its OpenBoard task with the decision, rationale and evidence. Link related tasks or the decision map from the reply.
 
 ## Roadmap and dashboard
 
-Humans maintain roadmap specs in the Quivr V2 project under [`THE-531`](https://linear.app/thevibecompany/issue/THE-531/investigation-et-planification-profonde-technique-du-projet). See [the dashboard conventions](../../AGENTS.md#implementation-dashboard) when maintaining those entries.
+Humans maintain roadmap specs in Linear. See [the dashboard conventions](../../AGENTS.md#implementation-dashboard) when maintaining those entries.
 
 ## Spec and ticket format
 

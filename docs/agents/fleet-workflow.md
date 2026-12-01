@@ -12,8 +12,8 @@ Several coding agents may work on Quivr V2 at the same time. **OpenBoard (`quivr
 1. **Pick a task.** Take the OpenBoard task the coordinator assigned you or choose a ready task from `ob tasks quivr --state ready`. Prefer the coordinator's order when one was given.
 2. **Claim it before any work.** Run `ob tasks claim <id> --lease 3600`, then read the task and thread with `ob read <id>`. Work only after the claim succeeds. Renew the lease while working and record iterations as described in the [issue tracker guide](issue-tracker.md).
 3. **Branch.** Create a task branch from the latest `origin/main` in your own worktree. Use the branch name in the worker brief when provided.
-4. **Plan.** Run the `plan-pr` skill for the task and post the complete plan with `ob reply` so it survives the worktree. Push your branch before you stop. Wait for the coordinator's approval before implementing.
-5. **Implement.** After approval, build the approved plan test-first and post progress with `ob reply`. A material change to the approved plan needs a new approval.
+4. **Plan.** Run the `plan-pr` skill for the task and post the complete plan with `ob reply` so it survives the worktree. Push your branch before you stop, then run `ob tasks block <id> "Plan awaiting coordinator approval" --kind awaiting_approval` to hold the task without a lease.
+5. **Implement.** After the coordinator approves the plan and unblocks the task, reclaim it before implementing. Build the approved plan test-first and post progress with `ob reply`. A material change to the approved plan needs a new approval.
 6. **Ship.** Run the `ship-pr-dev` skill to verify, review, open the pull request and drive CI to green. Link the PR in an `ob reply`. If the pull request ships a user-visible capability, update the README's "What works today" / "What comes next" lists and the page of the documentation site (`docs-site/`) that documents it in the same pull request.
 7. **Rebase before hand-back.** Rebase on the latest `origin/main`, resolve conflicts, restamp your migration if `make verify` reports it ordered before `main`, and get CI green on the final head.
 8. **Hand back.** Reply with the PR number, head SHA and verification results, then label and hold the OpenBoard task for review as shown below.
@@ -25,7 +25,7 @@ If blocked, reply with the reason and what would unblock the task, then run `ob 
 ## Coordinator duties
 
 - **Dispatch** ready OpenBoard tasks in parallel waves, following task dependencies.
-- **Approve plans** by replying to the worker. Settle product decisions with the human; settle technical choices yourself and record them on the ticket.
+- **Approve plans** by replying on the task, then unblock it with `ob tasks unblock <id>` so the worker can reclaim it. Settle product decisions with the human; settle technical choices yourself and record them on the task.
 - **Merge** only when all of the following hold:
   - the pull request is not a draft and its title follows Commitizen conventions;
   - every check on the current head is green and GitHub reports it mergeable;
