@@ -457,9 +457,10 @@ func (c *QueryVectorCache) finish(key string, f *queryFlight, vector []float32, 
 	if c.flights[key] == f {
 		delete(c.flights, key)
 	}
-	close(f.done)
 	c.mu.Unlock()
 	if evicted > 0 {
 		c.evictions.Add(evicted)
 	}
+	// A caller that finishes waiting can immediately scrape the eviction count.
+	close(f.done)
 }
