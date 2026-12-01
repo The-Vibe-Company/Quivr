@@ -13,7 +13,8 @@ Look up Quivr's terms as you follow the tour or use the API. The linked pages sh
 | **Organization** | The owner of a set of collections, documents, and alerts. An [API key](/reference/configuration#api-keys) belongs to one organization. |
 | **Corpus** | A collection of documents you can [search together](/guides/search). An API key can be limited to particular collections. |
 | **Record** | One document, such as a notice or an email, across all its [versions](/overview/how-quivr-works#corrections-and-withdrawals). |
-| **Source Namespace and Record Key** | The source name and the document's identity there, such as a feed name and an article URL. Together with the Corpus, they tell Quivr [which document you are sending](/guides/add-content). |
+| **Source Namespace** | A name for where a document comes from, such as a feed name. It and the record key identify a document within its Corpus. |
+| **Record Key** | A document's identity in its source, such as an article URL. Use the same key when you [send a correction](/guides/add-content). |
 | **Record Version** | One edition of a document. A [correction](/overview/how-quivr-works#corrections-and-withdrawals) can create a new version. |
 | **Part** | A named piece of a version, such as its title, body, or a PDF page. Quivr uses parts to prepare [searchable passages](/overview/how-quivr-works#the-path-of-a-document). |
 | **Record Version Manifest** | The [description of one version](/overview/how-quivr-works#the-path-of-a-document), including its parts, files, and where they came from. |

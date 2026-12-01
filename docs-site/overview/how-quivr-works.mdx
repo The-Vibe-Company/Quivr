@@ -10,7 +10,7 @@ Quivr keeps each version of a document and prepares it for search and alerts. Fo
 
 You send the notice to a **collection**, called a Corpus in the API. In that collection, a source name and a key identify the document. For a ferry notice, the key could be its URL. The API calls this document a **Record**.
 
-Quivr accepts the submission and gives your app a receipt to track processing. The worker reads any file through a format plugin for that file type, when needed. The resulting version contains **parts**, named pieces such as the title, body, or a PDF page. An ingestion plugin cuts the content into passages. Readers can find those passages once Quivr adds them to the search index.
+Quivr accepts the submission and gives your app a receipt to track processing. The worker reads any file through a format plugin for that file type, when needed. The resulting version contains **parts**, named pieces such as the title, body, or a PDF page. Quivr indexes the passages the ingestion plugin cuts from those parts.
 
 <Frame>
   <img className="block dark:hidden" src="/images/diagrams/overview-document-path.png" alt="A ferry notice goes from submission and receipt to a version with parts, then to searchable passages." />
@@ -33,6 +33,8 @@ Text can appear in keyword search while its vectors are still being prepared.
 A saved query describes what to look for, such as the phrase “ferry service suspended”, and which collections to check. An **alert**, called a Subscription in the API, applies that query to incoming content. Once the notice becomes searchable, the alert rule plugin checks the notice against the saved query. It can report a match, no match, or that it needs to wait for vectors.
 
 When the rule finds a match, Quivr records it with a reason. A configured destination can receive a webhook, an HTTP notification that identifies the match. Your app can use the notification to fetch the match and its reason from the API. The [alerts guide](/guides/alerts) shows the webhook body.
+
+An alert rule configured to call an outside service may send document text there. See [where plugins send content](/plugins/overview#who-runs-what).
 
 ## Corrections and withdrawals
 
