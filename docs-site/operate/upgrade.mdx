@@ -19,7 +19,7 @@ For the single-machine bundle, stop all services with `docker compose --profile 
 
 ## Upgrade a Compose bundle
 
-Schedule downtime and drain active work before upgrading the bundle. The installer stops and replaces services in place. If you are moving from a bundle that used SQLite for Temporal, the PostgreSQL-backed version creates new Temporal databases.
+Schedule downtime and drain active work before upgrading the bundle. The installer stops the API, worker and demo in place. If you are moving from a bundle that used SQLite for Temporal, the PostgreSQL-backed version creates new Temporal databases.
 
 Verify the new bundle's image digests. Use the new bundle's installer with the path to the existing installation and the new release manifest. For example:
 
@@ -29,7 +29,7 @@ python3 /path/to/new-bundle/setup.py upgrade \
   --release /path/to/new-bundle/release.json
 ```
 
-The installer keeps the existing project settings, stops API, worker and demo services, recreates the migrator and starts the stack. From the installation directory, run `docker compose --profile demo up -d` if you use the demo.
+The installer keeps the existing project settings, recreates the migrator and starts the stack. From the installation directory, run `docker compose --profile demo up -d` if you use the demo.
 
 ## Roll the API and workers
 
@@ -57,7 +57,7 @@ After an upgrade that changes queue totals, keep a current API or worker running
 
 ## Enable parallel imports
 
-For an upgrade from before the parallel journal was introduced, first run a version that supports both modes on all replicas. Drain and retire every writer that only supports legacy mode. Check `quivr journal status`, then run `quivr journal activate --previous-writers-retired` and confirm it reports `parallel: true`. Keep both versions in your rollback window compatible with parallel mode. Once parallel mode is active, rolling back to a binary from before it was introduced is unsafe.
+For an upgrade from before the parallel journal was introduced, first run a version that supports both modes on all replicas. Drain and retire every writer that only supports legacy mode. Check `quivr journal status`, then run `quivr journal activate --previous-writers-retired` and confirm it reports `parallel: true`. Every binary in the rollback window must understand parallel mode. Once parallel mode is active, rolling back to a binary from before it was introduced is unsafe.
 
 To return to legacy numbering, retire every writer that predates the two-mode release and run `quivr journal legacy --writers-drained`. A timeout leaves the previous mode active. Use `quivr journal status` to confirm the result.
 

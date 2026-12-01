@@ -56,6 +56,12 @@ Mount the JSON read-only and make it readable by UID/GID `10001`. Use `listen` f
 2. Run `quivr migrate` with the new configuration and wait for it to exit successfully. It prepares the database, object store and index. The Railway API wrapper runs this step at startup. Railway workers wait up to 10 minutes for pending database migrations before they can become ready.
 3. Start `quivr api` and `quivr worker` and give each process access to its configuration, secrets and dependencies. Restart the processes when changing their JSON settings.
 
+### Run first-party plugin images
+
+Use the verified digest from the release's `images.txt`. First-party plugin images are named `ghcr.io/the-vibe-company/quivr-plugin-<id>`, using the manifest ID. Run the plugin on the private network and pin its endpoint and manifest in the engine's `plugins` list. See [Pin a plugin](/operate/manage-plugins#pin-a-plugin).
+
+For [EmbeddingGemma 2](/plugins/multimodal-embed), run the image's `configure` command with your model configuration and save the generated manifest. Mount it at `/app/quivr-plugin.yaml` in the serving container and pin the same manifest in the engine. Give provider credentials to the plugin through the secret environment declared by its manifest.
+
 ## Check that it is ready
 
 On the private probe address of each API and worker instance, request `GET /readyz`. HTTP 204 means ready. A 503 response or an unreachable probe calls for a check of startup logs, migration status and service connectivity. The worker also checks Temporal, S3 and Weaviate. Test [ingestion](/guides/add-content) and [search](/guides/search) before sending production traffic. Those requests exercise the plugins.
