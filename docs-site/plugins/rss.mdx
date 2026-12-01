@@ -27,7 +27,7 @@ Use RSS when a publisher exposes a feed and you want Quivr to collect new or edi
 
 <Steps>
   <Step title="Check that RSS is available">
-    Look for the `rss` kind in `GET /v0/connector-kinds`. Single Machine, Railway and local development include it. On a custom installation, [pin the RSS plugin](/run-quivr/pin) first.
+    Look for the `rss` kind in `GET /v0/connector-kinds`. Single Machine, Railway and local development include it. On a custom installation, [pin the RSS plugin](/operate/manage-plugins#pin-a-plugin) first.
   </Step>
   <Step title="Choose a namespace">
     Use a stable source namespace for this feed in the Corpus. Give different feeds different namespaces so entries with the same ID stay separate.
@@ -59,7 +59,7 @@ Save the returned `connector_id`. After the first poll, [search the Corpus](/gui
 
 ### Collect a protected feed
 
-Set `credential.secret` when you create the instance. Use an object with `username` and `password` for HTTP Basic authentication, or an object with `token` for bearer authentication. Follow [Collect from a source](/guides/connectors) to rotate the credential or check the instance’s health.
+Set `credential.secret` when you create the instance. Use an object with `username` and `password` for HTTP Basic authentication, or an object with `token` for bearer authentication. Follow [Collect from a source](/guides/connect-a-source) to rotate the credential or check the instance’s health.
 
 ## Settings
 

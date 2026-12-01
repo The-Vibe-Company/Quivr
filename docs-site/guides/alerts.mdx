@@ -114,7 +114,7 @@ Your application, through the API:
 
 The operator who runs Quivr:
 
-1. Installs the `alerts` plugin and chooses the checks it offers ([First-party plugins](/overview/plugin-system)).
+1. Installs the `alerts` plugin and chooses the checks it offers ([First-party plugins](/plugins/index)).
 2. Configures destinations when applications need webhooks ([Configuration](/reference/configuration#webhook-destinations)).
 3. Maps your metadata fields for keyword filters ([Configure alert fields](/operate/manage-plugins#configure-alert-fields)).
 4. Moves existing alerts to a new rule version ([Upgrade an alert rule](/operate/manage-plugins#upgrade-an-alert-rule)), or abandons evaluations whose old rule is gone ([Retire alert evaluations](/operate/manage-plugins#retire-alert-evaluations)).
@@ -409,7 +409,7 @@ A meaning alert fires when a new article is about a subject you describe in plai
 ### Meaning alert prerequisites
 
 - Everything the [keyword alerts](#keyword-alert-prerequisites) guide needs: an API key with `monitoring:read` and `monitoring:write`, and a webhook destination.
-- The check enabled by the operator. The local stack offers the local check by default. The external check needs a TypeSafe key, which the operator sets up ([First-party plugins](/overview/plugin-system)).
+- The check enabled by the operator. The local stack offers the local check by default. The external check needs a TypeSafe key, which the operator sets up ([First-party plugins](/plugins/index)).
 
 ### Write a description
 

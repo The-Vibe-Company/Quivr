@@ -115,7 +115,7 @@ separately for SQL performance analysis.
 
 ## The configuration file
 
-`QUIVR_CONFIG` holds the path of a JSON file. Give `api`, `worker` and `migrate` the same file, except for addresses such as `probe_listen`. Set `temporal_address`, `weaviate_url`, and the `s3` endpoint and bucket in the file. Pin at least one ingestion plugin and one retrieval plugin, normally `core.ingest` and `core.retrieve`. The API requires both, and the worker requires an ingestion plugin. `core.ingest` also needs a Text Embeddings Inference server for its model. [First-party plugins](/overview/plugin-system)
+`QUIVR_CONFIG` holds the path of a JSON file. Give `api`, `worker` and `migrate` the same file, except for addresses such as `probe_listen`. Set `temporal_address`, `weaviate_url`, and the `s3` endpoint and bucket in the file. Pin at least one ingestion plugin and one retrieval plugin, normally `core.ingest` and `core.retrieve`. The API requires both, and the worker requires an ingestion plugin. `core.ingest` also needs a Text Embeddings Inference server for its model. [First-party plugins](/plugins/index)
 
 Supply the database URL, storage credentials, a stable cursor signing key and scoped API keys through the [secret bindings](/reference/configuration#secret-bindings). Give `plugins:admin` only to operator keys. [Pin a plugin](/operate/manage-plugins#pin-a-plugin) shows how to add a plugin.
 
@@ -201,7 +201,7 @@ docker run -d --name push-source --read-only --tmpfs /tmp --network quivr \
   'ghcr.io/the-vibe-company/quivr-plugin-push-source@sha256:<digest>'
 ```
 
-Plugins listen on port `8080`, bind to `0.0.0.0`, and serve their exact manifest from `/app/quivr-plugin.yaml`. The engine image includes matching manifests under `/usr/share/quivr/plugins/<directory>/quivr-plugin.yaml`; for `core.ingest`, use the directory `core-ingest`. Pin its endpoint as `http://core-ingest:8080`. Its tokenizer configuration uses `python: /app/.scratch/tokenizer/venv/bin/python` and `model: /app/.scratch/tokenizer/tokenizer.json`, paths inside the plugin container. Configure its `tei_url` to reach your inference server. [First-party plugins](/overview/plugin-system) lists the other plugin ids and their dependencies.
+Plugins listen on port `8080`, bind to `0.0.0.0`, and serve their exact manifest from `/app/quivr-plugin.yaml`. The engine image includes matching manifests under `/usr/share/quivr/plugins/<directory>/quivr-plugin.yaml`; for `core.ingest`, use the directory `core-ingest`. Pin its endpoint as `http://core-ingest:8080`. Its tokenizer configuration uses `python: /app/.scratch/tokenizer/venv/bin/python` and `model: /app/.scratch/tokenizer/tokenizer.json`, paths inside the plugin container. Configure its `tei_url` to reach your inference server. [First-party plugins](/plugins/index) lists the other plugin ids and their dependencies.
 
 For example, not run; this is one entry in the file's `plugins` list, alongside a retrieval plugin:
 

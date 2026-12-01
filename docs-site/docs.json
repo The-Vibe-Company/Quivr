@@ -161,6 +161,20 @@
               "build/contributions",
               "build/test-and-publish"
             ]
+          },
+          {
+            "group": "Plugin author guides",
+            "pages": [
+              "plugins/overview",
+              "plugins/types",
+              "plugins/first-plugin",
+              "plugins/write-a-connector",
+              "plugins/push-source",
+              "plugins/write-an-ingestion-plugin",
+              "plugins/write-a-retrieval-plugin",
+              "plugins/optimize-newsroom-search",
+              "plugins/write-an-alert-rule"
+            ]
           }
         ]
       },
