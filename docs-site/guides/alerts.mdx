@@ -168,6 +168,8 @@ Quivr evaluated the article once it was ready. The Subscription's `from_activati
 
 ## Receive the webhook
 
+<span id="delivery" />
+
 Verify the signature on the raw request body before parsing JSON. The `webhook-signature` header carries one or more space-separated signatures. Each `v1` signature is base64 HMAC-SHA256 over the webhook ID, timestamp and raw body joined by dots. Use the destination's `whsec_` secret. The sample accepts timestamps within five minutes of your receiver's clock.
 
 For example, this verifier uses Python's standard library.
