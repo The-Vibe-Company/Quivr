@@ -1,0 +1,3 @@
+Quivr runs with PostgreSQL, Temporal, S3-compatible storage, Weaviate and an embedding encoder.
+
+The API and background worker run with PostgreSQL for records, Temporal for background work, and S3-compatible storage for original files. The embedding encoder represents meaning as numbers, and Weaviate indexes content for search.

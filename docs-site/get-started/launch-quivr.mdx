@@ -1,24 +1,16 @@
 ---
 title: "Launch Quivr"
-description: "Start the local Quivr stack and connect your shell to its API."
+description: "Run Quivr from a checkout, start it from published images, or deploy it in the cloud."
 ---
 
-Start Quivr locally to try its HTTP API. For a release bundle on a Linux server, see [Install Quivr](/operate/install).
+Start Quivr from a checkout on your computer or run the published images on a Linux machine. Either path gives you an API for adding and searching content.
 
-## Before you start
+<Tabs>
+<Tab title="Checkout">
 
-You need Linux on x86_64, or macOS on Apple Silicon (M1 or later). Check each tool:
+Use Linux on x86-64 or macOS on Apple Silicon. You need Git, Make, Docker with Compose v2, the Go version in [`go.mod`](https://github.com/The-Vibe-Company/quivr/blob/main/go.mod), Python 3.12 with `venv`, `curl` and `jq`. On macOS, run Docker Desktop with x86-64 emulation for the embedding container.
 
-| Tool | Check | Version |
-| --- | --- | --- |
-| Docker with Compose v2 | `docker compose version` | Compose 2 or later; on a Mac, Docker Desktop |
-| Go | `go version` | the version in `go.mod` |
-| Python with `venv` | `python3 -m venv --help` | 3.12 or later |
-| `jq`, `curl`, `git` | `jq --version`, `curl --version`, `git --version` | any recent version |
-
-The first start downloads the pinned container images and the embedding model, about 1 GB. On a Mac, Docker Desktop runs the embedding server under its x86_64 emulation, because that image is published for x86_64 only.
-
-## Start the local stack
+Allow about 1 GB of downloads on the first start. You can run the stack on a CPU.
 
 ```bash
 git clone https://github.com/The-Vibe-Company/quivr.git
@@ -26,16 +18,62 @@ cd quivr
 make dev
 ```
 
-`make dev` starts PostgreSQL, Temporal, S3-compatible storage, Weaviate and an embedding server in Docker, builds the `quivr` binary, and runs its API and worker. When it is ready it prints the API address:
-
-```text
-API http://127.0.0.1:41863 — use it from this shell: eval "$(make -s env)"
-```
-
-Point your shell at it. This sets the API address, a local API key, and the webhook destination used by the alert example. It also exports `QUIVR_OPERATOR_KEY` with the `plugins:admin` permission for local operator tasks.
+When Quivr prints its local API address, load the address and API key into this shell.
 
 ```bash
 eval "$(make -s env)"
 ```
 
-Now [run your first search](/get-started/first-search).
+Keep this shell open for your first search. Run `make down` when you want to stop the stack and keep its data.
+
+For a shorter development loop, `make dev-fast` skips the model download and some optional services. Use `make dev` for the keyword and meaning walkthrough.
+
+To try the web app, install Node.js 22.18 or later and npm, then run `make demo` from the checkout. Open [the demo](http://127.0.0.1:5183) while the command runs. The demo uses a separate local stack and data. Press Ctrl+C in its terminal to stop it.
+
+</Tab>
+<Tab title="One machine">
+
+Use an x86-64 Linux machine with Docker Engine, Compose 2.24 or later, Python 3.12, a local SSD, and at least 16 GiB of RAM and four CPU cores as a starting point. To run the search example from the same machine, also install `curl` and `jq`.
+
+Choose a [Quivr release](https://github.com/The-Vibe-Company/quivr/releases) that includes a `quivr-compose-VERSION.tar.gz` asset, such as v2.15.1. Extract that asset into an installation directory. It contains the installer from `deploy/single-machine` and the image versions for that release. [Verify the release image signatures](/operate/security) before pulling the images.
+
+Run these commands inside the extracted directory. The installer creates a private `.env` file, and `prepare` downloads and verifies the CPU model, EmbeddingGemma 2 (`google/embeddinggemma-2`).
+
+```bash
+python3 setup.py init
+python3 setup.py prepare
+docker compose up -d
+docker compose ps -a
+```
+
+Wait for the API to show as healthy and check that the migration job exited with code 0. The API listens at `http://127.0.0.1:8080` by default. Load its address and just the application key into your shell. Keep the `.env` file private.
+
+```bash
+export QUIVR_API_URL=http://127.0.0.1:8080
+export QUIVR_API_KEY="$(sed -n 's/^QUIVR_API_KEY=//p' .env)"
+```
+
+For the optional web app, run `docker compose --profile demo up -d` and open [the demo](http://127.0.0.1:3000). Sign in with the `DEMO_PASSWORD` from your private `.env` file. Run `docker compose --profile demo stop` to stop the services and keep their data.
+
+</Tab>
+<Tab title="Cloud">
+
+Use [Deploy and configure Quivr](/operate/deploy) to set up the API, worker and their dependencies on your infrastructure. For the search walkthrough, set `QUIVR_API_URL` to your deployment's API address and `QUIVR_API_KEY` to an application key with `corpora:read`, `corpora:write`, `content:read`, `content:write` and `search:query` access.
+
+</Tab>
+</Tabs>
+
+## What starts alongside Quivr
+
+The API accepts your requests and the background worker processes your content. PostgreSQL stores records, Temporal keeps track of background work, and S3-compatible storage holds original files. The embedding encoder turns text into numbers that represent meaning, and Weaviate indexes text and those numbers for search.
+
+Quivr starts with the services it needs to store and search your content.
+
+<Frame>
+  <img className="block dark:hidden" src="/images/diagrams/get-started-stack.png" alt="Quivr runs with PostgreSQL, Temporal, S3-compatible storage, Weaviate and an embedding encoder." />
+  <img className="hidden dark:block" src="/images/diagrams/get-started-stack-dark.png" alt="Quivr runs with PostgreSQL, Temporal, S3-compatible storage, Weaviate and an embedding encoder." />
+</Frame>
+
+## Next
+
+[Run your first search](/get-started/first-search).
