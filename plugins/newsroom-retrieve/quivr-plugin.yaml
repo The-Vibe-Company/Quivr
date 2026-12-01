@@ -639,7 +639,7 @@ configuration:
         items:
           type: string
           enum: [full, joint, visual_full]
-        description: Opt-in region labels of the Text-to-Image visual legs (unset keeps every segment except the four visual_crop_* corners, including unlabelled ones). When set, those legs keep only segments with one of these regions (full = visual_full whole image, joint = joint image+text), e.g. [full, joint] or [full]; unlabelled segments are dropped. Image-to-Image legs are unaffected and keep the crops.
+        description: Opt-in region selection for Text-to-Image visual legs. Full and visual_full select whole-image segments, including unlabeled ones. Joint selects image-plus-text segments. When omitted, the visual legs keep every image region except the four visual_crop_* corners. Image-to-Image legs keep every region.
       rerank_multimodal_short_cap_io_runes:
         type: integer
         minimum: 0
