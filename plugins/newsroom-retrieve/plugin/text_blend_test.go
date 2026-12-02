@@ -25,6 +25,7 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 			config["relevance_cutoff_fill"] = true
 			config["relevance_fill_min_prefix"] = 1
 			config["soft_abstention"] = true
+			config["fast_photo_full_frame_rrf"] = true
 			config["rerank_ranking"] = "rerank_only"
 			articles := []quivrplugin.Candidate{
 				compositionText("T000", "", "A rail timetable", .96),
@@ -137,6 +138,11 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 					}
 					if len(got.Ranking) == 0 || !slices.Equal(got.Ranking, want.Ranking) {
 						t.Fatalf("expected configured ranking for %s, got %+v, want %+v", tc.name, got.Ranking, want.Ranking)
+					}
+					options["fast_photo_full_frame_rrf"] = false
+					control := run(t, tc.query, tc.profile, tc.scope, options)
+					if !slices.Equal(got.Ranking, control.Ranking) {
+						t.Fatalf("fast photo fusion must preserve %s search, got %+v, want %+v", tc.name, got.Ranking, control.Ranking)
 					}
 				})
 			}
