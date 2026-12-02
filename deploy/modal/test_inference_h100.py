@@ -143,6 +143,24 @@ class OneGpuGuardTest(unittest.TestCase):
 
 
 class DeployEnvTest(unittest.TestCase):
+    def test_placement_is_independent_and_opt_in_for_gateway_and_gpu(self):
+        cases = (
+            ({}, {}),
+            ({'INFERENCE_REGION': '', 'INFERENCE_ROUTING_REGION': '  '}, {}),
+            ({'INFERENCE_REGION': ' eu '}, {'region': 'eu'}),
+            ({'INFERENCE_ROUTING_REGION': 'eu-west'}, {'routing_region': 'eu-west'}),
+            ({'INFERENCE_REGION': 'eu', 'INFERENCE_ROUTING_REGION': 'eu-west'},
+             {'region': 'eu', 'routing_region': 'eu-west'}),
+        )
+        for env, expected in cases:
+            with self.subTest(env=env), patch.dict(os.environ, clear=False):
+                os.environ.pop('INFERENCE_REGION', None)
+                os.environ.pop('INFERENCE_ROUTING_REGION', None)
+                _, recorded = load_entrypoint(env)
+                for (options,) in (recorded['cls'], recorded['function']):
+                    self.assertEqual({key: options[key] for key in ('region', 'routing_region')
+                                      if key in options}, expected)
+
     CORE_OVERRIDES = {
         'MM_ASPECT_VERIFY': 'on',
         'MM_ASPECT_TOP_K': '12',
