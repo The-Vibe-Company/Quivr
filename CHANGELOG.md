@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.17.0](https://github.com/The-Vibe-Company/quivr/compare/v2.16.0...v2.17.0) (2026-12-02)
+
+
+### Features
+
+* **embeddings:** opt in to shared vision for paired vectors ([#4261](https://github.com/The-Vibe-Company/quivr/issues/4261)) ([23af215](https://github.com/The-Vibe-Company/quivr/commit/23af215bb1a492bab0f82c0d754a27e6befadde5))
+* **newsroom-retrieve:** add opt-in fast photo full-frame fusion ([#4263](https://github.com/The-Vibe-Company/quivr/issues/4263)) ([16de9c8](https://github.com/The-Vibe-Company/quivr/commit/16de9c8fa40b34bb56c8fb880ea417d4459eb0ec))
+* **retrieval:** return closest photos flagged low-confidence when deep search abstains (opt-in) ([#4255](https://github.com/The-Vibe-Company/quivr/issues/4255)) ([2097f0f](https://github.com/The-Vibe-Company/quivr/commit/2097f0f973edb821cea9ffe8e5a5a54ea9a56cac))
+
+
+### Bug Fixes
+
+* **ci:** make the Go plugin SDK gate fail on vet and unit errors ([#4251](https://github.com/The-Vibe-Company/quivr/issues/4251)) ([258a204](https://github.com/The-Vibe-Company/quivr/commit/258a20473798f69b4c81b00e07ae86b59749be2d))
+
+
+### Performance Improvements
+
+* **ingestion:** reuse scalers and segmentation for photo ingestion ([#4257](https://github.com/The-Vibe-Company/quivr/issues/4257)) ([b000300](https://github.com/The-Vibe-Company/quivr/commit/b000300e8dfa7f1429b453218b64920bb87508db))
+* **postgres:** measure bulk-load cost against the parent commit ([#4253](https://github.com/The-Vibe-Company/quivr/issues/4253)) ([b6530c7](https://github.com/The-Vibe-Company/quivr/commit/b6530c724daec9c0c81686347d82029c1aa54586))
+
 ## [2.16.0](https://github.com/The-Vibe-Company/quivr/compare/v2.15.1...v2.16.0) (2026-12-01)
 
 
