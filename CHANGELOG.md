@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.17.1](https://github.com/The-Vibe-Company/quivr/compare/v2.17.0...v2.17.1) (2026-12-02)
+
+
+### Performance Improvements
+
+* **ingestion:** reuse photo derivatives across segmentation and embedding ([#4264](https://github.com/The-Vibe-Company/quivr/issues/4264)) ([1152e94](https://github.com/The-Vibe-Company/quivr/commit/1152e945f8e55d9b5b68fe002edb70bb42540141))
+* **newsroom-retrieve:** skip text-reranker batches fully replaced by the photo reranker (opt-in) ([#4265](https://github.com/The-Vibe-Company/quivr/issues/4265)) ([79b5700](https://github.com/The-Vibe-Company/quivr/commit/79b5700fb090a9ff2d2b30a34a07671392f22376))
+* **retrieval:** cut fast-mode hydration latency on large corpora ([#4266](https://github.com/The-Vibe-Company/quivr/issues/4266)) ([c042073](https://github.com/The-Vibe-Company/quivr/commit/c042073ca1c2ec06fefd9631f873b798e54cce58))
+
 ## [2.17.0](https://github.com/The-Vibe-Company/quivr/compare/v2.16.0...v2.17.0) (2026-12-02)
 
 
