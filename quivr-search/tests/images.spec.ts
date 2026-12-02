@@ -126,6 +126,38 @@ test("sur Tous, la galerie dit sans alerte quels corpus n’ont pas d’images",
   expect(await csp(page)).toEqual([]);
 });
 
+test("la galerie signale une page sans image et laisse afficher la suite", async ({ page }) => {
+  const browse = (cursor?: string) => page.waitForResponse((response) => {
+    const url = new URL(response.url());
+    return url.pathname === "/demo/explore" &&
+      (url.searchParams.get("modality") || undefined) === (cursor ? "image" : undefined) &&
+      (url.searchParams.get("cursor") || undefined) === cursor;
+  });
+  const initial = browse();
+  await page.goto("/?view=explorer");
+  const original = await (await initial).json();
+  const [photo] = original.items;
+  const caption = { ...photo, record_id: "rec_caption", media: undefined };
+  await page.route("**/demo/explore?**", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    if (params.get("modality") !== "image") return route.fallback();
+    const cursor = params.get("cursor");
+    return route.fulfill({
+      json: cursor === "with-image"
+        ? { items: [photo] }
+        : { items: [caption], next_cursor: cursor ? "with-image" : "another-caption" },
+    });
+  });
+  const continued = browse("another-caption");
+  await modality(page).getByRole("button", { name: "Images" }).click();
+  await continued;
+  const emptyPage = page.getByRole("heading", { name: "Aucune image sur cette page." });
+  await expect(emptyPage).toBeVisible();
+  await page.getByRole("button", { name: "Afficher plus d’images" }).click();
+  await expect(cards(page).getByRole("button", { name: `Ouvrir l’image : ${photo.title}` })).toBeVisible();
+  await expect(emptyPage).toHaveCount(0);
+});
+
 test("la galerie ouvre la visionneuse au clavier, cherche les Similaires et ouvre la fiche", async ({ page }) => {
   await page.goto("/?view=explorer&modality=image");
   await expect(cards(page)).toHaveCount(3);
