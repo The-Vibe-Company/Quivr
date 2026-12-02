@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.19.0](https://github.com/The-Vibe-Company/quivr/compare/v2.18.0...v2.19.0) (2026-12-02)
+
+
+### Features
+
+* **storage:** add a native Azure Blob Storage backend ([#4272](https://github.com/The-Vibe-Company/quivr/issues/4272)) ([1c7492b](https://github.com/The-Vibe-Company/quivr/commit/1c7492bc0b07d6db95f15cc4dd87ef216dc12a7a))
+
 ## [2.18.0](https://github.com/The-Vibe-Company/quivr/compare/v2.17.1...v2.18.0) (2026-12-02)
 
 
