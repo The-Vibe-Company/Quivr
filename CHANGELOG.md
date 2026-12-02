@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.18.0](https://github.com/The-Vibe-Company/quivr/compare/v2.17.1...v2.18.0) (2026-12-02)
+
+
+### Features
+
+* **modal:** opt in to regional inference placement ([#4271](https://github.com/The-Vibe-Company/quivr/issues/4271)) ([6c9bb1a](https://github.com/The-Vibe-Company/quivr/commit/6c9bb1aa8736168e3eac7b331ba5e0d46dc6dd67))
+
+
+### Bug Fixes
+
+* **search:** make the Explorer settle on large deep searches ([#4269](https://github.com/The-Vibe-Company/quivr/issues/4269)) ([4c6449d](https://github.com/The-Vibe-Company/quivr/commit/4c6449df5af231bb49c5e695edc0668fcde33ef6))
+* **web:** upgrade cross-spawn to clear GHSA-ghv9-86vm-4v8m ([#4273](https://github.com/The-Vibe-Company/quivr/issues/4273)) ([2400f47](https://github.com/The-Vibe-Company/quivr/commit/2400f47cdfa297e3e682d63204fecdd93dff6e05))
+
 ## [2.17.1](https://github.com/The-Vibe-Company/quivr/compare/v2.17.0...v2.17.1) (2026-12-02)
 
 
