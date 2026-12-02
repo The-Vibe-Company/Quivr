@@ -356,6 +356,7 @@ func TestDeepCutoffFill(t *testing.T) {
 	const limit = 3
 	const fill = `,"relevance_cutoff_fill":true`
 	const soft = `,"soft_abstention":true`
+	const fastPhoto = `,"fast_photo_full_frame_rrf":true`
 	for _, tc := range []struct {
 		name, layout, winner string
 		scope                []string
@@ -384,6 +385,8 @@ func TestDeepCutoffFill(t *testing.T) {
 
 				fast := poolRequest(tei.srv.URL, config+fill, tc.layout, tc.scope, limit)
 				fast.Profile = "default"
+				// Deep fill and soft abstention use their own stage-one page.
+				// Supply the incumbent order as the oracle for both deep routes.
 				fastPage := run(fast)
 				fastIDs := rankIDs(fastPage)
 				remaining := slices.DeleteFunc(fastIDs, func(id string) bool { return id == tc.winner })
@@ -394,21 +397,21 @@ func TestDeepCutoffFill(t *testing.T) {
 				if got := rankIDs(run(poolRequest(tei.srv.URL, config, tc.layout, tc.scope, limit))); !slices.Equal(got, want[:1]) {
 					t.Fatalf("omitted fill option must return only the candidate above the cutoff, got %v", got)
 				}
-				if got := rankIDs(run(poolRequest(tei.srv.URL, config+fill, tc.layout, tc.scope, limit))); !slices.Equal(got, want) {
+				if got := rankIDs(run(poolRequest(tei.srv.URL, config+fill+soft+fastPhoto, tc.layout, tc.scope, limit))); !slices.Equal(got, want) {
 					t.Fatalf("deep hit followed by remaining fast candidates: got %v, want %v", got, want)
 				}
 
 				rejectAll := newSigmoidTEI(t, func(string) float64 { return -8 })
-				if got := run(poolRequest(rejectAll.srv.URL, config+fill, tc.layout, tc.scope, limit)); len(got.Ranking) != 0 {
+				if got := run(poolRequest(rejectAll.srv.URL, config+fill+fastPhoto, tc.layout, tc.scope, limit)); len(got.Ranking) != 0 {
 					t.Fatalf("rejected query must still abstain with fill enabled, got %v", rankIDs(got))
 				}
-				got := run(poolRequest(rejectAll.srv.URL, config+fill+soft, tc.layout, tc.scope, limit))
+				got := run(poolRequest(rejectAll.srv.URL, config+fill+soft+fastPhoto, tc.layout, tc.scope, limit))
 				assertSoftAbstentionPage(t, fastPage, got, limit)
 
 				// Every verdict clears abstention but falls below the relevance floor.
 				score := newSigmoidTEI(t, func(string) float64 { return 2 })
 				cutoffOnly := fmt.Sprintf(`,"rerank_score_space":%q,"relevance_floor":10,"relevance_cutoff_conf":0.6,"relevance_cutoff_min_keep":0,"abstention_logit_floor":0.5`, space)
-				if got := run(poolRequest(score.srv.URL, cutoffOnly+fill+soft, tc.layout, tc.scope, limit)); len(got.Ranking) != 0 {
+				if got := run(poolRequest(score.srv.URL, cutoffOnly+fill+soft+fastPhoto, tc.layout, tc.scope, limit)); len(got.Ranking) != 0 {
 					t.Fatalf("a relevance cutoff without abstention must stay empty, got %v", rankIDs(got))
 				}
 			})
