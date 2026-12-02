@@ -80,8 +80,11 @@ That setting declares a separate text-only space.
   combined. By default, pure-image and joint image+text inputs use separate
   requests. With `paired_image_vision_reuse` enabled, an uncached full-frame
   image and its uncached joint vector share one image input on
-  `/embeddings-paired`. Enable `emit_joint_image_vector` to use this option.
-  Deploy the server with `PAIRED_IMAGE_EMBEDDINGS=1` first and verify that
+  `/embeddings-paired`. This requires `emit_joint_image_vector`. Turning on
+  `emit_joint_image_vector` adds a segment and changes the vector space. For
+  that setting, choose a new `plugin_version`, regenerate and certify the
+  manifest, then rebuild existing Corpora. The paired flag alone is an
+  execution setting and requires no rebuild. Deploy the server with `PAIRED_IMAGE_EMBEDDINGS=1` first and verify that
   authenticated health reports `paired_embeddings: true` before enabling the
   plugin flag. Both flags default off. For rollback, turn off the plugin flag
   before disabling the server route.
