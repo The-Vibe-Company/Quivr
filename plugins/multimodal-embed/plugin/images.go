@@ -477,6 +477,27 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 			missing = append(missing, n)
 		}
 	}
+	// Only pair two cache misses for the same uncropped Blob Part. A cached
+	// sibling keeps the missing segment on its normal single-vector route.
+	var partners map[int]int
+	var pairedJoints map[int]bool
+	if i.config.PairedImageVisionReuse {
+		partners = make(map[int]int)
+		pairedJoints = make(map[int]bool)
+		fullByPart := map[string]int{}
+		for _, idx := range missing {
+			spec := specs[idx]
+			if spec.crop != nil {
+				continue
+			}
+			if spec.text == "" {
+				fullByPart[spec.bp.Key] = idx
+			} else if full, ok := fullByPart[spec.bp.Key]; ok {
+				partners[full] = idx
+				pairedJoints[idx] = true
+			}
+		}
+	}
 	type decodedImage struct {
 		img    image.Image
 		format string
@@ -530,15 +551,20 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		err     error
 	}
 	var calls []*imageCall
-	open := map[bool]*imageCall{}
+	type imageKind struct {
+		joint  bool
+		paired bool
+	}
+	kinds := []imageKind{{}, {joint: true}, {joint: true, paired: true}}
+	open := map[imageKind]*imageCall{}
 	var readErr error
 	stop := false
-	send := func(joint bool) {
-		call := open[joint]
-		delete(open, joint)
+	send := func(kind imageKind) {
+		call := open[kind]
+		delete(open, kind)
 		calls = append(calls, call)
 		if i.config.BatchWaitMS > 0 {
-			call.result, call.err = i.images.submit(ctx, req.OrganizationID, joint, call.inputs, req.InvocationID)
+			call.result, call.err = i.images.submit(ctx, req.OrganizationID, kind.joint, call.inputs, req.InvocationID)
 		} else {
 			// Batching disabled: this Version's requests, one at a time.
 			call.vectors, call.err = i.provider.requestImages(ctx, call.inputs, "document", []string{req.InvocationID}, false)
@@ -546,34 +572,45 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		stop = call.err != nil
 	}
 	for _, idx := range missing {
+		if pairedJoints[idx] {
+			continue
+		}
 		item, err := prepareInput(specs[idx])
 		if err != nil {
 			readErr, stop = err, true
 			break
 		}
-		joint := item.text != ""
-		if call := open[joint]; call != nil && call.bytes+int64(len(item.data)) > maxImageRequestBytes {
-			if send(joint); stop {
+		partner, paired := partners[idx]
+		if paired {
+			item.paired = true
+			item.text = specs[partner].text
+		}
+		kind := imageKind{joint: item.text != "", paired: paired}
+		if call := open[kind]; call != nil && call.bytes+int64(len(item.data)) > maxImageRequestBytes {
+			if send(kind); stop {
 				break
 			}
 		}
-		call := open[joint]
+		call := open[kind]
 		if call == nil {
 			call = &imageCall{}
-			open[joint] = call
+			open[kind] = call
 		}
 		call.indexes = append(call.indexes, idx)
+		if paired {
+			call.indexes = append(call.indexes, partner)
+		}
 		call.inputs = append(call.inputs, item)
 		call.bytes += int64(len(item.data))
 		if len(call.inputs) == maxImagesPerRequest {
-			if send(joint); stop {
+			if send(kind); stop {
 				break
 			}
 		}
 	}
-	for _, joint := range []bool{false, true} {
-		if open[joint] != nil && !stop {
-			send(joint)
+	for _, kind := range kinds {
+		if open[kind] != nil && !stop {
+			send(kind)
 		}
 	}
 

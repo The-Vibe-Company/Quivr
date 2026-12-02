@@ -31,6 +31,7 @@ type imageRequest struct {
 type imageBatchKey struct {
 	organization string
 	joint        bool
+	paired       bool
 	lane         string
 }
 
@@ -89,7 +90,7 @@ func (b *imageBatcher) submit(ctx context.Context, organization string, joint bo
 		size += int64(len(in.data))
 	}
 	job := imageRequest{ctx: ctx, inputs: inputs, bytes: size, invocation: invocation, result: make(chan imageResult, 1)}
-	key := imageBatchKey{organization: organization, joint: joint, lane: documentLane(ctx)}
+	key := imageBatchKey{organization: organization, joint: joint, paired: imageOutputWidth(inputs) == 2, lane: documentLane(ctx)}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	batch := b.pending[key]
@@ -184,10 +185,11 @@ func (b *imageBatcher) send(ctx context.Context, jobs []imageRequest, admitted b
 	offset := 0
 	for _, job := range jobs {
 		result := imageResult{err: err}
+		count := len(job.inputs) * imageOutputWidth(job.inputs)
 		if err == nil {
-			result.vectors = vectors[offset : offset+len(job.inputs)]
+			result.vectors = vectors[offset : offset+count]
 		}
-		offset += len(job.inputs)
+		offset += count
 		b.reply(job, result)
 	}
 }

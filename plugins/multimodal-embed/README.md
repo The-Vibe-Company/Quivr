@@ -68,16 +68,30 @@ That setting declares a separate text-only space.
 - A segments-only call (`spaces: []`) returns those segments without reading
   any Blob or calling the provider. The engine stores them at once, so the
   caption and metadata are searchable by keyword while vectors are pending.
-- The manifest declares `max_segments: 512`: up to 256 text passages and one
-  segment per Blob Part (at most 256). A Version past that limit is refused
-  with `segmentation_limit` in both calls.
+- The image-enabled manifest declares `max_segments: 512` by default, with
+  up to 256 text passages and one segment per Blob Part (at most 256 parts).
+  It declares `max_segments: 1024` when `emit_joint_image_vector` is enabled
+  or `image_crop_mode` is `quads_70`. Joint mode adds one full-frame joint
+  segment per eligible image when editorial text is present. Quad mode adds
+  four crop segments per eligible image. A Version past its configured
+  segment limit is refused with `segmentation_limit` in both calls.
 - An embedding call reads each image from its reference: the engine sends the
   1024px preview, or the thumbnail when there is no preview, or else the original. It sends
   `{"type": "image_base64", "media_type", "data", "max_edge"}` inputs, at most
   32 images and 11 MiB of images per request, to `base_url`; even with the
   longest joint text, the body stays under the service's 16 MiB limit. Within
   `batch_wait_ms`, requests of concurrent Versions of one Organization are
-  combined; image-only and joint image+text inputs never share a request.
+  combined. By default, pure-image and joint image+text inputs use separate
+  requests. With `paired_image_vision_reuse` enabled, an uncached full-frame
+  image and its uncached joint vector share one image input on
+  `/embeddings-paired`. This requires `emit_joint_image_vector`. Turning on
+  `emit_joint_image_vector` adds a segment and changes the vector space. For
+  that setting, choose a new `plugin_version`, regenerate and certify the
+  manifest, then rebuild existing Corpora. The paired flag alone is an
+  execution setting and requires no rebuild. Deploy the server with
+  `PAIRED_IMAGE_EMBEDDINGS=1` first and verify that authenticated health reports `paired_embeddings: true` before enabling the
+  plugin flag. Both flags default off. For rollback, turn off the plugin flag
+  before disabling the server route.
 - Image queries go to `base_url` too, never to a local CPU query encoder,
   which is text-only.
 - Text passages and images share one space, so a text query cannot tell by
@@ -155,7 +169,8 @@ Existing Corpora must carry the new space before you serve it.
 
 Keep `plugin_id` and `plugin_version` unchanged when changing only
 `max_concurrent_requests`, `batch_size`, `max_batch_tokens`, `request_timeout_ms`,
-`call_budget_ms`, `batch_wait_ms`, `max_retries`, `encoding_format` or `tokenizer_processes`. Regenerate the manifest from
+`call_budget_ms`, `batch_wait_ms`, `max_retries`, `encoding_format`,
+`tokenizer_processes` or `paired_image_vision_reuse`. Regenerate the manifest from
 the new configuration, certify it and install the new registration. These keys
 are declared in `configuration.execution_keys`; Quivr keeps the active plan's
 exact ingestion recipe and derivation provenance. Existing documents keep serving,

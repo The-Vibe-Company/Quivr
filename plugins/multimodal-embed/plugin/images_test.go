@@ -159,6 +159,7 @@ type imageProvider struct {
 	calls  int
 	images [][]map[string]any
 	texts  int
+	paired []int
 }
 
 func (p *imageProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -173,6 +174,11 @@ func (p *imageProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.calls++
 	var batch []map[string]any
 	data := []map[string]any{}
+	width := 1
+	if strings.HasSuffix(r.URL.Path, "/embeddings-paired") {
+		width = 2
+		p.paired = append(p.paired, len(body.Input))
+	}
 	for n, raw := range body.Input {
 		var item map[string]any
 		if json.Unmarshal(raw, &item) == nil {
@@ -180,9 +186,11 @@ func (p *imageProvider) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else {
 			p.texts++
 		}
-		vector := make([]float32, 8)
-		vector[n%8] = 1
-		data = append(data, map[string]any{"index": n, "embedding": vector})
+		for output := n * width; output < (n+1)*width; output++ {
+			vector := make([]float32, 8)
+			vector[output%8] = 1
+			data = append(data, map[string]any{"index": output, "embedding": vector})
+		}
 	}
 	if batch != nil {
 		p.images = append(p.images, batch)
@@ -579,6 +587,8 @@ func TestJointAndCropConfigurationOptIn(t *testing.T) {
 
 	// Validation rejects invalid values or image options when enable_images is false.
 	for _, bad := range []string{
+		`,"enable_images":true,"paired_image_vision_reuse":true`,
+		`,"enable_images":false,"emit_joint_image_vector":true,"paired_image_vision_reuse":true`,
 		`,"enable_images":false,"emit_joint_image_vector":true`,
 		`,"enable_images":false,"image_crop_mode":"quads_70"`,
 		`,"enable_images":false,"image_crop_mode":"none"`,
@@ -699,6 +709,58 @@ func TestEmitJointImageVectorPayloadWireTagStripAndDistinctCacheKey(t *testing.T
 	specsNoText := c.imageSegmentSpecs(nil, req.BlobParts)
 	if len(specsNoText) != 1 || specsNoText[0].segment.Region.Label != "" {
 		t.Fatalf("image without editorial text should not emit joint segment: %+v", specsNoText)
+	}
+}
+
+func TestPairedVisionIngestionKeepsSingleSidedMissesAndCropSegments(t *testing.T) {
+	provider := &imageProvider{}
+	server := httptest.NewServer(provider)
+	defer server.Close()
+
+	c, err := parseConfiguration([]byte(`{"format":"openai","base_url":"` + server.URL + `","auth":"bearer","model":"test-model","dimensions":8,"emit_joint_image_vector":true,"paired_image_vision_reuse":true,"image_crop_mode":"quads_70","batch_wait_ms":5}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := ingestRequest(c, "", false)
+	req.Parts = []quivrplugin.IngestPart{{Key: "caption", Role: "caption", Text: "A garden gate"}}
+	req.BlobParts = []quivrplugin.IngestBlobPart{
+		fileBlob(t, "cached", "image/jpeg", makeSyntheticJPEG(t, 100, 80)),
+		fileBlob(t, "fresh", "image/jpeg", makeSyntheticJPEG(t, 103, 79)),
+	}
+	req.Spaces = []string{c.spaceID()}
+	cached := []float32{0, 0, 0, 0, 0, 0, 0, 1}
+	h := imageHandler(t, c, func(i *ingester) {
+		specs := c.imageSegmentSpecs(req.Parts, req.BlobParts)
+		i.put(i.imageKey(req.OrganizationID, specs[0]), cached)
+	})
+	response := invokeIngestion(t, h, c, "segment_and_embed", req)
+	if response.Code != 200 {
+		t.Fatalf("ingest: %d %s", response.Code, response.Body)
+	}
+	var result ingestAnswer
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	var visuals []quivrplugin.Segment
+	for _, segment := range result.Segments {
+		if segment.Modality == "image" {
+			visuals = append(visuals, segment)
+		}
+	}
+	if len(visuals) != 12 {
+		t.Fatalf("expected two groups of full, four crops, and joint; got %d", len(visuals))
+	}
+	for _, check := range []struct{ row, component int }{{0, 7}, {5, 0}, {6, 0}, {11, 1}} {
+		vector := visuals[check.row].Vectors[c.spaceID()]
+		if len(vector) != 8 || vector[check.component] != 1 {
+			t.Fatalf("segment %d got the wrong embedding vector: %v", check.row, vector)
+		}
+	}
+	pure, joint := imageItemsByKind(t, provider)
+	if len(provider.paired) != 1 || provider.paired[0] != 1 || len(pure) != 8 || len(joint) != 2 {
+		t.Fatalf("expected eight crops, one joint miss, and one pair: paired=%v pure=%d joint=%d",
+			provider.paired, len(pure), len(joint))
 	}
 }
 

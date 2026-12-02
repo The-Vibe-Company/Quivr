@@ -440,7 +440,7 @@ func TestSpaceIdentityAndConfigurationBinding(t *testing.T) {
 	if len(declared.Secrets) != 1 || declared.Secrets[0].Name != "EMBED_API_KEY" || !declared.Secrets[0].Required {
 		t.Fatalf("provider-neutral credential declaration: %+v", declared.Secrets)
 	}
-	want := []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format"}
+	want := []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format", "paired_image_vision_reuse"}
 	slices.Sort(want)
 	slices.Sort(declared.Configuration.ExecutionKeys)
 	if !slices.Equal(declared.Configuration.ExecutionKeys, want) {
@@ -667,6 +667,9 @@ func TestConfigAndContentRefusals(t *testing.T) {
 
 		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"tokenizer_processes":-1}`, "tokenizer_processes must be between 0 and 32"},
 		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"tokenizer_processes":33}`, "tokenizer_processes must be between 0 and 32"},
+		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"enable_images":false,"emit_joint_image_vector":true,"paired_image_vision_reuse":true}`, "paired_image_vision_reuse requires OpenAI image and joint embedding"},
+		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"enable_images":true,"emit_joint_image_vector":false,"paired_image_vision_reuse":true}`, "paired_image_vision_reuse requires OpenAI image and joint embedding"},
+		{`{"format":"cohere","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"enable_images":true,"emit_joint_image_vector":true,"paired_image_vision_reuse":true}`, "paired_image_vision_reuse requires OpenAI image and joint embedding"},
 		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"batch_wait_ms":-1}`, "batch_wait_ms must be between 0 and 100"},
 		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"batch_wait_ms":101}`, "batch_wait_ms must be between 0 and 100"},
 		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"batch_wait_ms":100,"call_budget_ms":100}`, "batch_wait_ms must be less than call_budget_ms"},
