@@ -104,11 +104,11 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 			{name: "photo-only map policy keeps the probe", policy: depthPolicyMapFast, photoOnly: true, saved: 2},
 			{name: "photo-only missing thumbnail", photoOnly: true, missingThumb: true},
 			{name: "recall band needs text", photoOnly: true, bandEnd: 18},
-			{name: "without affine bridge", photoOnly: true, noBridge: true, saved: 12},
+			{name: "without affine bridge", policy: depthPolicyJoint1520, photoOnly: true, noBridge: true, saved: 12},
 			{name: "blend uses text", settings: `,"rerank_multimodal_alpha":0.75`},
 			{name: "conditional VL needs text", photoOnly: true, settings: `,"rerank_multimodal_skip_4b_margin":3`},
 			{name: "VL failure recovers full extension", photoOnly: true, failure: true},
-			{name: "abstention", photoOnly: true, settings: `,"relevance_floor":20,"abstention_logit_floor":20,"abstention_carz_floor":20`, expectEmpty: true, saved: 12},
+			{name: "abstention", policy: depthPolicyJoint1520, photoOnly: true, settings: `,"relevance_floor":20,"abstention_logit_floor":20,"abstention_carz_floor":20`, expectEmpty: true, saved: 12},
 		} {
 			if tc.expectEmpty && space != "logit" {
 				continue
@@ -146,7 +146,7 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 					limit := 10
 					if tc.bandEnd > 0 {
 						layout, limit = strings.Repeat("P", tc.bandEnd), tc.bandEnd
-						extra += `,"rerank_multimodal_top_k":15`
+						extra += `,"rerank_top_k":15,"rerank_multimodal_top_k":15`
 					}
 					req := poolRequest(f.srv.URL, extra+ambiguousPriors+tc.settings, layout, scope, limit)
 					photos := req.Served[len(req.Served)-1].Candidates
