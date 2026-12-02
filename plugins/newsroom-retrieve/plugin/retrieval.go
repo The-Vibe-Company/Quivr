@@ -44,63 +44,62 @@ type extraLeg struct {
 }
 
 type configuration struct {
-	DenseK                        int      `json:"dense_k"`
-	LexicalK                      int      `json:"lexical_k"`
-	IncludeLead                   *bool    `json:"include_lead"`
-	CleanLexicalQuery             bool     `json:"clean_lexical_query"`
-	Fusion                        string   `json:"fusion"`
-	FastPhotoFullFrameRRF         bool     `json:"fast_photo_full_frame_rrf"`
-	TwoModelPhotoVisualFloor      *float64 `json:"two_model_photo_visual_floor"`
-	RRFK                          float64  `json:"rrf_k"`
-	DenseWeight                   float64  `json:"dense_weight"`
-	LexicalWeight                 float64  `json:"lexical_weight"`
-	DenseViewMode                 string   `json:"dense_view_mode"`
-	DenseViewWeight               float64  `json:"dense_view_weight"`
-	DenseViewGrouped              bool     `json:"dense_view_grouped"`
-	LexicalViewMode               string   `json:"lexical_view_mode"`
-	LexicalViewWeight             float64  `json:"lexical_view_weight"`
-	TitleLeadWeight               float64  `json:"title_lead_weight"`
-	LeadChars                     int      `json:"lead_chars"`
-	PassageRatioWeight            float64  `json:"passage_ratio_weight"`
-	PassageSupportWeight          float64  `json:"passage_support_weight"`
-	MetadataOverlapWeight         float64  `json:"metadata_overlap_weight"`
-	DateAlignmentWeight           float64  `json:"date_alignment_weight"`
-	RecencyWeight                 float64  `json:"recency_weight"`
-	RecencyHalfLifeDays           float64  `json:"recency_half_life_days"`
-	RerankEndpoint                string   `json:"rerank_endpoint"`
-	RerankProtocol                string   `json:"rerank_protocol"`
-	RerankModel                   string   `json:"rerank_model"`
-	RerankInstruction             string   `json:"rerank_instruction"`
-	RerankTopK                    int      `json:"rerank_top_k"`
-	RerankScoreSpace              string   `json:"rerank_score_space"`
-	RerankRanking                 string   `json:"rerank_ranking"`
-	RerankTextLanguageBlend       bool     `json:"rerank_text_language_blend"`
-	RerankWeight                  float64  `json:"rerank_weight"`
-	RerankMaxDocChars             int      `json:"rerank_max_doc_chars"`
-	RerankTimeoutMS               int      `json:"rerank_timeout_ms"`
-	RerankParallelRequests        int      `json:"rerank_parallel_requests"`
-	RerankBandStart               int      `json:"rerank_band_start"`
-	RerankBandEnd                 int      `json:"rerank_band_end"`
-	RerankBandMaxChars            int      `json:"rerank_band_max_chars"`
-	RerankBandWeight              float64  `json:"rerank_band_weight"`
-	RerankPhotoMaxChars           int      `json:"rerank_photo_max_chars"`
-	RerankConfidenceGateLo        float64  `json:"rerank_confidence_gate_lo"`
-	RerankConfidenceGateHi        float64  `json:"rerank_confidence_gate_hi"`
-	RerankDepthPolicy             string   `json:"rerank_depth_policy"`
-	FallbackOnError               *bool    `json:"fallback_on_error"`
-	AdaptiveCascade               bool     `json:"adaptive_cascade"`
-	CascadeJaccardThreshold       float64  `json:"cascade_jaccard_threshold"`
-	CascadeMarginThreshold        float64  `json:"cascade_margin_threshold"`
-	CascadeDGapThreshold          float64  `json:"cascade_dgap_threshold"`
-	CascadeMediumTopK             int      `json:"cascade_medium_top_k"`
-	CascadeMediumMaxDocChars      int      `json:"cascade_medium_max_doc_chars"`
-	CascadeMediumJaccardThreshold float64  `json:"cascade_medium_jaccard_threshold"`
-	CascadeMediumMarginThreshold  float64  `json:"cascade_medium_margin_threshold"`
-	CascadeMediumDGapThreshold    float64  `json:"cascade_medium_dgap_threshold"`
-	VisualDenseK                  int      `json:"visual_dense_k"`
-	VisualQueryPrefix             string   `json:"visual_query_prefix"`
-	ModalityCalibration           string   `json:"modality_calibration"`
-	RerankVisualMode              string   `json:"rerank_visual_mode"`
+	DenseK                        int     `json:"dense_k"`
+	LexicalK                      int     `json:"lexical_k"`
+	IncludeLead                   *bool   `json:"include_lead"`
+	CleanLexicalQuery             bool    `json:"clean_lexical_query"`
+	Fusion                        string  `json:"fusion"`
+	FastPhotoFullFrameRRF         bool    `json:"fast_photo_full_frame_rrf"`
+	RRFK                          float64 `json:"rrf_k"`
+	DenseWeight                   float64 `json:"dense_weight"`
+	LexicalWeight                 float64 `json:"lexical_weight"`
+	DenseViewMode                 string  `json:"dense_view_mode"`
+	DenseViewWeight               float64 `json:"dense_view_weight"`
+	DenseViewGrouped              bool    `json:"dense_view_grouped"`
+	LexicalViewMode               string  `json:"lexical_view_mode"`
+	LexicalViewWeight             float64 `json:"lexical_view_weight"`
+	TitleLeadWeight               float64 `json:"title_lead_weight"`
+	LeadChars                     int     `json:"lead_chars"`
+	PassageRatioWeight            float64 `json:"passage_ratio_weight"`
+	PassageSupportWeight          float64 `json:"passage_support_weight"`
+	MetadataOverlapWeight         float64 `json:"metadata_overlap_weight"`
+	DateAlignmentWeight           float64 `json:"date_alignment_weight"`
+	RecencyWeight                 float64 `json:"recency_weight"`
+	RecencyHalfLifeDays           float64 `json:"recency_half_life_days"`
+	RerankEndpoint                string  `json:"rerank_endpoint"`
+	RerankProtocol                string  `json:"rerank_protocol"`
+	RerankModel                   string  `json:"rerank_model"`
+	RerankInstruction             string  `json:"rerank_instruction"`
+	RerankTopK                    int     `json:"rerank_top_k"`
+	RerankScoreSpace              string  `json:"rerank_score_space"`
+	RerankRanking                 string  `json:"rerank_ranking"`
+	RerankTextLanguageBlend       bool    `json:"rerank_text_language_blend"`
+	RerankWeight                  float64 `json:"rerank_weight"`
+	RerankMaxDocChars             int     `json:"rerank_max_doc_chars"`
+	RerankTimeoutMS               int     `json:"rerank_timeout_ms"`
+	RerankParallelRequests        int     `json:"rerank_parallel_requests"`
+	RerankBandStart               int     `json:"rerank_band_start"`
+	RerankBandEnd                 int     `json:"rerank_band_end"`
+	RerankBandMaxChars            int     `json:"rerank_band_max_chars"`
+	RerankBandWeight              float64 `json:"rerank_band_weight"`
+	RerankPhotoMaxChars           int     `json:"rerank_photo_max_chars"`
+	RerankConfidenceGateLo        float64 `json:"rerank_confidence_gate_lo"`
+	RerankConfidenceGateHi        float64 `json:"rerank_confidence_gate_hi"`
+	RerankDepthPolicy             string  `json:"rerank_depth_policy"`
+	FallbackOnError               *bool   `json:"fallback_on_error"`
+	AdaptiveCascade               bool    `json:"adaptive_cascade"`
+	CascadeJaccardThreshold       float64 `json:"cascade_jaccard_threshold"`
+	CascadeMarginThreshold        float64 `json:"cascade_margin_threshold"`
+	CascadeDGapThreshold          float64 `json:"cascade_dgap_threshold"`
+	CascadeMediumTopK             int     `json:"cascade_medium_top_k"`
+	CascadeMediumMaxDocChars      int     `json:"cascade_medium_max_doc_chars"`
+	CascadeMediumJaccardThreshold float64 `json:"cascade_medium_jaccard_threshold"`
+	CascadeMediumMarginThreshold  float64 `json:"cascade_medium_margin_threshold"`
+	CascadeMediumDGapThreshold    float64 `json:"cascade_medium_dgap_threshold"`
+	VisualDenseK                  int     `json:"visual_dense_k"`
+	VisualQueryPrefix             string  `json:"visual_query_prefix"`
+	ModalityCalibration           string  `json:"modality_calibration"`
+	RerankVisualMode              string  `json:"rerank_visual_mode"`
 
 	AsinhScale            float64 `json:"asinh_scale"`
 	AsinhScoreWeight      float64 `json:"asinh_score_weight"`
@@ -179,6 +178,8 @@ type configuration struct {
 	AbstentionLogitFloor *float64 `json:"abstention_logit_floor"`
 	AbstentionCARZFloor  float64  `json:"abstention_carz_floor"`
 	SoftAbstention       bool     `json:"soft_abstention"`
+
+	TwoModelPhotoVisualFloor *float64 `json:"two_model_photo_visual_floor"`
 
 	// Query-focused text surrogates (opt-in).
 	RerankQuerySnippets  bool `json:"rerank_query_snippets"`
