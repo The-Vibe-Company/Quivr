@@ -251,7 +251,13 @@ func (p provider) requestImages(ctx context.Context, images []imageInput, mode s
 func imageRequestBody(c configuration, images []imageInput) map[string]any {
 	inputs := make([]map[string]any, len(images))
 	for n, image := range images {
-		item := map[string]any{"type": "image_base64", "media_type": image.mediaType, "data": base64.StdEncoding.EncodeToString(image.data), "max_edge": c.ImageMaxEdge}
+		// encoding/json writes []byte as standard padded base64 directly
+		// into the request, without an intermediate string.
+		data := image.data
+		if data == nil {
+			data = []byte{}
+		}
+		item := map[string]any{"type": "image_base64", "media_type": image.mediaType, "data": data, "max_edge": c.ImageMaxEdge}
 		if image.text != "" {
 			item["text"] = image.text
 		}
