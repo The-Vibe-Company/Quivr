@@ -596,8 +596,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	var softPage *quivrplugin.SearchAnswer
 	if deepRerankActive(req, cfg) {
 		if cfg.RelevanceCutoffFill && req.Limit > 0 {
-			// Fast has no reranker scores for abstention or the relevance floor.
-			// Snapshot the same fused page fast returns before deep reorders it.
+			// Snapshot the deep request's stage-one page before reranking.
+			// Fast-only fusion uses a separate candidate plan.
 			fastPage = slices.Clone(resultPage(bundles, req.Limit))
 		}
 		if cfg.SoftAbstention {
@@ -790,13 +790,6 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			if wantBM25 {
 				maxVisual = maxRequests - 1
 			}
-			var photoLegs []namedRequest
-			if cfg.fastPhotoFusionActive(req) {
-				photoLegs = cfg.fastPhotoLegs(visQuery, imgSpaces[0].ID, denseK)
-				if len(imgSpaces)+len(photoLegs) > maxVisual {
-					photoLegs = nil
-				}
-			}
 			for _, sp := range imgSpaces {
 				if len(specs) >= maxVisual {
 					break
@@ -813,7 +806,9 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 					},
 				})
 			}
-			specs = append(specs, photoLegs...)
+			if cfg.fastPhotoFusionActive(req) {
+				specs = append(specs, cfg.fastPhotoLegs(visQuery, imgSpaces, denseK, maxVisual-len(specs))...)
+			}
 		}
 		if wantBM25 {
 			lexQuery := req.Query.Text

@@ -24,11 +24,21 @@ func (c configuration) fastPhotoFusionActive(req *quivrplugin.SearchRequest) boo
 
 // Reserve one grouped pool per region so joint hits cannot crowd full-frame
 // hits out of the visual candidate window. Keep unlabeled legacy full frames.
-func (c configuration) fastPhotoLegs(query, space string, k int) []namedRequest {
+func (c configuration) fastPhotoLegs(query string, spaces []quivrplugin.SearchSpace, k, budget int) []namedRequest {
 	if len(c.VisualRegions) > 0 && !slices.Contains(c.VisualRegions, "visual_full") {
 		return nil
 	}
-	leg := func(name string, labels ...string) namedRequest {
+	wantJoint := len(c.VisualRegions) == 0 || slices.Contains(c.VisualRegions, "joint")
+	legsPerSpace := 1
+	if wantJoint {
+		legsPerSpace++
+	}
+	count := len(spaces) * legsPerSpace
+	// Keep the incumbent plan when the request budget cannot cover every space.
+	if count > budget {
+		return nil
+	}
+	leg := func(space, name string, labels ...string) namedRequest {
 		return namedRequest{Name: name, Req: quivrplugin.CandidateRequest{
 			Primitive: quivrplugin.PrimitiveNearVector,
 			QueryText: query,
@@ -41,9 +51,12 @@ func (c configuration) fastPhotoLegs(query, space string, k int) []namedRequest 
 			},
 		}}
 	}
-	result := []namedRequest{leg(legFastPhotoFull, "visual_full", "")}
-	if len(c.VisualRegions) == 0 || slices.Contains(c.VisualRegions, "joint") {
-		result = append(result, leg(legFastPhotoJoint, "joint"))
+	result := make([]namedRequest, 0, count)
+	for _, space := range spaces {
+		result = append(result, leg(space.ID, legFastPhotoFull, "visual_full", ""))
+		if wantJoint {
+			result = append(result, leg(space.ID, legFastPhotoJoint, "joint"))
+		}
 	}
 	return result
 }
