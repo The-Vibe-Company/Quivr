@@ -174,9 +174,10 @@ type configuration struct {
 	GenrePhrases     []string `json:"genre_phrases"`
 
 	// Zero-relevance abstention (opt-in: nil disables it).
-	AbstentionLogitFloor *float64 `json:"abstention_logit_floor"`
-	AbstentionCARZFloor  float64  `json:"abstention_carz_floor"`
-	SoftAbstention       bool     `json:"soft_abstention"`
+	AbstentionLogitFloor   *float64                `json:"abstention_logit_floor"`
+	AbstentionCARZFloor    float64                 `json:"abstention_carz_floor"`
+	SoftAbstention         bool                    `json:"soft_abstention"`
+	PhotoAbstentionCascade *photoAbstentionCascade `json:"photo_abstention_cascade"`
 
 	// Query-focused text surrogates (opt-in).
 	RerankQuerySnippets  bool `json:"rerank_query_snippets"`
@@ -465,6 +466,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "each genre_phrases entry must be valid UTF-8 of at most 128 bytes")
 		}
 	}
+	if err := cfg.PhotoAbstentionCascade.validate(); err != nil {
+		return cfg, err
+	}
 	if err := validatePrecision(&cfg); err != nil {
 		return cfg, err
 	}
@@ -588,6 +592,18 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	var softPage *quivrplugin.SearchAnswer
 	if deepRerankActive(req, cfg) {
 		cfg.routeTextBlend(req)
+		if policy := cfg.PhotoAbstentionCascade; policy != nil && isImageOnlyScope(req.Scope.Modalities) {
+			confidence := policy.confidence(req.Served, resultPage(bundles, req.Limit))
+			switch {
+			case confidence < policy.Low:
+				if cfg.SoftAbstention {
+					return markSoftAbstention(rankTopBundles(bundles, req.Limit)), nil
+				}
+				return quivrplugin.Rank(), nil
+			case confidence >= policy.High:
+				return rankTopBundles(bundles, req.Limit), nil
+			}
+		}
 		if cfg.RelevanceCutoffFill && req.Limit > 0 {
 			// Fast has no reranker scores for abstention or the relevance floor.
 			// Snapshot the same fused page fast returns before deep reorders it.

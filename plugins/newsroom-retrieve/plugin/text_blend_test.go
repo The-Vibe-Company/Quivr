@@ -80,7 +80,10 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 				}
 				return answer
 			}
-			enabled := map[string]any{"rerank_text_language_blend": true}
+			enabled := map[string]any{
+				"rerank_text_language_blend": true,
+				"photo_abstention_cascade":   compositionPhotoGate(-2),
+			}
 			text := []string{"text"}
 			for _, tc := range []struct {
 				name, query, mode string
@@ -115,6 +118,37 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 						run(t, tc.query, "deep", text, options), 3)
 				})
 			}
+			t.Run("photo cascade", func(t *testing.T) {
+				const query = "The bridge over the river"
+				photo := []string{"image"}
+				options := maps.Clone(enabled)
+				options["rerank_multimodal_skip_4b_margin"] = 0
+				options["rerank_multimodal_depth_policy"] = "fixed"
+				fast := run(t, query, "default", photo, options)
+				beforeVLM, beforeText := mm.calls(), tei.sent()
+				assertSoftAbstentionPage(t, fast, run(t, query, "deep", photo, options), 1)
+				options["soft_abstention"] = false
+				if got := run(t, query, "deep", photo, options); len(got.Ranking) != 0 {
+					t.Fatalf("below the band without soft abstention, got %v", rankIDs(got))
+				}
+				options["soft_abstention"] = true
+				options["photo_abstention_cascade"] = compositionPhotoGate(2)
+				if got := run(t, query, "deep", photo, options); !slices.Equal(got.Ranking, fast.Ranking) {
+					t.Fatalf("above the band, got %v, want fast page %v", rankIDs(got), rankIDs(fast))
+				}
+				if mm.calls() != beforeVLM || tei.sent() != beforeText {
+					t.Fatal("cheap rejects and accepts must avoid both rerankers")
+				}
+
+				delete(options, "photo_abstention_cascade")
+				deep := run(t, query, "deep", photo, options)
+				beforeVLM = mm.calls()
+				options["photo_abstention_cascade"] = compositionPhotoGate(0)
+				got := run(t, query, "deep", photo, options)
+				if mm.calls() != beforeVLM+1 || !slices.Equal(got.Ranking, deep.Ranking) || len(got.Ranking) == 0 {
+					t.Fatalf("inside the band, got %v, want ordinary deep page %v from one VLM call", rankIDs(got), rankIDs(deep))
+				}
+			})
 			for _, tc := range []struct {
 				name, query, profile string
 				scope                []string
@@ -142,4 +176,8 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 			}
 		})
 	}
+}
+
+func compositionPhotoGate(bias float64) map[string]any {
+	return map[string]any{"low": .3, "high": .7, "weights": make([]float64, 17), "bias": bias}
 }

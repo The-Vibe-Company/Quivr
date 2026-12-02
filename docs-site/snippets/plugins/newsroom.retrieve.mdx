@@ -348,6 +348,31 @@ export const plugin = {
       "default": 0.12
     },
     {
+      "key": "photo_abstention_cascade",
+      "type": "object",
+      "required": false
+    },
+    {
+      "key": "photo_abstention_cascade.bias",
+      "type": "number",
+      "required": false
+    },
+    {
+      "key": "photo_abstention_cascade.high",
+      "type": "number",
+      "required": true
+    },
+    {
+      "key": "photo_abstention_cascade.low",
+      "type": "number",
+      "required": false
+    },
+    {
+      "key": "photo_abstention_cascade.weights",
+      "type": "array",
+      "required": true
+    },
+    {
       "key": "photo_asinh_score_weight",
       "type": "number",
       "required": false,
@@ -696,6 +721,12 @@ export const plugin = {
         "prob"
       ],
       "default": "logit"
+    },
+    {
+      "key": "rerank_text_language_blend",
+      "type": "boolean",
+      "required": false,
+      "default": false
     },
     {
       "key": "rerank_timeout_ms",

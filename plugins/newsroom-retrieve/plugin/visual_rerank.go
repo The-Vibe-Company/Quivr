@@ -581,6 +581,13 @@ func shouldAbstainWithVLM(bundles []*recordBundle, cfg configuration, rawVLM map
 // softAbstentionMarker is a stable suffix on every hit of a soft-abstained page.
 const softAbstentionMarker = " [newsroom:low_confidence=abstained]"
 
+func markSoftAbstention(page *quivrplugin.SearchAnswer) *quivrplugin.SearchAnswer {
+	for i := range page.Ranking {
+		page.Ranking[i].Explanation += softAbstentionMarker
+	}
+	return page
+}
+
 func finalizeDeepResults(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
@@ -602,10 +609,7 @@ func finalizeDeepResults(
 				"soft_abstention", softPage != nil)
 		}
 		if softPage != nil {
-			for i := range softPage.Ranking {
-				softPage.Ranking[i].Explanation += softAbstentionMarker
-			}
-			return softPage
+			return markSoftAbstention(softPage)
 		}
 		return quivrplugin.Rank()
 	}

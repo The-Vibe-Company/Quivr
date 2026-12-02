@@ -469,6 +469,28 @@ configuration:
         type: boolean
         default: false
         description: On zero-relevance abstention, return the limit-capped fast page with a low-confidence marker on each hit. Requires abstention_logit_floor.
+      photo_abstention_cascade:
+        type: object
+        description: Optional Stage-1 confidence policy for explicitly photo-scoped deep text queries. Supply an offline calibration for this plugin version. Below low, abstain according to soft_abstention. From low to high, use the ordinary deep pipeline. At or above high, return the fast page.
+        additionalProperties: false
+        required: [high, weights]
+        properties:
+          low:
+            type: number
+            minimum: 0
+            maximum: 1
+          high:
+            type: number
+            minimum: 0
+            maximum: 1
+          weights:
+            type: array
+            minItems: 17
+            maxItems: 17
+            items:
+              type: number
+          bias:
+            type: number
       abstention_carz_floor:
         type: number
         minimum: 0
