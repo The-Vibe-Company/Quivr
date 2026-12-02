@@ -727,6 +727,20 @@ func hydrateSQL(acl string) string { return hydrateHeadSQL + acl + hydrateTailSQ
 var hydrateHeadSQL = hydrationLookupsSQL(true) + `, hits AS MATERIALIZED (
  SELECT c.*,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
+// With stale statistics, filtering on Version and sorting by Part preference
+// in the same query lets PostgreSQL scan the Organization's blob-ID index for
+// each hit. Seek the Version prefix first, rejecting the next key on a miss,
+// then read that Version's Parts and select the preferred image.
+const hydrateImagePartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height
+ FROM (SELECT bp.organization,bp.version_id FROM version_blob_parts bp
+  WHERE NOT c.lead AND (bp.organization,bp.version_id)>=(c.organization,c.version_id)
+  ORDER BY bp.organization,bp.version_id LIMIT 1) present
+ CROSS JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height FROM version_blob_parts bp
+  WHERE (bp.organization,bp.version_id)>=(present.organization,present.version_id)
+  ORDER BY bp.organization,bp.version_id FETCH FIRST 1 ROW WITH TIES) bp
+ WHERE (present.organization,present.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%'
+ ORDER BY bp.part_key<>c.part_key,bp.part_key LIMIT 1`
+
 var hydrateTailSQL = `
 ), storage_orgs AS MATERIALIZED (
  SELECT o.organization,o.id FROM storage_organizations o
@@ -780,9 +794,7 @@ LEFT JOIN LATERAL (SELECT encode(ce.artifact_sha256,'hex') AS id,c.embedding_spa
   ORDER BY cc.organization_id,cc.file_id,cc.generation_id LIMIT 1) cc
   ON (cc.organization_id,cc.file_id,cc.generation_id)=(ce.organization_id,ce.file_id,c.generation_id)
  WHERE (k.organization_id,k.segment_id)=(so.id,c.segment_id) AND get_bit(cc.covered,ce.ordinal)=1) e ON true
-LEFT JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height FROM version_blob_parts bp
- WHERE NOT c.lead AND bp.organization=c.organization AND bp.version_id=c.version_id AND lower(bp.media_type) LIKE 'image/%'
- ORDER BY bp.part_key<>c.part_key,bp.part_key LIMIT 1) bp ON true
+LEFT JOIN LATERAL (` + hydrateImagePartSQL + `) bp ON true
 LEFT JOIN LATERAL (SELECT td.organization,td.version_id,td.part_key,td.kind,td.variant,td.object_key FROM version_derivatives td
  WHERE bp.part_key IS NOT NULL AND (td.organization,td.version_id,td.part_key,td.kind,td.variant)>=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')
  ORDER BY td.organization,td.version_id,td.part_key,td.kind,td.variant LIMIT 1) td ON (td.organization,td.version_id,td.part_key,td.kind,td.variant)=(c.organization,c.version_id,bp.part_key,'` + content.DerivativeImageRendition + `','` + content.VariantThumbnail + `')`
