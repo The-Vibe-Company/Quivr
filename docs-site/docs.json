@@ -32,10 +32,10 @@
     }
   },
   "navigation": {
-    "tabs": [
+    "groups": [
       {
-        "tab": "Overview",
-        "groups": [
+        "group": "Overview",
+        "pages": [
           {
             "group": "Explore Quivr",
             "pages": [
@@ -48,8 +48,8 @@
         ]
       },
       {
-        "tab": "Get started",
-        "groups": [
+        "group": "Get started",
+        "pages": [
           {
             "group": "Get started",
             "pages": [
@@ -60,8 +60,8 @@
         ]
       },
       {
-        "tab": "Guides",
-        "groups": [
+        "group": "Guides",
+        "pages": [
           {
             "group": "Use Quivr",
             "pages": [
@@ -77,8 +77,8 @@
         ]
       },
       {
-        "tab": "Plugins",
-        "groups": [
+        "group": "Plugins",
+        "pages": [
           {
             "group": "Catalog",
             "pages": [
@@ -130,8 +130,8 @@
         ]
       },
       {
-        "tab": "Operate",
-        "groups": [
+        "group": "Operate",
+        "pages": [
           {
             "group": "Run Quivr",
             "pages": [
@@ -151,8 +151,8 @@
         ]
       },
       {
-        "tab": "Build a plugin",
-        "groups": [
+        "group": "Build a plugin",
+        "pages": [
           {
             "group": "Extend Quivr",
             "pages": [
@@ -178,13 +178,15 @@
           {
             "group": "Moved pages",
             "hidden": true,
-            "pages": ["plugins/first-plugin"]
+            "pages": [
+              "plugins/first-plugin"
+            ]
           }
         ]
       },
       {
-        "tab": "Reference",
-        "groups": [
+        "group": "Reference",
+        "pages": [
           {
             "group": "Reference",
             "pages": [

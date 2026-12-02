@@ -192,10 +192,10 @@ def check(root, out, config, files):
         pages = [f'plugins/{plugin["slug"]}' for plugin in plugins if plugin['role'] == role]
         if pages:
             groups.append({'group': role, 'pages': pages})
-    tabs = config.get('navigation', {}).get('tabs', [])
-    if [tab.get('groups') for tab in tabs if tab.get('tab') == 'Plugins'] != [groups]:
-        yield ('docs.json', 'the Plugins tab must list the catalog and every plugin under its role',
-               'update the Plugins tab to match scripts/plugin_catalog.toml')
+    sidebar = config.get('navigation', {}).get('groups', [])
+    if [group.get('pages') for group in sidebar if group.get('group') == 'Plugins'] != [groups]:
+        yield ('docs.json', 'the Plugins sidebar group must list the catalog and every plugin under its role',
+               'update the Plugins sidebar group to match scripts/plugin_catalog.toml')
 
     expected_pages = {'plugins/index.mdx'}
     for plugin in plugins:

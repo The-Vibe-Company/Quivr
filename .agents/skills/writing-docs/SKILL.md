@@ -27,7 +27,7 @@ The docs site is the first thing a developer sees of Quivr, and what people use 
 
 The navigation lives in `docs-site/docs.json`. This table mirrors it; a pull request that changes the navigation updates the table too.
 
-| Tab | Holds | Reader |
+| Sidebar section | Holds | Reader |
 | --- | --- | --- |
 | Overview | Product tour, how Quivr works, plugin system, glossary | Evaluators learning what Quivr does |
 | Get started | Launch Quivr and run your first search | New users trying a local installation |
