@@ -87,3 +87,52 @@ Use 320 px for speed or the 512 px default for more captionless detail. The supp
 On one H100 80 GB (torch 2.8, torchao 0.13), compiled 4B BF16 took 70.6 ms at K=20 (0 NaNs, Spearman 0.9998).
 The bakeoff recorded 13.0 GB with all three models loaded. Budget about 16–19 GB for the full runtime.
 Keep EmbeddingGemma 2 and VL-2B in BF16. Text reranker FP8 uses `PerTensor` W8A8. `PerRow` produces NaNs.
+
+## Regional placement and latency probes
+
+Set `INFERENCE_REGION` to a [Modal compute region](https://modal.com/docs/guide/region-selection)
+such as `eu` to pin both the CPU gateway and H100 containers. Set `INFERENCE_ROUTING_REGION` to
+route both the public web request and the gateway's GPU call through a Modal routing region such as
+`eu-west`. Each setting is optional. When unset or blank, that setting uses Modal's default.
+Compute pinning limits available capacity and can increase cost. Modal selects routing at first
+deployment, so use a separate deployment name to try another routing region.
+Install the project's Modal SDK with `python -m pip install modal==1.6.1` before using routing.
+Modal SDK versions before 1.4.3 support compute placement only.
+
+For an isolated trial, match the baseline model settings and add:
+
+```sh
+INFERENCE_REGION=eu INFERENCE_ROUTING_REGION=eu-west INFERENCE_MIN_CONTAINERS=0 \
+  modal deploy --name quivr-inference-region-research deploy/modal/inference_h100.py
+```
+
+Keep the baseline endpoint available so callers can switch back. Use the URLs Modal actually
+reports for each deployment. Record the observed container regions in Modal for both functions.
+
+From the client network, run the probe with Python 3.9+ and curl 7.72+. It makes sequential calls
+and alternates which origin runs first in each pair. The JSON Lines output includes status, HTTP
+version and timing in milliseconds for each fresh direct connection.
+
+```sh
+python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
+  --us-url "$US_ORIGIN" --eu-url "$EU_ORIGIN" --health-samples 20 > gateway.jsonl
+```
+
+`tcp_rtt_ms` is TCP connect time minus DNS time, an estimate of client-to-proxy RTT.
+`starttransfer_ms` also includes DNS, TCP, TLS and request handling. `GET /health` leaves the GPU
+idle. With no bearer key, its expected status is 401 and the timings describe the auth rejection.
+
+For a cold-start trial, confirm in Modal that the isolated app has zero running GPU containers
+after its idle window. `INFERENCE_MIN_CONTAINERS=0` applies to the GPU class. The CPU gateway
+keeps one warm container. Supply the bearer key via `INFERENCE_API_KEY` or set the corresponding
+`MODAL_PROBE_US_API_KEY` and `MODAL_PROBE_EU_API_KEY` from your secret store for different keys.
+
+```sh
+python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
+  --eu-url "$EU_ORIGIN" --health-samples 0 --embed-samples 5 > inference.jsonl
+```
+
+Compare `embed_first` to `embed_followup` and repeat after verified idle for several trials.
+`embed_first` is an observed first-request duration. A cold-start attribution requires independent
+confirmation of a GPU launch. A baseline kept warm provides a warm control. The synthetic text request
+can wake a GPU and measures end-to-end inference latency for a small payload.

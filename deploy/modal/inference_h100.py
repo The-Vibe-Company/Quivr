@@ -137,6 +137,15 @@ if PAIRED_IMAGE_EMBEDDINGS not in ('0', '1'):
 MIN_CONTAINERS, MAX_CONTAINERS = core.validate_container_limits(
     int(os.environ.get('INFERENCE_MIN_CONTAINERS', '1')),
     int(os.environ.get('INFERENCE_MAX_CONTAINERS', '1')))
+PLACEMENT = {}
+if region := os.environ.get('INFERENCE_REGION', '').strip():
+    PLACEMENT['region'] = region
+if routing_region := os.environ.get('INFERENCE_ROUTING_REGION', '').strip():
+    if not all('routing_region' in inspect.signature(decorator).parameters
+               for decorator in (modal.App.cls, modal.App.function)):
+        raise RuntimeError('INFERENCE_ROUTING_REGION requires Modal SDK 1.4.3 or newer. '
+                           'Install the deployment SDK with python -m pip install modal==1.6.1')
+    PLACEMENT['routing_region'] = routing_region
 core.validate_gpu_spec(GPU)
 MAX_BATCH_TOKENS = 12288  # reranker token budget per forward pass
 MAX_BATCH_SIZE = 32
@@ -592,7 +601,8 @@ def _warmup_reranker(model, *, attn_mode='sdpa', max_tokens=RERANKER_MAX_TOKENS,
 
 # One container, one CUDA context, many concurrent requests: a single scheduler thread owns the GPU.
 @app.cls(image=gpu_image, gpu=GPU, cpu=8, memory=32768, timeout=90,
-         min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS, scaledown_window=300)
+         min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS, scaledown_window=300,
+         **PLACEMENT)
 @modal.concurrent(max_inputs=256)
 class Inference:
     @modal.enter()
@@ -1531,7 +1541,7 @@ web_image = _local_files(modal.Image.debian_slim(python_version='3.12')).env(DEP
 
 @app.function(image=web_image,
               secrets=[modal.Secret.from_name('quivr-inference', required_keys=['INFERENCE_API_KEY'])],
-              min_containers=1, max_containers=4, scaledown_window=300, timeout=90)
+              min_containers=1, max_containers=4, scaledown_window=300, timeout=90, **PLACEMENT)
 @modal.concurrent(max_inputs=64)
 @modal.asgi_app()
 def web():
