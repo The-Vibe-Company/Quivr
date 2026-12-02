@@ -50,6 +50,7 @@ type configuration struct {
 	CleanLexicalQuery             bool    `json:"clean_lexical_query"`
 	Fusion                        string  `json:"fusion"`
 	FastPhotoFullFrameRRF         bool    `json:"fast_photo_full_frame_rrf"`
+	DeepPhotoVLTopK               int     `json:"deep_photo_vl_top_k"`
 	RRFK                          float64 `json:"rrf_k"`
 	DenseWeight                   float64 `json:"dense_weight"`
 	LexicalWeight                 float64 `json:"lexical_weight"`
@@ -400,6 +401,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if cfg.RerankVisualMode == "" {
 		cfg.RerankVisualMode = "rerank_all"
 	}
+	if cfg.DeepPhotoVLTopK < 0 || cfg.DeepPhotoVLTopK > quivrplugin.MaxCandidateThumbnails {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", fmt.Sprintf("deep_photo_vl_top_k must be between 0 and %d", quivrplugin.MaxCandidateThumbnails))
+	}
 	if cfg.RerankVisualMode != "preserve_rank" && cfg.RerankVisualMode != "rerank_all" && cfg.RerankVisualMode != "skip_rerank" {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_mode must be \"preserve_rank\", \"rerank_all\", or \"skip_rerank\"")
 	}
@@ -591,6 +595,17 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	if len(bundles) == 0 {
 		return quivrplugin.Rank(), nil
 	}
+	var photoPool []*recordBundle
+	if cfg.deepPhotoVLActive(req) && len(fullFrame) > 0 {
+		// Fusion writes scores and explanations. Keep a separate copy so the
+		// incumbent deep gate sees its original candidate pool and scores.
+		prior := make([]*recordBundle, len(bundles))
+		for i, b := range bundles {
+			copy := *b
+			prior[i] = &copy
+		}
+		photoPool = fuseFastPhoto(prior, fullFrame, jointFrame, lexicalFull)
+	}
 
 	var rawVLM map[*recordBundle]float64
 	var fastPage []*recordBundle
@@ -675,9 +690,16 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 			rawVLM = rVLM
 		}
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
+		if len(photoPool) > 0 && (meta.Fallback || meta.MultimodalFallback != "" || meta.PartialReason != "") {
+			return nil, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: "deep photo relevance gate did not complete", Retryable: true}
+		}
 	}
 
-	return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage), nil
+	control := finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage)
+	if len(photoPool) > 0 && len(control.Ranking) > 0 && !strings.HasSuffix(control.Ranking[0].Explanation, softAbstentionMarker) {
+		return r.rerankDeepPhotoPool(ctx, req, cfg, started, photoPool, len(control.Ranking))
+	}
+	return control, nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder
@@ -793,8 +815,12 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 				maxVisual = maxRequests - 1
 			}
 			var photoLegs []namedRequest
-			if cfg.fastPhotoFusionActive(req) {
-				photoLegs = cfg.fastPhotoLegs(visQuery, imgSpaces[0].ID, denseK)
+			if cfg.fastPhotoFusionActive(req) || cfg.deepPhotoVLActive(req) {
+				thumbnails := 0
+				if cfg.deepPhotoVLActive(req) {
+					thumbnails = cfg.DeepPhotoVLTopK
+				}
+				photoLegs = cfg.fastPhotoLegs(visQuery, imgSpaces[0].ID, denseK, thumbnails)
 				if len(imgSpaces)+len(photoLegs) > maxVisual {
 					photoLegs = nil
 				}

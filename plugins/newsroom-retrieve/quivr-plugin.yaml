@@ -83,6 +83,12 @@ configuration:
         type: boolean
         default: false
         description: Experimentally reserve full-frame and joint pools for fast photo-only text queries and fuse them with caption BM25 and the incumbent order. Short captions contribute one quarter of the usual BM25 weight. Image queries and deep search retain their existing routes.
+      deep_photo_vl_top_k:
+        type: integer
+        minimum: 0
+        maximum: 30
+        default: 0
+        description: VL ranking window for the full-frame and joint fusion pool on deep photo-only text queries with rerank_all. The incumbent deep pass supplies abstention and cutoff length. Zero disables this route.
       dense_weight:
         type: number
         minimum: 0

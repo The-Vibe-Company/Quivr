@@ -24,17 +24,18 @@ func (c configuration) fastPhotoFusionActive(req *quivrplugin.SearchRequest) boo
 
 // Reserve one grouped pool per region so joint hits cannot crowd full-frame
 // hits out of the visual candidate window. Keep unlabeled legacy full frames.
-func (c configuration) fastPhotoLegs(query, space string, k int) []namedRequest {
+func (c configuration) fastPhotoLegs(query, space string, k, thumbnails int) []namedRequest {
 	if len(c.VisualRegions) > 0 && !slices.Contains(c.VisualRegions, "visual_full") {
 		return nil
 	}
 	leg := func(name string, labels ...string) namedRequest {
 		return namedRequest{Name: name, Req: quivrplugin.CandidateRequest{
-			Primitive: quivrplugin.PrimitiveNearVector,
-			QueryText: query,
-			Space:     space,
-			K:         k,
-			GroupBy:   "record",
+			Primitive:  quivrplugin.PrimitiveNearVector,
+			QueryText:  query,
+			Space:      space,
+			K:          k,
+			GroupBy:    "record",
+			Thumbnails: thumbnails,
 			Filter: &quivrplugin.CandidateFilter{
 				Modalities:   []string{"image"},
 				RegionLabels: labels,
@@ -60,8 +61,12 @@ func fuseFastPhoto(prior []*recordBundle, full, joint, lexical []quivrplugin.Can
 			key := recordKey(candidate)
 			bundle := byRecord[key]
 			if bundle == nil {
-				bundle = &recordBundle{RecordID: key, BestSeg: candidate}
+				bundle = &recordBundle{RecordID: key, BestSeg: candidate, HasBestSeg: true,
+					Title: candidate.Title, CommonMetadata: candidate.CommonMetadata}
 				byRecord[key] = bundle
+			}
+			if bundle.Thumbnail == nil {
+				bundle.Thumbnail = candidate.Thumbnail
 			}
 			contribution := weight / (fastPhotoRRFK + float64(rank+1))
 			if captionLeg && utf8.RuneCountInString(strings.TrimSpace(candidateBodyText(candidate))) < weakCaptionMaxRunes {

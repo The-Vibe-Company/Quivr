@@ -1,0 +1,141 @@
+package plugin
+
+import (
+	"encoding/json"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
+)
+
+func TestDeepPhotoVLSearchComposition(t *testing.T) {
+	for _, space := range []string{"logit", "prob"} {
+		t.Run(space, func(t *testing.T) {
+			for _, outcome := range []string{"accept", "abstain", "soft-abstain"} {
+				t.Run(outcome, func(t *testing.T) { testDeepPhotoVLSearch(t, space, outcome) })
+			}
+		})
+	}
+}
+
+func testDeepPhotoVLSearch(t *testing.T, space, outcome string) {
+	t.Helper()
+	tei := newSigmoidTEI(t, func(string) float64 {
+		if outcome == "accept" {
+			return 6
+		}
+		return -8
+	})
+	mm := newMMServer(t, func(photo int) float64 {
+		if photo == 1 {
+			return 8
+		}
+		if photo == 0 && outcome == "accept" {
+			return 2
+		}
+		return -8
+	})
+	mm.weakImageOnly = true
+	cfg := compositionConfig(t, space, tei, mm)
+	cfg["fast_photo_full_frame_rrf"] = true
+	cfg["rerank_text_language_blend"] = true
+	cfg["relevance_cutoff_fill"] = true
+	cfg["soft_abstention"] = outcome == "soft-abstain"
+	cfg["abstention_carz_floor"] = 20
+
+	prior := compositionPhoto(0, .90, strings.Repeat("Lena Varga poses for a portrait at sunset by the sea. ", 3))
+	added := compositionPhoto(1, .94, "Coastal portrait.")
+	tail := compositionPhoto(2, .65, "Market stalls in the morning.")
+	joint := added
+	joint.SegmentID += "-joint"
+	joint.Region = &quivrplugin.ImageRegion{Label: "joint"}
+	r := retriever{client: newRerankHTTPClient()}
+	search := func(profile string, k int) (*quivrplugin.SearchAnswer, []quivrplugin.CandidateRequest) {
+		t.Helper()
+		if k == 0 {
+			delete(cfg, "deep_photo_vl_top_k")
+		} else {
+			cfg["deep_photo_vl_top_k"] = k
+		}
+		raw, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := &quivrplugin.SearchRequest{
+			Profile: profile, Round: 1, Limit: 3, Configuration: raw,
+			Spaces: []quivrplugin.SearchSpace{{ID: "image", Role: "served", Indexes: []string{"image"}, QueryModalities: []string{"text"}}},
+		}
+		req.Scope.Modalities = []string{"image"}
+		req.Query.Text, req.Query.Mode = "Lena Varga — portrait sunset", "hybrid"
+		first, err := r.Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, leg := range first.Requests {
+			var candidates []quivrplugin.Candidate
+			switch {
+			case leg.Primitive == quivrplugin.PrimitiveBM25:
+			case leg.GroupBy == "":
+				candidates = []quivrplugin.Candidate{prior, tail}
+			case slices.Contains(leg.Filter.RegionLabels, "visual_full"):
+				candidates = []quivrplugin.Candidate{added, prior}
+			default:
+				candidates = []quivrplugin.Candidate{joint}
+			}
+			req.Served = append(req.Served, quivrplugin.ServedRequest{Round: 1, RequestIndex: i, Request: leg, Candidates: candidates})
+		}
+		req.Round = 2
+		answer, err := r.Search(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return answer, first.Requests
+	}
+
+	fast, _ := search("default", 2)
+	if got := rankIDs(fast); !slices.Equal(got, []string{prior.SegmentID, added.SegmentID, tail.SegmentID}) {
+		t.Fatalf("W6-B pool order = %v", got)
+	}
+	if tei.sent() != 0 || mm.calls() != 0 {
+		t.Fatal("fast pool called a reranker")
+	}
+
+	control, oldLegs := search("deep", 0)
+	textDocs := tei.sent()
+	if len(oldLegs) != 2 || mm.calls() != 1 {
+		t.Fatalf("omitted key should use incumbent plan and VL gate, legs=%d, VL calls=%d", len(oldLegs), mm.calls())
+	}
+	enabled, legs := search("deep", 2)
+	if len(legs) != 4 || legs[1].Thumbnails != 2 || legs[2].Thumbnails != 2 ||
+		!reflect.DeepEqual(legs[0], oldLegs[0]) || !reflect.DeepEqual(legs[3], oldLegs[1]) {
+		t.Fatalf("expected two new photo legs with the same incumbent gates, got %+v", legs)
+	}
+	if !reflect.DeepEqual(mm.bodies[0], mm.bodies[1]) || tei.sent() != 2*textDocs {
+		t.Fatal("W7-A changed the incumbent gate payload or sent extra 4B documents")
+	}
+	if outcome != "accept" {
+		if mm.calls() != 2 || !slices.Equal(control.Ranking, enabled.Ranking) {
+			t.Fatalf("%s should preserve the incumbent abstention and skip the extra VL call", outcome)
+		}
+		if outcome == "abstain" && len(enabled.Ranking) != 0 {
+			t.Fatal("fixture must produce a hard abstention")
+		}
+		if outcome == "soft-abstain" && (len(enabled.Ranking) == 0 || !slices.ContainsFunc(enabled.Ranking, func(hit quivrplugin.RankedHit) bool {
+			return strings.HasSuffix(hit.Explanation, softAbstentionMarker)
+		})) {
+			t.Fatal("fixture must produce a soft abstention")
+		}
+		return
+	}
+	if mm.calls() != 3 || len(control.Ranking) == 0 || len(enabled.Ranking) != len(control.Ranking) ||
+		enabled.Ranking[0].SegmentID != added.SegmentID {
+		t.Fatalf("expected added photo first at the incumbent cutoff length, calls=%d, got %v, control %v", mm.calls(), rankIDs(enabled), rankIDs(control))
+	}
+	body := mm.bodies[2]
+	photos := compositionVLMPhotos(t, body)
+	if len(photos) != 2 || photos[0] || !photos[1] || body["aspect_verify"] != true {
+		t.Fatalf("expected the two W6-B head photos with aspect and weak-caption routing, got %v", photos)
+	}
+}
