@@ -385,8 +385,8 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 			versions = append(versions, work.VersionID)
 		}
 	}
-	// Only the first two candidates in key order have media, so every miss
-	// encounters the same later group.
+	// Give media to the two smallest Version IDs so each miss encounters
+	// the same later Version's group.
 	sortedVersions := slices.Clone(versions)
 	slices.Sort(sortedVersions)
 	preferred, fallback := sortedVersions[0], sortedVersions[1]
