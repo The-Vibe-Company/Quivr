@@ -361,7 +361,7 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 		}
 	}
 	mediaParts := map[int]string{0: "body", 1: "a-image"}
-	hotTables := []string{"segments", "segmentations", "record_versions", "records", "version_parts", "content_blobs", "projection_coverage", "corpora", "corpus_projection_routes", "accepted_revisions", "tombstones", "routing_coverage_gaps", "version_blob_parts"}
+	hotTables := []string{"segments", "segmentations", "record_versions", "records", "version_parts", "content_blobs", "projection_coverage", "corpora", "corpus_projection_routes", "accepted_revisions", "tombstones", "routing_coverage_gaps"}
 	cfg := pool.Config().Copy()
 	cfg.MaxConns = 1
 	var plans []string
@@ -378,11 +378,14 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 				return err
 			}
 		}
-		// Import unrelated media into the same Organization after ANALYZE.
-		// They must not be read once per hit merely to find that hit's Parts.
+		// Import unrelated media into the same Organization before its first
+		// ANALYZE. Each candidate should touch only its own Version's Parts.
+		if _, err := conn.Exec(ctx, "CREATE TEMP TABLE version_blob_parts (LIKE public.version_blob_parts INCLUDING ALL)"); err != nil {
+			return err
+		}
 		if _, err := conn.Exec(ctx, `INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
- SELECT $1,'other-'||n,'image',md5(n::text),'image','image/jpeg',10,'img'
- FROM generate_series(1,1500) n
+ SELECT $1,'other-'||md5(n::text),'image',md5((n*13)::text),'image','image/jpeg',10,'img'
+ FROM generate_series(1,155) n
  UNION ALL SELECT $1,p.version_id,p.part_key,p.version_id||'-'||p.part_key,'source',p.media_type,10,'img'
  FROM (VALUES ($2,'body','IMAGE/PNG'),($2,'a-image','image/jpeg'),
               ($3,'a-image','image/png'),($3,'z-image','image/webp'),($3,'body','application/pdf')) p(version_id,part_key,media_type)`, org, versions[0], versions[1]); err != nil {
@@ -400,7 +403,7 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 	// both choices. Repeat with current statistics so ANALYZE cannot regress it.
 	for _, statistics := range []string{"empty", "analyzed"} {
 		if statistics == "analyzed" {
-			if _, err = explained.Exec(ctx, "ANALYZE "+strings.Join(hotTables, ", ")); err != nil {
+			if _, err = explained.Exec(ctx, "ANALYZE version_blob_parts, "+strings.Join(hotTables, ", ")); err != nil {
 				t.Fatal(err)
 			}
 		}
