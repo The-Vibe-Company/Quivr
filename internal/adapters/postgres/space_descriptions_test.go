@@ -151,9 +151,8 @@ SELECT 'example','neighbour-'||i FROM generate_series(1,10000) i WHERE i%2=0`)
 			})
 		}
 	}
-	t.Run("sparse-owned-generation", func(t *testing.T) {
-		seed("sparse", 1, 1000)
-		exec(`INSERT INTO projection_generations(id,collection,profile_version,space_id,organization,corpus_id)
+	seed("sparse", 1, 1000)
+	exec(`INSERT INTO projection_generations(id,collection,profile_version,space_id,organization,corpus_id)
 VALUES('sparse-generation','generation','fixture','served','example','sparse');
 INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id)
 VALUES('example','sparse','sparse-generation');
@@ -162,6 +161,7 @@ VALUES('example','sparse-current-999','sparse-generation','sparse-current-999');
 ANALYZE records;
 ANALYZE record_versions;
 ANALYZE projection_coverage`)
+	t.Run("sparse-owned-generation", func(t *testing.T) {
 		_, spaces, err := (SpaceStore{Pool: pool}).DescribeVectorSpaces(ctx, "example", "sparse")
 		if err != nil {
 			t.Fatal(err)
