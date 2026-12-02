@@ -509,7 +509,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 
 	specs, _ := round1Specs(req, cfg)
 	var denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate
-	var fullFrame, jointFrame []quivrplugin.Candidate
+	var fullFrames, jointFrames [][]quivrplugin.Candidate
 	extraByName := map[string]*extraLeg{}
 	addExtra := func(name string, weight float64, cands []quivrplugin.Candidate) {
 		if weight <= 0 || len(cands) == 0 {
@@ -537,9 +537,13 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		case legVisualDense:
 			visualDense = append(visualDense, s.Candidates...)
 		case legFastPhotoFull:
-			fullFrame = append(fullFrame, s.Candidates...)
+			if len(s.Candidates) > 0 {
+				fullFrames = append(fullFrames, s.Candidates)
+			}
 		case legFastPhotoJoint:
-			jointFrame = append(jointFrame, s.Candidates...)
+			if len(s.Candidates) > 0 {
+				jointFrames = append(jointFrames, s.Candidates)
+			}
 		case legLexical:
 			lexicalFull = s.Candidates
 		case legDenseView:
@@ -584,8 +588,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	bundles, denseForQPP, pureVisual := fuseAndScoreWithVisualDetailed(req, cfg, denseUngrouped, visualDense, lexicalFull, extras)
-	if cfg.fastPhotoFusionActive(req) && len(fullFrame) > 0 {
-		return rankTopBundles(fuseFastPhoto(bundles, fullFrame, jointFrame, lexicalFull), req.Limit), nil
+	if cfg.fastPhotoFusionActive(req) && len(fullFrames) > 0 {
+		return rankTopBundles(fuseFastPhoto(bundles, fullFrames, jointFrames, lexicalFull), req.Limit), nil
 	}
 	if len(bundles) == 0 {
 		return quivrplugin.Rank(), nil

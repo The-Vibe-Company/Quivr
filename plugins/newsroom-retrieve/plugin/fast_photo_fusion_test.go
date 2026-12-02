@@ -102,15 +102,17 @@ func testFastPhotoFullFrameRRFSearch(t *testing.T, space string) {
 				t.Fatalf("request %d got %+v, want grouped %v in %s", pool.index, leg, pool.labels, pool.space)
 			}
 		}
-		onlyInSecond := quivrplugin.Candidate{RecordID: "photo", SegmentID: "photo:full", Modality: "image", Score: .8}
+		first := quivrplugin.Candidate{RecordID: "photo-z", SegmentID: "photo-z:full", Modality: "image", Score: .9}
+		secondHit := quivrplugin.Candidate{RecordID: "photo-a", SegmentID: "photo-a:full", Modality: "image", Score: .5}
 		multi.Round = 2
-		multi.Served = []quivrplugin.ServedRequest{{
-			Round: 1, RequestIndex: 4, Request: requests[4], Candidates: []quivrplugin.Candidate{onlyInSecond},
-		}}
+		multi.Served = []quivrplugin.ServedRequest{
+			{Round: 1, RequestIndex: 2, Request: requests[2], Candidates: []quivrplugin.Candidate{first}},
+			{Round: 1, RequestIndex: 4, Request: requests[4], Candidates: []quivrplugin.Candidate{secondHit}},
+		}
 		hits := enabled(t, multi).Ranking
-		if len(hits) != 1 || hits[0].SegmentID != onlyInSecond.SegmentID ||
-			!strings.Contains(hits[0].Explanation, "fast_photo_full_frame_rrf") {
-			t.Fatalf("full frames reserved by the second space must participate in fusion, got %+v", hits)
+		if len(hits) != 2 || hits[0].SegmentID != secondHit.SegmentID || hits[1].SegmentID != first.SegmentID ||
+			hits[0].Score != hits[1].Score || !strings.Contains(hits[0].Explanation, "fast_photo_full_frame_rrf") {
+			t.Fatalf("top full frames from both spaces should tie regardless of raw scores, got %+v", hits)
 		}
 	})
 

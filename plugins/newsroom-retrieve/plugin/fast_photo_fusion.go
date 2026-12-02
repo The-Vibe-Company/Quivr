@@ -61,8 +61,8 @@ func (c configuration) fastPhotoLegs(query string, spaces []quivrplugin.SearchSp
 	return result
 }
 
-func fuseFastPhoto(prior []*recordBundle, full, joint, lexical []quivrplugin.Candidate) []*recordBundle {
-	byRecord := make(map[string]*recordBundle, len(prior)+len(full)+len(joint))
+func fuseFastPhoto(prior []*recordBundle, full, joint [][]quivrplugin.Candidate, lexical []quivrplugin.Candidate) []*recordBundle {
+	byRecord := make(map[string]*recordBundle, len(prior))
 	for _, bundle := range prior {
 		bundle.FinalScore = 0
 		byRecord[bundle.RecordID] = bundle
@@ -83,8 +83,15 @@ func fuseFastPhoto(prior []*recordBundle, full, joint, lexical []quivrplugin.Can
 			bundle.FinalScore += contribution
 		}
 	}
-	addLeg(full, 1, false)
-	addLeg(joint, 0.45, false)
+	// Rank each space independently. Split the weight across the nonempty
+	// pools so their total weight stays bounded when more spaces are served.
+	addRegionPools := func(pools [][]quivrplugin.Candidate, weight float64) {
+		for _, pool := range pools {
+			addLeg(pool, weight/float64(len(pools)), false)
+		}
+	}
+	addRegionPools(full, 1)
+	addRegionPools(joint, 0.45)
 	addLeg(lexical, 0.60, true)
 	for rank, bundle := range prior {
 		bundle.FinalScore += 0.75 / (fastPhotoRRFK + float64(rank+1))
