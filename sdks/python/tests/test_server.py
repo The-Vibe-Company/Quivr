@@ -720,10 +720,6 @@ class Fixtures(Base):
         self.assertEqual(invoke_fixture(self.plugin, fixture, configuration={"mode": "terminal"}).status, 422)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class RetrievalThumbnailReferences(unittest.TestCase):
     def test_references_are_resolved_before_dispatch(self):
         fixtures = REPO / "contracts/plugins/v0/fixtures"
@@ -744,3 +740,7 @@ class RetrievalThumbnailReferences(unittest.TestCase):
         candidate = seen[0]
         self.assertEqual((candidate.segment_id, candidate.score, candidate.thumbnail_ref), ("region", 0.6, None))
         self.assertEqual(candidate.thumbnail.to_dict(), {"media_type": "image/jpeg", "data": "/9j/2Q=="})
+
+
+if __name__ == "__main__":
+    unittest.main()

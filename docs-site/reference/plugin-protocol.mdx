@@ -667,7 +667,7 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `served[].candidates[].thumbnail` | object | no | Since Plugin API 0.24. The stored thumbnail of an image candidate, populated only when its request asked for thumbnails. |
 | `served[].candidates[].thumbnail.media_type` | `image/jpeg`, `image/png`, `image/webp` | yes | — |
 | `served[].candidates[].thumbnail.data` | string | yes | Standard base64 of the thumbnail bytes, at most 262144 bytes decoded. 4 to 349528 characters. |
-| `served[].candidates[].thumbnail_ref` | integer | no | Since Plugin API 0.28. Sent only when the manifest range excludes older Plugin API versions. A candidate with an attachment carries either thumbnail or thumbnail_ref. The reference stands for the thumbnail at the given one-based ordinal among earlier inline thumbnails across all legs in this request's served transcript. |
+| `served[].candidates[].thumbnail_ref` | integer | no | Since Plugin API 0.28. Sent only when the manifest range excludes older Plugin API versions. A candidate with an attachment carries either thumbnail or thumbnail_ref. The reference stands for the thumbnail at the given one-based ordinal among inline thumbnails in this request. Count inline thumbnails in served leg and candidate order, excluding references from the count. The referenced thumbnail must precede this candidate. |
 | `budget` | object | no | Present only for profile-candidates capable plugins. Remaining hard deadline and cost allowance across this profile and its dependencies; reported usage covers this plugin only. |
 | `budget.remaining_time_ms` | integer | yes | — |
 | `budget.remaining_cost_cents` | number | yes | — |
