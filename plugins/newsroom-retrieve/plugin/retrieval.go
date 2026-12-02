@@ -51,6 +51,7 @@ type configuration struct {
 	Fusion                        string  `json:"fusion"`
 	FastPhotoFullFrameRRF         bool    `json:"fast_photo_full_frame_rrf"`
 	DeepPhotoVLTopK               int     `json:"deep_photo_vl_top_k"`
+	DeepPhotoVLPreservePage       bool    `json:"deep_photo_vl_preserve_page"`
 	RRFK                          float64 `json:"rrf_k"`
 	DenseWeight                   float64 `json:"dense_weight"`
 	LexicalWeight                 float64 `json:"lexical_weight"`
@@ -693,6 +694,13 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		if len(photoPool) > 0 && (meta.Fallback || meta.MultimodalFallback != "" || meta.PartialReason != "") {
 			return nil, &quivrplugin.SearchError{Code: "reranker_unavailable", Message: "deep photo relevance gate did not complete", Retryable: true}
 		}
+	}
+
+	if len(photoPool) > 0 && cfg.DeepPhotoVLPreservePage {
+		if abstention := deepAbstentionAnswer(ctx, req, cfg, bundles, rawVLM, softPage); abstention != nil {
+			return abstention, nil
+		}
+		return r.rerankDeepPhotoPool(ctx, req, cfg, started, photoPool, req.Limit)
 	}
 
 	control := finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage)

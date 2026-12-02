@@ -38,6 +38,7 @@ func TestAllKnobsOnComposition(t *testing.T) {
 			config["rerank_text_language_blend"] = true
 			config["fast_photo_full_frame_rrf"] = true
 			config["deep_photo_vl_top_k"] = 2
+			config["deep_photo_vl_preserve_page"] = true
 			near := compositionText("T000", "A portrait of Lena Varga", "A portrait of Lena Varga at sunset, taken on the coast.", .95)
 			far := compositionText("T001", "", "Lena left the stage following three encores before Varga discussed the portrait at sunset.", .78)
 			junk := compositionText("T002", "Weather | Rail | Budget | Markets", "08:30 Weather\n09:15 Rail\n11:00 Budget\n14:00 Markets", .60)

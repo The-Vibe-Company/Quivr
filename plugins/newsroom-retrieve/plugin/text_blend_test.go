@@ -26,6 +26,8 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 			config["relevance_fill_min_prefix"] = 1
 			config["soft_abstention"] = true
 			config["fast_photo_full_frame_rrf"] = true
+			config["deep_photo_vl_preserve_page"] = true
+			config["deep_photo_vl_top_k"] = 2
 			config["rerank_ranking"] = "rerank_only"
 			articles := []quivrplugin.Candidate{
 				compositionText("T000", "", "A rail timetable", .96),
@@ -129,6 +131,10 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					options := map[string]any{"rerank_multimodal_skip_4b_margin": 0, "rerank_multimodal_depth_policy": "fixed"}
+					if isImageOnlyScope(tc.scope) {
+						// The photo-only route has its own Search composition fixture.
+						options["deep_photo_vl_top_k"] = 0
+					}
 					want := run(t, tc.query, tc.profile, tc.scope, options)
 					priorVLCalls := mm.calls()
 					options["rerank_text_language_blend"] = true

@@ -581,6 +581,36 @@ func shouldAbstainWithVLM(bundles []*recordBundle, cfg configuration, rawVLM map
 // softAbstentionMarker is a stable suffix on every hit of a soft-abstained page.
 const softAbstentionMarker = " [newsroom:low_confidence=abstained]"
 
+// deepAbstentionAnswer returns nil when the query passes the abstention gate.
+func deepAbstentionAnswer(
+	ctx context.Context,
+	req *quivrplugin.SearchRequest,
+	cfg configuration,
+	bundles []*recordBundle,
+	rawVLM map[*recordBundle]float64,
+	softPage *quivrplugin.SearchAnswer,
+) *quivrplugin.SearchAnswer {
+	if !shouldAbstainWithVLM(bundles, cfg, rawVLM) {
+		return nil
+	}
+	if req.Logger() != nil {
+		req.Logger().InfoContext(ctx, "newsroom zero-relevance abstention",
+			"component", "newsroom.retrieve",
+			"candidates", len(bundles),
+			"abstention_logit_floor", *cfg.AbstentionLogitFloor,
+			"abstention_carz_floor", cfg.AbstentionCARZFloor,
+			"rerank_multimodal_rescue_floor", cfg.RerankMultimodalRescueFloor,
+			"soft_abstention", softPage != nil)
+	}
+	if softPage != nil {
+		for i := range softPage.Ranking {
+			softPage.Ranking[i].Explanation += softAbstentionMarker
+		}
+		return softPage
+	}
+	return quivrplugin.Rank()
+}
+
 func finalizeDeepResults(
 	ctx context.Context,
 	req *quivrplugin.SearchRequest,
@@ -591,23 +621,8 @@ func finalizeDeepResults(
 	fastPage []*recordBundle,
 	softPage *quivrplugin.SearchAnswer,
 ) *quivrplugin.SearchAnswer {
-	if shouldAbstainWithVLM(bundles, cfg, rawVLM) {
-		if req.Logger() != nil {
-			req.Logger().InfoContext(ctx, "newsroom zero-relevance abstention",
-				"component", "newsroom.retrieve",
-				"candidates", len(bundles),
-				"abstention_logit_floor", *cfg.AbstentionLogitFloor,
-				"abstention_carz_floor", cfg.AbstentionCARZFloor,
-				"rerank_multimodal_rescue_floor", cfg.RerankMultimodalRescueFloor,
-				"soft_abstention", softPage != nil)
-		}
-		if softPage != nil {
-			for i := range softPage.Ranking {
-				softPage.Ranking[i].Explanation += softAbstentionMarker
-			}
-			return softPage
-		}
-		return quivrplugin.Rank()
+	if abstention := deepAbstentionAnswer(ctx, req, cfg, bundles, rawVLM, softPage); abstention != nil {
+		return abstention
 	}
 	var eligible []*recordBundle
 	if cfg.TailDropGap > 0 || cfg.RerankMultimodalRescueFloor > 0 || len(pinned) > 0 {

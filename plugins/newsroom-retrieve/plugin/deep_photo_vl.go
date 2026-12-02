@@ -16,8 +16,8 @@ func (c configuration) deepPhotoVLActive(req *quivrplugin.SearchRequest) bool {
 		deepRerankActive(req, c)
 }
 
-// The incumbent deep page supplies the cutoff length. The photo pool supplies
-// all returned IDs, with only its first K candidates eligible for VL ordering.
+// The photo pool supplies all returned IDs. Only its first K candidates
+// are eligible for VL ordering.
 func (r retriever) rerankDeepPhotoPool(ctx context.Context, req *quivrplugin.SearchRequest, cfg configuration, started time.Time, pool []*recordBundle, limit int) (*quivrplugin.SearchAnswer, error) {
 	window := resultPage(pool, cfg.DeepPhotoVLTopK)
 	cfg.RerankMultimodalTopK = cfg.DeepPhotoVLTopK

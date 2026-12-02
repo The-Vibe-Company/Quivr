@@ -89,6 +89,10 @@ configuration:
         maximum: 30
         default: 0
         description: VL ranking window for the full-frame and joint fusion pool on deep photo-only text queries with rerank_all. The incumbent deep pass supplies abstention and cutoff length. Zero disables this route.
+      deep_photo_vl_preserve_page:
+        type: boolean
+        default: false
+        description: For deep_photo_vl_top_k searches that pass query-level abstention, return the requested page from the fusion pool. The VL window supplies the head order and the remaining hits keep their fusion order.
       dense_weight:
         type: number
         minimum: 0
