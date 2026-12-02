@@ -206,6 +206,12 @@ configuration:
         type: boolean
         default: false
         description: Select the deep text-only blend from English or French function words in the query. English uses linear fusion at weight 0.50, and French uses zscore at 0.75. Queries with cues for both or neither language retain the configured blend.
+      rerank_text_bypass_min_dense_margin:
+        type: number
+        minimum: 0
+        maximum: 2
+        default: 0
+        description: Minimum top-two dense cosine gap to serve Stage 1 for explicitly text-scoped queries with an English-only cue and primary BM25 rank-one agreement. Zero disables the bypass.
       rerank_max_doc_chars:
         type: integer
         minimum: 200

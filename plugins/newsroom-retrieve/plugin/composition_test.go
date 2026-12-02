@@ -99,7 +99,10 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				t.Fatalf("captionless photo must have a visual verdict, got %q", hit.Explanation)
 			}
 			t.Run("progressive extension with VLM blend", func(t *testing.T) {
-				current := map[string]any{"rerank_depth_policy": "joint_15_20"}
+				current := map[string]any{
+					"rerank_depth_policy": "joint_15_20", "rerank_text_bypass_min_dense_margin": .02,
+					"relevance_cutoff_fill": true, "soft_abstention": true,
+				}
 				parent := run("deep", limit, current)
 				textBefore, visualBefore := tei.sent(), mm.calls()
 				current["rerank_progressive_skip_vl_text"] = true

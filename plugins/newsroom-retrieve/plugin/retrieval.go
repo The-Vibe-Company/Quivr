@@ -100,6 +100,8 @@ type configuration struct {
 	ModalityCalibration           string  `json:"modality_calibration"`
 	RerankVisualMode              string  `json:"rerank_visual_mode"`
 
+	RerankTextBypassMinDenseMargin float64 `json:"rerank_text_bypass_min_dense_margin"`
+
 	AsinhScale            float64 `json:"asinh_scale"`
 	AsinhScoreWeight      float64 `json:"asinh_score_weight"`
 	PhotoAsinhScoreWeight float64 `json:"photo_asinh_score_weight"`
@@ -368,6 +370,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	}
 	if cfg.VisualDenseK < 0 || cfg.VisualDenseK > maxCandidates {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_dense_k must be between 0 and 400")
+	}
+	if cfg.RerankTextBypassMinDenseMargin < 0 || cfg.RerankTextBypassMinDenseMargin > 2 {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_text_bypass_min_dense_margin must be between 0 and 2")
 	}
 	if utf8.RuneCountInString(cfg.VisualQueryPrefix) > maxVisualPrefixRunes {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "visual_query_prefix must be at most 64 characters")
@@ -649,7 +654,9 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		}
 
 		decision := cascadeDecision{Tier: cascadeTierFull}
-		if cfg.AdaptiveCascade {
+		if cfg.skipConfidentText(req, denseForQPP, lexicalFull, bundles) {
+			decision.Tier = cascadeTierSkip
+		} else if cfg.AdaptiveCascade {
 			decision.Confidence = computeStage1Confidence(denseForQPP, lexicalFull, bundles)
 			decision.Tier = decideCascadeTier(decision.Confidence, cfg.cascadeThresholds())
 		}

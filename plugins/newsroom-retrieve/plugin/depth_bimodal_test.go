@@ -128,7 +128,8 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 						depthPolicy = depthPolicyMapFast
 					}
 					extra := fmt.Sprintf(`,"rerank_multimodal_endpoint":%q,"rerank_depth_policy":%q,
-						"rerank_score_space":%q,"rerank_band_end":0,"rerank_multimodal_scale":2`, mm.srv.URL, depthPolicy, space)
+						"rerank_score_space":%q,"rerank_band_end":0,"rerank_multimodal_scale":2,
+						"rerank_text_language_blend":true,"rerank_text_bypass_min_dense_margin":0.02`, mm.srv.URL, depthPolicy, space)
 					if enabled {
 						extra += `,"rerank_progressive_skip_vl_text":true`
 					}

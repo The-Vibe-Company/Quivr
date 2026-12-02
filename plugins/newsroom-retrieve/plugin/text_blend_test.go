@@ -32,7 +32,7 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 				compositionText("T002", "", "A food market", .75),
 			}
 			photos := []quivrplugin.Candidate{compositionPhoto(0, .89, "A river survey team works beside the stone bridge at sunset after taking measurements earlier that afternoon.")}
-			run := func(t *testing.T, query, profile string, scope []string, overrides map[string]any) *quivrplugin.SearchAnswer {
+			runWithLexical := func(t *testing.T, query, profile string, scope []string, overrides map[string]any, lexical []quivrplugin.Candidate) *quivrplugin.SearchAnswer {
 				t.Helper()
 				current := maps.Clone(config)
 				maps.Copy(current, overrides)
@@ -52,6 +52,7 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				servedLexical := false
 				for i, leg := range first.Requests {
 					var candidates []quivrplugin.Candidate
 					if leg.Primitive == "near_vector" {
@@ -65,6 +66,9 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 								candidates = photos
 							}
 						}
+					} else if leg.Primitive == "bm25" && !servedLexical {
+						candidates = lexical
+						servedLexical = true
 					}
 					req.Served = append(req.Served, quivrplugin.ServedRequest{Round: 1, RequestIndex: i, Request: leg, Candidates: candidates})
 				}
@@ -79,6 +83,10 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 					}
 				}
 				return answer
+			}
+			run := func(t *testing.T, query, profile string, scope []string, overrides map[string]any) *quivrplugin.SearchAnswer {
+				t.Helper()
+				return runWithLexical(t, query, profile, scope, overrides, nil)
 			}
 			enabled := map[string]any{"rerank_text_language_blend": true}
 			text := []string{"text"}
@@ -115,6 +123,56 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 						run(t, tc.query, "deep", text, options), 3)
 				})
 			}
+			t.Run("confidence and whole-batch omission", func(t *testing.T) {
+				const english = "The bridge over the river"
+				for _, tc := range []struct {
+					name, query   string
+					scope         []string
+					margin        float64
+					lexicalWinner int
+					skip          bool
+				}{
+					{"confident English", english, text, .05, 0, true},
+					{"off", english, text, 0, 0, false},
+					{"low dense margin", english, text, .10, 0, false},
+					{"lexical disagreement", english, text, .05, 1, false},
+					{"French", "Les ponts dans une ville", text, .05, 0, false},
+					{"both language cues", "The bridge avec un pont", text, .05, 0, false},
+					{"no language cue", "Bridge repairs", text, .05, 0, false},
+					{"mixed", english, []string{"text", "image"}, .05, 0, false},
+					{"unscoped", english, nil, .05, 0, false},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						options := map[string]any{
+							"rerank_text_language_blend": true, "rerank_text_bypass_min_dense_margin": tc.margin,
+							"rerank_progressive_skip_vl_text": true, "rerank_depth_policy": "joint_15_20",
+							"rerank_multimodal_skip_4b_margin": 0, "rerank_multimodal_depth_policy": "fixed",
+						}
+						hit := articles[tc.lexicalWinner]
+						hit.Score = 8
+						lexical := []quivrplugin.Candidate{hit}
+						beforeText, beforeVL := tei.sent(), mm.calls()
+						got := runWithLexical(t, tc.query, "deep", tc.scope, options, lexical)
+						if tc.skip {
+							fast := runWithLexical(t, tc.query, "default", tc.scope, options, lexical)
+							if tei.sent() != beforeText || mm.calls() != beforeVL ||
+								!slices.Equal(rankIDs(got), rankIDs(fast)) || len(got.Ranking) != 3 {
+								t.Fatalf("confident text must return its Stage-1 page without a scorer call, got %v", rankIDs(got))
+							}
+							return
+						}
+						if tei.sent() == beforeText || (scopeAllowsImage(tc.scope) && mm.calls() == beforeVL) {
+							t.Fatalf("expected the existing deep scorer routes, 4B docs=%d, VL calls=%d",
+								tei.sent()-beforeText, mm.calls()-beforeVL)
+						}
+						delete(options, "rerank_text_bypass_min_dense_margin")
+						want := runWithLexical(t, tc.query, "deep", tc.scope, options, lexical)
+						if !slices.Equal(got.Ranking, want.Ranking) {
+							t.Fatalf("ineligible route changed results: got %v, want %v", rankIDs(got), rankIDs(want))
+						}
+					})
+				}
+			})
 			for _, tc := range []struct {
 				name, query, profile string
 				scope                []string

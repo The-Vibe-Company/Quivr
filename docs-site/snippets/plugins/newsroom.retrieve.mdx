@@ -660,6 +660,12 @@ export const plugin = {
       "default": 0
     },
     {
+      "key": "rerank_progressive_skip_vl_text",
+      "type": "boolean",
+      "required": false,
+      "default": false
+    },
+    {
       "key": "rerank_protocol",
       "type": "string",
       "required": false,
@@ -696,6 +702,12 @@ export const plugin = {
         "prob"
       ],
       "default": "logit"
+    },
+    {
+      "key": "rerank_text_bypass_min_dense_margin",
+      "type": "number",
+      "required": false,
+      "default": 0
     },
     {
       "key": "rerank_text_language_blend",
