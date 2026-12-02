@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -289,6 +290,30 @@ func hydrateOne(ctx context.Context, store fixtureContentStores, scope corpus.Sc
 	return l.Hydrated, nil
 }
 
+type hydrationPlan struct {
+	Relation         string          `json:"Relation Name"`
+	SharedHitBlocks  int             `json:"Shared Hit Blocks"`
+	SharedReadBlocks int             `json:"Shared Read Blocks"`
+	LocalHitBlocks   int             `json:"Local Hit Blocks"`
+	LocalReadBlocks  int             `json:"Local Read Blocks"`
+	Plans            []hydrationPlan `json:"Plans"`
+}
+
+func (p hydrationPlan) pages() int {
+	return p.SharedHitBlocks + p.SharedReadBlocks + p.LocalHitBlocks + p.LocalReadBlocks
+}
+
+func (p hydrationPlan) relationPages(relation string) int {
+	if p.Relation == relation {
+		return p.pages()
+	}
+	pages := 0
+	for _, child := range p.Plans {
+		pages += child.relationPages(relation)
+	}
+	return pages
+}
+
 // TestHydrationCostFollowsTheBatch owns hydration's cost (THE-875): a batch
 // uses two statements and bounded page work for 50 hits, regardless of
 // Organization size,
@@ -360,7 +385,12 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 			versions = append(versions, work.VersionID)
 		}
 	}
-	mediaParts := map[int]string{0: "body", 1: "a-image"}
+	// Only the first two candidates in key order have media, so every miss
+	// encounters the same later group.
+	sortedVersions := slices.Clone(versions)
+	slices.Sort(sortedVersions)
+	preferred, fallback := sortedVersions[0], sortedVersions[1]
+	mediaParts := map[string]string{preferred: "body", fallback: "a-image"}
 	hotTables := []string{"segments", "segmentations", "record_versions", "records", "version_parts", "content_blobs", "projection_coverage", "corpora", "corpus_projection_routes", "accepted_revisions", "tombstones", "routing_coverage_gaps"}
 	cfg := pool.Config().Copy()
 	cfg.MaxConns = 1
@@ -390,7 +420,7 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
  FROM generate_series(1,155) n
  UNION ALL SELECT $1,p.version_id,p.part_key,p.version_id||'-'||p.part_key,'source',p.media_type,10,'img'
  FROM (VALUES ($2,'body','IMAGE/PNG'),($2,'a-image','image/jpeg'),
-              ($3,'a-image','image/png'),($3,'z-image','image/webp'),($3,'body','application/pdf')) p(version_id,part_key,media_type)`, org, versions[0], versions[1]); err != nil {
+              ($3,'a-image','image/png'),($3,'z-image','image/webp'),($3,'body','application/pdf')) p(version_id,part_key,media_type)`, org, preferred, fallback); err != nil {
 			return err
 		}
 		_, err := conn.Exec(ctx, `LOAD 'auto_explain'; SET auto_explain.log_min_duration=0; SET auto_explain.log_analyze=on; SET auto_explain.log_buffers=on; SET auto_explain.log_format=json; SET auto_explain.log_level=notice`)
@@ -425,30 +455,27 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 					if !exists || h.Segment.ID != candidate.SegmentID {
 						t.Fatalf("candidate %d (%s) hydrated as %s", i, candidate.SegmentID, h.Segment.ID)
 					}
-					if want := mediaParts[i]; (want == "" && h.Media != nil) || (want != "" && (h.Media == nil || h.Media.PartKey != want)) {
+					if want := mediaParts[versions[i]]; (want == "" && h.Media != nil) || (want != "" && (h.Media == nil || h.Media.PartKey != want)) {
 						t.Fatalf("candidate %d (%s) media = %+v, want part %q", i, candidate.SegmentID, h.Media, want)
 					}
 				}
 				if len(plans) != 2 {
 					t.Fatalf("%s/%s run %d: %d statements reported, want one metadata lookup and one serving fence", statistics, mode, run, len(plans))
 				}
-				pages := 0
+				pages, mediaPages := 0, 0
 				for _, raw := range plans {
-					var plan struct {
-						Plan struct {
-							SharedHitBlocks  int `json:"Shared Hit Blocks"`
-							SharedReadBlocks int `json:"Shared Read Blocks"`
-							LocalHitBlocks   int `json:"Local Hit Blocks"`
-							LocalReadBlocks  int `json:"Local Read Blocks"`
-						} `json:"Plan"`
-					}
+					var plan struct{ Plan hydrationPlan }
 					if err = json.Unmarshal([]byte(raw[strings.Index(raw, "{"):]), &plan); err != nil {
 						t.Fatal(err)
 					}
-					pages += plan.Plan.SharedHitBlocks + plan.Plan.SharedReadBlocks + plan.Plan.LocalHitBlocks + plan.Plan.LocalReadBlocks
+					pages += plan.Plan.pages()
+					mediaPages += plan.Plan.relationPages("version_blob_parts")
 				}
 				if run == 0 || run == 6 {
-					t.Logf("%s/%s run %d: %d statements, %d pages for %d hits", statistics, mode, run, len(plans), pages, len(found))
+					t.Logf("%s/%s run %d: %d statements, %d pages (%d media) for %d hits", statistics, mode, run, len(plans), pages, mediaPages, len(found))
+				}
+				if mediaPages > 5*len(batch) {
+					t.Fatalf("%s/%s run %d: media lookup touched %d pages for %d hits, want at most %d", statistics, mode, run, mediaPages, len(batch), 5*len(batch))
 				}
 				if pages > 44*len(batch) {
 					t.Fatalf("%s/%s run %d: hydrating %d candidates touched %d pages, want at most %d; plans: %v", statistics, mode, run, len(batch), pages, 44*len(batch), plans)
