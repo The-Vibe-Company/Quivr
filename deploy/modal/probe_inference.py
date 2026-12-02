@@ -18,7 +18,7 @@ def https_origin(value):
     try:
         url = urlsplit(value)
         if (url.scheme == 'https' and url.hostname and url.username is None
-                and url.path in ('', '/') and not url.query and not url.fragment):
+                and url.path in ('', '/') and '?' not in value and '#' not in value):
             return value.rstrip('/')
     except ValueError:
         pass
@@ -74,7 +74,7 @@ def main():
             and args.health_samples + args.embed_samples > 0):
         parser.error('use 0–100 gateway and 0–20 embedding samples, with at least one sample')
     if not shutil.which('curl'):
-        parser.error('curl 7.72 or newer is required')
+        parser.error('curl is required and must be on PATH')
 
     targets = []
     for label, origin in (('us', args.us_url), ('eu', args.eu_url)):

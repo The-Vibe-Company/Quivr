@@ -123,7 +123,8 @@ python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
 idle. With no bearer key, its expected status is 401 and the timings describe the auth rejection.
 
 For a cold-start trial, confirm in Modal that the isolated app has zero running GPU containers
-after its idle window. Supply the bearer key via `INFERENCE_API_KEY` or set the corresponding
+after its idle window. `INFERENCE_MIN_CONTAINERS=0` applies to the GPU class. The CPU gateway
+keeps one warm container. Supply the bearer key via `INFERENCE_API_KEY` or set the corresponding
 `MODAL_PROBE_US_API_KEY` and `MODAL_PROBE_EU_API_KEY` from your secret store for different keys.
 
 ```sh
