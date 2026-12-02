@@ -1319,6 +1319,7 @@ class Candidate(Model):
     total_passages: int | None = None
     lead_passage: str | None = None
     thumbnail: CandidateThumbnail | None = None
+    thumbnail_ref: int | None = None
 
 
 @dataclass(kw_only=True)

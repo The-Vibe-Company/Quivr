@@ -481,6 +481,17 @@ class Plugin:
         problems = protocol_errors("retrieval-search-request.schema.json", document)
         if problems:
             return _error(400, "invalid_request", "; ".join(problems))
+        inline_thumbnails = []
+        for served in document["served"]:
+            for candidate in served["candidates"]:
+                ref = candidate.pop("thumbnail_ref", None)
+                if ref is not None:
+                    ref = int(ref)
+                    if ref > len(inline_thumbnails):
+                        return _error(400, "invalid_request", f"thumbnail_ref {ref} must name an earlier inline thumbnail")
+                    candidate["thumbnail"] = inline_thumbnails[ref - 1]
+                elif "thumbnail" in candidate:
+                    inline_thumbnails.append(candidate["thumbnail"])
         request = SearchRequest.from_dict(document)
         if request.profile not in contribution.profiles:
             return _error(400, "unknown_profile", "the retrieval profile is not declared")

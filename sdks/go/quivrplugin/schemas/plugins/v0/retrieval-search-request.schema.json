@@ -787,6 +787,9 @@
         "score"
       ],
       "description": "One served candidate: an authorized, current segment of a Record.",
+      "not": {
+        "required": ["thumbnail", "thumbnail_ref"]
+      },
       "properties": {
         "segment_id": {
           "type": "string",
@@ -909,6 +912,11 @@
               "description": "Standard base64 of the thumbnail bytes, at most 262144 bytes decoded."
             }
           }
+        },
+        "thumbnail_ref": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Since Plugin API 0.28. A repeated stored thumbnail, identified by the one-based ordinal of an earlier inline thumbnail across all legs in this request's served transcript. References do not count toward the ordinal. It has the same meaning as repeating the inline thumbnail here."
         }
       }
     },

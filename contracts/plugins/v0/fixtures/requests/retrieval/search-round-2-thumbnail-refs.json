@@ -1,0 +1,39 @@
+{
+  "invocation_id": "inv-search-2",
+  "contribution": "retrieval",
+  "organization_id": "org_example",
+  "configuration": {},
+  "profile": "default",
+  "round": 2,
+  "query": {"text": "harbour", "mode": "hybrid"},
+  "limit": 2,
+  "scope": {"corpus_ids": ["corpus_news"]},
+  "spaces": [],
+  "served": [
+    {
+      "round": 1,
+      "request_index": 0,
+      "request": {"primitive": "bm25", "query_text": "harbour", "k": 5, "thumbnails": 2},
+      "candidates": [
+        {
+          "segment_id": "whole", "record_id": "r1", "version_id": "v1",
+          "part_key": "image", "text": "", "start": 0, "end": 0,
+          "modality": "image", "score": 0.9,
+          "thumbnail": {"media_type": "image/jpeg", "data": "/9j/2Q=="}
+        }
+      ]
+    },
+    {
+      "round": 1,
+      "request_index": 1,
+      "request": {"primitive": "bm25", "query_text": "boat", "k": 5, "thumbnails": 2},
+      "candidates": [
+        {
+          "segment_id": "region", "record_id": "r1", "version_id": "v1",
+          "part_key": "image", "text": "boat", "start": 0, "end": 4,
+          "modality": "image", "score": 0.6, "thumbnail_ref": 1
+        }
+      ]
+    }
+  ]
+}

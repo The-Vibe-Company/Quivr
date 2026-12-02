@@ -91,3 +91,65 @@ func TestServedRequestThumbnailEncodingMatchesJSONMarshal(t *testing.T) {
 		t.Fatalf("an opted-out transcript changed: %s", raw)
 	}
 }
+
+// The first attachment is shared by content, even across distinct segments
+// and cached rounds. A manifest admitting the old schema still gets inline bytes.
+func TestRetrievalSessionReferencesRepeatedThumbnails(t *testing.T) {
+	thumbnail := &plugins.CandidateThumbnail{MediaType: "image/jpeg", Data: []byte{0xff, 0xd8, 0xff, 0xd9}}
+	whole := plugins.Candidate{SegmentID: "whole", Thumbnail: thumbnail, Score: 0.9}
+	region := plugins.Candidate{SegmentID: "region", Thumbnail: &plugins.CandidateThumbnail{
+		MediaType: thumbnail.MediaType, Data: bytes.Clone(thumbnail.Data),
+	}, Score: 0.6}
+	other := plugins.Candidate{SegmentID: "different", Thumbnail: &plugins.CandidateThumbnail{
+		MediaType: thumbnail.MediaType, Data: append(bytes.Clone(thumbnail.Data), 1),
+	}}
+	without := plugins.Candidate{SegmentID: "without"}
+
+	for _, tc := range []struct {
+		apiRange   string
+		wantInline int
+		wantRef    int
+	}{
+		{">=0.28.0 <0.29.0", 1, 1},
+		{">=0.27.0 <0.29.0", 3, 0},
+	} {
+		t.Run(tc.apiRange, func(t *testing.T) {
+			m := &plugins.Manifest{Compatibility: plugins.Compatibility{PluginAPI: tc.apiRange}}
+			session := plugins.NewRetrievalSession(m, plugins.SearchRequest{})
+			leg := plugins.CandidateRequest{Primitive: plugins.PrimitiveBM25, QueryText: "harbour", K: 5, Thumbnails: 2}
+			session.Serve("round-2", []plugins.CandidateRequest{leg, leg}, [][]plugins.Candidate{{whole}, {region, without}})
+			// Warm the round 2 transcript cache before appending round 3.
+			for _, served := range session.Request().Served {
+				if _, err := served.MarshalCachedJSON(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			session.Serve("round-3", []plugins.CandidateRequest{leg}, [][]plugins.Candidate{{region, other}})
+			inline := 0
+			for _, served := range session.Request().Served {
+				got, err := served.MarshalCachedJSON()
+				if err != nil {
+					t.Fatal(err)
+				}
+				want, err := json.Marshal(served)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(got, want) {
+					t.Fatalf("cached encoding differs: got %s, want %s", got, want)
+				}
+				inline += bytes.Count(got, []byte("/9j/2Q=="))
+			}
+			served := session.Request().Served
+			earlier, later := served[1].Candidates[0], served[2].Candidates[0]
+			if inline != tc.wantInline || earlier.ThumbnailRef != tc.wantRef || later.ThumbnailRef != tc.wantRef {
+				t.Fatalf("wire contains %d inline copies and refs %d, %d, want %d copies and refs %d",
+					inline, earlier.ThumbnailRef, later.ThumbnailRef, tc.wantInline, tc.wantRef)
+			}
+			if earlier.SegmentID != "region" || earlier.Score != 0.6 ||
+				served[1].Candidates[1].ThumbnailRef != 0 || served[2].Candidates[1].Thumbnail == nil {
+				t.Fatalf("candidate transcript changed beyond duplicated thumbnails: %+v", served)
+			}
+		})
+	}
+}

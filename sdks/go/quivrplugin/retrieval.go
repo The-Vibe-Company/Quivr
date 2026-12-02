@@ -128,6 +128,8 @@ type Candidate struct {
 	// Thumbnail is set only on an image candidate of a request that asked
 	// for thumbnails (Plugin API 0.24).
 	Thumbnail *CandidateThumbnail `json:"thumbnail,omitempty"`
+	// ThumbnailRef is resolved into Thumbnail before Search is called.
+	ThumbnailRef int `json:"thumbnail_ref,omitempty"`
 }
 
 // ServedRequest is a request of an earlier round and what the core served.
@@ -268,6 +270,10 @@ func (p *Plugin) serveSearch(w http.ResponseWriter, r *http.Request) {
 	if !p.readIngestion(w, r, "plugins/v0/retrieval-search-request.schema.json", &req) {
 		return
 	}
+	if err := req.resolveThumbnailRefs(); err != nil {
+		refuse(w, 400, "invalid_request", err.Error(), Credential{})
+		return
+	}
 	_, ok := p.m.Retrieval.Profiles[req.Profile]
 	if !ok {
 		refuse(w, 400, "unknown_profile", fmt.Sprintf("profile %q is not declared by %s", req.Profile, p.m.ID), Credential{})
@@ -301,6 +307,26 @@ func (p *Plugin) serveSearch(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	_, _ = w.Write(body)
+}
+
+func (req *SearchRequest) resolveThumbnailRefs() error {
+	var inline []*CandidateThumbnail
+	for _, served := range req.Served {
+		for i := range served.Candidates {
+			candidate := &served.Candidates[i]
+			if ref := candidate.ThumbnailRef; ref != 0 {
+				if candidate.Thumbnail != nil || ref < 1 || ref > len(inline) {
+					return fmt.Errorf("thumbnail_ref %d must name an earlier inline thumbnail", ref)
+				}
+				thumbnail := *inline[ref-1]
+				thumbnail.Data = slices.Clone(thumbnail.Data)
+				candidate.Thumbnail, candidate.ThumbnailRef = &thumbnail, 0
+			} else if candidate.Thumbnail != nil {
+				inline = append(inline, candidate.Thumbnail)
+			}
+		}
+	}
+	return nil
 }
 
 // encodeSearch encodes an answer and checks it the way the core will: no

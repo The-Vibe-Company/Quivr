@@ -224,3 +224,50 @@ func TestSDKRichRetrievalAndDeepCandidatePools(t *testing.T) {
 		t.Fatalf("round 2: %d %s", rec.Code, rec.Body)
 	}
 }
+
+type thumbnailRecorder struct{ requests []*quivrplugin.SearchRequest }
+
+func (r *thumbnailRecorder) Search(_ context.Context, req *quivrplugin.SearchRequest) (*quivrplugin.SearchAnswer, error) {
+	r.requests = append(r.requests, req)
+	return quivrplugin.Rank(), nil
+}
+
+func TestSearchResolvesThumbnailReferencesBeforeDispatch(t *testing.T) {
+	p, err := quivrplugin.New("../examples/fusion-retriever/quivr-plugin.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := &thumbnailRecorder{}
+	if err := p.Retrieval(recorder); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := p.Handler()
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile("../../../contracts/plugins/v0/fixtures/requests/retrieval/search-round-2-thumbnail-refs.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		payload []byte
+		status  int
+	}{
+		{body, http.StatusOK},
+		{bytes.Replace(body, []byte(`"thumbnail_ref": 1`), []byte(`"thumbnail_ref": 2`), 1), http.StatusBadRequest},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v0/contributions/retrieval/search", bytes.NewReader(tc.payload)))
+		if rec.Code != tc.status {
+			t.Fatalf("search answered %d %s, want %d", rec.Code, rec.Body, tc.status)
+		}
+	}
+	if len(recorder.requests) != 1 {
+		t.Fatalf("dispatched %d requests, want only the valid request", len(recorder.requests))
+	}
+	c := recorder.requests[0].Served[1].Candidates[0]
+	if c.SegmentID != "region" || c.Score != 0.6 || c.ThumbnailRef != 0 || c.Thumbnail == nil ||
+		c.Thumbnail.MediaType != "image/jpeg" || !bytes.Equal(c.Thumbnail.Data, []byte{0xff, 0xd8, 0xff, 0xd9}) {
+		t.Fatalf("reference changed the candidate or lost its image: %+v", c)
+	}
+}

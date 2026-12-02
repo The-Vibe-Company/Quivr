@@ -2,6 +2,7 @@ package plugins
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -314,6 +315,9 @@ type Candidate struct {
 	// Thumbnail is set only for an image candidate of a request that asked
 	// for thumbnails (Plugin API 0.24).
 	Thumbnail *CandidateThumbnail `json:"thumbnail,omitempty"`
+	// ThumbnailRef replaces a repeated inline thumbnail (Plugin API 0.28).
+	// It is the one-based ordinal among inline thumbnails in transcript order.
+	ThumbnailRef int `json:"thumbnail_ref,omitempty"`
 }
 
 // servedCache memoizes the canonical json.Marshal bytes of an immutable
@@ -367,6 +371,9 @@ func marshalServedRequest(s ServedRequest) ([]byte, error) {
 			len(c.CommonMetadata) + len(c.LeadPassage)
 		if c.Thumbnail != nil {
 			est += 64 + len(c.Thumbnail.MediaType) + base64.StdEncoding.EncodedLen(len(c.Thumbnail.Data))
+		}
+		if c.ThumbnailRef != 0 {
+			est += 24
 		}
 	}
 	dst := make([]byte, 0, est)
@@ -499,6 +506,10 @@ func appendCandidateJSON(dst []byte, c *Candidate, compactBuf, htmlBuf *bytes.Bu
 			dst = base64.StdEncoding.AppendEncode(dst, c.Thumbnail.Data)
 			dst = append(dst, `"}`...)
 		}
+	}
+	if c.ThumbnailRef != 0 {
+		dst = append(dst, `,"thumbnail_ref":`...)
+		dst = strconv.AppendInt(dst, int64(c.ThumbnailRef), 10)
 	}
 	dst = append(dst, '}')
 	return dst, true
@@ -886,10 +897,23 @@ func DecodeSearch(raw []byte) (SearchAnswer, error) {
 // the Contract Runner: the request of the current round, every candidate
 // served so far, and the usage the plugin reported.
 type RetrievalSession struct {
-	m       *Manifest
-	request SearchRequest
-	usage   SearchUsage
-	cost    SearchCost
+	m                 *Manifest
+	request           SearchRequest
+	usage             SearchUsage
+	cost              SearchCost
+	useThumbnailRefs  bool
+	inlineThumbnails  int
+	thumbnailOrdinals map[thumbnailContent]inlineThumbnail
+}
+
+type thumbnailContent struct {
+	mediaType string
+	digest    [sha256.Size]byte
+}
+
+type inlineThumbnail struct {
+	ordinal int
+	data    []byte
 }
 
 // NewRetrievalSession starts a search at round 1 from its first request.
@@ -904,7 +928,10 @@ func NewRetrievalSession(m *Manifest, first SearchRequest) *RetrievalSession {
 	if len(first.Configuration) == 0 {
 		first.Configuration = json.RawMessage(`{}`)
 	}
-	return &RetrievalSession{m: m, request: first}
+	return &RetrievalSession{
+		m: m, request: first,
+		useThumbnailRefs: m.strictlySpeaks(FeatureCandidateThumbnailRefs),
+	}
 }
 
 // Request is the request of the current round.
@@ -936,6 +963,9 @@ func (s *RetrievalSession) Serve(invocationID string, requests []CandidateReques
 		if c == nil {
 			c = []Candidate{}
 		}
+		if s.useThumbnailRefs {
+			c = s.referenceThumbnails(c)
+		}
 		served = append(served, ServedRequest{
 			Round:        s.request.Round,
 			RequestIndex: i,
@@ -947,6 +977,35 @@ func (s *RetrievalSession) Serve(invocationID string, requests []CandidateReques
 	s.request.Served = served
 	s.request.Round++
 	s.request.InvocationID = invocationID
+}
+
+// referenceThumbnails leaves the first attachment inline and references it
+// from later candidates. The transcript includes earlier rounds in order, so
+// cached entries keep their ordinals and each HTTP call is self-contained.
+func (s *RetrievalSession) referenceThumbnails(candidates []Candidate) []Candidate {
+	out := candidates
+	cloned := false
+	for i, candidate := range candidates {
+		thumbnail := candidate.Thumbnail
+		if thumbnail == nil {
+			continue
+		}
+		key := thumbnailContent{mediaType: thumbnail.MediaType, digest: sha256.Sum256(thumbnail.Data)}
+		if prior, ok := s.thumbnailOrdinals[key]; ok && bytes.Equal(prior.data, thumbnail.Data) {
+			if !cloned {
+				out, cloned = slices.Clone(candidates), true
+			}
+			out[i].Thumbnail = nil
+			out[i].ThumbnailRef = prior.ordinal
+			continue
+		}
+		s.inlineThumbnails++
+		if s.thumbnailOrdinals == nil {
+			s.thumbnailOrdinals = make(map[thumbnailContent]inlineThumbnail)
+		}
+		s.thumbnailOrdinals[key] = inlineThumbnail{ordinal: s.inlineThumbnails, data: thumbnail.Data}
+	}
+	return out
 }
 
 // Round is the number of the current round.

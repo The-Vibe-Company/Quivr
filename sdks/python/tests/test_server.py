@@ -722,3 +722,24 @@ class Fixtures(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetrievalThumbnailReferences(unittest.TestCase):
+    def test_references_are_resolved_before_dispatch(self):
+        plugin = Plugin(REPO / "sdks/go/examples/fusion-retriever/quivr-plugin.yaml")
+        seen = []
+
+        @plugin.retrieval
+        def search(request):
+            seen.append(request.served[1].candidates[0])
+            return {"ranking": {"hits": []}}
+
+        body = (REPO / "contracts/plugins/v0/fixtures/requests/retrieval/search-round-2-thumbnail-refs.json").read_bytes()
+        for payload, status in ((body, 200), (body.replace(b'"thumbnail_ref": 1', b'"thumbnail_ref": 2'), 400)):
+            reply = plugin.handle("POST", "/v0/contributions/retrieval/search", payload)
+            self.assertEqual(reply.status, status, reply.body)
+
+        self.assertEqual(len(seen), 1)
+        candidate = seen[0]
+        self.assertEqual((candidate.segment_id, candidate.score, candidate.thumbnail_ref), ("region", 0.6, None))
+        self.assertEqual(candidate.thumbnail.to_dict(), {"media_type": "image/jpeg", "data": "/9j/2Q=="})

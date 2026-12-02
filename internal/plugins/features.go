@@ -42,6 +42,7 @@ const (
 	FeatureDepictedPersons                Feature = "depicted_persons"
 	FeatureCompanionAttachments           Feature = "companion_attachments"
 	FeatureUnlabeledRegionFilter          Feature = "unlabeled_region_filter"
+	FeatureCandidateThumbnailRefs         Feature = "candidate_thumbnail_refs"
 )
 
 // FeatureDefinition records the public history and manifest admission rules.
@@ -90,6 +91,7 @@ var featureTable = []FeatureDefinition{
 	{FeatureDepictedPersons, "0.25.0", "Common metadata persons: the people shown in the media, on plugin output and retrieval candidates", "", ""},
 	{FeatureCompanionAttachments, "0.26.0", "Companion attachments beside a connector's source attachment, published as Blob Parts of the normalized Version", "", ""},
 	{FeatureUnlabeledRegionFilter, "0.27.0", "Select unlabeled segments in retrieval candidate region filters", "", ""},
+	{FeatureCandidateThumbnailRefs, "0.28.0", "Request-local references to earlier candidate thumbnails in the retrieval transcript", "", ""},
 }
 
 // FeatureTable returns the introduction history, oldest first.
