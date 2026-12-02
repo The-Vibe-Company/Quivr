@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/The-Vibe-Company/quivr/internal/adapters/internal/blobtest"
 	store "github.com/The-Vibe-Company/quivr/internal/adapters/s3"
 	"github.com/The-Vibe-Company/quivr/internal/uploads"
 )
@@ -42,60 +43,8 @@ func transferConfig(t *testing.T) store.Config {
 	return cfg.S3
 }
 
-func TestPresignedTransferVerifiesAndReadsSignedReference(t *testing.T) {
-	cfg := transferConfig(t)
-	blobs := store.New(cfg)
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	defer cancel()
-	objectKey := "adapter-transfers/upload-object"
-	data := []byte("Ligne un\nLigne deux\n")
-	sum := sha256.Sum256(data)
-	digest := hex.EncodeToString(sum[:])
-
-	url, headers, err := blobs.PresignPut(ctx, objectKey, int64(len(data)), digest, "text/plain", time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	request, err := http.NewRequestWithContext(ctx, http.MethodPut, url, bytes.NewReader(data))
-	if err != nil {
-		t.Fatal(err)
-	}
-	for name, value := range headers {
-		request.Header.Set(name, value)
-	}
-	response, err := (&http.Client{Timeout: 15 * time.Second}).Do(request)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, _ = io.Copy(io.Discard, response.Body)
-	response.Body.Close()
-	if response.StatusCode/100 != 2 {
-		t.Fatalf("presigned transfer refused: %d", response.StatusCode)
-	}
-	if err = blobs.Verify(ctx, objectKey, int64(len(data)), digest); err != nil {
-		t.Fatalf("transferred bytes did not verify: %v", err)
-	}
-	other := sha256.Sum256([]byte("different expectation"))
-	if err = blobs.Verify(ctx, objectKey, int64(len(data)), hex.EncodeToString(other[:])); !errors.Is(err, uploads.ErrVerificationMismatch) {
-		t.Fatal("altered expectation was not reported as a mismatch")
-	}
-	if err = blobs.Verify(ctx, "adapter-transfers/absent", int64(len(data)), digest); err == nil {
-		t.Fatal("absent object verified")
-	}
-	// A signed GET reference reads exactly the stored bytes without credentials.
-	signed, expires, err := blobs.PresignGet(ctx, objectKey, time.Minute)
-	if err != nil || !expires.After(time.Now()) {
-		t.Fatalf("signed reference: %v", err)
-	}
-	got, err := http.Get(signed)
-	if err != nil {
-		t.Fatal(err)
-	}
-	body, _ := io.ReadAll(got.Body)
-	got.Body.Close()
-	if got.StatusCode != 200 || !bytes.Equal(body, data) {
-		t.Fatalf("signed GET returned %d %q", got.StatusCode, body)
-	}
+func TestObjectStorageContract(t *testing.T) {
+	blobtest.Run(t, store.New(transferConfig(t)), &http.Client{Timeout: 5 * time.Second}, "")
 }
 
 // A connector attachment reaches storage only through a grant: a presigned PUT
@@ -151,7 +100,7 @@ func TestGrantedUploadsVerifyOnlyTheGrantedBytes(t *testing.T) {
 	if status := put(granted, data); status/100 != 2 {
 		t.Fatalf("valid upload: HTTP %d", status)
 	}
-	if err := blobs.Verify(ctx, granted, int64(len(data)), digest); err != nil {
+	if err := blobs.Verify(ctx, granted, int64(len(data)), digest, "application/pdf"); err != nil {
 		t.Fatalf("granted bytes did not verify: %v", err)
 	}
 	altered := bytes.Clone(data)
@@ -160,7 +109,7 @@ func TestGrantedUploadsVerifyOnlyTheGrantedBytes(t *testing.T) {
 	if status := put(other, altered); status != http.StatusBadRequest {
 		t.Fatalf("corrupted upload: HTTP %d, want 400 BadDigest", status)
 	}
-	if err := blobs.Verify(ctx, other, int64(len(data)), digest); err == nil {
+	if err := blobs.Verify(ctx, other, int64(len(data)), digest, "application/pdf"); err == nil {
 		t.Fatal("bytes other than the granted ones verified")
 	}
 	// A page of successfully uploaded items must not reread payloads to verify.
@@ -171,7 +120,7 @@ func TestGrantedUploadsVerifyOnlyTheGrantedBytes(t *testing.T) {
 		if status := put(key, data); status/100 != 2 {
 			t.Fatalf("page item %d upload: HTTP %d", i, status)
 		}
-		if err := blobs.Verify(ctx, key, int64(len(data)), digest); err != nil {
+		if err := blobs.Verify(ctx, key, int64(len(data)), digest, "application/pdf"); err != nil {
 			t.Fatalf("page item %d: %v", i, err)
 		}
 	}
@@ -242,7 +191,7 @@ func TestTransferVerificationChecksumCompatibility(t *testing.T) {
 			}))
 			defer server.Close()
 			blobs := store.New(store.Config{Endpoint: server.URL, AccessKey: "local-test", SecretKey: "local-test", Bucket: "uploads"})
-			err := blobs.Verify(context.Background(), "object", int64(len(data)), digest)
+			err := blobs.Verify(context.Background(), "object", int64(len(data)), digest, "application/octet-stream")
 			if errors.Is(err, uploads.ErrVerificationMismatch) != tc.mismatch {
 				t.Fatalf("verification error %v, want mismatch=%v", err, tc.mismatch)
 			}

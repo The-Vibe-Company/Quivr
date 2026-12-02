@@ -85,7 +85,7 @@ type Store interface {
 // Transfer issues presigned capabilities and verifies transferred bytes.
 type Transfer interface {
 	PresignPut(context.Context, string, int64, string, string, time.Duration) (string, map[string]string, error)
-	Verify(context.Context, string, int64, string) error
+	Verify(ctx context.Context, objectKey string, size int64, sha256, mediaType string) error
 }
 
 // Service applies validation, verification and the upload state machine.
@@ -143,9 +143,8 @@ func (s Service) Create(ctx context.Context, org string, req Request) (Session, 
 // a connector attachment a plugin uploads: when a verified Blob with the same
 // identity (SHA-256 and media type) already exists, it answers that Blob as a
 // verified session and issues no upload. Otherwise it issues an upload
-// session whose presigned PUT storage accepts only the declared length,
-// checksum and media type; only Confirm, which verifies the stored checksum
-// and size, turns it into a Blob.
+// session scoped to one object. Confirm verifies the transferred object
+// against the session expectation before publishing it as a Blob.
 func (s Service) Grant(ctx context.Context, org string, req Request) (Session, error) {
 	if !valid(req) {
 		return Session{}, ErrInvalid
@@ -179,7 +178,7 @@ func (s Service) Confirm(ctx context.Context, org, id string) (Session, error) {
 		return Session{}, err
 	}
 	meta.State = "verifying"
-	err = s.Transfer.Verify(ctx, meta.ObjectKey, meta.SizeBytes, meta.SHA256)
+	err = s.Transfer.Verify(ctx, meta.ObjectKey, meta.SizeBytes, meta.SHA256, meta.MediaType)
 	// Reading storage follows the caller; settling the state does not. A
 	// caller cancelled mid-verification (a stopping worker) must not leave the
 	// session verifying, whose replay carries no upload URL. The bound starts

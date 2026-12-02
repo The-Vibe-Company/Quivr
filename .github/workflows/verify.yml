@@ -151,6 +151,13 @@ jobs:
       with:
         node-version: 24.21.0
     - run: make check check-group=${{ matrix.group }}
+    - name: Verify object storage against Azurite
+      if: matrix.group == 'go'
+      env:
+        QUIVR_AZURITE: '1'
+      run: |
+        python3 scripts/ci_fetch.py -- npm install --prefix "$RUNNER_TEMP/azurite" --ignore-scripts --no-audit --no-fund azurite@3.38.0
+        PATH="$RUNNER_TEMP/azurite/node_modules/.bin:$PATH" go test -race -count=1 -run '^TestAzuriteObjectStorage$' ./internal/adapters/azureblob
     - if: always()
       run: python3 scripts/check.py --summary
     - name: Pack bounded failure evidence

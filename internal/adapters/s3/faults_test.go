@@ -225,3 +225,20 @@ func TestShortVectorObjectDoesNotAllocateDeclaredSize(t *testing.T) {
 		t.Fatalf("short object read allocated %d bytes for a %d-byte declared size", allocated, blob.Size)
 	}
 }
+
+func TestLargeRangeReachesS3BeforeItsDeadline(t *testing.T) {
+	fake := newFakeS3(t)
+	fake.onGet = func(w http.ResponseWriter, _ string, _ []byte, _ bool) bool {
+		w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+		return true
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	body, err := fake.store().ReadRange(ctx, "object", 0, 10<<30)
+	if body != nil {
+		body.Close()
+	}
+	if err == nil || fake.gets.Load() != 1 {
+		t.Fatalf("expected a large range to reach S3 and return its refusal, got %d requests, err=%v", fake.gets.Load(), err)
+	}
+}

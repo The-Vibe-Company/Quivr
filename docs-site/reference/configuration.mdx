@@ -46,7 +46,9 @@ Required fields can come from a secret binding where listed above. Existing inli
 | `weaviate_grpc_address` | no | Weaviate gRPC host and port, such as `weaviate:50051`. `WEAVIATE_GRPC_ADDRESS` overrides this field. When set, batch writes, searches and filtered projection reads use gRPC. Schema, readiness, point reads and purge deletes use HTTP. With no address, all requests use HTTP. gRPC follows the TLS mode of `weaviate_url` and shares its `tls.weaviate` settings and API key. |
 | `weaviate_api_key` | no | Secret sent as `Authorization: Bearer <key>` on every index request. Omitted or empty keeps anonymous access. Use HTTPS for an external index. |
 | `vector_index` | no | How the search index compresses each vector space. Default 8-bit compression. See [Search index compression](#search-index-compression). |
-| `s3` | yes | Object storage for original bytes and derived artifacts. See [Object storage](#object-storage). |
+| `storage_backend` | no | Engine-owned object storage backend. Defaults to `s3`. Set `azureblob` for Azure Blob Storage. |
+| `s3` | for S3 | S3-compatible store settings. See [Object storage](#object-storage). |
+| `azure_blob` | for Azure Blob | Azure account endpoint and container. See [Azure Blob Storage](#azure-blob-storage). |
 | `listen` | no | Address of the public HTTP API. Default `127.0.0.1:8080`. |
 | `probe_listen` | no | Private address of `/healthz`, `/readyz` and `/metrics`. Default `127.0.0.1:8081`; give each process its own. |
 | `admin_listen` | no | Optional private address serving `/v0/admin/*` separately from `listen` (for example `127.0.0.1:8082`, or equal to `probe_listen` to share the internal probe listener). When set, `listen` refuses `/v0/admin/*` with `404` before authentication, and `admin_listen` refuses non-admin API routes (retaining `/healthz`, `/readyz` and `/metrics` when equal to `probe_listen`). Must differ from `listen` and requires `admin_keys`. `QUIVR_ADMIN_LISTEN` overrides the file (`off` disables separation and clears `admin_keys`). |
@@ -267,7 +269,7 @@ Search, catalog pages, counts, facets, Version Parts and change events use the c
 
 ## Object storage
 
-`s3` points at any S3-compatible store:
+With `storage_backend` omitted or set to `s3`, configure an S3-compatible store with the `s3` object.
 
 | Field | Meaning |
 | --- | --- |
@@ -284,6 +286,72 @@ Upload grants sign the expected SHA-256 into the presigned PUT. Confirmation che
 | Other S3-compatible stores, or existing objects without SHA-256 | Confirmation streams the object and checks its length and SHA-256 when HEAD returns no usable full-object checksum, or rejects HEAD with HTTP 400, 405 or 501. |
 
 Composite multipart checksums, assembled from individual part checksums, also use streaming verification. Quivr never trusts client-supplied object metadata or an ETag as SHA-256 proof. A size or checksum mismatch rejects the upload; unavailable storage leaves confirmation retryable. Canonical and vector-file reads retain their byte-level integrity checks.
+
+
+### Azure Blob Storage
+
+Set the same backend on the API, workers and migration job.
+
+```json
+{
+  "storage_backend": "azureblob",
+  "azure_blob": {
+    "endpoint": "https://example.blob.core.windows.net",
+    "container": "objects"
+  }
+}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `endpoint` | HTTPS Blob service origin using the storage account hostname. Clients that use signed URLs must be able to reach it. |
+| `container` | Name of the pre-provisioned private Blob container. |
+
+Use a federated service account whose projected token is readable by Quivr. The process uses `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE` for Microsoft Entra workload identity. Grant Storage Blob Data Contributor on the container and Storage Blob Delegator on the account. Disable anonymous access and Shared Key authorization on the account.
+
+Upload clients send the `upload_headers` returned by Quivr with a single PUT. Azure grants creation on one key under `upload-staging/`. The SAS cannot bind request size, content type or SHA-256, so Azure may store a staged object larger than the session expects. Confirmation streams and verifies the size, SHA-256 and content type before committing an immutable copy at the regular upload key. Quivr deletes the staged blob on success or a definitive verification mismatch. For abandoned uploads and failed cleanup, configure an Azure Storage lifecycle-management rule that matches block and append blobs under `<container>/upload-staging/` and makes them eligible for deletion one day after creation. For example, for a container named `objects`:
+
+```json
+{
+  "rules": [
+    {
+      "enabled": true,
+      "name": "expireQuivrUploadStaging",
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob", "appendBlob"], "prefixMatch": ["objects/upload-staging/"] },
+        "actions": {
+          "baseBlob": { "delete": { "daysAfterCreationGreaterThan": 1 } },
+          "snapshot": { "delete": { "daysAfterCreationGreaterThan": 1 } },
+          "version": { "delete": { "daysAfterCreationGreaterThan": 1 } }
+        }
+      }
+    }
+  ]
+}
+```
+
+For browser-direct uploads, allow PUT from the application origin with `Content-Type`, `If-None-Match` and `X-Ms-Blob-Type` in the Blob service's CORS settings. Allow GET from that origin if browser code fetches a signed download.
+
+Before switching an existing installation, stop writers and copy engine-owned objects by key. Preserve content types and verify byte counts and SHA-256 against the original store. Restart all roles with the same backend. To roll back after Azure accepted writes, reconcile those objects back to S3 before restarting writers with the S3 configuration.
+
+#### Measure object storage from the same client
+
+Run from a network location representative of the engine. Use a dedicated test container or bucket with write, list and delete access. The harness removes its generated keys after each case and reports p50, p95, p99 and MB/s for PUT, verified GET and 32 KiB range GET. Each backend uses 64 KiB, 256 KiB, 1 MiB and 8 MiB objects with concurrency 1, 16 and 64.
+
+```sh
+# Azurite 3.38.0 and openssl must be on PATH for the emulator.
+QUIVR_AZURITE=1 go test -race -count=1 -run '^TestAzuriteObjectStorage$' ./internal/adapters/azureblob
+QUIVR_BLOB_BENCH=azurite go test -run '^$' -bench '^BenchmarkObjectStorage$' -benchtime=128x ./internal/adapters/azureblob
+
+# Set QUIVR_AZURE_BLOB_ENDPOINT and QUIVR_AZURE_BLOB_CONTAINER in the workload identity environment first.
+QUIVR_BLOB_BENCH=azureblob go test -run '^$' -bench '^BenchmarkObjectStorage$' -benchtime=128x ./internal/adapters/azureblob
+
+# Set QUIVR_ADAPTER_CONFIG to a protected local JSON file with the s3 settings above.
+QUIVR_BLOB_BENCH=s3 go test -run '^$' -bench '^BenchmarkObjectStorage$' -benchtime=128x ./internal/adapters/azureblob
+```
+
+Use the same sample count and client resources for both real backends and repeat paired runs before choosing the backend. Emulator timings check the harness and do not measure Azure service performance.
 
 ## Plugin pins
 

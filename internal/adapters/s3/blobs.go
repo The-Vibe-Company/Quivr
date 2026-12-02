@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"sync/atomic"
 	"time"
@@ -77,7 +78,12 @@ const (
 )
 
 func transferTimeout(size int64) time.Duration {
-	return requestTimeout + time.Duration(size)*time.Second/transferFloorRate
+	seconds := size / transferFloorRate
+	if seconds >= int64((time.Duration(math.MaxInt64)-requestTimeout)/time.Second) {
+		return time.Duration(math.MaxInt64)
+	}
+	fraction := time.Duration(size%transferFloorRate) * time.Second / transferFloorRate
+	return requestTimeout + time.Duration(seconds)*time.Second + fraction
 }
 func (s *Store) Bootstrap(ctx context.Context) error {
 	s.recordCall(telemetry.OpBucket)

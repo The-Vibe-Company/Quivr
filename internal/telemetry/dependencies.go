@@ -6,27 +6,30 @@ import "io"
 // Only these declared tuples are accepted so identifiers, paths or query text
 // can never become metric labels.
 const (
-	DependencyWeaviate = "weaviate"
-	DependencyS3       = "s3"
-	DependencyPostgres = "postgres"
+	DependencyWeaviate  = "weaviate"
+	DependencyS3        = "s3"
+	DependencyAzureBlob = "azureblob"
+	DependencyPostgres  = "postgres"
 
 	ProtocolHTTP = "http"
 	ProtocolGRPC = "grpc"
 	ProtocolWire = "wire"
 
-	OpQuery      = "query"
-	OpWrite      = "write"
-	OpRead       = "read"
-	OpDelete     = "delete"
-	OpSchema     = "schema"
-	OpReady      = "ready"
-	OpOther      = "other"
-	OpGetObject  = "get_object"
-	OpPutObject  = "put_object"
-	OpHeadObject = "head_object"
-	OpBucket     = "bucket"
-	OpBatch      = "batch"
-	OpBatchQuery = "batch_query"
+	OpQuery         = "query"
+	OpWrite         = "write"
+	OpRead          = "read"
+	OpDelete        = "delete"
+	OpSchema        = "schema"
+	OpReady         = "ready"
+	OpOther         = "other"
+	OpGetObject     = "get_object"
+	OpPutObject     = "put_object"
+	OpHeadObject    = "head_object"
+	OpBucket        = "bucket"
+	OpListObjects   = "list_objects"
+	OpDelegationKey = "delegation_key"
+	OpBatch         = "batch"
+	OpBatchQuery    = "batch_query"
 )
 
 // DependencyMetrics counts process-local dependency calls by bounded
@@ -58,6 +61,14 @@ func NewDependencyMetrics() *DependencyMetrics {
 		{DependencyS3, ProtocolHTTP, OpPutObject},
 		{DependencyS3, ProtocolHTTP, OpHeadObject},
 		{DependencyS3, ProtocolHTTP, OpBucket},
+		{DependencyS3, ProtocolHTTP, OpDelete},
+		{DependencyS3, ProtocolHTTP, OpListObjects},
+		{DependencyAzureBlob, ProtocolHTTP, OpGetObject},
+		{DependencyAzureBlob, ProtocolHTTP, OpPutObject},
+		{DependencyAzureBlob, ProtocolHTTP, OpBucket},
+		{DependencyAzureBlob, ProtocolHTTP, OpDelete},
+		{DependencyAzureBlob, ProtocolHTTP, OpListObjects},
+		{DependencyAzureBlob, ProtocolHTTP, OpDelegationKey},
 		{DependencyPostgres, ProtocolWire, OpQuery},
 		{DependencyPostgres, ProtocolWire, OpBatch},
 		{DependencyPostgres, ProtocolWire, OpBatchQuery},
