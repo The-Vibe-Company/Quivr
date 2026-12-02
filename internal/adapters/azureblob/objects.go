@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/http"
 	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/container"
@@ -71,15 +73,16 @@ func (s *Store) delete(ctx context.Context, key string, options *blob.DeleteOpti
 	defer cancel()
 	s.recordCall(telemetry.OpDelete)
 	_, err := s.container.NewBlobClient(key).Delete(ctx, options)
-	switch {
-	case err == nil, bloberror.HasCode(err, bloberror.BlobNotFound):
+	if err == nil || bloberror.HasCode(err, bloberror.BlobNotFound) {
 		return nil
-	case options != nil && bloberror.HasCode(err, bloberror.ConditionNotMet):
-		// A new generation has replaced the staging blob being cleaned up.
-		return nil
-	default:
-		return errors.New("Azure Blob delete failed")
 	}
+	var response *azcore.ResponseError
+	if options != nil && errors.As(err, &response) &&
+		(response.StatusCode == http.StatusNotFound || response.StatusCode == http.StatusPreconditionFailed) {
+		// Staging disappeared or was replaced after verification opened it.
+		return nil
+	}
+	return errors.New("Azure Blob delete failed")
 }
 
 // ListPrefix returns live keys matching prefix, including all pages.
