@@ -58,7 +58,7 @@ def embed_entries(count, tokens):
     return [('text', f'text-{index}', tokens) for index in range(count)]
 
 
-def load_entrypoint(env=None):
+def load_entrypoint(env=None, *, supports_routing=True):
     """Import inference_h100.py with an in-memory Modal recorder; never launches compute."""
     recorded = {'cls': [], 'function': [], 'concurrent': [], 'method': []}
 
@@ -77,19 +77,27 @@ def load_entrypoint(env=None):
         def __init__(self, name):
             self.name = name
 
-        def cls(self, **kwargs):
+        def cls(self, *, routing_region=None, **kwargs):
+            if routing_region is not None:
+                kwargs['routing_region'] = routing_region
             recorded['cls'].append(kwargs)
             return lambda target: target
 
-        def function(self, **kwargs):
+        def function(self, *, routing_region=None, **kwargs):
+            if routing_region is not None:
+                kwargs['routing_region'] = routing_region
             recorded['function'].append(kwargs)
             return lambda target: target
+
+    class LegacyApp(FakeApp):
+        def cls(self, **kwargs):
+            return super().cls(**kwargs)
 
     def method(**kwargs):
         return lambda fn: (recorded['method'].append(fn.__name__) or fn)
 
     fake_modal = types.ModuleType('modal')
-    fake_modal.App = FakeApp
+    fake_modal.App = FakeApp if supports_routing else LegacyApp
     fake_modal.Image = types.SimpleNamespace(debian_slim=lambda **kwargs: FakeImage())
     fake_modal.Secret = types.SimpleNamespace(from_name=lambda name, **kwargs: (name, kwargs))
     fake_modal.enter = lambda **kwargs: (lambda fn: fn)
@@ -160,6 +168,13 @@ class DeployEnvTest(unittest.TestCase):
                 for (options,) in (recorded['cls'], recorded['function']):
                     self.assertEqual({key: options[key] for key in ('region', 'routing_region')
                                       if key in options}, expected)
+
+    def test_legacy_sdk_can_pin_compute_but_rejects_routing(self):
+        _, recorded = load_entrypoint({'INFERENCE_REGION': 'eu', 'INFERENCE_ROUTING_REGION': ''},
+                                      supports_routing=False)
+        self.assertEqual(recorded['cls'][0]['region'], 'eu')
+        with self.assertRaisesRegex(RuntimeError, r'INFERENCE_ROUTING_REGION.*modal==1\.6\.1'):
+            load_entrypoint({'INFERENCE_ROUTING_REGION': 'eu-west'}, supports_routing=False)
 
     CORE_OVERRIDES = {
         'MM_ASPECT_VERIFY': 'on',

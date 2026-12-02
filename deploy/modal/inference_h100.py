@@ -137,12 +137,15 @@ if PAIRED_IMAGE_EMBEDDINGS not in ('0', '1'):
 MIN_CONTAINERS, MAX_CONTAINERS = core.validate_container_limits(
     int(os.environ.get('INFERENCE_MIN_CONTAINERS', '1')),
     int(os.environ.get('INFERENCE_MAX_CONTAINERS', '1')))
-PLACEMENT = {
-    option: value for option, name in (
-        ('region', 'INFERENCE_REGION'),
-        ('routing_region', 'INFERENCE_ROUTING_REGION'),
-    ) if (value := os.environ.get(name, '').strip())
-}
+PLACEMENT = {}
+if region := os.environ.get('INFERENCE_REGION', '').strip():
+    PLACEMENT['region'] = region
+if routing_region := os.environ.get('INFERENCE_ROUTING_REGION', '').strip():
+    if not all('routing_region' in inspect.signature(decorator).parameters
+               for decorator in (modal.App.cls, modal.App.function)):
+        raise RuntimeError('INFERENCE_ROUTING_REGION requires Modal SDK 1.4.3 or newer. '
+                           'Install the deployment SDK with python -m pip install modal==1.6.1')
+    PLACEMENT['routing_region'] = routing_region
 core.validate_gpu_spec(GPU)
 MAX_BATCH_TOKENS = 12288  # reranker token budget per forward pass
 MAX_BATCH_SIZE = 32

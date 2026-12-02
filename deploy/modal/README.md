@@ -96,6 +96,8 @@ route both the public web request and the gateway's GPU call through a Modal rou
 `eu-west`. Each setting is optional. When unset or blank, that setting uses Modal's default.
 Compute pinning limits available capacity and can increase cost. Modal selects routing at first
 deployment, so use a separate deployment name to try another routing region.
+Install the project's Modal SDK with `python -m pip install modal==1.6.1` before using routing.
+Modal SDK versions before 1.4.3 support compute placement only.
 
 For an isolated trial, match the baseline model settings and add:
 
