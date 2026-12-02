@@ -1047,7 +1047,7 @@ class MultimodalDocument:
 
 @dataclasses.dataclass(frozen=True)
 class MultimodalRerankRequest:
-    query: str
+    query: str | None
     instruction: str | None
     documents: tuple
     max_image_edge: int = MM_DEFAULT_IMAGE_EDGE
@@ -1056,6 +1056,7 @@ class MultimodalRerankRequest:
     aspect_verify: bool = False  # per-request opt-in to aspect verification (echoed in the response)
     weak_caption_image_only: bool = False  # per-request opt-in to image-only weak captions (echoed per doc)
     budget_ms: int | None = None  # time the GPU container may spend; pass 2 is skipped when it runs short
+    query_image: bytes | None = None
 
 
 class MultimodalMargins(list):
@@ -1073,10 +1074,11 @@ class MultimodalMargins(list):
 @dataclasses.dataclass(frozen=True)
 class MultimodalScoreRequest:
     """One multimodal scoring slice: decoded, grid-snapped images (or None) per document."""
-    query: str
+    query: str | None
     instruction: str
     documents: tuple  # (text or None, PIL image or None) per document, in request order
     prepared: object = dataclasses.field(default=None, repr=False, compare=False)
+    query_image: object = dataclasses.field(default=None, repr=False, compare=False)
 
 
 def _mm_text(value, limit, param, *, required):
@@ -1168,7 +1170,18 @@ def parse_multimodal_rerank_request(body, *, default_max_image_edge=None, weak_c
     if 'budget_ms' in body and (type(budget_ms) is not int or not 1 <= budget_ms <= MM_MAX_BUDGET_MS):
         raise InvalidRequest('budget_ms')
     image_only = requested and allowed
-    query = _mm_text(body.get('query'), MM_MAX_QUERY_BYTES, 'query', required=True)
+    query_image = None
+    query_text = body.get('query')
+    if 'query_image_base64' in body:
+        try:
+            query_image = _mm_image(body['query_image_base64'])
+        except InvalidRequest:
+            raise InvalidRequest('query_image_base64') from None
+        if aspect_verify or 'aspects' in body:
+            raise InvalidRequest('aspects')
+        if query_text == '':
+            query_text = None
+    query = _mm_text(query_text, MM_MAX_QUERY_BYTES, 'query', required=query_image is None)
     instruction = _mm_text(body.get('instruction'), MM_MAX_INSTRUCTION_BYTES, 'instruction', required=False)
     documents = body.get('documents')
     if not isinstance(documents, list) or not 1 <= len(documents) <= MM_MAX_DOCUMENTS:
@@ -1200,18 +1213,21 @@ def parse_multimodal_rerank_request(body, *, default_max_image_edge=None, weak_c
         raise InvalidRequest('raw_score')
     aspects = _mm_aspects(body['aspects']) if 'aspects' in body else ()
     return MultimodalRerankRequest(query, instruction, tuple(parsed), edge, raw_score, aspects,
-                                   aspect_verify, requested, budget_ms)
+                                   aspect_verify, requested, budget_ms, query_image)
 
 
-def mm_messages(instruction, query, text, has_image):
+def mm_messages(instruction, query, text, has_image, *, has_query_image=False):
     """Chat messages of one (query, document) pair, exactly as the model card's reranker builds them.
 
-    User content: '<Instruct>: ' + instruction, '<Query>:', the query, '\n<Document>:', then the image
-    placeholder (when the document has one) and the document text; 'NULL' for an empty document.
+    Each section places pixels before any optional text.
     """
     content = [{'type': 'text', 'text': '<Instruct>: ' + (instruction or MM_INSTRUCTION)},
-               {'type': 'text', 'text': '<Query>:'}, {'type': 'text', 'text': query},
-               {'type': 'text', 'text': '\n<Document>:'}]
+               {'type': 'text', 'text': '<Query>:'}]
+    if has_query_image:
+        content.append({'type': 'image'})
+    if query:
+        content.append({'type': 'text', 'text': query})
+    content.append({'type': 'text', 'text': '\n<Document>:'})
     if has_image:
         content.append({'type': 'image'})
     if text:
@@ -1341,6 +1357,15 @@ def mm_estimate_tokens(text, image):
     return tokens + (visual_tokens(image) if image is not None else 0)
 
 
+def mm_pair_estimates(request):
+    query_tokens = 0
+    if request.query_image is not None:
+        query_tokens = visual_tokens(request.query_image)
+        if request.query:
+            query_tokens += estimate_tokens_by_bytes([request.query])[0]
+    return [query_tokens + mm_estimate_tokens(text, image) for text, image in request.documents]
+
+
 def check_mm_label_ids(yes_id, no_id):
     """The yes/no ids the scorer reads must be the model's; a mismatch would rank silently wrong."""
     if (yes_id, no_id) != (MM_YES_TOKEN_ID, MM_NO_TOKEN_ID):
@@ -1393,7 +1418,7 @@ def mm_aspect_margins(margins, verified, entity_margins, lam, theta):
 
 
 def close_mm_images(request):
-    for _, image in request.documents:
+    for image in (request.query_image, *(image for _, image in request.documents)):
         if image is not None:
             try:
                 image.close()
@@ -1423,6 +1448,8 @@ def mm_response_ranks(margins, request, aspect_status=None):
             'image_only' if document.image_only else 'image' if document.image is not None else 'text')
         rank = {'index': index, 'score': margin if request.raw_score else rr.sigmoid(margin),
                 'raw_score': margin, 'mode': mode}
+        if request.query_image is not None:
+            rank['query_mode'] = 'image_text' if request.query else 'image'
         if request.aspect_verify:
             rank['aspect_verified'] = aspect_status == MM_ASPECT_VERIFIED
             rank['aspect_status'] = aspect_status
@@ -1568,7 +1595,8 @@ class InferenceFrontend:
         """
         started = self._clock()
         margins = await self._score_multimodal(request.query, request.instruction or MM_INSTRUCTION,
-                                               request.documents, request.max_image_edge)
+                                               request.documents, request.max_image_edge,
+                                               query_image=request.query_image)
         if margins is None:
             return None
         if not request.aspect_verify:
@@ -1595,7 +1623,7 @@ class InferenceFrontend:
             return MultimodalMargins(margins, MM_ASPECT_FAILED)
         return MultimodalMargins(combined, MM_ASPECT_VERIFIED)
 
-    async def _score_multimodal(self, query, instruction, documents, max_image_edge):
+    async def _score_multimodal(self, query, instruction, documents, max_image_edge, *, query_image=None):
         """Decode the documents' images concurrently on CPU, then score all pairs as ONE L0 slice.
 
         The GPU thread runs the pairs in padded-token-bounded batches (at most 32 pairs, ~12 k tokens
@@ -1603,9 +1631,12 @@ class InferenceFrontend:
         """
         self._ensure_worker()
         loop = asyncio.get_running_loop()
-        at = [index for index, document in enumerate(documents) if document.image is not None]
-        futures = [loop.run_in_executor(None, self._prepare_mm, documents[index].image,
-                                        max_image_edge) for index in at]
+        encoded = {index: document.image for index, document in enumerate(documents) if document.image is not None}
+        query_index = len(documents)
+        if query_image is not None:
+            encoded[query_index] = query_image
+        futures = [loop.run_in_executor(None, self._prepare_mm, image, max_image_edge)
+                   for image in encoded.values()]
         images = {}
         if futures:
             try:
@@ -1622,11 +1653,12 @@ class InferenceFrontend:
                         result.close()
                 invalid = [error for error in errors if isinstance(error, (emb.InvalidRequest, InvalidRequest))]
                 raise (invalid or errors)[0]
-            images = dict(zip(at, results))
+            images = dict(zip(encoded, results))
         score = MultimodalScoreRequest(query, instruction,
                                        tuple((document.text, images.get(index))
-                                             for index, document in enumerate(documents)))
-        tokens = sum(mm_estimate_tokens(text, image) for text, image in score.documents)
+                                             for index, document in enumerate(documents)),
+                                       query_image=images.get(query_index))
+        tokens = sum(mm_pair_estimates(score))
         if self._prepare_mm_score is not None:
             prep = asyncio.ensure_future(self._prepare_mm_score(score))
             try:

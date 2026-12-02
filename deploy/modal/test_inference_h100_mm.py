@@ -127,6 +127,19 @@ class ParseRequestTest(unittest.TestCase):
             overridden = self.parse(max_image_edge=448)
             self.assertEqual(overridden.max_image_edge, 448)
 
+    def test_image_query_with_and_without_caption_is_acknowledged(self):
+        for text, mode in ((None, 'image'), ('query caption', 'image_text')):
+            with self.subTest(mode=mode):
+                request = self.parse(query=text, query_image_base64=b64(PNG_MAGIC))
+                self.assertEqual((request.query, request.query_image), (text, PNG_MAGIC))
+                (rank,) = core.mm_response_ranks([0.5], request)
+                self.assertEqual(rank['query_mode'], mode)
+        with self.assertRaises(core.InvalidRequest):
+            self.parse(query=None, query_image_base64='not base64')
+        control = self.parse()
+        (rank,) = core.mm_response_ranks([0.5], control)
+        self.assertNotIn('query_mode', rank)
+
     def test_rejections(self):
         big = b'\xff\xd8\xff' + b'\x00' * core.MM_MAX_IMAGE_BYTES
         cases = {
@@ -583,8 +596,9 @@ class FakeTensor:
 
 
 class GpuScoreTest(unittest.TestCase):
-    def make(self, yes_minus_no):
-        module, _ = load_entrypoint({'MM_RERANKER_MODEL': MM_MODEL})
+    def make(self, yes_minus_no, *, prefix_cache=False):
+        module, _ = load_entrypoint({'MM_RERANKER_MODEL': MM_MODEL,
+                                    'MM_PREFIX_CACHE': '1' if prefix_cache else '0'})
         module._to_cuda_bf16 = lambda value: value
         inference = object.__new__(module.Inference)
         calls = {'processor': [], 'model': [], 'templates': []}
@@ -631,6 +645,29 @@ class GpuScoreTest(unittest.TestCase):
             self.assertEqual(kwargs, {'tokenize': False, 'add_generation_prompt': True})
             self.assertEqual(messages[1]['content'][0]['text'], '<Instruct>: judge')
         self.assertTrue(all(image.closed for image in images if image is not None))
+
+    @unittest.skipIf(Image is None, 'Pillow is required')
+    def test_image_query_uses_standard_forward_and_keeps_pixel_order(self):
+        buffer = io.BytesIO()
+        Image.new('RGB', (2, 100000)).save(buffer, 'PNG')
+        query = core.prepare_mm_image(buffer.getvalue(), 384)
+        first, second = FakeImage(80, 80), FakeImage(80, 80)
+        inference, calls = self.make([1.0, 2.0], prefix_cache=True)
+        inference.mm_reranker.model = types.SimpleNamespace(rope_deltas='stale')
+        self.assertLessEqual(query.width * query.height, 384**2)
+
+        margins = inference._mm_score(core.MultimodalScoreRequest(
+            None, 'judge', ((None, first), ('caption', second)), query_image=query))
+        self.assertEqual(margins, [0.75, 1.75])
+        (processor_call,) = calls['processor']
+        self.assertEqual(processor_call['images'], [query, first, query, second])
+        for messages, _ in calls['templates']:
+            content = messages[1]['content']
+            self.assertEqual([entry['type'] for entry in content[2:5]], ['image', 'text', 'image'])
+        (model_call,) = calls['model']
+        self.assertFalse(model_call['use_cache'])
+        self.assertIsNone(inference.mm_reranker.model.rope_deltas)
+        self.assertTrue(first.closed and second.closed)
 
     def test_large_slices_split_under_the_token_budget_and_keep_order(self):
         count = 32

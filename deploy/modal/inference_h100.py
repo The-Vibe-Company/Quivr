@@ -1014,27 +1014,31 @@ class Inference:
             lock = getattr(self, 'mm_preprocess_lock', None)
             raw_batches = []
             with (lock if lock is not None else contextlib.nullcontext()):
+                query_image = request.query_image
                 prompts = [self.mm_processor.apply_chat_template(
-                    core.mm_messages(request.instruction, request.query, text, image is not None),
+                    core.mm_messages(request.instruction, request.query, text, image is not None,
+                                     has_query_image=query_image is not None),
                     tokenize=False, add_generation_prompt=True) for text, image in request.documents]
                 items = list(range(len(request.documents)))
-                estimates = [core.mm_estimate_tokens(text, image) for text, image in request.documents]
+                estimates = core.mm_pair_estimates(request)
                 batch_indices = plan_dynamic_batches(items, max_batch_tokens=core.MM_MAX_BATCH_TOKENS,
                                                      max_batch_size=core.MM_MAX_BATCH_SIZE,
                                                      length_fn=estimates.__getitem__)
                 for indices in batch_indices:
-                    images = [request.documents[i][1] for i in indices if request.documents[i][1] is not None]
+                    images = [image for i in indices for image in (query_image, request.documents[i][1])
+                              if image is not None]
                     kwargs = {'text': [prompts[i] for i in indices], 'padding': True, 'return_tensors': 'pt'}
                     if images:
                         kwargs.update(images=images, do_resize=False)
                     raw_batches.append((indices, dict(self.mm_processor(**kwargs))))
-                static_ids = self._mm_static_prefix_ids_for(request.instruction, prompts[0]) if prompts else None
+                static_ids = (self._mm_static_prefix_ids_for(request.instruction, prompts[0])
+                              if prompts and query_image is None else None)
         finally:
             core.close_mm_images(request)
 
         prefix_len = 0
         prefix_ids = []
-        if MM_PREFIX_CACHE_ENABLED:
+        if MM_PREFIX_CACHE_ENABLED and query_image is None:
             # Extract unpadded token sequences across every batch to find the shared pure-text prefix.
             unpadded_ids = []
             unpadded_types = []
@@ -1092,6 +1096,7 @@ class Inference:
             'prefix_len': prefix_len,
             'prefix_ids': prefix_ids,
             'static_ids': static_ids,
+            'has_query_image': query_image is not None,
             'batches': batches,
         }
         cleared_docs = tuple((text, None) for text, _ in request.documents)
@@ -1155,6 +1160,8 @@ class Inference:
             if request.prepared is None:
                 request = self._prepare_mm_request(request)
             prepared = request.prepared
+            if prepared.get('has_query_image'):
+                _clear_model_rope_deltas(self.mm_reranker)
             prefix_len = prepared['prefix_len'] if MM_PREFIX_CACHE_ENABLED else 0
             base_cache = None
             if MM_PREFIX_CACHE_ENABLED and prefix_len > 0:
