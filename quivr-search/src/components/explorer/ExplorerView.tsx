@@ -770,8 +770,16 @@ export function ExplorerView({
       </Notice>
     ) : (visual ? galleryStatus === "loading" && !visualReady : !pageCurrent) ? (
       <PhotoSkeleton />
-    ) : photos.length === 0 && (visual || !page?.next_cursor) ? (
-      empty
+    ) : photos.length === 0 ? (
+      !visual && page?.next_cursor ? (
+        <EmptyState
+          icon={<ImageIcon size={26} aria-hidden="true" />}
+          title="Aucune image sur cette page."
+          actions={moreButton}
+        >
+          Les pages suivantes peuvent contenir des images.
+        </EmptyState>
+      ) : empty
     ) : (
       <div data-pending={galleryStatus === "loading" || undefined} className="explorer-rows">
         {!visual && page?.low_confidence && photos.length > 0 && (
