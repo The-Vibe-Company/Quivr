@@ -200,7 +200,7 @@ func compositionConfig(t *testing.T, space string, tei *sigmoidTEI, mm *mmServer
 		"visual_reserve_k":6,"rerank_visual_protect_tau":1,"rerank_visual_protect":0.65,"rerank_visual_protect_source":"visual_only",
 		"rerank_query_snippets":true,"rerank_metadata_header":true,"rerank_photo_weight":0.8,"rerank_bimodal_div_lambda":0.2,
 		"rerank_photo_rich_runes":140,"relevance_cutoff_min_keep":0,"relevance_cutoff_conf":-30,"abstention_logit_floor":0.5,
-		"genre_prior_weight":0.6,"split_visual_joint_buckets":true,"fallback_on_error":false%s}`,
+		"genre_prior_weight":0.6,"split_visual_joint_buckets":true,"fast_photo_full_frame_rrf":true,"fallback_on_error":false%s}`,
 		tei.srv.URL, mm.srv.URL, space, championShortCaption)
 	var config map[string]any
 	if err := json.Unmarshal([]byte(configJSON), &config); err != nil {
