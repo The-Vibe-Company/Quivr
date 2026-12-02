@@ -503,20 +503,17 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		format string
 		err    error
 	}
-	type cropSource struct {
+	type cropKey struct {
 		digest    string
 		mediaType string
-	}
-	type cropKey struct {
-		source cropSource
-		crop   imageCropSpec
+		crop      imageCropSpec
 	}
 	type cropDerivative struct {
 		data      []byte
 		mediaType string
 	}
 	rawBlobs := map[string][]byte{}
-	decodedBlobs := map[cropSource]decodedImage{}
+	decodedBlobs := map[string]decodedImage{}
 	crops := map[cropKey]cropDerivative{}
 	warned := map[string]bool{}
 	readRaw := func(bp quivrplugin.IngestBlobPart) ([]byte, error) {
@@ -538,10 +535,9 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		data, mediaType := raw, spec.bp.MediaType
 		if spec.crop != nil {
 			// Read and verify each Part's reference before reusing a derivative.
-			// The digest identifies the pixels and EXIF data. The declared media
-			// type also matters for the choice of output format and raw fallback.
-			source := cropSource{digest: spec.bp.SHA256, mediaType: mediaType}
-			dec, ok := decodedBlobs[source]
+			// The digest identifies the pixels and EXIF data.
+			digest := spec.bp.SHA256
+			dec, ok := decodedBlobs[digest]
 			if !ok {
 				dec.img, dec.format, dec.err = image.Decode(bytes.NewReader(raw))
 				if dec.err == nil {
@@ -549,7 +545,7 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 					// with an EXIF rotation is turned before it is cut.
 					dec.img = orientImage(dec.img, exifOrientation(raw))
 				}
-				decodedBlobs[source] = dec
+				decodedBlobs[digest] = dec
 			}
 			if dec.err != nil {
 				if i.provider.log != nil && !warned[spec.bp.Key] {
@@ -558,7 +554,8 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 					warned[spec.bp.Key] = true
 				}
 			} else {
-				key := cropKey{source: source, crop: *spec.crop}
+				// The declared type controls the encoding and the raw fallback.
+				key := cropKey{digest: digest, mediaType: mediaType, crop: *spec.crop}
 				derivative, ok := crops[key]
 				if !ok {
 					derivative.data, derivative.mediaType = cropImageBytes(dec.img, dec.format, raw, mediaType, *spec.crop)
