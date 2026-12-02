@@ -96,7 +96,7 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 			name, settings                                string
 			bandEnd                                       int
 			photoOnly, missingThumb, failure, expectEmpty bool
-			photoIntent                                   bool
+			photoIntent, noBridge                         bool
 			saved                                         int
 		}{
 			{name: "mixed probe and partially covered extension"},
@@ -104,18 +104,18 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 			{name: "photo-only complete batch", photoOnly: true, saved: 12},
 			{name: "photo-only missing thumbnail", photoOnly: true, missingThumb: true},
 			{name: "recall band needs text", photoOnly: true, bandEnd: 18},
-			{name: "without affine bridge", photoOnly: true, saved: 12},
+			{name: "without affine bridge", photoOnly: true, noBridge: true, saved: 12},
 			{name: "blend uses text", settings: `,"rerank_multimodal_alpha":0.75`},
 			{name: "conditional VL needs text", photoOnly: true, settings: `,"rerank_multimodal_skip_4b_margin":3`},
 			{name: "VL failure recovers full extension", photoOnly: true, failure: true},
 			{name: "abstention", photoOnly: true, settings: `,"relevance_floor":20,"abstention_logit_floor":20,"abstention_carz_floor":20`, expectEmpty: true, saved: 12},
 		} {
-			if (tc.expectEmpty || tc.photoIntent) && space != "logit" {
+			if tc.expectEmpty && space != "logit" {
 				continue
 			}
 			t.Run(space+"/"+tc.name, func(t *testing.T) {
 				run := func(enabled bool) (*quivrplugin.SearchAnswer, [][]string, int) {
-					f := newTEI(t, func(doc string, _ int) float64 {
+					f := newSigmoidTEI(t, func(doc string) float64 {
 						margin := 2 - .1*float64(docIndex(doc))
 						if tc.photoIntent && isPhotoDoc(doc) {
 							return margin + 2
@@ -132,7 +132,7 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 					}
 					extra := fmt.Sprintf(`,"rerank_multimodal_endpoint":%q,"rerank_depth_policy":%q,
 						"rerank_score_space":%q,"rerank_band_start":0,"rerank_band_end":%d`, mm.srv.URL, depthPolicy, space, tc.bandEnd)
-					if tc.name != "without affine bridge" {
+					if !tc.noBridge {
 						extra += `,"rerank_multimodal_scale":2`
 					}
 					if enabled {
@@ -145,6 +145,7 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 					limit := 10
 					if tc.bandEnd > 0 {
 						layout, limit = strings.Repeat("P", tc.bandEnd), tc.bandEnd
+						extra += `,"rerank_multimodal_top_k":15`
 					}
 					req := poolRequest(f.srv.URL, extra+ambiguousPriors+tc.settings, layout, scope, limit)
 					photos := req.Served[len(req.Served)-1].Candidates
@@ -158,17 +159,10 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					var batches [][]string
-					docs := 0
-					for i := range f.count() {
-						batch := f.requests[i]
-						batches = append(batches, batch)
-						docs += len(batch)
-					}
 					if mm.calls() != 1 {
 						t.Fatalf("expected one VL call, got %d", mm.calls())
 					}
-					return answer, batches, docs
+					return answer, f.docs, f.sent()
 				}
 				want, parentBatches, parentDocs := run(false)
 				got, headBatches, headDocs := run(true)
@@ -176,12 +170,12 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 				if space == "prob" && tc.name == "conditional VL needs text" {
 					saved = 12 // the conditional VL gate only operates in logit space
 				}
-				if space == "prob" && tc.name == "without affine bridge" {
+				if space == "prob" && tc.noBridge {
 					saved = 0 // distribution matching in probability space needs text scores
 				}
 				if parentDocs-headDocs != saved || !reflect.DeepEqual(got.Ranking, want.Ranking) {
-					t.Fatalf("want identical ranking and %d fewer 4B docs, parent=%v head=%v, parent ranking=%v head ranking=%v",
-						saved, parentBatches, headBatches, rankIDs(want), rankIDs(got))
+					t.Fatalf("want identical ranking and %d fewer 4B docs, got %d → %d; parent ranking=%v head ranking=%v",
+						saved, parentDocs, headDocs, rankIDs(want), rankIDs(got))
 				}
 				if len(parentBatches) == 0 {
 					t.Fatal("flag-off search must send a text extension")

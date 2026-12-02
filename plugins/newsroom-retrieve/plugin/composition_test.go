@@ -98,14 +98,21 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				t.Fatalf("captionless photo must have a visual verdict, got %q", hit.Explanation)
 			}
 			t.Run("progressive extension with VLM blend", func(t *testing.T) {
-				current := map[string]any{"rerank_depth_policy": "joint_15_20"}
+				current := map[string]any{
+					"rerank_depth_policy": "map_safe", "relevance_cutoff_fill": true,
+					"relevance_fill_min_prefix": 1, "soft_abstention": true,
+				}
+				first := len(tei.docs)
 				parent := run("deep", limit, current)
-				textBefore, visualBefore := tei.sent(), mm.calls()
+				second, visualBefore := len(tei.docs), mm.calls()
 				current["rerank_progressive_skip_vl_text"] = true
 				head := run("deep", limit, current)
-				if !reflect.DeepEqual(parent.Ranking, head.Ranking) ||
-					tei.sent()-textBefore != limit || mm.calls()-visualBefore != 1 {
-					t.Fatalf("composed progressive search must keep its blended text scores: parent=%v head=%v",
+				if second-first != 2 || !slices.EqualFunc(tei.docs[first:second], tei.docs[second:], slices.Equal) {
+					t.Fatalf("composed blend must keep both ordered probe and extension, got %d and %d requests",
+						second-first, len(tei.docs)-second)
+				}
+				if !slices.Equal(parent.Ranking, head.Ranking) || mm.calls()-visualBefore != 1 {
+					t.Fatalf("composed blend must preserve ranking and call the VLM once, parent=%v head=%v",
 						rankIDs(parent), rankIDs(head))
 				}
 			})
@@ -338,6 +345,7 @@ func testCompositionWorkShedding(t *testing.T, space string) {
 			tei := newSigmoidTEI(t, func(string) float64 { return 6 })
 			mm := newMMServer(t, func(photo int) float64 { return 1 - .1*float64(photo) })
 			config := compositionConfig(t, space, tei, mm)
+			config["rerank_progressive_skip_vl_text"] = true
 			config["rerank_top_k"] = 4 // one article, three reachable photos, and one photo outside the window
 			config["visual_reserve_k"] = 3
 			if route == "replace-text" {
