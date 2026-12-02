@@ -68,9 +68,13 @@ That setting declares a separate text-only space.
 - A segments-only call (`spaces: []`) returns those segments without reading
   any Blob or calling the provider. The engine stores them at once, so the
   caption and metadata are searchable by keyword while vectors are pending.
-- The manifest declares `max_segments: 512`: up to 256 text passages and one
-  segment per Blob Part (at most 256). A Version past that limit is refused
-  with `segmentation_limit` in both calls.
+- The image-enabled manifest declares `max_segments: 512` by default, with
+  up to 256 text passages and one segment per Blob Part (at most 256 parts).
+  It declares `max_segments: 1024` when `emit_joint_image_vector` is enabled
+  or `image_crop_mode` is `quads_70`. Joint mode adds one full-frame joint
+  segment per eligible image when editorial text is present. Quad mode adds
+  four crop segments per eligible image. A Version past its configured
+  segment limit is refused with `segmentation_limit` in both calls.
 - An embedding call reads each image from its reference: the engine sends the
   1024px preview, or the thumbnail when there is no preview, or else the original. It sends
   `{"type": "image_base64", "media_type", "data", "max_edge"}` inputs, at most
@@ -84,8 +88,8 @@ That setting declares a separate text-only space.
   `emit_joint_image_vector` adds a segment and changes the vector space. For
   that setting, choose a new `plugin_version`, regenerate and certify the
   manifest, then rebuild existing Corpora. The paired flag alone is an
-  execution setting and requires no rebuild. Deploy the server with `PAIRED_IMAGE_EMBEDDINGS=1` first and verify that
-  authenticated health reports `paired_embeddings: true` before enabling the
+  execution setting and requires no rebuild. Deploy the server with
+  `PAIRED_IMAGE_EMBEDDINGS=1` first and verify that authenticated health reports `paired_embeddings: true` before enabling the
   plugin flag. Both flags default off. For rollback, turn off the plugin flag
   before disabling the server route.
 - Image queries go to `base_url` too, never to a local CPU query encoder,
