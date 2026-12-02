@@ -916,7 +916,7 @@
         "thumbnail_ref": {
           "type": "integer",
           "minimum": 1,
-          "description": "Since Plugin API 0.28. A repeated stored thumbnail, identified by the one-based ordinal of an earlier inline thumbnail across all legs in this request's served transcript. References do not count toward the ordinal. It has the same meaning as repeating the inline thumbnail here."
+          "description": "Since Plugin API 0.28. Sent only when the manifest range excludes older Plugin API versions. A candidate with an attachment carries either thumbnail or thumbnail_ref. The reference stands for the thumbnail at the given one-based ordinal among earlier inline thumbnails across all legs in this request's served transcript."
         }
       }
     },
