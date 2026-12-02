@@ -27,9 +27,6 @@ func (s *Store) PresignPut(ctx context.Context, key string, size int64, digest, 
 	if sum, err := hex.DecodeString(digest); err != nil || len(sum) != 32 {
 		return "", nil, errors.New("invalid transfer checksum")
 	}
-	if ttl <= 0 {
-		ttl = 15 * time.Minute
-	}
 	signed, _, err := s.sign(ctx, stagingPrefix+key, ttl, sas.BlobPermissions{Create: true})
 	if err != nil {
 		return "", nil, err
@@ -46,13 +43,16 @@ func (s *Store) PresignGet(ctx context.Context, key string, ttl time.Duration) (
 }
 
 func (s *Store) sign(ctx context.Context, key string, ttl time.Duration, permissions sas.BlobPermissions) (string, time.Time, error) {
-	if key == "" || ttl <= 0 || ttl > 24*time.Hour {
+	if key == "" || ttl < time.Second || ttl > 24*time.Hour {
 		return "", time.Time{}, errors.New("invalid signed reference request")
 	}
 	expires := time.Now().UTC().Add(ttl).Truncate(time.Second)
 	credential, err := s.signingCredential(ctx, expires)
 	if err != nil {
 		return "", time.Time{}, err
+	}
+	if !time.Now().Before(expires) {
+		return "", time.Time{}, errors.New("signed reference expired during creation")
 	}
 	query, err := (sas.BlobSignatureValues{
 		Protocol: sas.ProtocolHTTPS, ExpiryTime: expires, Permissions: permissions.String(),

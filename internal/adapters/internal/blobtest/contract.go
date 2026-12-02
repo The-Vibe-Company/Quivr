@@ -25,7 +25,7 @@ type Store interface {
 	ListPrefix(context.Context, string) ([]string, error)
 }
 
-func Run(t *testing.T, store Store, client *http.Client) {
+func Run(t *testing.T, store Store, client *http.Client, stagingPrefix string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -66,8 +66,24 @@ func Run(t *testing.T, store Store, client *http.Client) {
 		t.Fatalf("prefix listing = %v, %v", keys, err)
 	}
 
+	keys, err = store.ListPrefix(ctx, prefix+"nonmatching/")
+	if err != nil || len(keys) != 0 {
+		t.Fatalf("nonmatching prefix listed %v: %v", keys, err)
+	}
+
 	t.Run("signed transfer", func(t *testing.T) {
 		key := prefix + "uploads/bytes + percent%"
+		t.Cleanup(func() {
+			cleanupKeys := []string{key}
+			if stagingPrefix != "" {
+				cleanupKeys = append(cleanupKeys, stagingPrefix+key)
+			}
+			for _, key := range cleanupKeys {
+				if err := store.Delete(context.Background(), key); err != nil {
+					t.Error(err)
+				}
+			}
+		})
 		mediaType := "text/plain"
 		url, headers, err := store.PresignPut(ctx, key, blob.Size, blob.SHA256, mediaType, time.Minute)
 		if err != nil {
@@ -77,11 +93,6 @@ func Run(t *testing.T, store Store, client *http.Client) {
 		if status/100 != 2 {
 			t.Fatalf("signed PUT returned HTTP %d", status)
 		}
-		t.Cleanup(func() {
-			if err := store.Delete(context.Background(), key); err != nil {
-				t.Error(err)
-			}
-		})
 		if err := store.Verify(ctx, key, blob.Size, corrupt.SHA256, mediaType); !errors.Is(err, uploads.ErrVerificationMismatch) {
 			t.Fatalf("wrong upload SHA-256 should fail verification, got %v", err)
 		}

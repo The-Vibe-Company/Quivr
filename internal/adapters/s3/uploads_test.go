@@ -44,7 +44,7 @@ func transferConfig(t *testing.T) store.Config {
 }
 
 func TestObjectStorageContract(t *testing.T) {
-	blobtest.Run(t, store.New(transferConfig(t)), &http.Client{Timeout: 5 * time.Second})
+	blobtest.Run(t, store.New(transferConfig(t)), &http.Client{Timeout: 5 * time.Second}, "")
 }
 
 // A connector attachment reaches storage only through a grant: a presigned PUT
@@ -100,7 +100,7 @@ func TestGrantedUploadsVerifyOnlyTheGrantedBytes(t *testing.T) {
 	if status := put(granted, data); status/100 != 2 {
 		t.Fatalf("valid upload: HTTP %d", status)
 	}
-	if err := blobs.Verify(ctx, granted, int64(len(data)), digest, "application/octet-stream"); err != nil {
+	if err := blobs.Verify(ctx, granted, int64(len(data)), digest, "application/pdf"); err != nil {
 		t.Fatalf("granted bytes did not verify: %v", err)
 	}
 	altered := bytes.Clone(data)
@@ -109,7 +109,7 @@ func TestGrantedUploadsVerifyOnlyTheGrantedBytes(t *testing.T) {
 	if status := put(other, altered); status != http.StatusBadRequest {
 		t.Fatalf("corrupted upload: HTTP %d, want 400 BadDigest", status)
 	}
-	if err := blobs.Verify(ctx, other, int64(len(data)), digest, "application/octet-stream"); err == nil {
+	if err := blobs.Verify(ctx, other, int64(len(data)), digest, "application/pdf"); err == nil {
 		t.Fatal("bytes other than the granted ones verified")
 	}
 	// A page of successfully uploaded items must not reread payloads to verify.
@@ -120,7 +120,7 @@ func TestGrantedUploadsVerifyOnlyTheGrantedBytes(t *testing.T) {
 		if status := put(key, data); status/100 != 2 {
 			t.Fatalf("page item %d upload: HTTP %d", i, status)
 		}
-		if err := blobs.Verify(ctx, key, int64(len(data)), digest, "application/octet-stream"); err != nil {
+		if err := blobs.Verify(ctx, key, int64(len(data)), digest, "application/pdf"); err != nil {
 			t.Fatalf("page item %d: %v", i, err)
 		}
 	}

@@ -22,11 +22,14 @@ func TestAzuriteObjectStorage(t *testing.T) {
 	if err := store.Bootstrap(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	t.Run("contract", func(t *testing.T) { blobtest.Run(t, store, client) })
+	t.Run("contract", func(t *testing.T) { blobtest.Run(t, store, client, stagingPrefix) })
 	t.Run("staged upload", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 		key := "organization/uploads/staged"
+		if _, _, err := store.PresignGet(ctx, key, 500*time.Millisecond); err == nil {
+			t.Fatal("subsecond lifetime should be rejected")
+		}
 		data := bytes.Repeat([]byte("a verified upload"), 128<<10)
 		digest := content.Hash(data)
 		size := int64(len(data))
