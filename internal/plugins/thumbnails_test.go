@@ -110,8 +110,8 @@ func TestRetrievalSessionReferencesRepeatedThumbnails(t *testing.T) {
 		wantInline int
 		wantRef    int
 	}{
-		{">=0.28.0 <0.29.0", 1, 1},
-		{">=0.27.0 <0.29.0", 3, 0},
+		{">=0.28.0 <0.29.0", 2, 1},
+		{">=0.27.0 <0.29.0", 4, 0},
 	} {
 		t.Run(tc.apiRange, func(t *testing.T) {
 			m := &plugins.Manifest{Compatibility: plugins.Compatibility{PluginAPI: tc.apiRange}}
@@ -138,7 +138,7 @@ func TestRetrievalSessionReferencesRepeatedThumbnails(t *testing.T) {
 				if !bytes.Equal(got, want) {
 					t.Fatalf("cached encoding differs: got %s, want %s", got, want)
 				}
-				inline += bytes.Count(got, []byte("/9j/2Q=="))
+				inline += bytes.Count(got, []byte(`"thumbnail":`))
 			}
 			served := session.Request().Served
 			earlier, later := served[1].Candidates[0], served[2].Candidates[0]
@@ -146,8 +146,11 @@ func TestRetrievalSessionReferencesRepeatedThumbnails(t *testing.T) {
 				t.Fatalf("wire contains %d inline copies and refs %d, %d, want %d copies and refs %d",
 					inline, earlier.ThumbnailRef, later.ThumbnailRef, tc.wantInline, tc.wantRef)
 			}
+			distinct := served[2].Candidates[1]
 			if earlier.SegmentID != "region" || earlier.Score != 0.6 ||
-				served[1].Candidates[1].ThumbnailRef != 0 || served[2].Candidates[1].Thumbnail == nil {
+				served[1].Candidates[1].ThumbnailRef != 0 ||
+				distinct.ThumbnailRef != 0 || distinct.Thumbnail == nil ||
+				!bytes.Equal(distinct.Thumbnail.Data, other.Thumbnail.Data) {
 				t.Fatalf("candidate transcript changed beyond duplicated thumbnails: %+v", served)
 			}
 		})

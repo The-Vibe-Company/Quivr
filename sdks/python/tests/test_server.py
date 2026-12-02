@@ -726,7 +726,8 @@ if __name__ == "__main__":
 
 class RetrievalThumbnailReferences(unittest.TestCase):
     def test_references_are_resolved_before_dispatch(self):
-        plugin = Plugin(REPO / "sdks/go/examples/fusion-retriever/quivr-plugin.yaml")
+        fixtures = REPO / "contracts/plugins/v0/fixtures"
+        plugin = Plugin(fixtures / "manifests/valid/retrieval-thumbnail-refs.json")
         seen = []
 
         @plugin.retrieval
@@ -734,7 +735,7 @@ class RetrievalThumbnailReferences(unittest.TestCase):
             seen.append(request.served[1].candidates[0])
             return {"ranking": {"hits": []}}
 
-        body = (REPO / "contracts/plugins/v0/fixtures/requests/retrieval/search-round-2-thumbnail-refs.json").read_bytes()
+        body = (fixtures / "requests/retrieval/search-round-2-thumbnail-refs.json").read_bytes()
         for payload, status in ((body, 200), (body.replace(b'"thumbnail_ref": 1', b'"thumbnail_ref": 2'), 400)):
             reply = plugin.handle("POST", "/v0/contributions/retrieval/search", payload)
             self.assertEqual(reply.status, status, reply.body)

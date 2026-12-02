@@ -168,30 +168,7 @@ func TestSDKRichRetrievalAndDeepCandidatePools(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	secret := []byte("01234567890123456789012345678901")
-	ring, err := json.Marshal(map[string]any{
-		"active": "k1",
-		"keys":   []map[string]any{{"id": "k1", "secret": base64.RawURLEncoding.EncodeToString(secret)}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv(quivrplugin.EnvSigningKeys, string(ring))
-	sign := func(body []byte) string {
-		now := time.Now().Unix()
-		sum := sha256.Sum256(body)
-		h, _ := json.Marshal(map[string]any{"alg": "HS256", "typ": "quivr-engine+jwt", "kid": "k1"})
-		c, _ := json.Marshal(map[string]any{
-			"aud": p.Manifest().ID, "plugin_id": p.Manifest().ID, "contribution": "retrieval",
-			"method": http.MethodPost, "target": "/v0/contributions/retrieval/search",
-			"iat": now, "exp": now + 30, "body_sha256": hex.EncodeToString(sum[:]),
-		})
-		enc := base64.RawURLEncoding.EncodeToString
-		input := enc(h) + "." + enc(c)
-		mac := hmac.New(sha256.New, secret)
-		_, _ = mac.Write([]byte(input))
-		return "Bearer " + input + "." + enc(mac.Sum(nil))
-	}
+	sign := signRetrievalRequests(t, p.Manifest().ID)
 	round1, err := os.ReadFile(root + "requests/retrieval/search-round-1.json")
 	if err != nil {
 		t.Fatal(err)
@@ -225,6 +202,34 @@ func TestSDKRichRetrievalAndDeepCandidatePools(t *testing.T) {
 	}
 }
 
+func signRetrievalRequests(t *testing.T, pluginID string) func([]byte) string {
+	t.Helper()
+	secret := []byte("01234567890123456789012345678901")
+	ring, err := json.Marshal(map[string]any{
+		"active": "k1",
+		"keys":   []map[string]any{{"id": "k1", "secret": base64.RawURLEncoding.EncodeToString(secret)}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv(quivrplugin.EnvSigningKeys, string(ring))
+	return func(body []byte) string {
+		now := time.Now().Unix()
+		sum := sha256.Sum256(body)
+		h, _ := json.Marshal(map[string]any{"alg": "HS256", "typ": "quivr-engine+jwt", "kid": "k1"})
+		c, _ := json.Marshal(map[string]any{
+			"aud": pluginID, "plugin_id": pluginID, "contribution": "retrieval",
+			"method": http.MethodPost, "target": "/v0/contributions/retrieval/search",
+			"iat": now, "exp": now + 30, "body_sha256": hex.EncodeToString(sum[:]),
+		})
+		enc := base64.RawURLEncoding.EncodeToString
+		input := enc(h) + "." + enc(c)
+		mac := hmac.New(sha256.New, secret)
+		_, _ = mac.Write([]byte(input))
+		return "Bearer " + input + "." + enc(mac.Sum(nil))
+	}
+}
+
 type thumbnailRecorder struct{ requests []*quivrplugin.SearchRequest }
 
 func (r *thumbnailRecorder) Search(_ context.Context, req *quivrplugin.SearchRequest) (*quivrplugin.SearchAnswer, error) {
@@ -233,7 +238,8 @@ func (r *thumbnailRecorder) Search(_ context.Context, req *quivrplugin.SearchReq
 }
 
 func TestSearchResolvesThumbnailReferencesBeforeDispatch(t *testing.T) {
-	p, err := quivrplugin.New("../examples/fusion-retriever/quivr-plugin.yaml")
+	const fixtures = "../../../contracts/plugins/v0/fixtures/"
+	p, err := quivrplugin.New(fixtures + "manifests/valid/retrieval-thumbnail-refs.json")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,10 +251,11 @@ func TestSearchResolvesThumbnailReferencesBeforeDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body, err := os.ReadFile("../../../contracts/plugins/v0/fixtures/requests/retrieval/search-round-2-thumbnail-refs.json")
+	body, err := os.ReadFile(fixtures + "requests/retrieval/search-round-2-thumbnail-refs.json")
 	if err != nil {
 		t.Fatal(err)
 	}
+	sign := signRetrievalRequests(t, p.Manifest().ID)
 	for _, tc := range []struct {
 		payload []byte
 		status  int
@@ -257,7 +264,9 @@ func TestSearchResolvesThumbnailReferencesBeforeDispatch(t *testing.T) {
 		{bytes.Replace(body, []byte(`"thumbnail_ref": 1`), []byte(`"thumbnail_ref": 2`), 1), http.StatusBadRequest},
 	} {
 		rec := httptest.NewRecorder()
-		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v0/contributions/retrieval/search", bytes.NewReader(tc.payload)))
+		req := httptest.NewRequest(http.MethodPost, "/v0/contributions/retrieval/search", bytes.NewReader(tc.payload))
+		req.Header.Set("Authorization", sign(tc.payload))
+		handler.ServeHTTP(rec, req)
 		if rec.Code != tc.status {
 			t.Fatalf("search answered %d %s, want %d", rec.Code, rec.Body, tc.status)
 		}

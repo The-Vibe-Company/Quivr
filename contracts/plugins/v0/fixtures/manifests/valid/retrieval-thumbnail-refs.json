@@ -1,0 +1,15 @@
+{
+  "id": "example.rerank",
+  "version": "1.0.0",
+  "compatibility": {
+    "engine": ">=0.1.0 <0.3.0",
+    "plugin_api": ">=0.28.0 <0.29.0"
+  },
+  "contributions": {
+    "retrieval": {
+      "profiles": {
+        "default": {"max_latency_ms": 500, "max_cost_cents": 0}
+      }
+    }
+  }
+}

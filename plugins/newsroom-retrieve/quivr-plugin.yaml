@@ -1,5 +1,5 @@
 id: newsroom.retrieve
-version: 0.5.0
+version: 0.6.0
 description: High-performance editorial hybrid and multimodal retrieval (Plugin API 0.28) supporting Text-to-Text, Text-to-Image, Image-to-Image, and mixed corpora with per-modality min-max calibration, visual query prefixing, rich candidate metadata, hydrated lead passages, deep candidate pools, optional HTTP cross-encoder reranking with pure-visual rank protection, inverted-pyramid aboutness signals, multi-view query expansion, and calibrated recall-band support.
 compatibility:
   engine: ">=0.1.0 <0.3.0"

@@ -3101,6 +3101,22 @@
       "description": "Plugin API 0.25 round 2 request whose image candidate's common_metadata carries persons, the people the photo shows."
     },
     {
+      "file": "manifests/valid/retrieval-thumbnail-refs.json",
+      "schema": "plugin-manifest.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "description": "A retrieval plugin accepting Plugin API 0.28 thumbnail references."
+    },
+    {
+      "file": "requests/retrieval/search-round-2-thumbnail-refs.json",
+      "schema": "retrieval-search-request.schema.json",
+      "valid": true,
+      "schema_valid": true,
+      "errors": [],
+      "description": "A round 2 request with one inline thumbnail and a later candidate referencing it."
+    },
+    {
       "file": "requests/retrieval/search-round-2-too-many-persons.json",
       "schema": "retrieval-search-request.schema.json",
       "valid": false,
