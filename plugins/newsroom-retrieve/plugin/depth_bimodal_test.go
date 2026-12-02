@@ -93,15 +93,15 @@ func TestJoint1520SingleRequestFailureFallsBackToStage1(t *testing.T) {
 func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 	for _, space := range []string{"logit", "prob"} {
 		for _, tc := range []struct {
-			name, settings                                string
+			name, settings, policy                        string
 			bandEnd                                       int
 			photoOnly, missingThumb, failure, expectEmpty bool
 			photoIntent, noBridge                         bool
 			saved                                         int
 		}{
 			{name: "mixed probe and partially covered extension"},
-			{name: "mixed probe and fully covered photo extension", photoIntent: true, saved: 7},
-			{name: "photo-only complete batch", photoOnly: true, saved: 12},
+			{name: "mixed probe and fully covered photo extension", policy: depthPolicyMapFast, photoIntent: true, saved: 7},
+			{name: "photo-only joint policy skips the complete batch", policy: depthPolicyJoint1520, photoOnly: true, saved: 12},
 			{name: "photo-only missing thumbnail", photoOnly: true, missingThumb: true},
 			{name: "recall band needs text", photoOnly: true, bandEnd: 18},
 			{name: "without affine bridge", photoOnly: true, noBridge: true, saved: 12},
@@ -126,12 +126,13 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 					if tc.failure {
 						mm.status = http.StatusServiceUnavailable
 					}
-					depthPolicy := depthPolicyJoint1520
-					if tc.photoIntent {
-						depthPolicy = depthPolicyMapFast
+					// The joint policy has no probe for a single-modality window.
+					policy := tc.policy
+					if policy == "" {
+						policy = depthPolicyJoint1520
 					}
 					extra := fmt.Sprintf(`,"rerank_multimodal_endpoint":%q,"rerank_depth_policy":%q,
-						"rerank_score_space":%q,"rerank_band_start":0,"rerank_band_end":%d`, mm.srv.URL, depthPolicy, space, tc.bandEnd)
+						"rerank_score_space":%q,"rerank_band_start":0,"rerank_band_end":%d`, mm.srv.URL, policy, space, tc.bandEnd)
 					if !tc.noBridge {
 						extra += `,"rerank_multimodal_scale":2`
 					}
