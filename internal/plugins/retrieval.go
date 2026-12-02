@@ -181,6 +181,8 @@ type CandidateRequest struct {
 	// this many image candidates of the request, best first (Plugin API 0.24).
 	// Zero, the default, attaches none.
 	Thumbnails int `json:"thumbnails,omitempty"`
+	// IncludeQueryImage asks for bounded bytes of the verified image query in the next round.
+	IncludeQueryImage bool `json:"include_query_image,omitempty"`
 }
 
 // Candidate thumbnail bounds (Plugin API 0.24): a request attaches at most
@@ -640,10 +642,11 @@ type SearchSpace struct {
 // image query has Modality image and the verified query Blob's BlobID, which
 // a near_vector request names as query_blob_id; Text is then empty.
 type SearchQuery struct {
-	Text     string `json:"text,omitempty"`
-	Mode     string `json:"mode"`
-	Modality string `json:"modality,omitempty"`
-	BlobID   string `json:"blob_id,omitempty"`
+	Text        string `json:"text,omitempty"`
+	Mode        string `json:"mode"`
+	Modality    string `json:"modality,omitempty"`
+	BlobID      string `json:"blob_id,omitempty"`
+	ImageBase64 []byte `json:"image_base64,omitempty"`
 }
 
 // SearchScope is what every candidate stays within.
@@ -772,6 +775,9 @@ func requestIssues(requests []CandidateRequest, request SearchRequest, m *Manife
 		if c.KeywordMatch != nil && !m.SupportsKeywordMatch() {
 			issues = append(issues, Issue{Code: CodeIncompatiblePluginAPI, Path: path + "/keyword_match",
 				Message: fmt.Sprintf("keyword_match requires a plugin_api range admitting only Plugin API %s or later", FeatureSince(FeatureKeywordMatch))})
+		}
+		if c.IncludeQueryImage && c.QueryBlobID == "" {
+			issues = append(issues, Issue{Code: CodeUnknownQueryBlob, Path: path + "/include_query_image", Message: "include_query_image requires query_blob_id"})
 		}
 		if c.QueryBlobID != "" && (request.Query.Modality != QueryModalityImage || c.QueryBlobID != request.Query.BlobID) {
 			issues = append(issues, Issue{Code: CodeUnknownQueryBlob, Path: path + "/query_blob_id",

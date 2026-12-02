@@ -551,6 +551,11 @@ configuration:
         enum: [preserve_rank, rerank_all, skip_rerank]
         default: rerank_all
         description: Deep cross-encoder policy for visual candidates. "preserve_rank" (opt-in) holds pure-visual image candidates at their pre-rerank rank slots while reranking text candidates around them; "rerank_all" reranks visual candidates alongside text within the configured rerank window (rerank_top_k plus any Recall Band); "skip_rerank" skips reranking when scope.modalities is ["image"] (Image-to-Image queries always skip text reranking).
+      rerank_image_query:
+        type: string
+        enum: ["off", image, image_caption]
+        default: "off"
+        description: Deep image-query-only reranking of the first ten EG2 results whose thumbnails are available. image compares pixels and image_caption also sends candidate captions. Requires a compatible engine and multimodal endpoint. Deploy both before enabling.
       rerank_multimodal_endpoint:
         type: string
         format: uri

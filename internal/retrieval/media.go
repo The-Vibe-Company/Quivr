@@ -140,6 +140,24 @@ func (s Service) verifyQueryBlob(ctx context.Context, org, blobID string) error 
 	return nil
 }
 
+// loadQueryImage returns only the verified, organization-scoped query Blob.
+// Oversize or unavailable bytes leave the image ranking on the Stage-1 path.
+func (s Service) loadQueryImage(ctx context.Context, org, blobID string) []byte {
+	if s.Content.BlobSource == nil || s.Content.Blobs == nil || blobID == "" {
+		return nil
+	}
+	verified, err := s.Content.BlobSource.VerifiedBlob(ctx, org, blobID)
+	if err != nil || !isImageMediaType(verified.MediaType) ||
+		verified.Blob.Size <= 0 || verified.Blob.Size > plugins.MaxCandidateThumbnailBytes {
+		return nil
+	}
+	data, err := s.Content.Blobs.Read(ctx, verified.Blob)
+	if err != nil || len(data) > plugins.MaxCandidateThumbnailBytes || thumbnailMediaType(data) == "" {
+		return nil
+	}
+	return data
+}
+
 func isImageMediaType(mediaType string) bool {
 	return strings.HasPrefix(strings.ToLower(mediaType), "image/")
 }

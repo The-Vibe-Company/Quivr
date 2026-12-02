@@ -135,6 +135,7 @@ type configuration struct {
 
 	// Multimodal (photo + caption) VLM reranking (opt-in: an empty endpoint
 	// disables it and leaves every request and score unchanged).
+	RerankImageQuery            string `json:"rerank_image_query"`
 	RerankMultimodalEndpoint    string `json:"rerank_multimodal_endpoint"`
 	RerankMultimodalTopK        int    `json:"rerank_multimodal_top_k"`
 	RerankMultimodalTimeoutMS   int    `json:"rerank_multimodal_timeout_ms"`
@@ -362,6 +363,11 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 			return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_endpoint must be an absolute HTTP(S) URL without embedded credentials or fragment")
 		}
 	}
+	switch cfg.RerankImageQuery {
+	case "", "off", "image", "image_caption":
+	default:
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_image_query must be off, image or image_caption")
+	}
 	if err := validateMultimodal(&cfg); err != nil {
 		return cfg, err
 	}
@@ -568,6 +574,9 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		if len(bundles) == 0 {
 			return quivrplugin.Rank(), nil
 		}
+		if imageQueryRerankActive(req, cfg) {
+			r.rerankImageQuery(ctx, req, cfg, bundles)
+		}
 		return rankTopBundles(bundles, req.Limit), nil
 	}
 
@@ -735,6 +744,11 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			return nil, quivrplugin.TerminalSearchError("missing_image_space", "image search requires a vector space supporting image queries")
 		}
 		k := clampK(cfg.DenseK, req.Limit)
+		includeQueryImage := imageQueryRerankActive(req, cfg)
+		thumbnails := 0
+		if includeQueryImage {
+			thumbnails = quivrplugin.MaxCandidateThumbnails
+		}
 		var filter *quivrplugin.CandidateFilter
 		if scopeAllowsImage(req.Scope.Modalities) {
 			filter = &quivrplugin.CandidateFilter{Modalities: []string{"image"}}
@@ -747,11 +761,13 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			specs = append(specs, namedRequest{
 				Name: legVisualDense,
 				Req: quivrplugin.CandidateRequest{
-					Primitive:   quivrplugin.PrimitiveNearVector,
-					QueryBlobID: req.Query.BlobID,
-					Space:       sp.ID,
-					K:           k,
-					Filter:      filter,
+					Primitive:         quivrplugin.PrimitiveNearVector,
+					QueryBlobID:       req.Query.BlobID,
+					IncludeQueryImage: includeQueryImage,
+					Thumbnails:        thumbnails,
+					Space:             sp.ID,
+					K:                 k,
+					Filter:            filter,
 				},
 			})
 		}

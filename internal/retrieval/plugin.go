@@ -470,6 +470,7 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 	})
 	// Narrow hydration to the requested scope as well as the caller's grants.
 	scope.Corpora = q.CorpusIDs
+	var queryImage []byte
 	sv := server{s: s, api: api, scope: scope, routes: routes, spaces: spaces, plan: plan, hydrated: map[string]hydratedCandidate{}, vectors: map[string][]float32{}, timing: timing, chain: chain, frames: frames, requestedProfile: out.Profile, localProfile: q.Profile, canFallback: canFallback}
 	for {
 		callerDone := parentCtx != nil && parentCtx.Err() != nil
@@ -497,6 +498,7 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 		}
 		phase := time.Now()
 		request := session.Request()
+		request.Query.ImageBase64 = queryImage
 		if !api.Speaks(plugins.FeatureCoverageSnapshots) {
 			request.Spaces = slices.Clone(request.Spaces)
 			for i := range request.Spaces {
@@ -581,6 +583,11 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 		if err != nil {
 			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, session.Round())
 			return out, s.unserved(ctx, m.ID, err, timing)
+		}
+		if queryImage == nil && slices.ContainsFunc(answer.Requests, func(r plugins.CandidateRequest) bool { return r.IncludeQueryImage }) {
+			phase := time.Now()
+			queryImage = s.loadQueryImage(ctx, scope.Organization, q.QueryBlobID)
+			timing.Hydration += time.Since(phase)
 		}
 		session.Serve(invocationID(), answer.Requests, served)
 	}

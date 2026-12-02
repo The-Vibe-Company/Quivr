@@ -64,10 +64,12 @@ func (s imageQuerySpaces) VectorSpaces(context.Context, string, string) (content
 // imageRanker ranks an image query by near_vector with the query Blob in
 // every served space that encodes images, as core.retrieve does.
 type imageRanker struct {
-	apiRange string
-	query    plugins.SearchQuery
-	asked    []plugins.CandidateRequest
-	offered  []string
+	apiRange          string
+	query             plugins.SearchQuery
+	asked             []plugins.CandidateRequest
+	offered           []string
+	includeQueryImage bool
+	queryImage        []byte
 	// space, when set, is the one space the ranker asks, offered or not.
 	space string
 }
@@ -96,12 +98,13 @@ func (r *imageRanker) Round(_ context.Context, q plugins.SearchRequest) ([]byte,
 		}
 		for _, sp := range q.Spaces {
 			if sp.Role == content.SpaceServed && slices.Contains(sp.QueryModalities, plugins.QueryModalityImage) {
-				reqs = append(reqs, plugins.CandidateRequest{Primitive: plugins.PrimitiveNearVector, QueryBlobID: q.Query.BlobID, Space: sp.ID, K: q.Limit})
+				reqs = append(reqs, plugins.CandidateRequest{Primitive: plugins.PrimitiveNearVector, QueryBlobID: q.Query.BlobID, Space: sp.ID, K: q.Limit, IncludeQueryImage: r.includeQueryImage})
 			}
 		}
 		r.asked = reqs
 		return answer(map[string]any{"requests": reqs})
 	}
+	r.queryImage = q.Query.ImageBase64
 	var hits []map[string]any
 	for _, s := range q.Served {
 		for _, c := range s.Candidates {
@@ -217,6 +220,39 @@ func newImageSearch(apiRange string, imageQueries bool) imageSearch {
 		}},
 	}
 	return imageSearch{svc: svc, ranker: ranker, baseline: baseline, encoder: encoder, events: events}
+}
+
+type queryImageBytes struct {
+	content.Blobs
+	data []byte
+}
+
+func (b queryImageBytes) Read(_ context.Context, blob content.Blob) ([]byte, error) {
+	if blob.Key != "uploads/query-img" {
+		return nil, errors.New("unexpected blob")
+	}
+	return b.data, nil
+}
+
+func TestVerifiedQueryImageIsAttachedOnlyOnRequest(t *testing.T) {
+	for _, include := range []bool{false, true} {
+		image := newImageSearch(">=0.23.0 <0.24.0", true)
+		image.ranker.includeQueryImage = include
+		jpeg := []byte{0xff, 0xd8, 0xff, 0xe0, 0, 0, 0, 0, 0, 0}
+		image.svc.Content.Blobs = queryImageBytes{data: jpeg}
+		_, err := image.svc.Search(t.Context(), searchScope,
+			retrieval.Request{QueryBlobID: "query-img", CorpusIDs: []string{"corpus"}, Mode: "hybrid", Limit: 5})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(image.ranker.query.ImageBase64) != 0 {
+			t.Fatal("the first round received query bytes before requesting them")
+		}
+		if (include && !slices.Equal(image.ranker.queryImage, jpeg)) ||
+			(!include && len(image.ranker.queryImage) != 0) {
+			t.Fatalf("second round bytes %x, opt-in %v", image.ranker.queryImage, include)
+		}
+	}
 }
 
 // An image query reaches a 0.23 ranker as query.modality image with the

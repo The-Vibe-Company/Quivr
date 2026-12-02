@@ -78,6 +78,13 @@
           "minLength": 1,
           "maxLength": 200,
           "description": "Since Plugin API 0.23. The verified query Blob of an image query; near_vector requests rank by it with query_blob_id."
+        },
+        "image_base64": {
+          "type": "string",
+          "contentEncoding": "base64",
+          "minLength": 1,
+          "maxLength": 349528,
+          "description": "Verified image-query bytes, up to 256 KiB decoded, supplied on request."
         }
       },
       "allOf": [
@@ -107,8 +114,9 @@
               "text"
             ],
             "not": {
-              "required": [
-                "blob_id"
+              "anyOf": [
+                {"required": ["blob_id"]},
+                {"required": ["image_base64"]}
               ]
             }
           }
@@ -504,6 +512,10 @@
           "type": "boolean",
           "default": false,
           "description": "Since Plugin API 0.21. When true, attach the record's opening lead passage (ordinal 0) to served candidates whose passage_ordinal is greater than 0."
+        },
+        "include_query_image": {
+          "type": "boolean",
+          "description": "Requests bounded bytes of query_blob_id in the next round."
         },
         "thumbnails": {
           "type": "integer",

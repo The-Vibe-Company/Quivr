@@ -28,7 +28,7 @@ import (
 // with the text /rerank call, which is unchanged and still scores every
 // document. The VLM's yes/no logit margins replace the text margins of those
 // photos before the shared confidence-gated blend; a VLM error or timeout keeps
-// the text margins (graceful fallback). Image-to-Image (Path A) never calls it.
+// the text margins (graceful fallback). Image queries use a separate opt-in reranking route.
 // The opt-in short-caption cascade knobs (image-only routing, image-only
 // bridge, VLM/text blend) are described in short_caption.go.
 const (
@@ -227,6 +227,7 @@ type multimodalDocument struct {
 // byte.
 type multimodalRequest struct {
 	Query                string               `json:"query"`
+	QueryImageBase64     []byte               `json:"query_image_base64,omitempty"`
 	Instruction          string               `json:"instruction"`
 	Documents            []multimodalDocument `json:"documents"`
 	RawScore             bool                 `json:"raw_score"`
@@ -303,7 +304,7 @@ func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration
 	if err != nil {
 		return nil, nil, errors.New("could not encode multimodal reranker request")
 	}
-	margins, modes, err := r.postMultimodal(ctx, cfg, body, len(photos))
+	margins, modes, err := r.postMultimodal(ctx, cfg, body, len(photos), false)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -320,7 +321,7 @@ func (r retriever) callMultimodalReranker(ctx context.Context, cfg configuration
 
 // postMultimodal sends one encoded request and decodes the n margins (logit
 // space) and, when every result reports one, the per-document scoring modes.
-func (r retriever) postMultimodal(ctx context.Context, cfg configuration, body []byte, n int) ([]float64, []string, error) {
+func (r retriever) postMultimodal(ctx context.Context, cfg configuration, body []byte, n int, imageQuery bool) ([]float64, []string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.RerankMultimodalEndpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, nil, errors.New("could not construct multimodal reranker request")
@@ -353,6 +354,11 @@ func (r retriever) postMultimodal(ctx context.Context, cfg configuration, body [
 	}
 	if len(raw) > maxRerankResponseBytes {
 		return nil, nil, errors.New("multimodal reranker response exceeds size limit")
+	}
+	if imageQuery {
+		if err := requireImageQueryScores(raw, n); err != nil {
+			return nil, nil, err
+		}
 	}
 	rs, err := decodeRerankScoresFull(raw, "tei", n)
 	if err != nil {

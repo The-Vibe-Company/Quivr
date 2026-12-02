@@ -1174,6 +1174,7 @@ class SearchRequestQuery(Model):
     mode: Literal["lexical", "semantic", "hybrid"]
     modality: Literal["text", "image"] | None = None
     blob_id: str | None = None
+    image_base64: str | None = None
 
 
 @dataclass(kw_only=True)
@@ -1258,6 +1259,7 @@ class CandidateRequest(Model):
     filter: CandidateRequestFilter | None = None
     group_by: Literal["record"] | None = None
     include_lead: bool | None = None
+    include_query_image: bool | None = None
     thumbnails: int | None = None
     profile: CandidateRequestProfile | None = None
 

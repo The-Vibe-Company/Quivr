@@ -589,6 +589,7 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `query.mode` | `lexical`, `semantic`, `hybrid` | yes | The mode the client asked for; a hint the plugin may follow. |
 | `query.modality` | `text`, `image` | no | Since Plugin API 0.23, sent only to a plugin whose plugin_api range admits only 0.23 or later. image is a search by a verified query Blob, named by blob_id; omitted, the query is text. |
 | `query.blob_id` | string | no | Since Plugin API 0.23. The verified query Blob of an image query; near_vector requests rank by it with query_blob_id. 1 to 200 characters. |
+| `query.image_base64` | string | no | Verified image-query bytes, up to 256 KiB decoded, supplied on request. 1 to 349528 characters. |
 | `limit` | integer | yes | Most hits the ranking may hold. 1 to 50. |
 | `scope` | object | yes | — |
 | `scope.corpus_ids` | array of string | yes | 1 to 16 items. |
@@ -634,6 +635,7 @@ Since Plugin API 0.7. One round of one search: the query, the scope, the profile
 | `served[].request.filter.exclude_region_labels` | array of string | no | Since Plugin API 0.24. Drop segments whose image region label is one of these; segments without a label, including those projected before region labels, are kept. A visual leg names localized crop labels here to rank whole images without crops crowding them out. 1 to 32 items. |
 | `served[].request.group_by` | `record` | no | record keeps the best candidate of each Record. |
 | `served[].request.include_lead` | boolean | no | Since Plugin API 0.21. When true, attach the record's opening lead passage (ordinal 0) to served candidates whose passage_ordinal is greater than 0. Default `false`. |
+| `served[].request.include_query_image` | boolean | no | Requests bounded bytes of query_blob_id in the next round. |
 | `served[].request.thumbnails` | integer | no | Since Plugin API 0.24. Attach the stored thumbnail (at most 256 KiB) of at most this many image candidates of this request, best first. Best effort: a candidate whose thumbnail is missing or unreadable is served without one. 0 to 30. Default `0`. |
 | `served[].request.profile` | object | no | — |
 | `served[].request.profile.name` | string | yes | Full plugin/profile name declared in requires. |

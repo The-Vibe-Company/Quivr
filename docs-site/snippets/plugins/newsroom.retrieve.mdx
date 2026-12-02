@@ -479,6 +479,17 @@ export const plugin = {
       "required": false
     },
     {
+      "key": "rerank_image_query",
+      "type": "string",
+      "required": false,
+      "allowedValues": [
+        "off",
+        "image",
+        "image_caption"
+      ],
+      "default": "off"
+    },
+    {
       "key": "rerank_instruction",
       "type": "string",
       "required": false,

@@ -53,6 +53,8 @@ type CandidateRequest struct {
 	// many image candidates of the request, best first (Plugin API 0.24, at
 	// most MaxCandidateThumbnails). Zero attaches none.
 	Thumbnails int `json:"thumbnails,omitempty"`
+	// IncludeQueryImage asks for bounded bytes of the verified image query in the next round.
+	IncludeQueryImage bool `json:"include_query_image,omitempty"`
 }
 
 // Candidate thumbnail bounds (Plugin API 0.24).
@@ -171,10 +173,11 @@ type SearchRequest struct {
 	// Query is the client's query. Since Plugin API 0.23 an image query has
 	// Modality image and BlobID, the verified query Blob, and may have no Text.
 	Query struct {
-		Text     string `json:"text,omitempty"`
-		Mode     string `json:"mode"`
-		Modality string `json:"modality,omitempty"`
-		BlobID   string `json:"blob_id,omitempty"`
+		Text        string `json:"text,omitempty"`
+		Mode        string `json:"mode"`
+		Modality    string `json:"modality,omitempty"`
+		BlobID      string `json:"blob_id,omitempty"`
+		ImageBase64 []byte `json:"image_base64,omitempty"`
 	} `json:"query"`
 	Limit int `json:"limit"`
 	Scope struct {
@@ -401,6 +404,9 @@ func multimodalRequestProblem(pluginAPI string, req *SearchRequest, c CandidateR
 	var modalities []string
 	if c.Filter != nil {
 		modalities = c.Filter.Modalities
+	}
+	if c.IncludeQueryImage && c.QueryBlobID == "" {
+		return "include_query_image requires query_blob_id"
 	}
 	if c.QueryBlobID == "" && len(modalities) == 0 {
 		return ""
