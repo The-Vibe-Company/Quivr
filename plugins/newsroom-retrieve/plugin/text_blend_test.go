@@ -27,6 +27,7 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 			config["soft_abstention"] = true
 			config["fast_photo_full_frame_rrf"] = true
 			config["deep_photo_vl_preserve_page"] = true
+			config["deep_photo_vl_tail_carz_floor"] = 20
 			config["deep_photo_vl_top_k"] = 2
 			config["rerank_ranking"] = "rerank_only"
 			articles := []quivrplugin.Candidate{
@@ -99,6 +100,11 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 					}
 					want := run(t, tc.query, "deep", text, map[string]any{"rerank_ranking": tc.mode, "rerank_weight": tc.weight})
 					got := run(t, tc.query, "deep", text, enabled)
+					withoutGate := maps.Clone(enabled)
+					withoutGate["deep_photo_vl_tail_carz_floor"] = nil
+					if control := run(t, tc.query, "deep", text, withoutGate); !reflect.DeepEqual(got, control) {
+						t.Fatalf("photo tail gate must preserve routed text Search, got %v, want %v", rankIDs(got), rankIDs(control))
+					}
 					if !reflect.DeepEqual(got, want) {
 						t.Fatalf("routed answer = %+v, want configured %s at %.2f: %+v", got, tc.mode, tc.weight, want)
 					}

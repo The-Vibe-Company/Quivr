@@ -39,6 +39,7 @@ func TestAllKnobsOnComposition(t *testing.T) {
 			config["fast_photo_full_frame_rrf"] = true
 			config["deep_photo_vl_top_k"] = 2
 			config["deep_photo_vl_preserve_page"] = true
+			config["deep_photo_vl_tail_carz_floor"] = 20
 			near := compositionText("T000", "A portrait of Lena Varga", "A portrait of Lena Varga at sunset, taken on the coast.", .95)
 			far := compositionText("T001", "", "Lena left the stage following three encores before Varga discussed the portrait at sunset.", .78)
 			junk := compositionText("T002", "Weather | Rail | Budget | Markets", "08:30 Weather\n09:15 Rail\n11:00 Budget\n14:00 Markets", .60)
@@ -94,6 +95,14 @@ func TestAllKnobsOnComposition(t *testing.T) {
 			}
 			if weak := compositionVLMPhotos(t, body); !maps.Equal(weak, map[int]bool{0: false, 1: true, 2: true, 3: false, 4: true}) {
 				t.Fatalf("expected weak captions only on the short and captionless photos, got flags by photo %v", weak)
+			}
+
+			withoutGate := maps.Clone(config)
+			delete(withoutGate, "deep_photo_vl_tail_carz_floor")
+			mixedControl := compositionSearch(t, query, "Lena Varga portrait sunset", "portrait sunset", 3,
+				"deep", limit, withoutGate, legs)
+			if !slices.Equal(deep.Ranking, mixedControl.Ranking) {
+				t.Fatalf("photo tail gate must preserve mixed Search, got %v, want %v", rankIDs(deep), rankIDs(mixedControl))
 			}
 
 			deepIDs := rankIDs(deep)

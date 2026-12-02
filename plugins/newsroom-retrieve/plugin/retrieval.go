@@ -44,14 +44,17 @@ type extraLeg struct {
 }
 
 type configuration struct {
-	DenseK                        int     `json:"dense_k"`
-	LexicalK                      int     `json:"lexical_k"`
-	IncludeLead                   *bool   `json:"include_lead"`
-	CleanLexicalQuery             bool    `json:"clean_lexical_query"`
-	Fusion                        string  `json:"fusion"`
-	FastPhotoFullFrameRRF         bool    `json:"fast_photo_full_frame_rrf"`
-	DeepPhotoVLTopK               int     `json:"deep_photo_vl_top_k"`
-	DeepPhotoVLPreservePage       bool    `json:"deep_photo_vl_preserve_page"`
+	DenseK            int    `json:"dense_k"`
+	LexicalK          int    `json:"lexical_k"`
+	IncludeLead       *bool  `json:"include_lead"`
+	CleanLexicalQuery bool   `json:"clean_lexical_query"`
+	Fusion            string `json:"fusion"`
+
+	FastPhotoFullFrameRRF    bool     `json:"fast_photo_full_frame_rrf"`
+	DeepPhotoVLTopK          int      `json:"deep_photo_vl_top_k"`
+	DeepPhotoVLPreservePage  bool     `json:"deep_photo_vl_preserve_page"`
+	DeepPhotoVLTailCARZFloor *float64 `json:"deep_photo_vl_tail_carz_floor"`
+
 	RRFK                          float64 `json:"rrf_k"`
 	DenseWeight                   float64 `json:"dense_weight"`
 	LexicalWeight                 float64 `json:"lexical_weight"`
@@ -405,6 +408,9 @@ func readConfig(raw json.RawMessage) (configuration, error) {
 	if cfg.DeepPhotoVLTopK < 0 || cfg.DeepPhotoVLTopK > quivrplugin.MaxCandidateThumbnails {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", fmt.Sprintf("deep_photo_vl_top_k must be between 0 and %d", quivrplugin.MaxCandidateThumbnails))
 	}
+	if floor := cfg.DeepPhotoVLTailCARZFloor; floor != nil && !(*floor >= 0 && *floor <= 20) {
+		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "deep_photo_vl_tail_carz_floor must be between 0 and 20")
+	}
 	if cfg.RerankVisualMode != "preserve_rank" && cfg.RerankVisualMode != "rerank_all" && cfg.RerankVisualMode != "skip_rerank" {
 		return cfg, quivrplugin.TerminalSearchError("invalid_configuration", "rerank_visual_mode must be \"preserve_rank\", \"rerank_all\", or \"skip_rerank\"")
 	}
@@ -700,12 +706,12 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		if abstention := deepAbstentionAnswer(ctx, req, cfg, bundles, rawVLM, softPage); abstention != nil {
 			return abstention, nil
 		}
-		return r.rerankDeepPhotoPool(ctx, req, cfg, started, photoPool, req.Limit)
+		return r.rerankDeepPhotoPool(ctx, req, cfg, started, photoPool, fullFrame, req.Limit)
 	}
 
 	control := finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage)
 	if len(photoPool) > 0 && len(control.Ranking) > 0 && !strings.HasSuffix(control.Ranking[0].Explanation, softAbstentionMarker) {
-		return r.rerankDeepPhotoPool(ctx, req, cfg, started, photoPool, len(control.Ranking))
+		return r.rerankDeepPhotoPool(ctx, req, cfg, started, photoPool, nil, len(control.Ranking))
 	}
 	return control, nil
 }

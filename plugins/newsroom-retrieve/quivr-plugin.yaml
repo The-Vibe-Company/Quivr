@@ -93,6 +93,11 @@ configuration:
         type: boolean
         default: false
         description: For deep_photo_vl_top_k searches that pass query-level abstention, return the requested page from the fusion pool. The VL window supplies the head order and the remaining hits keep their fusion order.
+      deep_photo_vl_tail_carz_floor:
+        type: number
+        minimum: 0
+        maximum: 20
+        description: Optional minimum full-frame dense CARZ z-score for hits beyond the VL window on preserved deep photo pages. Omit to keep the complete fusion tail.
       dense_weight:
         type: number
         minimum: 0
