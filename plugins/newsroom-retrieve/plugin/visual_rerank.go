@@ -588,6 +588,7 @@ func finalizeDeepResults(
 	bundles []*recordBundle,
 	rawVLM map[*recordBundle]float64,
 	pinned map[*recordBundle]bool,
+	pureVisual map[*recordBundle]float64,
 	fastPage []*recordBundle,
 	softPage *quivrplugin.SearchAnswer,
 ) *quivrplugin.SearchAnswer {
@@ -615,13 +616,23 @@ func finalizeDeepResults(
 	} else {
 		eligible = applyRelevanceCutoff(bundles, cfg)
 	}
-	return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, cfg.RelevanceFillMinPrefix), req.Limit)
+	minPrefix := max(1, cfg.RelevanceFillMinPrefix)
+	if cfg.RelevanceShortVisual && len(eligible) < minPrefix && len(fastPage) > 0 {
+		// The fast page is a snapshot owned by this search. Keep only hits
+		// with full-image dense evidence when bypassing the prefix gate.
+		fastPage = slices.DeleteFunc(fastPage, func(b *recordBundle) bool {
+			_, hasVisual := pureVisual[b]
+			return !hasVisual
+		})
+		minPrefix = 0
+	}
+	return rankTopBundles(fillShortDeepResults(eligible, fastPage, req.Limit, minPrefix), req.Limit)
 }
 
 // fillShortDeepResults keeps the eligible deep prefix and fills from the
-// returned fast page. Cutoff fill needs at least one surviving deep hit.
+// supplied fast-page hits in their original order.
 func fillShortDeepResults(eligible, fastPage []*recordBundle, limit, minPrefix int) []*recordBundle {
-	if len(eligible) < max(1, minPrefix) || len(eligible) >= limit || len(fastPage) == 0 {
+	if len(eligible) < minPrefix || len(eligible) >= limit || len(fastPage) == 0 {
 		return eligible
 	}
 	seen := make(map[*recordBundle]bool, len(eligible))
@@ -630,7 +641,10 @@ func fillShortDeepResults(eligible, fastPage []*recordBundle, limit, minPrefix i
 	}
 	// Deep scores on the fast-page records may differ from their fast order.
 	// Keep the appended scores at or below the previous hit's score.
-	ceiling := eligible[len(eligible)-1].FinalScore
+	ceiling := math.Inf(1)
+	if len(eligible) > 0 {
+		ceiling = eligible[len(eligible)-1].FinalScore
+	}
 	for _, b := range fastPage {
 		if seen[b] {
 			continue

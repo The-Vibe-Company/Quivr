@@ -460,6 +460,10 @@ configuration:
         maximum: 400
         default: 0
         description: Minimum number of surviving deep Records required for cutoff fill. 0 disables the prefix gate.
+      relevance_cutoff_fill_short_visual:
+        type: boolean
+        default: false
+        description: With relevance_cutoff_fill enabled, fill accepted pages below the minimum prefix, including a zero-length prefix, using fast-page hits with full-image dense evidence. Query abstention runs before fill.
       abstention_logit_floor:
         type: number
         minimum: -30

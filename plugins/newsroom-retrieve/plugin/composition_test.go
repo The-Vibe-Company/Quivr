@@ -181,9 +181,30 @@ func TestAllKnobsOnComposition(t *testing.T) {
 				})
 			}
 
+			t.Run("short-visual-fill", func(t *testing.T) {
+				options := map[string]any{"relevance_cutoff_fill": true, "relevance_fill_min_prefix": 7,
+					"soft_abstention": true}
+				before := run("deep", limit, options)
+				if !slices.Equal(before.Ranking, deep.Ranking) {
+					t.Fatalf("the omitted short-fill option must retain the minimum prefix, got %v", rankIDs(before))
+				}
+				options["relevance_cutoff_fill_short_visual"] = true
+				after := run("deep", limit, options)
+				if len(after.Ranking) != len(before.Ranking)+1 ||
+					!slices.Equal(after.Ranking[:len(before.Ranking)], before.Ranking) {
+					t.Fatalf("short fill must keep the whole reranked prefix and append one hit, got %v", rankIDs(after))
+				}
+				tail := after.Ranking[len(before.Ranking)]
+				if tail.SegmentID != "P004" || !strings.Contains(tail.Explanation, "cutoff_fill") ||
+					tail.Score > before.Ranking[len(before.Ranking)-1].Score {
+					t.Fatalf("expected only the remaining visual fast hit behind the prefix, got %+v", tail)
+				}
+			})
+
 			t.Run("pinned-abstention", func(t *testing.T) {
 				options := map[string]any{"soft_abstention": true, "relevance_cutoff_fill": true,
-					"rerank_visual_mode": "preserve_rank", "abstention_logit_floor": 10,
+					"relevance_cutoff_fill_short_visual": true,
+					"rerank_visual_mode":                 "preserve_rank", "abstention_logit_floor": 10,
 					"rerank_multimodal_rescue_floor": 2, "abstention_carz_floor": 20}
 				assertSoftAbstentionPage(t, run("default", 4, options), run("deep", 4, options), 4)
 			})
@@ -327,6 +348,9 @@ func testCompositionWorkShedding(t *testing.T, space string) {
 			tei := newSigmoidTEI(t, func(string) float64 { return 6 })
 			mm := newMMServer(t, func(photo int) float64 { return 1 - .1*float64(photo) })
 			config := compositionConfig(t, space, tei, mm)
+			config["relevance_cutoff_fill"] = true
+			config["relevance_cutoff_fill_short_visual"] = true
+			config["rerank_text_language_blend"] = true
 			config["rerank_top_k"] = 4 // one article, three reachable photos, and one photo outside the window
 			config["visual_reserve_k"] = 3
 			if route == "replace-text" {

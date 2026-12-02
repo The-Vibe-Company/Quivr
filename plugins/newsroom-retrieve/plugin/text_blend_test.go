@@ -80,7 +80,7 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 				}
 				return answer
 			}
-			enabled := map[string]any{"rerank_text_language_blend": true}
+			enabled := map[string]any{"rerank_text_language_blend": true, "relevance_cutoff_fill_short_visual": true}
 			text := []string{"text"}
 			for _, tc := range []struct {
 				name, query, mode string
@@ -110,6 +110,10 @@ func TestTextLanguageBlendThroughSearch(t *testing.T) {
 						t.Fatalf("cutoff fill must preserve the singleton prefix, got %+v", short.Ranking)
 					}
 					options["relevance_cutoff_fill"] = true
+					options["relevance_fill_min_prefix"] = 5
+					if got := run(t, tc.query, "deep", text, options); !slices.Equal(got.Ranking, short.Ranking) {
+						t.Fatalf("visual fill must leave the routed text prefix alone, got %v", rankIDs(got))
+					}
 					options["abstention_logit_floor"], options["abstention_carz_floor"] = 20, 20
 					assertSoftAbstentionPage(t, run(t, tc.query, "default", text, options),
 						run(t, tc.query, "deep", text, options), 3)

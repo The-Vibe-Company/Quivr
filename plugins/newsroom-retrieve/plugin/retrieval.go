@@ -131,6 +131,7 @@ type configuration struct {
 	RelevanceCutoffMinKeep int      `json:"relevance_cutoff_min_keep"`
 	RelevanceCutoffFill    bool     `json:"relevance_cutoff_fill"`
 	RelevanceFillMinPrefix int      `json:"relevance_fill_min_prefix"`
+	RelevanceShortVisual   bool     `json:"relevance_cutoff_fill_short_visual"`
 	TailDropGap            float64  `json:"tail_drop_gap"`
 
 	// Multimodal (photo + caption) VLM reranking (opt-in: an empty endpoint
@@ -643,7 +644,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 						pinned[b] = true
 					}
 				}
-				return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, pinned, fastPage, softPage), nil
+				return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, pinned, pureVisual, fastPage, softPage), nil
 			}
 		}
 
@@ -668,7 +669,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
 	}
 
-	return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage), nil
+	return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, pureVisual, fastPage, softPage), nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder

@@ -355,6 +355,7 @@ func TestRelevanceCutoffMinKeepZeroCanEmpty(t *testing.T) {
 func TestDeepCutoffFill(t *testing.T) {
 	const limit = 3
 	const fill = `,"relevance_cutoff_fill":true`
+	const shortFill = fill + `,"relevance_cutoff_fill_short_visual":true,"relevance_fill_min_prefix":5`
 	const soft = `,"soft_abstention":true`
 	for _, tc := range []struct {
 		name, layout, winner string
@@ -397,12 +398,19 @@ func TestDeepCutoffFill(t *testing.T) {
 				if got := rankIDs(run(poolRequest(tei.srv.URL, config+fill, tc.layout, tc.scope, limit))); !slices.Equal(got, want) {
 					t.Fatalf("deep hit followed by remaining fast candidates: got %v, want %v", got, want)
 				}
+				wantShort := want[:1]
+				if tc.name == "photo" {
+					wantShort = want
+				}
+				if got := rankIDs(run(poolRequest(tei.srv.URL, config+shortFill, tc.layout, tc.scope, limit))); !slices.Equal(got, wantShort) {
+					t.Fatalf("short fill with %s scope: got %v, want %v", tc.name, got, wantShort)
+				}
 
 				rejectAll := newSigmoidTEI(t, func(string) float64 { return -8 })
-				if got := run(poolRequest(rejectAll.srv.URL, config+fill, tc.layout, tc.scope, limit)); len(got.Ranking) != 0 {
+				if got := run(poolRequest(rejectAll.srv.URL, config+shortFill, tc.layout, tc.scope, limit)); len(got.Ranking) != 0 {
 					t.Fatalf("rejected query must still abstain with fill enabled, got %v", rankIDs(got))
 				}
-				got := run(poolRequest(rejectAll.srv.URL, config+fill+soft, tc.layout, tc.scope, limit))
+				got := run(poolRequest(rejectAll.srv.URL, config+shortFill+soft, tc.layout, tc.scope, limit))
 				assertSoftAbstentionPage(t, fastPage, got, limit)
 
 				// Every verdict clears abstention but falls below the relevance floor.
@@ -410,6 +418,13 @@ func TestDeepCutoffFill(t *testing.T) {
 				cutoffOnly := fmt.Sprintf(`,"rerank_score_space":%q,"relevance_floor":10,"relevance_cutoff_conf":0.6,"relevance_cutoff_min_keep":0,"abstention_logit_floor":0.5`, space)
 				if got := run(poolRequest(score.srv.URL, cutoffOnly+fill+soft, tc.layout, tc.scope, limit)); len(got.Ranking) != 0 {
 					t.Fatalf("a relevance cutoff without abstention must stay empty, got %v", rankIDs(got))
+				}
+				var wantEmptyPrefix []string
+				if tc.name == "photo" {
+					wantEmptyPrefix = rankIDs(fastPage)
+				}
+				if got := rankIDs(run(poolRequest(score.srv.URL, cutoffOnly+shortFill+soft, tc.layout, tc.scope, limit))); !slices.Equal(got, wantEmptyPrefix) {
+					t.Fatalf("empty accepted prefix with %s scope: got %v, want %v", tc.name, got, wantEmptyPrefix)
 				}
 			})
 		}
