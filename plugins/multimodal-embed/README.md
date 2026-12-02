@@ -14,6 +14,12 @@ appends `/embeddings` and validates the size of every returned vector. It
 passes the engine's `X-Quivr-Priority` header to the server so interactive
 and bulk work stay in separate batches.
 
+Set `"mark_ingestion_workload": true` in an OpenAI-format configuration and
+regenerate the manifest to mark document requests with
+`X-Quivr-Embedding-Workload: ingestion`. The marker defaults off and covers
+document text, full-frame images and crops. Query embeddings omit it. Enable
+search priority on the shared gateway before deploying this configuration.
+
 Deploy the [inference endpoint](../../deploy/modal/README.md) before starting
 the plugin. To move existing Corpora from the retired text-only owner, follow
 [the Corpus rebuild procedure](../../deploy/railway/hosted-embeddings.md).

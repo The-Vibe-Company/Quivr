@@ -31,16 +31,31 @@ import (
 
 // This test owns provider mapping; Contract Runner owns plugin protocol checks.
 func TestProviderModesAndUsage(t *testing.T) {
-	for _, format := range []string{"openai", "cohere"} {
-		t.Run(format, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, format, workloadConfig, wantWorkload string
+	}{
+		{"openai", "openai", "", ""},
+		{"openai with ingestion marker", "openai", `,"mark_ingestion_workload":true`, "ingestion"},
+		{"cohere", "cohere", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			fake := embedding.New()
-			var priorities []string
+			var priorities, workloads []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				priorities = append(priorities, r.Header.Get("X-Quivr-Priority"))
+				workloads = append(workloads, r.Header.Get("X-Quivr-Embedding-Workload"))
 				fake.ServeHTTP(w, r)
 			}))
 			defer server.Close()
+			format := tc.format
 			c := testConfig(format, server.URL+"/")
+			raw := []byte(fmt.Sprintf(`{"format":%q,"base_url":%q,"auth":"bearer","model":"test-model","dimensions":8%s}`,
+				format, server.URL, tc.workloadConfig))
+			parsed, err := parseConfiguration(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			c.MarkIngestionWorkload = parsed.MarkIngestionWorkload
 			if format == "cohere" {
 				c.Auth = "api-key"
 			}
@@ -70,6 +85,9 @@ func TestProviderModesAndUsage(t *testing.T) {
 			}
 			if !slices.Equal(priorities, wantPriorities) {
 				t.Fatalf("priority headers %q, want %q", priorities, wantPriorities)
+			}
+			if want := []string{tc.wantWorkload, ""}; !slices.Equal(workloads, want) {
+				t.Fatalf("workload headers %q, want %q", workloads, want)
 			}
 			if calls[0].Model != "test-model" || calls[0].Dimensions != 8 || calls[0].Auth != c.Auth || calls[1].Auth != c.Auth {
 				t.Fatalf("wrong model/dimension: %+v", calls)
@@ -440,7 +458,7 @@ func TestSpaceIdentityAndConfigurationBinding(t *testing.T) {
 	if len(declared.Secrets) != 1 || declared.Secrets[0].Name != "EMBED_API_KEY" || !declared.Secrets[0].Required {
 		t.Fatalf("provider-neutral credential declaration: %+v", declared.Secrets)
 	}
-	want := []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format", "paired_image_vision_reuse"}
+	want := []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format", "paired_image_vision_reuse", "mark_ingestion_workload"}
 	slices.Sort(want)
 	slices.Sort(declared.Configuration.ExecutionKeys)
 	if !slices.Equal(declared.Configuration.ExecutionKeys, want) {

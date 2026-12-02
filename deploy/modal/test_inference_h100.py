@@ -185,6 +185,7 @@ class DeployEnvTest(unittest.TestCase):
         'MM_ASPECT_INSTRUCTION': 'Check whether the named entity appears in the photo.',
         'MM_WEAK_CAPTION_IMAGE_ONLY': 'on',
         'MM_IMAGE_MAX_EDGE': '320',
+        'INFERENCE_PRIORITIZE_SEARCH': '1',
     }
 
     def test_core_overrides_reach_both_images(self):
@@ -219,6 +220,7 @@ class DeployEnvTest(unittest.TestCase):
             'MM_ASPECT_THETA': 'nan',
             'MM_ASPECT_INSTRUCTION': ' ',
             'MM_WEAK_CAPTION_IMAGE_ONLY': 'yes',
+            'INFERENCE_PRIORITIZE_SEARCH': 'yes',
         }.items():
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_entrypoint({key: value})
@@ -227,7 +229,9 @@ class DeployEnvTest(unittest.TestCase):
         with patch.dict(os.environ, clear=True):
             module, _ = load_entrypoint()
         self.assertEqual(module.DEPLOY_ENV['MM_IMAGE_MAX_EDGE'], '512')
-        self.assertFalse((self.CORE_OVERRIDES.keys() - {'MM_IMAGE_MAX_EDGE'}) & module.DEPLOY_ENV.keys())
+        self.assertEqual(module.DEPLOY_ENV['INFERENCE_PRIORITIZE_SEARCH'], '0')
+        self.assertFalse((self.CORE_OVERRIDES.keys() - {'MM_IMAGE_MAX_EDGE', 'INFERENCE_PRIORITIZE_SEARCH'})
+                         & module.DEPLOY_ENV.keys())
 
 
 class BucketingTest(unittest.TestCase):
@@ -658,10 +662,10 @@ class FakeBackend:
 
 class AppTestCase(unittest.IsolatedAsyncioTestCase):
     async def call(self, path, body=None, *, method='POST', backend=None, token=f'Bearer {TOKEN}', raw=None,
-                   headers=(), paired_embeddings=False):
+                   headers=(), paired_embeddings=False, prioritize_search=False):
         backend = backend or FakeBackend()
         app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev',
-                              paired_embeddings=paired_embeddings)
+                              paired_embeddings=paired_embeddings, prioritize_search=prioritize_search)
         messages = []
         payload = json.dumps(body).encode() if raw is None else raw
 
@@ -699,6 +703,12 @@ class EmbeddingsRouteTest(AppTestCase):
         self.assertEqual([row['embedding'] for row in answer['data']], [row for pair in pairs for row in pair])
         self.assertEqual([row['index'] for row in answer['data']], [0, 1, 2, 3])
         self.assertTrue(all(item['paired_full_frame'] for item in backend.calls[0][1]))
+        live = [(b'x-quivr-priority', b'live')]
+        for enabled, lane in ((False, Lane.L0), (True, Lane.L2)):
+            backend = FakeBackend(vectors=pairs)
+            status, ranked, _, _ = await self.json_call(
+                path, body, backend=backend, paired_embeddings=True, headers=live, prioritize_search=enabled)
+            self.assertEqual((status, ranked, backend.calls[0][2]), (200, answer, lane))
         status, _, _, _ = await self.json_call(path, self.body, backend=backend, paired_embeddings=True)
         self.assertEqual(status, 400)
         self.assertEqual(len(backend.calls), 1)
@@ -790,6 +800,22 @@ class EmbeddingsRouteTest(AppTestCase):
             '/v1/embeddings', {**self.body, 'priority': 'bulk'}, headers=[(b'x-quivr-priority', b'live')])
         self.assertEqual((status, body['error']['param']), (400, 'priority'))
         self.assertEqual(backend.calls, [])
+
+    async def test_search_priority_moves_only_live_ingestion_to_bulk(self):
+        mark = [(b'x-quivr-embedding-workload', b'ingestion')]
+        single = {**self.body, 'input': ['same text']}
+        for enabled, headers, priority, expected in (
+                (False, mark, 'live', Lane.L0),
+                (True, mark, 'live', Lane.L2),
+                (True, mark, 'async', Lane.L1),
+                (True, mark, 'bulk', Lane.L2),
+                (True, [], 'live', Lane.L0)):
+            with self.subTest(enabled=enabled, headers=headers, priority=priority):
+                status, _, _, backend = await self.json_call(
+                    '/v1/embeddings', {**single, 'priority': priority},
+                    headers=headers, prioritize_search=enabled)
+                self.assertEqual(status, 200)
+                self.assertEqual(backend.calls, [('embed', [{'type': 'text', 'text': 'same text'}], expected)])
 
     async def test_joint_items_keep_their_order_and_bulk_overflow_is_a_429(self):
         status, body, headers, _ = await self.json_call(

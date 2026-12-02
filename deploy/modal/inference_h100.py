@@ -134,6 +134,9 @@ MM_IMAGE_MAX_EDGE = core.mm_image_max_edge_from_env(os.environ)
 PAIRED_IMAGE_EMBEDDINGS = os.environ.get('PAIRED_IMAGE_EMBEDDINGS', '0')
 if PAIRED_IMAGE_EMBEDDINGS not in ('0', '1'):
     raise ValueError('PAIRED_IMAGE_EMBEDDINGS must be 0 or 1')
+PRIORITIZE_SEARCH = os.environ.get('INFERENCE_PRIORITIZE_SEARCH', '0')
+if PRIORITIZE_SEARCH not in ('0', '1'):
+    raise ValueError('INFERENCE_PRIORITIZE_SEARCH must be 0 or 1')
 MIN_CONTAINERS, MAX_CONTAINERS = core.validate_container_limits(
     int(os.environ.get('INFERENCE_MIN_CONTAINERS', '1')),
     int(os.environ.get('INFERENCE_MAX_CONTAINERS', '1')))
@@ -162,6 +165,7 @@ DEPLOY_ENV = {
     'MM_PREFIX_CACHE': MM_PREFIX_CACHE,
     'MM_IMAGE_MAX_EDGE': str(MM_IMAGE_MAX_EDGE),
     'PAIRED_IMAGE_EMBEDDINGS': PAIRED_IMAGE_EMBEDDINGS,
+    'INFERENCE_PRIORITIZE_SEARCH': PRIORITIZE_SEARCH,
     # Preserve raw overrides and let the core supply defaults for omitted keys.
     **{key: os.environ[key] for key in (
         'MM_ASPECT_VERIFY',
@@ -1551,4 +1555,5 @@ def web():
                            mm_reranker_model=MM_RERANKER_MODEL if MM_RERANKER_ENABLED else None,
                            mm_reranker_revision=MM_RERANKER_REVISION,
                            mm_image_max_edge=MM_IMAGE_MAX_EDGE,
-                           paired_embeddings=PAIRED_IMAGE_EMBEDDINGS == '1')
+                           paired_embeddings=PAIRED_IMAGE_EMBEDDINGS == '1',
+                           prioritize_search=PRIORITIZE_SEARCH == '1')
