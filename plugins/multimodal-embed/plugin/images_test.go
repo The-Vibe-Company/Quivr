@@ -573,6 +573,8 @@ func TestJointAndCropConfigurationOptIn(t *testing.T) {
 
 	// Validation rejects invalid values or image options when enable_images is false.
 	for _, bad := range []string{
+		`,"enable_images":true,"paired_image_vision_reuse":true`,
+		`,"enable_images":false,"emit_joint_image_vector":true,"paired_image_vision_reuse":true`,
 		`,"enable_images":false,"emit_joint_image_vector":true`,
 		`,"enable_images":false,"image_crop_mode":"quads_70"`,
 		`,"enable_images":false,"image_crop_mode":"none"`,

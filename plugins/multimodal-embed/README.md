@@ -77,7 +77,14 @@ That setting declares a separate text-only space.
   32 images and 11 MiB of images per request, to `base_url`; even with the
   longest joint text, the body stays under the service's 16 MiB limit. Within
   `batch_wait_ms`, requests of concurrent Versions of one Organization are
-  combined; image-only and joint image+text inputs never share a request.
+  combined. By default, pure-image and joint image+text inputs use separate
+  requests. With `paired_image_vision_reuse` enabled, an uncached full-frame
+  image and its uncached joint vector share one image input on
+  `/embeddings-paired`. Enable `emit_joint_image_vector` to use this option.
+  Deploy the server with `PAIRED_IMAGE_EMBEDDINGS=1` first and verify that
+  authenticated health reports `paired_embeddings: true` before enabling the
+  plugin flag. Both flags default off. For rollback, turn off the plugin flag
+  before disabling the server route.
 - Image queries go to `base_url` too, never to a local CPU query encoder,
   which is text-only.
 - Text passages and images share one space, so a text query cannot tell by
@@ -155,7 +162,8 @@ Existing Corpora must carry the new space before you serve it.
 
 Keep `plugin_id` and `plugin_version` unchanged when changing only
 `max_concurrent_requests`, `batch_size`, `max_batch_tokens`, `request_timeout_ms`,
-`call_budget_ms`, `batch_wait_ms`, `max_retries`, `encoding_format` or `tokenizer_processes`. Regenerate the manifest from
+`call_budget_ms`, `batch_wait_ms`, `max_retries`, `encoding_format`,
+`tokenizer_processes` or `paired_image_vision_reuse`. Regenerate the manifest from
 the new configuration, certify it and install the new registration. These keys
 are declared in `configuration.execution_keys`; Quivr keeps the active plan's
 exact ingestion recipe and derivation provenance. Existing documents keep serving,

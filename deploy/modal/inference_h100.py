@@ -141,6 +141,7 @@ core.validate_gpu_spec(GPU)
 MAX_BATCH_TOKENS = 12288  # reranker token budget per forward pass
 MAX_BATCH_SIZE = 32
 STATIC_PREFIX_CACHE_MAX = 8  # bounded LRU of static system+instruction KV caches per reranker
+EMBEDDING_VISION_INPUTS = ('pixel_values', 'image_position_ids')
 
 DEPLOY_ENV = {
     'RERANKER_MODEL': RERANKER_MODEL,
@@ -809,12 +810,19 @@ class Inference:
             return None
         return features
 
-    def _prepare_embedding_pair(self, payloads):
-        pure = self._preprocess('image', [item['image'] for item in payloads])
-        joint = self._preprocess('joint', self._embed_payloads('joint', payloads))
+    def _prepare_embedding_pair(self, payloads, preprocess):
+        import torch
+
+        pure = preprocess('image', [item['image'] for item in payloads])
+        joint = preprocess('joint', self._embed_payloads('joint', payloads))
         if pure is None or joint is None:
             raise RuntimeError('paired embeddings require direct multimodal preprocessing')
-        return pure, joint
+        for name in EMBEDDING_VISION_INPUTS:
+            left, right = pure[name], joint[name]
+            if (left.shape != right.shape or left.shape[0] != len(payloads)
+                    or left.dtype != right.dtype or not torch.equal(left, right)):
+                raise RuntimeError('paired image processor inputs differ')
+        return pure, {name: value for name, value in joint.items() if name not in EMBEDDING_VISION_INPUTS}
 
     def _prefetch_slice(self, modality, payloads):
         """CPU thread: preprocess and pin a queued embed slice while the GPU runs the previous one.
@@ -825,8 +833,9 @@ class Inference:
         """
         with self.preprocess_lock:
             if modality == 'paired':
-                return _pin_memory(self._prepare_embedding_pair(payloads))
-            features = self._preprocess(modality, self._embed_payloads(modality, payloads))
+                features = self._prepare_embedding_pair(payloads, self._preprocess)
+            else:
+                features = self._preprocess(modality, self._embed_payloads(modality, payloads))
         if features is None:
             raise LookupError('no prefetched features')  # inline path decides: encode() fallback
         return _pin_memory(features)
@@ -1200,22 +1209,12 @@ class Inference:
 
     def _embed_paired_slice(self, payloads, prepared):
         import numpy as np
-        import torch
         from types import SimpleNamespace
 
         if prepared is None:
-            with self.preprocess_lock:
-                prepared = self._prepare_embedding_pair(payloads)
-        pure, joint = prepared
-        vision_inputs = ('pixel_values', 'image_position_ids')
-        for name in vision_inputs:
-            left, right = pure[name], joint[name]
-            if (left.shape != right.shape or left.shape[0] != len(payloads)
-                    or left.dtype != right.dtype or not torch.equal(left, right)):
-                raise RuntimeError('paired image processor inputs differ')
-        pure = _to_cuda_bf16(pure)
-        joint = _to_cuda_bf16({name: value for name, value in joint.items() if name not in vision_inputs})
-        joint.update({name: pure[name] for name in vision_inputs})
+            prepared = self._prepare_embedding_pair(payloads, self._preprocess_inline)
+        pure, joint = _to_cuda_bf16(prepared)
+        joint.update({name: pure[name] for name in EMBEDDING_VISION_INPUTS})
 
         # All model forwards run on the single scheduler CUDA thread. Scope the
         # projected features and override to these two synchronous forwards.
