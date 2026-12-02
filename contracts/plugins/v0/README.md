@@ -911,6 +911,14 @@ The answer (`retrieval-search-response.schema.json`) is exactly one of:
 Either may carry `usage` (`paid_calls`, `cost_cents`) for this plugin's own
 calls. The same request must yield the same answer.
 
+**Candidate thumbnails.** When the manifest range excludes Plugin APIs older
+than 0.28, the engine can send `thumbnail_ref` on candidates whose thumbnail
+bytes and media type already appear inline. The reference is the one-based
+index among inline thumbnails in served leg and candidate order. References
+themselves do not advance the index. Each request carries its own transcript,
+so all references resolve within it. The Go and Python SDKs provide the
+resolved thumbnail to the handler. For older ranges, thumbnails remain inline.
+
 **Profile candidates.** A plugin speaking the `profile_candidates` feature can
 start from another plugin's ranking. Declare `requires` at the manifest root:
 

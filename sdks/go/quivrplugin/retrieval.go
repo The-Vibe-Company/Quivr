@@ -63,7 +63,8 @@ const (
 
 // CandidateThumbnail is the stored thumbnail of an image candidate (Plugin
 // API 0.24): an immutable JPEG, PNG or WebP of at most 512 px and
-// MaxCandidateThumbnailBytes, base64 on the wire.
+// MaxCandidateThumbnailBytes, base64 on the wire. Treat Data as read-only:
+// candidates with the same thumbnail can share its bytes.
 type CandidateThumbnail struct {
 	MediaType string `json:"media_type"`
 	Data      []byte `json:"data"`
@@ -319,7 +320,6 @@ func (req *SearchRequest) resolveThumbnailRefs() error {
 					return fmt.Errorf("thumbnail_ref %d must name an earlier inline thumbnail", ref)
 				}
 				thumbnail := *inline[ref-1]
-				thumbnail.Data = slices.Clone(thumbnail.Data)
 				candidate.Thumbnail, candidate.ThumbnailRef = &thumbnail, 0
 			} else if candidate.Thumbnail != nil {
 				inline = append(inline, candidate.Thumbnail)
