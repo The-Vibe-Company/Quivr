@@ -101,7 +101,7 @@ func TestProgressiveVLTextDedupThroughSearch(t *testing.T) {
 		}{
 			{name: "mixed probe and partially covered extension"},
 			{name: "mixed probe and fully covered photo extension", policy: depthPolicyMapFast, photoIntent: true, saved: 7},
-			{name: "photo-only joint policy skips the complete batch", policy: depthPolicyJoint1520, photoOnly: true, saved: 12},
+			{name: "photo-only map policy keeps the probe", policy: depthPolicyMapFast, photoOnly: true, saved: 2},
 			{name: "photo-only missing thumbnail", photoOnly: true, missingThumb: true},
 			{name: "recall band needs text", photoOnly: true, bandEnd: 18},
 			{name: "without affine bridge", photoOnly: true, noBridge: true, saved: 12},
