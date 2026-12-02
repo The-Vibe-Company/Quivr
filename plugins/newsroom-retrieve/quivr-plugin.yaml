@@ -202,6 +202,10 @@ configuration:
         minimum: 0
         maximum: 1
         default: 0.90
+      photo_vl_first:
+        type: boolean
+        default: false
+        description: For deep photo-only text queries using rerank_all, rank complete incumbent pages with image-only multimodal scores on a separate fused full-image, crop, joint and optional BM25 pool. Preserve incumbent abstentions and short pages.
       rerank_text_language_blend:
         type: boolean
         default: false

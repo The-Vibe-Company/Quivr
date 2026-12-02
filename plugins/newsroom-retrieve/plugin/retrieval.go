@@ -73,6 +73,7 @@ type configuration struct {
 	RerankScoreSpace              string  `json:"rerank_score_space"`
 	RerankRanking                 string  `json:"rerank_ranking"`
 	RerankTextLanguageBlend       bool    `json:"rerank_text_language_blend"`
+	PhotoVLFirst                  bool    `json:"photo_vl_first"`
 	RerankWeight                  float64 `json:"rerank_weight"`
 	RerankMaxDocChars             int     `json:"rerank_max_doc_chars"`
 	RerankTimeoutMS               int     `json:"rerank_timeout_ms"`
@@ -510,6 +511,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	specs, _ := round1Specs(req, cfg)
 	var denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate
 	extraByName := map[string]*extraLeg{}
+	var photoVLLegs map[string][]quivrplugin.Candidate
 	addExtra := func(name string, weight float64, cands []quivrplugin.Candidate) {
 		if weight <= 0 || len(cands) == 0 {
 			return
@@ -531,6 +533,11 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 			name = specs[s.RequestIndex].Name
 		}
 		switch name {
+		case legPhotoVLFull, legPhotoVLCrop, legPhotoVLJoint, legPhotoVLLex:
+			if photoVLLegs == nil {
+				photoVLLegs = make(map[string][]quivrplugin.Candidate)
+			}
+			photoVLLegs[name] = s.Candidates
 		case legDense:
 			denseUngrouped = append(denseUngrouped, s.Candidates...)
 		case legVisualDense:
@@ -666,9 +673,16 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 			rawVLM = rVLM
 		}
 		logDeepDecision(ctx, req, cfg, started, decision, meta, nil)
+		if meta.Fallback || meta.MultimodalFallback != "" || meta.PartialReason != "" {
+			photoVLLegs = nil
+		}
 	}
 
-	return finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage), nil
+	incumbent := finalizeDeepResults(ctx, req, cfg, bundles, rawVLM, nil, fastPage, softPage)
+	if len(photoVLLegs) > 0 {
+		return r.rankPhotoVLFirst(ctx, req, cfg, started, photoVLLegs, incumbent)
+	}
+	return incumbent, nil
 }
 
 // deepRerankActive reports whether Round 2 will run the deep cross-encoder
@@ -817,7 +831,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 				},
 			})
 		}
-		return specs, nil
+		return photoVLFirstSpecs(req, cfg, specs, imgSpaces, wantBM25), nil
 	}
 
 	// Path C (Text->Mixed) & Pure-Text Grand Champion path.
