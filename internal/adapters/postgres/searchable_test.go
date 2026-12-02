@@ -325,6 +325,7 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 	}
 	g.ID = generationID
 	var batch []content.Candidate
+	var versions []string
 	for i := range 150 {
 		key := "record-" + strconv.Itoa(i)
 		cmd := content.Command{Key: key, Source: content.Source{CorpusID: c.ID, Namespace: "adapter", RecordKey: key}, Content: content.Text{Kind: "text", Text: "Cost of " + key}}
@@ -356,8 +357,11 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 		}
 		if i%3 == 0 {
 			batch = append(batch, content.Candidate{SegmentID: seg.Segments[0].ID, GenerationID: g.ID})
+			versions = append(versions, work.VersionID)
 		}
 	}
+	mediaParts := map[int]string{0: "body", 1: "a-image"}
+	hotTables := []string{"segments", "segmentations", "record_versions", "records", "version_parts", "content_blobs", "projection_coverage", "corpora", "corpus_projection_routes", "accepted_revisions", "tombstones", "routing_coverage_gaps", "version_blob_parts"}
 	cfg := pool.Config().Copy()
 	cfg.MaxConns = 1
 	var plans []string
@@ -366,13 +370,23 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 		// A private copy of the hot tables gives every run genuinely empty
 		// statistics, independent of test order and autovacuum on public tables.
 		// LIKE retains the real indexes; no production hook or global tuning.
-		for _, table := range []string{"segments", "segmentations", "record_versions", "records", "version_parts", "content_blobs", "projection_coverage", "corpora", "corpus_projection_routes", "accepted_revisions", "tombstones", "routing_coverage_gaps"} {
+		for _, table := range hotTables {
 			if _, err := conn.Exec(ctx, "CREATE TEMP TABLE "+table+" (LIKE public."+table+" INCLUDING ALL); ANALYZE "+table); err != nil {
 				return err
 			}
 			if _, err := conn.Exec(ctx, "INSERT INTO pg_temp."+table+" SELECT * FROM public."+table+" WHERE organization=$1", org); err != nil {
 				return err
 			}
+		}
+		// Import unrelated media into the same Organization after ANALYZE.
+		// They must not be read once per hit merely to find that hit's Parts.
+		if _, err := conn.Exec(ctx, `INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
+ SELECT $1,'other-'||n,'image',md5(n::text),'image','image/jpeg',10,'img'
+ FROM generate_series(1,1500) n
+ UNION ALL SELECT $1,p.version_id,p.part_key,p.version_id||'-'||p.part_key,'source',p.media_type,10,'img'
+ FROM (VALUES ($2,'body','IMAGE/PNG'),($2,'a-image','image/jpeg'),
+              ($3,'a-image','image/png'),($3,'z-image','image/webp'),($3,'body','application/pdf')) p(version_id,part_key,media_type)`, org, versions[0], versions[1]); err != nil {
+			return err
 		}
 		_, err := conn.Exec(ctx, `LOAD 'auto_explain'; SET auto_explain.log_min_duration=0; SET auto_explain.log_analyze=on; SET auto_explain.log_buffers=on; SET auto_explain.log_format=json; SET auto_explain.log_level=notice`)
 		return err
@@ -386,7 +400,7 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 	// both choices. Repeat with current statistics so ANALYZE cannot regress it.
 	for _, statistics := range []string{"empty", "analyzed"} {
 		if statistics == "analyzed" {
-			if _, err = explained.Exec(ctx, `ANALYZE segments, segmentations, record_versions, records, version_parts, content_blobs, projection_coverage, corpora, corpus_projection_routes, accepted_revisions, tombstones, routing_coverage_gaps`); err != nil {
+			if _, err = explained.Exec(ctx, "ANALYZE "+strings.Join(hotTables, ", ")); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -400,6 +414,15 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 				found, err := reader.Hydrate(ctx, scope, batch)
 				if err != nil || len(found) != len(batch) {
 					t.Fatalf("%s/%s run %d: hydrated %d of %d candidates, %v", statistics, mode, run, len(found), len(batch), err)
+				}
+				for i, candidate := range batch {
+					h, exists := found[i]
+					if !exists || h.Segment.ID != candidate.SegmentID {
+						t.Fatalf("candidate %d (%s) hydrated as %s", i, candidate.SegmentID, h.Segment.ID)
+					}
+					if want := mediaParts[i]; (want == "" && h.Media != nil) || (want != "" && (h.Media == nil || h.Media.PartKey != want)) {
+						t.Fatalf("candidate %d (%s) media = %+v, want part %q", i, candidate.SegmentID, h.Media, want)
+					}
 				}
 				if len(plans) != 2 {
 					t.Fatalf("%s/%s run %d: %d statements reported, want one metadata lookup and one serving fence", statistics, mode, run, len(plans))
