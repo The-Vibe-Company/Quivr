@@ -110,6 +110,27 @@ func TestTwoModelPhotoGateSearch(t *testing.T) {
 				t.Fatalf("mixed route lost article/photo evidence or rescored empty captions: %+v, text pairs %d, VL calls %d",
 					mixed, tei.sent()-before, mm.calls())
 			}
+
+			req.Scope.Modalities = []string{"text"}
+			req.Round = 1
+			textPlans := search(req).Requests
+			if len(textPlans) != 1 {
+				t.Fatalf("expected the normal single text pool: %+v", textPlans)
+			}
+			req.Round = 2
+			req.Served = []quivrplugin.ServedRequest{{
+				Round: 1, RequestIndex: 0, Request: textPlans[0], Candidates: []quivrplugin.Candidate{article},
+			}}
+			before = tei.sent()
+			withFlag := search(req).Ranking
+			delete(config, "two_model_photo_visual_floor")
+			withoutFlag := search(req).Ranking
+			if len(withFlag) != 1 || !reflect.DeepEqual(withFlag, withoutFlag) ||
+				tei.sent()-before != 2 || mm.calls() != 0 {
+				t.Fatalf("pure text must keep the original 4B behavior: on=%+v off=%+v, text pairs %d, VL calls %d",
+					withFlag, withoutFlag, tei.sent()-before, mm.calls())
+			}
+
 		})
 	}
 }
