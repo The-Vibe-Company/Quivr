@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"testing"
@@ -87,4 +88,56 @@ func TestAzuriteObjectStorage(t *testing.T) {
 			t.Fatalf("verified object returned HTTP %d", status)
 		}
 	})
+	t.Run("cleanup preserves a newer staging generation", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		key := "organization/uploads/concurrent"
+		data := []byte("original upload")
+		replacement := []byte("new staged upload")
+		digest := content.Hash(data)
+		url, headers, err := store.PresignPut(ctx, key, int64(len(data)), digest, "text/plain", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stage := func(data []byte) {
+			t.Helper()
+			if status := blobtest.Request(t, ctx, client, http.MethodPut, url, headers, data, "", nil); status != http.StatusCreated {
+				t.Fatalf("staging PUT returned HTTP %d", status)
+			}
+		}
+		stage(data)
+		stagingKey := stagingPrefix + key
+		var replaced bool
+		racing, err := newStore(Config{Endpoint: store.service.URL(), Container: store.name}, emulatorCredential{}, testRoundTripper(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodDelete && !replaced {
+				replaced = true
+				if err := store.Delete(ctx, stagingKey); err != nil {
+					return nil, err
+				}
+				stage(replacement)
+			}
+			return client.Transport.RoundTrip(req)
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := racing.Verify(ctx, key, int64(len(data)), digest, "text/plain"); err != nil {
+			t.Fatal(err)
+		}
+		body, err := store.OpenVerified(ctx, content.Blob{Key: stagingKey, Size: int64(len(replacement)), SHA256: content.Hash(replacement)})
+		if err != nil {
+			t.Fatalf("newer staging generation disappeared: %v", err)
+		}
+		defer body.Close()
+		if !replaced {
+			t.Fatal("the verification cleanup never attempted deletion")
+		}
+		if _, err := io.Copy(io.Discard, body); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
+
+type testRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

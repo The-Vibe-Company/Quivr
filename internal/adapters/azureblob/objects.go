@@ -71,10 +71,15 @@ func (s *Store) delete(ctx context.Context, key string, options *blob.DeleteOpti
 	defer cancel()
 	s.recordCall(telemetry.OpDelete)
 	_, err := s.container.NewBlobClient(key).Delete(ctx, options)
-	if err != nil && !bloberror.HasCode(err, bloberror.BlobNotFound) {
+	switch {
+	case err == nil, bloberror.HasCode(err, bloberror.BlobNotFound):
+		return nil
+	case options != nil && bloberror.HasCode(err, bloberror.ConditionNotMet):
+		// A new generation has replaced the staging blob being cleaned up.
+		return nil
+	default:
 		return errors.New("Azure Blob delete failed")
 	}
-	return nil
 }
 
 // ListPrefix returns live keys matching prefix, including all pages.

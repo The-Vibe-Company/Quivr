@@ -173,7 +173,7 @@ func (s *Store) read(ctx context.Context, b content.Blob, limit int64) ([]byte, 
 	if b.Size < 0 || b.Size > limit {
 		return nil, errors.New("unsupported canonical object size")
 	}
-	stream, err := s.openVerified(ctx, b, "")
+	stream, _, err := s.openVerified(ctx, b, "")
 	if err != nil {
 		return nil, err
 	}
@@ -194,27 +194,28 @@ func (s *Store) OpenVerified(ctx context.Context, b content.Blob) (io.ReadCloser
 	if b.Size < 1 {
 		return nil, errors.New("unsupported object size")
 	}
-	return s.openVerified(ctx, b, "")
+	body, _, err := s.openVerified(ctx, b, "")
+	return body, err
 }
 
-func (s *Store) openVerified(ctx context.Context, b content.Blob, mediaType string) (io.ReadCloser, error) {
+func (s *Store) openVerified(ctx context.Context, b content.Blob, mediaType string) (io.ReadCloser, *azcore.ETag, error) {
 	ctx, cancel := context.WithTimeout(ctx, transferTimeout(b.Size))
 	obj, err := s.download(ctx, b.Key, nil)
 	if err != nil {
 		cancel()
-		return nil, err
+		return nil, nil, err
 	}
 	body := cancelOnClose{obj.Body, cancel}
 	if obj.ContentLength == nil || *obj.ContentLength != b.Size ||
 		(mediaType != "" && (obj.ContentType == nil || *obj.ContentType != mediaType)) {
 		body.Close()
-		return nil, content.ErrArtifactCorrupt
+		return nil, obj.ETag, content.ErrArtifactCorrupt
 	}
-	return content.VerifiedReader(body, b), nil
+	return content.VerifiedReader(body, b), obj.ETag, nil
 }
 
 func (s *Store) verifyStored(ctx context.Context, b content.Blob, mediaType string) error {
-	body, err := s.openVerified(ctx, b, mediaType)
+	body, _, err := s.openVerified(ctx, b, mediaType)
 	if err != nil {
 		return err
 	}

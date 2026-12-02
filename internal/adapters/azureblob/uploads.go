@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
@@ -102,19 +103,20 @@ func (s *Store) Verify(ctx context.Context, key string, size int64, digest, medi
 		return errors.New("invalid transfer expectation")
 	}
 	staged := content.Blob{Key: stagingPrefix + key, Size: size, SHA256: digest}
+	etag, promoteErr := s.promote(ctx, staged, key, mediaType)
 	defer func() {
-		if err != nil && !errors.Is(err, uploads.ErrVerificationMismatch) {
+		if etag == nil || (err != nil && !errors.Is(err, uploads.ErrVerificationMismatch)) {
 			return
 		}
 		cleanup := context.WithoutCancel(ctx)
 		if deleteErr := s.delete(cleanup, staged.Key, &blob.DeleteOptions{
-			DeleteSnapshots: ptr(blob.DeleteSnapshotsOptionTypeInclude),
+			DeleteSnapshots:  ptr(blob.DeleteSnapshotsOptionTypeInclude),
+			AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: etag}},
 		}); deleteErr != nil {
 			slog.WarnContext(cleanup, "could not delete Azure Blob upload staging", "event", "quivr.azureblob.staging_cleanup_failed", "error", deleteErr)
 		}
 	}()
 
-	promoteErr := s.promote(ctx, staged, key, mediaType)
 	if promoteErr == nil {
 		return nil
 	}
@@ -133,10 +135,10 @@ func (s *Store) Verify(ctx context.Context, key string, size int64, digest, medi
 	}
 }
 
-func (s *Store) promote(ctx context.Context, staged content.Blob, key, mediaType string) error {
-	source, err := s.openVerified(ctx, staged, mediaType)
+func (s *Store) promote(ctx context.Context, staged content.Blob, key, mediaType string) (*azcore.ETag, error) {
+	source, etag, err := s.openVerified(ctx, staged, mediaType)
 	if err != nil {
-		return err
+		return etag, err
 	}
 	defer source.Close()
 
@@ -150,5 +152,5 @@ func (s *Store) promote(ctx context.Context, staged content.Blob, key, mediaType
 		Metadata:         map[string]*string{"sha256": &staged.SHA256},
 		AccessConditions: createOnly(),
 	})
-	return err
+	return etag, err
 }
