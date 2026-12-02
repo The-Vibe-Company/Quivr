@@ -179,7 +179,8 @@ type configuration struct {
 	AbstentionCARZFloor  float64  `json:"abstention_carz_floor"`
 	SoftAbstention       bool     `json:"soft_abstention"`
 
-	TwoModelPhotoVisualFloor *float64 `json:"two_model_photo_visual_floor"`
+	TwoModelPhotoVisualFloor   *float64  `json:"two_model_photo_visual_floor"`
+	PhotoAbstentionCaptionBand []float64 `json:"photo_abstention_caption_band"`
 
 	// Query-focused text surrogates (opt-in).
 	RerankQuerySnippets  bool `json:"rerank_query_snippets"`
@@ -502,8 +503,10 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		return nil, err
 	}
 
-	if cfg.TwoModelPhotoVisualFloor != nil {
-		cfg.RerankMultimodalEndpoint = ""
+	if cfg.TwoModelPhotoVisualFloor != nil || cfg.PhotoAbstentionCaptionBand != nil {
+		if !cfg.captionPhotoGateActive(req) {
+			cfg.RerankMultimodalEndpoint = ""
+		}
 		if scopeAllowsImage(req.Scope.Modalities) && !isImageOnlyScope(req.Scope.Modalities) {
 			cfg.RerankVisualMode = "preserve_rank"
 		}
@@ -594,6 +597,9 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	bundles, denseForQPP, pureVisual := fuseAndScoreWithVisualDetailed(req, cfg, denseUngrouped, visualDense, lexicalFull, extras)
+	if cfg.captionPhotoGateActive(req) {
+		return r.rankWithPhotoAbstention(ctx, req, cfg, started, bundles, fullFrame, jointFrame, lexicalFull)
+	}
 	if cfg.deepPhotoGateActive(req) {
 		return r.rankDeepPhotos(ctx, req, cfg, started, bundles, denseForQPP, pureVisual, fullFrame, jointFrame, lexicalFull)
 	}
@@ -807,6 +813,11 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			var photoLegs []namedRequest
 			if cfg.fastPhotoFusionActive(req) || cfg.deepPhotoGateActive(req) {
 				photoLegs = cfg.fastPhotoLegs(visQuery, imgSpaces[0].ID, denseK)
+				if cfg.captionPhotoGateActive(req) {
+					for i := range photoLegs {
+						photoLegs[i].Req.Thumbnails = cfg.thumbnailsFor(req)
+					}
+				}
 				if len(imgSpaces)+len(photoLegs) > maxVisual {
 					photoLegs = nil
 				}

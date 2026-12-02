@@ -69,6 +69,9 @@ func (c configuration) thumbnailsFor(req *quivrplugin.SearchRequest) int {
 	if !c.multimodalEnabled() || !deepRerankActive(req, c) {
 		return 0
 	}
+	if c.captionPhotoGateActive(req) {
+		return 2 * photoAbstentionTopK
+	}
 	return c.RerankMultimodalTopK
 }
 

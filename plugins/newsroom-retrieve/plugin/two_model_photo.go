@@ -9,7 +9,8 @@ import (
 )
 
 func (c configuration) deepPhotoGateActive(req *quivrplugin.SearchRequest) bool {
-	return c.TwoModelPhotoVisualFloor != nil && isImageOnlyScope(req.Scope.Modalities) && deepRerankActive(req, c)
+	return (c.TwoModelPhotoVisualFloor != nil && isImageOnlyScope(req.Scope.Modalities) && deepRerankActive(req, c)) ||
+		c.captionPhotoGateActive(req)
 }
 
 func (r retriever) rankDeepPhotos(

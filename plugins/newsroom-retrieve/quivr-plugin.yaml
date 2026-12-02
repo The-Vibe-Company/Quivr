@@ -79,6 +79,15 @@ configuration:
         maximum: 500
         default: 20
         description: Rank constant for photo Records when fusion is asinh_rrf.
+      photo_abstention_caption_band:
+        type: array
+        minItems: 2
+        maxItems: 2
+        items:
+          type: number
+          minimum: -30
+          maximum: 30
+        description: Opt-in inclusive uncertainty interval in raw text reranker logits for deep photo-only text queries. Judge available captions on the first five photos in fusion order. If all are captionless or the best caption margin is inside the interval, judge those photos with the multimodal reranker. An accepted page preserves the full fusion order. Mutually exclusive with two_model_photo_visual_floor.
       two_model_photo_visual_floor:
         type: number
         minimum: 0

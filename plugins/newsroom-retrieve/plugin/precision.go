@@ -47,6 +47,14 @@ func validatePrecision(cfg *configuration) error {
 	if floor := cfg.TwoModelPhotoVisualFloor; floor != nil && !(*floor >= 0 && *floor <= 20) {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "two_model_photo_visual_floor must be between 0 and 20")
 	}
+	if band := cfg.PhotoAbstentionCaptionBand; band != nil {
+		if len(band) != 2 || band[0] < -30 || band[1] > 30 || band[0] > band[1] {
+			return quivrplugin.TerminalSearchError("invalid_configuration", "photo_abstention_caption_band requires two ordered logits between -30 and 30")
+		}
+		if cfg.TwoModelPhotoVisualFloor != nil {
+			return quivrplugin.TerminalSearchError("invalid_configuration", "photo_abstention_caption_band and two_model_photo_visual_floor are mutually exclusive")
+		}
+	}
 	if !(cfg.RerankMultimodalScale >= 0 && cfg.RerankMultimodalScale <= 10) ||
 		!(cfg.RerankMultimodalBias >= -30 && cfg.RerankMultimodalBias <= 30) {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_scale must be between 0 and 10 and rerank_multimodal_bias between -30 and 30")
