@@ -42,7 +42,7 @@ Use representative document sizes and formats. Measure searchable documents per 
 <Step title="Send historical work to bulk">
 Before creating a bulk connector, verify that a worker serves the `bulk` queue and the shared inference endpoint honors the bulk priority header. Then set `"work_queue": "bulk"` at the top level when you [create a connector instance](../guides/connect-a-source.mdx#create-an-instance).
 
-With the first-party multimodal embedder and shared inference scheduler, scheduled ingestion passes that class through to document embedding as `X-Quivr-Priority: bulk`. Query embeddings still use interactive priority on the same inference endpoint. Omitting `work_queue` selects live for scheduled collection, and push deliveries use live. Compare both search latency and time to finish enrichment because the queues still share compute and storage.
+With the first-party multimodal embedder and shared inference scheduler, scheduled ingestion passes that class through to document embedding as `X-Quivr-Priority: bulk`. Query embeddings sent to that endpoint use interactive priority. If `QUIVR_HOSTED_QUERY_URL` is configured, the embedder routes text queries to the loopback encoder. Omitting `work_queue` selects live for scheduled collection, and push deliveries use live. Compare both search latency and time to finish enrichment because the queues still share compute and storage.
 
 Keep separate live workers. Finish intended embedding and passage configuration changes early so you can limit [rebuilds](../operate/vector-model.mdx#rebuild-a-collection).
 </Step>
