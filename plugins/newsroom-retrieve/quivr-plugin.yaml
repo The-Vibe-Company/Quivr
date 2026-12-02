@@ -79,6 +79,10 @@ configuration:
         maximum: 500
         default: 20
         description: Rank constant for photo Records when fusion is asinh_rrf.
+      fast_photo_full_frame_rrf:
+        type: boolean
+        default: false
+        description: Experimentally reserve full-frame and joint pools for fast photo-only text queries and fuse them with caption BM25 and the incumbent order. Short captions contribute one quarter of the usual BM25 weight. Image queries and deep search retain their existing routes.
       dense_weight:
         type: number
         minimum: 0
