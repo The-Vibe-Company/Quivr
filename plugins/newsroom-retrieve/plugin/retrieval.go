@@ -499,6 +499,11 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		return nil, err
 	}
 
+	if cfg.fastPhotoFusionActive(req) && len(textToImageSpaces(req)) > 1 {
+		return nil, quivrplugin.TerminalSearchError("fast_photo_multiple_spaces",
+			"fast_photo_full_frame_rrf supports one eligible image space per search; disable the flag or search one image space")
+	}
+
 	if req.Round == 1 {
 		reqs, err := buildRound1Requests(req, cfg)
 		if err != nil {
@@ -509,7 +514,7 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 
 	specs, _ := round1Specs(req, cfg)
 	var denseUngrouped, visualDense, lexicalFull []quivrplugin.Candidate
-	var fullFrames, jointFrames [][]quivrplugin.Candidate
+	var fullFrame, jointFrame []quivrplugin.Candidate
 	extraByName := map[string]*extraLeg{}
 	addExtra := func(name string, weight float64, cands []quivrplugin.Candidate) {
 		if weight <= 0 || len(cands) == 0 {
@@ -537,13 +542,9 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 		case legVisualDense:
 			visualDense = append(visualDense, s.Candidates...)
 		case legFastPhotoFull:
-			if len(s.Candidates) > 0 {
-				fullFrames = append(fullFrames, s.Candidates)
-			}
+			fullFrame = append(fullFrame, s.Candidates...)
 		case legFastPhotoJoint:
-			if len(s.Candidates) > 0 {
-				jointFrames = append(jointFrames, s.Candidates)
-			}
+			jointFrame = append(jointFrame, s.Candidates...)
 		case legLexical:
 			lexicalFull = s.Candidates
 		case legDenseView:
@@ -588,8 +589,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	}
 
 	bundles, denseForQPP, pureVisual := fuseAndScoreWithVisualDetailed(req, cfg, denseUngrouped, visualDense, lexicalFull, extras)
-	if cfg.fastPhotoFusionActive(req) && len(fullFrames) > 0 {
-		return rankTopBundles(fuseFastPhoto(bundles, fullFrames, jointFrames, lexicalFull), req.Limit), nil
+	if cfg.fastPhotoFusionActive(req) && len(fullFrame) > 0 {
+		return rankTopBundles(fuseFastPhoto(bundles, fullFrame, jointFrame, lexicalFull), req.Limit), nil
 	}
 	if len(bundles) == 0 {
 		return quivrplugin.Rank(), nil
@@ -600,8 +601,8 @@ func (r retriever) Search(ctx context.Context, req *quivrplugin.SearchRequest) (
 	var softPage *quivrplugin.SearchAnswer
 	if deepRerankActive(req, cfg) {
 		if cfg.RelevanceCutoffFill && req.Limit > 0 {
-			// Snapshot the deep request's stage-one page before reranking.
-			// Fast-only fusion uses a separate candidate plan.
+			// Fast has no reranker scores for abstention or the relevance floor.
+			// Snapshot the same fused page fast returns before deep reorders it.
 			fastPage = slices.Clone(resultPage(bundles, req.Limit))
 		}
 		if cfg.SoftAbstention {
@@ -794,6 +795,13 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 			if wantBM25 {
 				maxVisual = maxRequests - 1
 			}
+			var photoLegs []namedRequest
+			if cfg.fastPhotoFusionActive(req) {
+				photoLegs = cfg.fastPhotoLegs(visQuery, imgSpaces[0].ID, denseK)
+				if len(imgSpaces)+len(photoLegs) > maxVisual {
+					photoLegs = nil
+				}
+			}
 			for _, sp := range imgSpaces {
 				if len(specs) >= maxVisual {
 					break
@@ -810,9 +818,7 @@ func round1Specs(req *quivrplugin.SearchRequest, cfg configuration) ([]namedRequ
 					},
 				})
 			}
-			if cfg.fastPhotoFusionActive(req) {
-				specs = append(specs, cfg.fastPhotoLegs(visQuery, imgSpaces, denseK, maxVisual-len(specs))...)
-			}
+			specs = append(specs, photoLegs...)
 		}
 		if wantBM25 {
 			lexQuery := req.Query.Text

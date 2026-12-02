@@ -24,21 +24,11 @@ func (c configuration) fastPhotoFusionActive(req *quivrplugin.SearchRequest) boo
 
 // Reserve one grouped pool per region so joint hits cannot crowd full-frame
 // hits out of the visual candidate window. Keep unlabeled legacy full frames.
-func (c configuration) fastPhotoLegs(query string, spaces []quivrplugin.SearchSpace, k, budget int) []namedRequest {
+func (c configuration) fastPhotoLegs(query, space string, k int) []namedRequest {
 	if len(c.VisualRegions) > 0 && !slices.Contains(c.VisualRegions, "visual_full") {
 		return nil
 	}
-	wantJoint := len(c.VisualRegions) == 0 || slices.Contains(c.VisualRegions, "joint")
-	legsPerSpace := 1
-	if wantJoint {
-		legsPerSpace++
-	}
-	count := len(spaces) * legsPerSpace
-	// Keep the incumbent plan when the request budget cannot cover every space.
-	if count > budget {
-		return nil
-	}
-	leg := func(space, name string, labels ...string) namedRequest {
+	leg := func(name string, labels ...string) namedRequest {
 		return namedRequest{Name: name, Req: quivrplugin.CandidateRequest{
 			Primitive: quivrplugin.PrimitiveNearVector,
 			QueryText: query,
@@ -51,18 +41,15 @@ func (c configuration) fastPhotoLegs(query string, spaces []quivrplugin.SearchSp
 			},
 		}}
 	}
-	result := make([]namedRequest, 0, count)
-	for _, space := range spaces {
-		result = append(result, leg(space.ID, legFastPhotoFull, "visual_full", ""))
-		if wantJoint {
-			result = append(result, leg(space.ID, legFastPhotoJoint, "joint"))
-		}
+	result := []namedRequest{leg(legFastPhotoFull, "visual_full", "")}
+	if len(c.VisualRegions) == 0 || slices.Contains(c.VisualRegions, "joint") {
+		result = append(result, leg(legFastPhotoJoint, "joint"))
 	}
 	return result
 }
 
-func fuseFastPhoto(prior []*recordBundle, full, joint [][]quivrplugin.Candidate, lexical []quivrplugin.Candidate) []*recordBundle {
-	byRecord := make(map[string]*recordBundle, len(prior))
+func fuseFastPhoto(prior []*recordBundle, full, joint, lexical []quivrplugin.Candidate) []*recordBundle {
+	byRecord := make(map[string]*recordBundle, len(prior)+len(full)+len(joint))
 	for _, bundle := range prior {
 		bundle.FinalScore = 0
 		byRecord[bundle.RecordID] = bundle
@@ -83,15 +70,8 @@ func fuseFastPhoto(prior []*recordBundle, full, joint [][]quivrplugin.Candidate,
 			bundle.FinalScore += contribution
 		}
 	}
-	// Rank each space independently. Split the weight across the nonempty
-	// pools so their total weight stays bounded when more spaces are served.
-	addRegionPools := func(pools [][]quivrplugin.Candidate, weight float64) {
-		for _, pool := range pools {
-			addLeg(pool, weight/float64(len(pools)), false)
-		}
-	}
-	addRegionPools(full, 1)
-	addRegionPools(joint, 0.45)
+	addLeg(full, 1, false)
+	addLeg(joint, 0.45, false)
 	addLeg(lexical, 0.60, true)
 	for rank, bundle := range prior {
 		bundle.FinalScore += 0.75 / (fastPhotoRRFK + float64(rank+1))

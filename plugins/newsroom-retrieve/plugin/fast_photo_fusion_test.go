@@ -1,6 +1,7 @@
 package plugin
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -82,52 +83,20 @@ func testFastPhotoFullFrameRRFSearch(t *testing.T, space string) {
 		second := multi.Spaces[0]
 		second.ID = "second"
 		multi.Spaces = append(slices.Clone(multi.Spaces), second)
-		requests := enabled(t, multi).Requests
-		if len(requests) != 7 {
-			t.Fatalf("two image spaces and caption BM25 need seven requests, got %+v", requests)
+		baseline := control(t, multi).Requests
+		if len(baseline) != 3 || baseline[1].Space != second.ID {
+			t.Fatalf("flag omitted should still search both spaces and request caption BM25, got %+v", baseline)
 		}
-		for _, pool := range []struct {
-			index  int
-			space  string
-			labels []string
-		}{
-			{2, "served", []string{"visual_full", ""}},
-			{3, "served", []string{"joint"}},
-			{4, "second", []string{"visual_full", ""}},
-			{5, "second", []string{"joint"}},
-		} {
-			leg := requests[pool.index]
-			if leg.Space != pool.space || leg.GroupBy != "record" || leg.Filter == nil ||
-				!slices.Equal(leg.Filter.RegionLabels, pool.labels) {
-				t.Fatalf("request %d got %+v, want grouped %v in %s", pool.index, leg, pool.labels, pool.space)
-			}
-		}
-		first := quivrplugin.Candidate{RecordID: "photo-z", SegmentID: "photo-z:full", Modality: "image", Score: .9}
-		secondHit := quivrplugin.Candidate{RecordID: "photo-a", SegmentID: "photo-a:full", Modality: "image", Score: .5}
-		multi.Round = 2
-		multi.Served = []quivrplugin.ServedRequest{
-			{Round: 1, RequestIndex: 2, Request: requests[2], Candidates: []quivrplugin.Candidate{first}},
-			{Round: 1, RequestIndex: 4, Request: requests[4], Candidates: []quivrplugin.Candidate{secondHit}},
-		}
-		hits := enabled(t, multi).Ranking
-		if len(hits) != 2 || hits[0].SegmentID != secondHit.SegmentID || hits[1].SegmentID != first.SegmentID ||
-			hits[0].Score != hits[1].Score || !strings.Contains(hits[0].Explanation, "fast_photo_full_frame_rrf") {
-			t.Fatalf("top full frames from both spaces should tie regardless of raw scores, got %+v", hits)
-		}
-	})
 
-	t.Run("image space budget", func(t *testing.T) {
-		multi := req
-		multi.Spaces = slices.Clone(req.Spaces)
-		for _, id := range []string{"second", "third"} {
-			space := multi.Spaces[0]
-			space.ID = id
-			multi.Spaces = append(multi.Spaces, space)
-		}
-		base := control(t, multi).Requests
-		got := enabled(t, multi).Requests
-		if len(base) != 4 || !reflect.DeepEqual(got, base) {
-			t.Fatalf("search should keep all three incumbent visual legs and BM25 if the full plan exceeds the budget, got %+v", got)
+		multi.Configuration = []byte("{" + config + `,"fast_photo_full_frame_rrf":true}`)
+		for _, round := range []int{1, 2} {
+			multi.Round = round
+			answer, err := retriever.Search(t.Context(), &multi)
+			var failure *quivrplugin.SearchError
+			if answer != nil || !errors.As(err, &failure) || failure.Retryable ||
+				failure.Code != "fast_photo_multiple_spaces" || !strings.Contains(failure.Message, "disable the flag") {
+				t.Fatalf("round %d should reject multi-space activation with an actionable terminal error, got %+v, %v", round, answer, err)
+			}
 		}
 	})
 
