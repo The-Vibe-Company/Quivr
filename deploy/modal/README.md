@@ -93,6 +93,8 @@ For shared search and ingestion traffic, deploy the gateway with
 from the live lane to the existing bulk lane. Search reranking and unmarked live
 query embeddings stay in the interactive lane. Bulk work keeps its existing
 queue cap, bounded slices and starvation promotion.
+To serve paired vectors, also set `PAIRED_IMAGE_EMBEDDINGS=1` on the gateway
+before enabling the plugin's `paired_image_vision_reuse` option.
 
 Deploy the gateway first, then generate and deploy a `multimodal.embed`
 manifest with `"mark_ingestion_workload": true` to also identify document text

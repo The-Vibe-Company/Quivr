@@ -176,7 +176,7 @@ Existing Corpora must carry the new space before you serve it.
 Keep `plugin_id` and `plugin_version` unchanged when changing only
 `max_concurrent_requests`, `batch_size`, `max_batch_tokens`, `request_timeout_ms`,
 `call_budget_ms`, `batch_wait_ms`, `max_retries`, `encoding_format`,
-`tokenizer_processes` or `paired_image_vision_reuse`. Regenerate the manifest from
+`tokenizer_processes`, `paired_image_vision_reuse` or `mark_ingestion_workload`. Regenerate the manifest from
 the new configuration, certify it and install the new registration. These keys
 are declared in `configuration.execution_keys`; Quivr keeps the active plan's
 exact ingestion recipe and derivation provenance. Existing documents keep serving,
