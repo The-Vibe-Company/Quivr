@@ -309,7 +309,29 @@ Set the same backend on the API, workers and migration job.
 
 Use a federated service account whose projected token is readable by Quivr. The process uses `AZURE_CLIENT_ID`, `AZURE_TENANT_ID` and `AZURE_FEDERATED_TOKEN_FILE` for Microsoft Entra workload identity. Grant Storage Blob Data Contributor on the container and Storage Blob Delegator on the account. Disable anonymous access and Shared Key authorization on the account.
 
-Upload clients send the `upload_headers` returned by Quivr with a single PUT. Azure grants creation on one key under `upload-staging/`. The SAS cannot bind request size, content type or SHA-256, so Azure may store a staged object larger than the session expects. Confirmation streams and verifies the size, SHA-256 and content type before committing an immutable copy at the regular upload key. Configure an Azure lifecycle rule for the container's `upload-staging/` prefix to expire staged data after the upload and retry window. For browser-direct uploads, allow PUT from the application origin with `Content-Type`, `If-None-Match` and `X-Ms-Blob-Type` in the Blob service's CORS settings. Allow GET from that origin if browser code fetches a signed download.
+Upload clients send the `upload_headers` returned by Quivr with a single PUT. Azure grants creation on one key under `upload-staging/`. The SAS cannot bind request size, content type or SHA-256, so Azure may store a staged object larger than the session expects. Confirmation streams and verifies the size, SHA-256 and content type before committing an immutable copy at the regular upload key. Quivr deletes the staged blob on success or a definitive verification mismatch. For abandoned uploads and failed cleanup, configure an Azure Storage lifecycle-management rule that matches block and append blobs under `<container>/upload-staging/` and makes them eligible for deletion one day after creation. For example, for a container named `objects`:
+
+```json
+{
+  "rules": [
+    {
+      "enabled": true,
+      "name": "expireQuivrUploadStaging",
+      "type": "Lifecycle",
+      "definition": {
+        "filters": { "blobTypes": ["blockBlob", "appendBlob"], "prefixMatch": ["objects/upload-staging/"] },
+        "actions": {
+          "baseBlob": { "delete": { "daysAfterCreationGreaterThan": 1 } },
+          "snapshot": { "delete": { "daysAfterCreationGreaterThan": 1 } },
+          "version": { "delete": { "daysAfterCreationGreaterThan": 1 } }
+        }
+      }
+    }
+  ]
+}
+```
+
+For browser-direct uploads, allow PUT from the application origin with `Content-Type`, `If-None-Match` and `X-Ms-Blob-Type` in the Blob service's CORS settings. Allow GET from that origin if browser code fetches a signed download.
 
 Before switching an existing installation, stop writers and copy engine-owned objects by key. Preserve content types and verify byte counts and SHA-256 against the original store. Restart all roles with the same backend. To roll back after Azure accepted writes, reconcile those objects back to S3 before restarting writers with the S3 configuration.
 

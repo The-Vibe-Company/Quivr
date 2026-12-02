@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/url"
 	"time"
 
@@ -94,47 +95,60 @@ func (s *Store) signingCredential(ctx context.Context, expires time.Time) (*serv
 	return credential, nil
 }
 
-// Verify validates the staged type, length and SHA-256, then commits an
-// immutable object under the original upload key. UploadStream stages blocks
-// and commits only after the verified reader reaches EOF without an error.
-func (s *Store) Verify(ctx context.Context, key string, size int64, digest, mediaType string) error {
+// Verify validates the staged type, length and SHA-256 before publishing
+// an immutable object. Terminal outcomes remove staging on a best-effort basis.
+func (s *Store) Verify(ctx context.Context, key string, size int64, digest, mediaType string) (err error) {
 	if key == "" || size < 1 || size > uploads.MaxUploadBytes || mediaType == "" {
 		return errors.New("invalid transfer expectation")
 	}
 	staged := content.Blob{Key: stagingPrefix + key, Size: size, SHA256: digest}
-	source, err := s.openVerified(ctx, staged, mediaType)
-	if errors.Is(err, content.ErrArtifactCorrupt) {
-		return uploads.ErrVerificationMismatch
+	defer func() {
+		if err != nil && !errors.Is(err, uploads.ErrVerificationMismatch) {
+			return
+		}
+		cleanup := context.WithoutCancel(ctx)
+		if deleteErr := s.delete(cleanup, staged.Key, &blob.DeleteOptions{
+			DeleteSnapshots: ptr(blob.DeleteSnapshotsOptionTypeInclude),
+		}); deleteErr != nil {
+			slog.WarnContext(cleanup, "could not delete Azure Blob upload staging", "event", "quivr.azureblob.staging_cleanup_failed", "error", deleteErr)
+		}
+	}()
+
+	promoteErr := s.promote(ctx, staged, key, mediaType)
+	if promoteErr == nil {
+		return nil
 	}
+	// Cleanup after a previous confirmation, a concurrent verifier, or a
+	// lost commit response can leave only the verified object. Prove its bytes
+	// before reporting success, even if a retained grant recreated staging.
+	storedErr := s.verifyStored(ctx, content.Blob{Key: key, Size: size, SHA256: digest}, mediaType)
+	switch {
+	case storedErr == nil:
+		return nil
+	case errors.Is(storedErr, content.ErrArtifactCorrupt),
+		errors.Is(storedErr, content.ErrArtifactMissing) && errors.Is(promoteErr, content.ErrArtifactCorrupt):
+		return uploads.ErrVerificationMismatch
+	default:
+		return errors.New("verified Azure Blob unavailable")
+	}
+}
+
+func (s *Store) promote(ctx context.Context, staged content.Blob, key, mediaType string) error {
+	source, err := s.openVerified(ctx, staged, mediaType)
 	if err != nil {
-		return errors.New("transferred Azure Blob unavailable")
+		return err
 	}
 	defer source.Close()
 
-	// The read and write run together with bounded memory. Allow for the bytes
-	// to traverse both links at the transfer floor.
-	writeCtx, cancel := context.WithTimeout(ctx, transferTimeout(2*size))
+	// UploadStream commits only after the verified reader reaches EOF. The
+	// read and write overlap and both use bounded memory.
+	writeCtx, cancel := context.WithTimeout(ctx, transferTimeout(2*staged.Size))
 	defer cancel()
 	s.recordCall(telemetry.OpPutObject)
 	_, err = s.container.NewBlockBlobClient(key).UploadStream(writeCtx, source, &blockblob.UploadStreamOptions{
 		HTTPHeaders:      &blob.HTTPHeaders{BlobContentType: &mediaType},
-		Metadata:         map[string]*string{"sha256": &digest},
+		Metadata:         map[string]*string{"sha256": &staged.SHA256},
 		AccessConditions: createOnly(),
 	})
-	if err == nil {
-		return nil
-	}
-	if errors.Is(err, content.ErrArtifactCorrupt) {
-		return uploads.ErrVerificationMismatch
-	}
-
-	// A concurrent confirmation or a lost commit response can leave the
-	// verified object in place. Prove its contents before reporting success.
-	if err := s.verifyStored(ctx, content.Blob{Key: key, Size: size, SHA256: digest}, mediaType); err != nil {
-		if errors.Is(err, content.ErrArtifactCorrupt) {
-			return uploads.ErrVerificationMismatch
-		}
-		return errors.New("verified Azure Blob could not be committed")
-	}
-	return nil
+	return err
 }

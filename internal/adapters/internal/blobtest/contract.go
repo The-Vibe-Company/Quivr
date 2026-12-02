@@ -93,11 +93,14 @@ func Run(t *testing.T, store Store, client *http.Client, stagingPrefix string) {
 		if status/100 != 2 {
 			t.Fatalf("signed PUT returned HTTP %d", status)
 		}
-		if err := store.Verify(ctx, key, blob.Size, corrupt.SHA256, mediaType); !errors.Is(err, uploads.ErrVerificationMismatch) {
-			t.Fatalf("wrong upload SHA-256 should fail verification, got %v", err)
-		}
 		if err := store.Verify(ctx, key, blob.Size, blob.SHA256, mediaType); err != nil {
 			t.Fatal(err)
+		}
+		if stagingPrefix != "" {
+			assertMissing(t, ctx, store, stagingPrefix+key, data)
+		}
+		if err := store.Verify(ctx, key, blob.Size, corrupt.SHA256, mediaType); !errors.Is(err, uploads.ErrVerificationMismatch) {
+			t.Fatalf("wrong upload SHA-256 should fail verification, got %v", err)
 		}
 		signed, expires, err := store.PresignGet(ctx, key, time.Minute)
 		if err != nil || !expires.After(time.Now()) {
@@ -107,6 +110,31 @@ func Run(t *testing.T, store Store, client *http.Client, stagingPrefix string) {
 			t.Fatalf("signed GET returned HTTP %d", code)
 		}
 	})
+
+	if stagingPrefix != "" {
+		t.Run("oversized staged upload is deleted", func(t *testing.T) {
+			key := prefix + "uploads/too-large"
+			oversized := bytes.Repeat(data, 2)
+			digest := content.Hash(oversized)
+			url, headers, err := store.PresignPut(ctx, key, blob.Size, digest, "text/plain", time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := store.Delete(context.Background(), stagingPrefix+key); err != nil {
+					t.Error(err)
+				}
+			})
+			if code := Request(t, ctx, client, http.MethodPut, url, headers, oversized, "", nil); code/100 != 2 {
+				t.Fatalf("oversized staging PUT returned HTTP %d", code)
+			}
+			if err := store.Verify(ctx, key, blob.Size, digest, "text/plain"); !errors.Is(err, uploads.ErrVerificationMismatch) {
+				t.Fatalf("oversized body should fail verification, got %v", err)
+			}
+			assertMissing(t, ctx, store, stagingPrefix+key, oversized)
+			assertMissing(t, ctx, store, key, oversized)
+		})
+	}
 
 	if err := store.Delete(ctx, blob.Key); err != nil {
 		t.Fatal(err)
@@ -122,6 +150,17 @@ func Run(t *testing.T, store Store, client *http.Client, stagingPrefix string) {
 			stream.Close()
 		}
 		t.Fatalf("deleted range should be missing, got %v", err)
+	}
+}
+
+func assertMissing(t *testing.T, ctx context.Context, store Store, key string, data []byte) {
+	t.Helper()
+	body, err := store.OpenVerified(ctx, content.Blob{Key: key, Size: int64(len(data)), SHA256: content.Hash(data)})
+	if body != nil {
+		body.Close()
+	}
+	if !errors.Is(err, content.ErrArtifactMissing) {
+		t.Fatalf("expected %s to be absent, got %v", key, err)
 	}
 }
 

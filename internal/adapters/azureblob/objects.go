@@ -60,13 +60,17 @@ func (s *Store) ReadThumbnail(ctx context.Context, key string, maxBytes int64) (
 
 // Delete removes the current object. An absent object is already deleted.
 func (s *Store) Delete(ctx context.Context, key string) error {
+	return s.delete(ctx, key, nil)
+}
+
+func (s *Store) delete(ctx context.Context, key string, options *blob.DeleteOptions) error {
 	if key == "" {
 		return errors.New("object key is required")
 	}
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
 	defer cancel()
 	s.recordCall(telemetry.OpDelete)
-	_, err := s.container.NewBlobClient(key).Delete(ctx, nil)
+	_, err := s.container.NewBlobClient(key).Delete(ctx, options)
 	if err != nil && !bloberror.HasCode(err, bloberror.BlobNotFound) {
 		return errors.New("Azure Blob delete failed")
 	}

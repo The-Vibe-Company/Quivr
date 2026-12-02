@@ -37,42 +37,52 @@ func TestAzuriteObjectStorage(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		status := blobtest.Request(t, ctx, client, http.MethodPut, url, headers, data, "", nil)
-		if status != http.StatusCreated {
-			t.Fatalf("staging PUT returned HTTP %d", status)
+		put := func(data []byte) int {
+			return blobtest.Request(t, ctx, client, http.MethodPut, url, headers, data, "", nil)
+		}
+		stage := func(data []byte) {
+			t.Helper()
+			if status := put(data); status != http.StatusCreated {
+				t.Fatalf("staging PUT returned HTTP %d", status)
+			}
+		}
+		stage(data)
+		// The retained SAS cannot overwrite a staged object even without the
+		// cooperative If-None-Match header.
+		delete(headers, "If-None-Match")
+		if status := put([]byte("replacement")); status/100 == 2 {
+			t.Fatalf("create-only SAS replaced the staged object: HTTP %d", status)
+		}
+		if err := store.Verify(ctx, key, size, digest, "image/png"); !errors.Is(err, uploads.ErrVerificationMismatch) {
+			t.Fatalf("wrong staged content type verified: %v", err)
+		}
+		stage(data)
+		if err := store.Verify(ctx, key, size, content.Hash([]byte("wrong bytes")), "text/plain"); !errors.Is(err, uploads.ErrVerificationMismatch) {
+			t.Fatalf("wrong staged checksum verified: %v", err)
 		}
 		identity := content.Blob{Key: key, Size: size, SHA256: digest}
 		if _, err := store.OpenVerified(ctx, identity); !errors.Is(err, content.ErrArtifactMissing) {
-			t.Fatalf("unconfirmed bytes visible at the final key: %v", err)
-		}
-		for _, invalid := range []struct {
-			size         int64
-			digest, mime string
-		}{{size - 1, digest, "text/plain"}, {size, digest, "image/png"}, {size, content.Hash([]byte("wrong bytes")), "text/plain"}} {
-			if err := store.Verify(ctx, key, invalid.size, invalid.digest, invalid.mime); !errors.Is(err, uploads.ErrVerificationMismatch) {
-				t.Fatalf("wrong staged length, type or digest verified: %v", err)
-			}
-		}
-		if _, err := store.OpenVerified(ctx, identity); !errors.Is(err, content.ErrArtifactMissing) {
 			t.Fatalf("failed verification published an object: %v", err)
 		}
-		for range 2 {
-			if err := store.Verify(ctx, key, size, digest, "text/plain"); err != nil {
-				t.Fatal(err)
-			}
+		stage(data)
+		if err := store.Verify(ctx, key, size, digest, "text/plain"); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Verify(ctx, key, size, digest, "text/plain"); err != nil {
+			t.Fatalf("confirmation replay failed after cleanup: %v", err)
 		}
 
-		// Retry the retained SAS without the cooperative If-None-Match header.
-		delete(headers, "If-None-Match")
-		status = blobtest.Request(t, ctx, client, http.MethodPut, url, headers, []byte("replacement"), "", nil)
-		if status/100 == 2 {
-			t.Fatalf("create-only SAS replaced the staged object: HTTP %d", status)
+		// After cleanup, the SAS can create another staging blob until it
+		// expires. Its replacement body cannot change the verified object.
+		stage([]byte("replacement"))
+		if err := store.Verify(ctx, key, size, digest, "text/plain"); err != nil {
+			t.Fatalf("confirmation replay failed after staging was recreated: %v", err)
 		}
 		signed, _, err := store.PresignGet(ctx, key, time.Minute)
 		if err != nil {
 			t.Fatal(err)
 		}
-		status = blobtest.Request(t, ctx, client, http.MethodGet, signed, nil, nil, "text/plain", data)
+		status := blobtest.Request(t, ctx, client, http.MethodGet, signed, nil, nil, "text/plain", data)
 		if status != http.StatusOK {
 			t.Fatalf("verified object returned HTTP %d", status)
 		}
