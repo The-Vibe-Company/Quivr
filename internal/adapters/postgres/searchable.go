@@ -727,16 +727,18 @@ func hydrateSQL(acl string) string { return hydrateHeadSQL + acl + hydrateTailSQ
 var hydrateHeadSQL = hydrationLookupsSQL(true) + `, hits AS MATERIALIZED (
  SELECT c.*,CASE WHEN c.evaluation_plugin='' THEN ` + resolvedVectorSpaceSQL("pc", "g", "c") + ` ELSE c.evaluation_space END AS embedding_space` + hydrationCandidatesSQL + hydrationFenceSQL
 
-// The ordered seek reads only the first Version's group of Parts. With stale
-// statistics, filtering on Version and sorting by Part preference in the same
-// query lets PostgreSQL scan the Organization's blob-ID index for each hit.
-// Reject the next key on a miss and select the image only within the exact
-// Version, preferring the hit's Part before falling back to the first image.
+// With stale statistics, filtering on Version and sorting by Part preference
+// in the same query lets PostgreSQL scan the Organization's blob-ID index for
+// each hit. Seek the Version prefix first, rejecting the next key on a miss,
+// then read that Version's Parts and select the preferred image.
 const hydrateImagePartSQL = `SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height
- FROM (SELECT bp.organization,bp.version_id,bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height FROM version_blob_parts bp
+ FROM (SELECT bp.organization,bp.version_id FROM version_blob_parts bp
   WHERE NOT c.lead AND (bp.organization,bp.version_id)>=(c.organization,c.version_id)
+  ORDER BY bp.organization,bp.version_id LIMIT 1) present
+ CROSS JOIN LATERAL (SELECT bp.part_key,bp.media_type,bp.blob_id,bp.width,bp.height FROM version_blob_parts bp
+  WHERE (bp.organization,bp.version_id)>=(present.organization,present.version_id)
   ORDER BY bp.organization,bp.version_id FETCH FIRST 1 ROW WITH TIES) bp
- WHERE (bp.organization,bp.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%'
+ WHERE (present.organization,present.version_id)=(c.organization,c.version_id) AND lower(bp.media_type) LIKE 'image/%'
  ORDER BY bp.part_key<>c.part_key,bp.part_key LIMIT 1`
 
 var hydrateTailSQL = `

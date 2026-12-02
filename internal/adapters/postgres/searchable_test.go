@@ -378,13 +378,15 @@ func TestHydrationCostFollowsTheBatch(t *testing.T) {
 				return err
 			}
 		}
-		// Import unrelated media into the same Organization before its first
-		// ANALYZE. Each candidate should touch only its own Version's Parts.
+		// Import unrelated media before the first ANALYZE, including one
+		// Version with many Parts after the candidates in key order. A
+		// candidate without media must not read the neighboring group.
 		if _, err := conn.Exec(ctx, "CREATE TEMP TABLE version_blob_parts (LIKE public.version_blob_parts INCLUDING ALL)"); err != nil {
 			return err
 		}
 		if _, err := conn.Exec(ctx, `INSERT INTO version_blob_parts(organization,version_id,part_key,blob_id,role,media_type,byte_length,sha256)
- SELECT $1,'other-'||md5(n::text),'image',md5((n*13)::text),'image','image/jpeg',10,'img'
+ SELECT $1,CASE WHEN n%2=1 THEN 'zz-neighbor' ELSE 'other-'||md5(n::text) END,
+   'image-'||md5(n::text),md5((n*13)::text),'image','image/jpeg',10,'img'
  FROM generate_series(1,155) n
  UNION ALL SELECT $1,p.version_id,p.part_key,p.version_id||'-'||p.part_key,'source',p.media_type,10,'img'
  FROM (VALUES ($2,'body','IMAGE/PNG'),($2,'a-image','image/jpeg'),
