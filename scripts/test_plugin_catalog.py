@@ -72,7 +72,7 @@ import { plugin } from "/snippets/plugins/example.feed.mdx"
 ''')
         config = repo.root / 'docs-site/docs.json'
         nav = json.loads(config.read_text())
-        nav['navigation']['tabs'].append({'tab': 'Plugins', 'groups': [
+        nav['navigation']['groups'].append({'group': 'Plugins', 'pages': [
             {'group': 'Catalog', 'pages': ['plugins/index']},
             {'group': 'Sources', 'pages': ['plugins/feed']},
         ]})

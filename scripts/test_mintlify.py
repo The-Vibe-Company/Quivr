@@ -76,8 +76,10 @@ class SiteRepo(Repo):
                          'reference/plugin-manifest', 'reference/plugin-protocol'])
 
     def navigation(self, pages):
-        self.write('docs-site/docs.json', json.dumps({'navigation': {'tabs': [
-            {'tab': 'Docs', 'groups': [{'group': 'All', 'pages': pages}]}, {'tab': 'API', 'openapi': 'openapi.yaml'}]}}))
+        self.write('docs-site/docs.json', json.dumps({'navigation': {'groups': [
+            {'group': 'Docs', 'pages': [{'group': 'All', 'pages': pages}]},
+            {'group': 'API', 'pages': [{'group': 'Endpoints', 'openapi': 'openapi.yaml'}]},
+        ]}}))
 
     def rules(self):
         return sorted((f.rule, f.path) for f in self.findings())
