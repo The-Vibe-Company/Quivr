@@ -303,6 +303,9 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 			// schema, and a service that schedules by size alone would treat
 			// a small bulk call, such as one photo, as a live query.
 			req.Header.Set(priorityHeader, priorityFor(ctx, mode))
+			if c.MarkIngestionWorkload && mode == "document" {
+				req.Header.Set("X-Quivr-Embedding-Workload", "ingestion")
+			}
 		}
 		if p.local {
 			remaining := time.Duration(c.RequestTimeoutMS) * time.Millisecond

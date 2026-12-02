@@ -14,6 +14,12 @@ appends `/embeddings` and validates the size of every returned vector. It
 passes the engine's `X-Quivr-Priority` header to the server so interactive
 and bulk work stay in separate batches.
 
+Set `"mark_ingestion_workload": true` in an OpenAI-format configuration and
+regenerate the manifest to mark document requests with
+`X-Quivr-Embedding-Workload: ingestion`. The marker defaults off and covers
+document text, full-frame images and crops. Query embeddings omit it. Enable
+search priority on the shared gateway before deploying this configuration.
+
 Deploy the [inference endpoint](../../deploy/modal/README.md) before starting
 the plugin. To move existing Corpora from the retired text-only owner, follow
 [the Corpus rebuild procedure](../../deploy/railway/hosted-embeddings.md).
@@ -170,7 +176,7 @@ Existing Corpora must carry the new space before you serve it.
 Keep `plugin_id` and `plugin_version` unchanged when changing only
 `max_concurrent_requests`, `batch_size`, `max_batch_tokens`, `request_timeout_ms`,
 `call_budget_ms`, `batch_wait_ms`, `max_retries`, `encoding_format`,
-`tokenizer_processes` or `paired_image_vision_reuse`. Regenerate the manifest from
+`tokenizer_processes`, `paired_image_vision_reuse` or `mark_ingestion_workload`. Regenerate the manifest from
 the new configuration, certify it and install the new registration. These keys
 are declared in `configuration.execution_keys`; Quivr keeps the active plan's
 exact ingestion recipe and derivation provenance. Existing documents keep serving,

@@ -60,6 +60,7 @@ class Lane(enum.IntEnum):
 LANE_NAMES = {Lane.L0: 'live-interactive', Lane.L1: 'live-async', Lane.L2: 'bulk'}
 PRIORITY_LANES = {'live': Lane.L0, 'async': Lane.L1, 'bulk': Lane.L2}
 PRIORITY_HEADER = b'x-quivr-priority'
+WORKLOAD_HEADER = b'x-quivr-embedding-workload'
 # A request with no explicit priority is live only for single-item calls (a search query),
 # and bulk for multi-item document batches so small document tails pool in L2 instead of
 # preempting L0 with tiny GPU slices.
@@ -1731,7 +1732,7 @@ class ModalBackend:
 
 def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision,
                mm_reranker_model=None, mm_reranker_revision=None, mm_image_max_edge=None,
-               mm_weak_caption_image_only=None, paired_embeddings=False):
+               mm_weak_caption_image_only=None, paired_embeddings=False, prioritize_search=False):
     """Authenticate, validate on CPU, then hand whole requests to `backend` in one call each.
 
     `backend` provides `async embed(items, lane)`, `async rerank(request)`,
@@ -1843,6 +1844,12 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
                     raise InvalidRequest('priority')
                 lane = resolve_embed_lane(parsed, header[0].decode('latin-1').strip().lower() if header else None,
                                           len(items))
+                # Paired vectors are only used for document ingestion. Other routes
+                # need the caller's workload marker even for a single document item.
+                if prioritize_search and lane is Lane.L0 and (paired or any(
+                        name.lower() == WORKLOAD_HEADER and value.strip().lower() == b'ingestion'
+                        for name, value in headers)):
+                    lane = Lane.L2
                 request = items
             elif path == '/rerank':
                 request = rr.parse_request(parsed)

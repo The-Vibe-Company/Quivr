@@ -14,7 +14,8 @@
       "batch_wait_ms",
       "max_retries",
       "encoding_format",
-      "paired_image_vision_reuse"
+      "paired_image_vision_reuse",
+      "mark_ingestion_workload"
     ],
     "schema": {
       "additionalProperties": false,
@@ -75,6 +76,9 @@
         },
         "lead_max_tokens": {
           "const": 0
+        },
+        "mark_ingestion_workload": {
+          "const": false
         },
         "max_batch_tokens": {
           "const": 65536

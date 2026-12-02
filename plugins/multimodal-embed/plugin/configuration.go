@@ -79,6 +79,9 @@ type configuration struct {
 	// PairedImageVisionReuse requires an inference server with embeddings-paired
 	// enabled. It shares one source image between the full and joint outputs.
 	PairedImageVisionReuse bool `json:"paired_image_vision_reuse,omitempty"`
+	// MarkIngestionWorkload lets a shared inference server distinguish live
+	// ingestion from interactive query embedding when both use the live lane.
+	MarkIngestionWorkload bool `json:"mark_ingestion_workload,omitempty"`
 	// ImageCropMode optionally emits additional pure-visual corner crop
 	// segments per eligible image Blob Part for cropped Image-to-Image search.
 	// Strictly opt-in (default ""; allowed: "", "none", "quads_70").
@@ -269,6 +272,9 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if c.PairedImageVisionReuse && (!c.EnableImages || !c.EmitJointImageVector || c.Format != "openai") {
 		return c, fmt.Errorf("paired_image_vision_reuse requires OpenAI image and joint embedding")
 	}
+	if c.MarkIngestionWorkload && c.Format != "openai" {
+		return c, fmt.Errorf("mark_ingestion_workload requires OpenAI format")
+	}
 	if !c.EnableImages && c.EmitJointImageVector {
 		return c, fmt.Errorf("emit_joint_image_vector requires enable_images")
 	}
@@ -393,6 +399,7 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 		"normalize_wire_text":       false,
 		"dual_lead_segment":         false,
 		"paired_image_vision_reuse": false,
+		"mark_ingestion_workload":   false,
 	} {
 		if _, ok := props[k]; !ok {
 			props[k] = map[string]any{"const": def}
@@ -418,7 +425,7 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	if c.EnableImages {
 		description = "Text passages and images embedded in a shared vector space."
 	}
-	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": description, "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format", "paired_image_vision_reuse"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
+	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": description, "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format", "paired_image_vision_reuse", "mark_ingestion_workload"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
 	return json.MarshalIndent(m, "", "  ")
 }
 

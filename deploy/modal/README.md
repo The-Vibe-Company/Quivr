@@ -88,6 +88,20 @@ On one H100 80 GB (torch 2.8, torchao 0.13), compiled 4B BF16 took 70.6 ms at K=
 The bakeoff recorded 13.0 GB with all three models loaded. Budget about 16–19 GB for the full runtime.
 Keep EmbeddingGemma 2 and VL-2B in BF16. Text reranker FP8 uses `PerTensor` W8A8. `PerRow` produces NaNs.
 
+For shared search and ingestion traffic, deploy the gateway with
+`INFERENCE_PRIORITIZE_SEARCH=1` to send paired embeddings and marked ingestion
+from the live lane to the existing bulk lane. Search reranking and unmarked live
+query embeddings stay in the interactive lane. Bulk work keeps its existing
+queue cap, bounded slices and starvation promotion.
+To serve paired vectors, also set `PAIRED_IMAGE_EMBEDDINGS=1` on the gateway
+before enabling the plugin's `paired_image_vision_reuse` option.
+
+Deploy the gateway first, then generate and deploy a `multimodal.embed`
+manifest with `"mark_ingestion_workload": true` to also identify document text
+and image requests on `/v1/embeddings`. Both options default off. Older gateways
+ignore the marker. To restore the previous routing, redeploy the gateway with
+`INFERENCE_PRIORITIZE_SEARCH=0`.
+
 ## Regional placement and latency probes
 
 Set `INFERENCE_REGION` to a [Modal compute region](https://modal.com/docs/guide/region-selection)
