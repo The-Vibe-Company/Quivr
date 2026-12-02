@@ -501,9 +501,21 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 	type decodedImage struct {
 		img    image.Image
 		format string
+		err    error
+	}
+	type cropKey struct {
+		digest    string
+		mediaType string
+		crop      imageCropSpec
+	}
+	type cropDerivative struct {
+		data      []byte
+		mediaType string
 	}
 	rawBlobs := map[string][]byte{}
 	decodedBlobs := map[string]decodedImage{}
+	crops := map[cropKey]cropDerivative{}
+	warned := map[string]bool{}
 	readRaw := func(bp quivrplugin.IngestBlobPart) ([]byte, error) {
 		if data, ok := rawBlobs[bp.Key]; ok {
 			return data, nil
@@ -522,20 +534,35 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		}
 		data, mediaType := raw, spec.bp.MediaType
 		if spec.crop != nil {
-			dec, ok := decodedBlobs[spec.bp.Key]
+			// Read and verify each Part's reference before reusing a derivative.
+			// The digest identifies the pixels and EXIF data.
+			digest := spec.bp.SHA256
+			dec, ok := decodedBlobs[digest]
 			if !ok {
-				img, format, decErr := image.Decode(bytes.NewReader(raw))
-				if decErr == nil {
+				dec.img, dec.format, dec.err = image.Decode(bytes.NewReader(raw))
+				if dec.err == nil {
 					// Crops are regions of the upright frame: an original
 					// with an EXIF rotation is turned before it is cut.
-					dec = decodedImage{img: orientImage(img, exifOrientation(raw)), format: format}
-				} else if i.provider.log != nil {
-					i.provider.log.Warn("image crop fell back to the full frame: the image could not be decoded",
-						"part_key", spec.bp.Key, "media_type", spec.bp.MediaType, "error", decErr)
+					dec.img = orientImage(dec.img, exifOrientation(raw))
 				}
-				decodedBlobs[spec.bp.Key] = dec
+				decodedBlobs[digest] = dec
 			}
-			data, mediaType = cropImageBytes(dec.img, dec.format, raw, spec.bp.MediaType, *spec.crop)
+			if dec.err != nil {
+				if i.provider.log != nil && !warned[spec.bp.Key] {
+					i.provider.log.Warn("image crop fell back to the full frame: the image could not be decoded",
+						"part_key", spec.bp.Key, "media_type", mediaType, "error", dec.err)
+					warned[spec.bp.Key] = true
+				}
+			} else {
+				// The declared type controls the encoding and the raw fallback.
+				key := cropKey{digest: digest, mediaType: mediaType, crop: *spec.crop}
+				derivative, ok := crops[key]
+				if !ok {
+					derivative.data, derivative.mediaType = cropImageBytes(dec.img, dec.format, raw, mediaType, *spec.crop)
+					crops[key] = derivative
+				}
+				data, mediaType = derivative.data, derivative.mediaType
+			}
 		}
 		return imageInput{mediaType: mediaType, data: data, text: spec.text}, nil
 	}
