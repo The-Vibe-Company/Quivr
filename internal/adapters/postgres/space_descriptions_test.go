@@ -28,7 +28,7 @@ func TestVectorSpaceDescriptionWorkIsBoundedByCorpus(t *testing.T) {
 		}
 	}
 	exec(`INSERT INTO corpora(organization,id,request_key,canonical_request,name,retrieval)
-SELECT 'example',id,id,'',id,'{}' FROM unnest(ARRAY['neighbour','target','empty']) id;
+SELECT 'example',id,id,'',id,'{}' FROM unnest(ARRAY['neighbour','target','empty','sparse']) id;
 INSERT INTO content_blobs(organization,blob_id,object_key,sha256,byte_length)
 VALUES('example','blob','fixture','fixture',1);
 INSERT INTO vector_spaces(id,manifest,owner_plugin_id,role)
@@ -151,6 +151,32 @@ SELECT 'example','neighbour-'||i FROM generate_series(1,10000) i WHERE i%2=0`)
 			})
 		}
 	}
+	t.Run("sparse-owned-generation", func(t *testing.T) {
+		seed("sparse", 1, 1000)
+		exec(`INSERT INTO projection_generations(id,collection,profile_version,space_id,organization,corpus_id)
+VALUES('sparse-generation','generation','fixture','served','example','sparse');
+INSERT INTO corpus_projection_routes(organization,corpus_id,generation_id)
+VALUES('example','sparse','sparse-generation');
+INSERT INTO projection_coverage(organization,version_id,generation_id,segmentation_id)
+VALUES('example','sparse-current-999','sparse-generation','sparse-current-999');
+ANALYZE records;
+ANALYZE record_versions;
+ANALYZE projection_coverage`)
+		_, spaces, err := (SpaceStore{Pool: pool}).DescribeVectorSpaces(ctx, "example", "sparse")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(spaces) != 1 || spaces[0].ID != "served" || spaces[0].ServingSegments == nil ||
+			*spaces[0].ServingSegments != 1 || spaces[0].CorpusEmpty {
+			t.Fatalf("uncovered records hid the current served projection: %+v", spaces)
+		}
+		args := []any{"example", "sparse"}
+		var raw []byte
+		if err := pool.QueryRow(ctx, "EXPLAIN (ANALYZE, FORMAT JSON) "+describeVectorSpacesSQL(ctx, &args), args...).Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		assertSpaceDescriptionRowBound(t, raw, 32)
+	})
 	// Missing current served coverage leaves a nonempty Corpus rebuilding;
 	// historical and evaluation coverage do not make the owner present.
 	exec(`DELETE FROM projection_coverage WHERE organization='example' AND version_id='target-current-100' AND role='served'`)

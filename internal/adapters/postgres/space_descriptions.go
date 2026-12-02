@@ -195,13 +195,31 @@ func spaceMetadataTargets(c *content.SpaceCoverage) []any {
 // Short-circuit before scanning records when the generation neither selects
 // the space for that owner nor holds a rollback gap targeting it, or when the
 // generation has no coverage rows at all for that owner plugin (e.g. a
-// text-only Corpus whose generation also declares a served image space);
-// otherwise start at this Corpus's Records with correlated point reads so an
-// absent owner cannot scan another Corpus's coverage, even with stale
-// statistics.
+// text-only Corpus whose generation also declares a served image space).
+// A Corpus-owned generation can cheaply check its first covered Versions
+// before walking the catalog, which may contain many uncovered Records.
+// The catalog walk still decides a miss and keeps shared generations scoped
+// to this Corpus.
 func spaceOwnerPresence(generations, generation, owner, space string) string {
 	return `SELECT EXISTS(
- SELECT 1 FROM records r
+ SELECT 1 FROM (
+  SELECT r.* FROM (
+   SELECT pc.version_id FROM projection_coverage pc
+   WHERE pc.organization=$1 AND pc.generation_id=` + generation + ` AND pc.plugin_id=` + owner + `
+   AND pc.generation_id<>''
+   AND EXISTS(SELECT FROM projection_generations g WHERE g.id=` + generation + ` AND g.organization=$1 AND g.corpus_id=$2)
+   ORDER BY pc.version_id LIMIT 32
+  ) covered
+  JOIN LATERAL (
+   SELECT record_id FROM record_versions v WHERE (v.organization,v.id)=($1,covered.version_id) OFFSET 0
+  ) v ON true
+  JOIN LATERAL (
+   SELECT r.* FROM records r WHERE (r.organization,r.id)=($1,v.record_id)
+    AND r.corpus_id=$2 AND r.current_version_id=covered.version_id OFFSET 0
+  ) r ON true
+  UNION ALL
+  SELECT r.* FROM records r WHERE r.organization=$1 AND r.corpus_id=$2
+ ) r
  JOIN LATERAL (
   SELECT v.* FROM record_versions v
   WHERE (v.organization,v.id)=(r.organization,r.current_version_id) OFFSET 0
@@ -235,7 +253,7 @@ func spaceOwnerPresence(generations, generation, owner, space string) string {
   AND any_pc.generation_id<>''
   ORDER BY any_pc.version_id LIMIT 1
  ) IS NOT NULL
- AND r.organization=$1 AND r.corpus_id=$2 AND ` + eligibleVersionPointSQL + `)`
+ AND ` + eligibleVersionPointSQL + `)`
 }
 
 var spaceOwnerPresenceSQL = spaceOwnerPresence(effectiveGenerationsSQL, "$3", "$4", "$5")
