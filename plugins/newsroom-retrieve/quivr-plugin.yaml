@@ -611,6 +611,10 @@ configuration:
         maximum: 30
         default: 0
         description: Opt-in conditional VLM skip threshold in logit space (0 disables, running VLM concurrently). Above 0, runs the text reranker first and skips the VLM call when the top-3 photo caption margins are at least this value and no reserved pure-visual candidate disagrees. It never skips when rerank_multimodal_aspects requests aspects for the query or when a candidate photo has a weak (short, query-unrelated or missing) caption or a short one under rerank_multimodal_short_cap_io_runes.
+      rerank_progressive_skip_vl_text:
+        type: boolean
+        default: false
+        description: Omit a progressive extension text batch only when concurrent VL reranking fully replaces every score in that batch. Keep text probes and partially covered, blended or text-dependent batches. Score the original extension on VL failure.
       visual_reserve_k:
         type: integer
         minimum: 0

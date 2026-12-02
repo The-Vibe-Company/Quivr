@@ -24,7 +24,7 @@ func TestStage2ConfigDefaultsUseLiteralKeys(t *testing.T) {
 	const wantInstruction = "Given a newsroom search query, judge whether the news article or news photo (described by its caption and metadata) directly answers or illustrates the query"
 	if cfg.RerankInstruction != wantInstruction || cfg.RerankMaxDocChars != 2000 || cfg.RerankPhotoMaxChars != 800 ||
 		cfg.RerankConfidenceGateLo != -2.2 || cfg.RerankConfidenceGateHi != 2.2 ||
-		cfg.RerankDepthPolicy != "fixed" || cfg.RerankVisualMode != "rerank_all" ||
+		cfg.RerankDepthPolicy != "fixed" || cfg.RerankVisualMode != "rerank_all" || cfg.RerankProgressiveSkipVLText ||
 		cfg.RerankBimodalDivLambda != 0 || cfg.RerankBimodalGapLogits != 6.5 || cfg.RerankBimodalFloorLogits != -5.5 {
 		t.Fatalf("unexpected Stage-2 defaults: %+v", cfg)
 	}
