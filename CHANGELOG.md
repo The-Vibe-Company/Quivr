@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.19.1](https://github.com/The-Vibe-Company/quivr/compare/v2.19.0...v2.19.1) (2026-12-02)
+
+
+### Performance Improvements
+
+* **modal:** schedule search calls before ingestion batches on the shared GPU ([#4276](https://github.com/The-Vibe-Company/quivr/issues/4276)) ([12d6d51](https://github.com/The-Vibe-Company/quivr/commit/12d6d514b13c8b1f1ff0163d7cf165a44c4eb2df))
+
 ## [2.19.0](https://github.com/The-Vibe-Company/quivr/compare/v2.18.0...v2.19.0) (2026-12-02)
 
 
