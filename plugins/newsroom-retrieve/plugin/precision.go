@@ -44,6 +44,9 @@ func (c configuration) denseBucketKey(cand quivrplugin.Candidate, mod string) st
 }
 
 func validatePrecision(cfg *configuration) error {
+	if floor := cfg.TwoModelPhotoVisualFloor; floor != nil && !(*floor >= 0 && *floor <= 20) {
+		return quivrplugin.TerminalSearchError("invalid_configuration", "two_model_photo_visual_floor must be between 0 and 20")
+	}
 	if !(cfg.RerankMultimodalScale >= 0 && cfg.RerankMultimodalScale <= 10) ||
 		!(cfg.RerankMultimodalBias >= -30 && cfg.RerankMultimodalBias <= 30) {
 		return quivrplugin.TerminalSearchError("invalid_configuration", "rerank_multimodal_scale must be between 0 and 10 and rerank_multimodal_bias between -30 and 30")

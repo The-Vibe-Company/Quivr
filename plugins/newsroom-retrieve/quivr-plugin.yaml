@@ -79,6 +79,11 @@ configuration:
         maximum: 500
         default: 20
         description: Rank constant for photo Records when fusion is asinh_rrf.
+      two_model_photo_visual_floor:
+        type: number
+        minimum: 0
+        maximum: 20
+        description: Opt-in full-frame CARZ cutoff for deep photo search. Disables multimodal reranking across scopes. Deep photo results keep full-frame fusion order and require either the visual cutoff or a passing text reranker score on available caption evidence. Unset preserves existing routing.
       fast_photo_full_frame_rrf:
         type: boolean
         default: false
