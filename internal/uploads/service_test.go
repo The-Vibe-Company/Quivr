@@ -77,7 +77,7 @@ func (f *fakeTransfer) PresignPut(context.Context, string, int64, string, string
 	return "http://storage.invalid/upload", map[string]string{"content-type": "text/plain"}, nil
 }
 
-func (f *fakeTransfer) Verify(ctx context.Context, _ string, _ int64, _ string) error {
+func (f *fakeTransfer) Verify(ctx context.Context, _ string, _ int64, _, _ string) error {
 	if f.onVerify != nil {
 		f.onVerify()
 	}

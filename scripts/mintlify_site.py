@@ -669,7 +669,8 @@ def site_pages(root):
 # Engine configuration structs a reader sets in QUIVR_CONFIG, documented in reference/configuration.mdx.
 CONFIGURATION = [('internal/app/run.go', 'Config'), ('internal/plugins/pin.go', 'PinConfig'),
                  ('internal/plugins/pin.go', 'RouteConfig'), ('internal/adapters/s3/blobs.go', 'Config'),
-                 ('internal/corpus/corpus.go', 'Scope'), ('internal/monitoring/monitoring.go', 'Destination'),
+                 ('internal/adapters/azureblob/blobs.go', 'Config'), ('internal/corpus/corpus.go', 'Scope'),
+                 ('internal/monitoring/monitoring.go', 'Destination'),
                  ('internal/app/monitoring.go', 'DeliveryConfig'), ('internal/app/prune.go', 'ChangePruneConfig'),
                  ('internal/observability/recorder.go', 'Config')]
 CONFIGURATION_PAGE = 'reference/configuration.mdx'

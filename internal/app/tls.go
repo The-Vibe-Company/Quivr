@@ -38,6 +38,9 @@ func (cfg Config) validateTLS() (dependencyTLS, error) {
 		{"s3", cfg.TLS.S3, strings.HasPrefix(cfg.S3.Endpoint, "https://"), cfg.S3.Endpoint},
 		{"plugins", cfg.TLS.Plugins, true, ""},
 	} {
+		if dep.name == "s3" && !cfg.usesS3() {
+			continue
+		}
 		config, err := dep.settings.Build(dep.defaultEnabled)
 		if err != nil {
 			code := configInvalid

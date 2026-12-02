@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/The-Vibe-Company/quivr/internal/adapters/azureblob"
 	"github.com/The-Vibe-Company/quivr/internal/adapters/pluginhttp"
 	"github.com/The-Vibe-Company/quivr/internal/adapters/postgres"
 	s3store "github.com/The-Vibe-Company/quivr/internal/adapters/s3"
@@ -68,6 +69,8 @@ type Config struct {
 	WeaviateGRPCAddress     string                  `json:"weaviate_grpc_address"`
 	WeaviateAPIKey          string                  `json:"weaviate_api_key"`
 	TemporalAddress         string                  `json:"temporal_address"`
+	StorageBackend          string                  `json:"storage_backend"`
+	AzureBlob               azureblob.Config        `json:"azure_blob"`
 	S3                      s3store.Config          `json:"s3"`
 	LogLevel                string                  `json:"log_level"`
 	Instance                string                  `json:"instance"`
@@ -565,16 +568,14 @@ func Run(command string, args ...string) error {
 	}
 	for _, required := range []struct{ field, value string }{
 		{"weaviate_url", cfg.WeaviateURL}, {"temporal_address", cfg.TemporalAddress},
-		{"s3.endpoint", cfg.S3.Endpoint}, {"s3.bucket", cfg.S3.Bucket},
-		{"s3.access_key", cfg.S3.AccessKey}, {"s3.secret_key", cfg.S3.SecretKey},
 	} {
 		if required.value == "" {
 			return badConfig(configMissing, required.field, "required setting is missing")
 		}
 	}
-	blobs, err := s3store.NewWithTLS(cfg.S3, cfg.TLS.S3)
+	blobs, err := cfg.newObjectStore()
 	if err != nil {
-		return invalidConfig("s3", "invalid object storage settings", err)
+		return err
 	}
 	signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
@@ -732,7 +733,7 @@ func Run(command string, args ...string) error {
 			}
 			select {
 			case <-ctx.Done():
-				return errors.New("S3 bootstrap deadline exceeded")
+				return errors.New("object storage bootstrap deadline exceeded")
 			case <-time.After(200 * time.Millisecond):
 			}
 		}

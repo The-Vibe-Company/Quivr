@@ -37,16 +37,22 @@ func (cfg *Config) loadSecrets(databaseOnly bool) error {
 		return nil
 	}
 
-	for _, binding := range []struct {
+	type secretBinding struct {
 		name, field string
 		target      *string
-	}{
+	}
+	bindings := []secretBinding{
 		{"QUIVR_CURSOR_KEY", "cursor_key", &cfg.CursorKey},
 		{"QUIVR_CREDENTIAL_KEY", "credential_key", &cfg.CredentialKey},
-		{"S3_ACCESS_KEY", "s3.access_key", &cfg.S3.AccessKey},
-		{"S3_SECRET_KEY", "s3.secret_key", &cfg.S3.SecretKey},
 		{"WEAVIATE_API_KEY", "weaviate_api_key", &cfg.WeaviateAPIKey},
-	} {
+	}
+	if cfg.usesS3() {
+		bindings = append(bindings,
+			secretBinding{"S3_ACCESS_KEY", "s3.access_key", &cfg.S3.AccessKey},
+			secretBinding{"S3_SECRET_KEY", "s3.secret_key", &cfg.S3.SecretKey},
+		)
+	}
+	for _, binding := range bindings {
 		value, err := boundSecret(binding.name, binding.field)
 		if err != nil {
 			return err

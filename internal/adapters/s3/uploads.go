@@ -57,7 +57,7 @@ func (s *Store) PresignPut(ctx context.Context, objectKey string, size int64, sh
 // checksum avoids downloading the payload; legacy objects and stores without
 // checksum HEAD support retain bounded streaming verification. A mismatch is
 // terminal; an unavailable object is retryable.
-func (s *Store) Verify(ctx context.Context, objectKey string, size int64, sha256hex string) error {
+func (s *Store) Verify(ctx context.Context, objectKey string, size int64, sha256hex, _ string) error {
 	if size < 1 || size > uploads.MaxUploadBytes {
 		return errors.New("unsupported transfer size")
 	}

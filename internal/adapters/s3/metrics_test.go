@@ -71,7 +71,7 @@ func TestStoreCountsS3Operations(t *testing.T) {
 	if _, err := store.Read(ctx, blob); err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if err := store.Verify(ctx, blob.Key, blob.Size, blob.SHA256); err != nil {
+	if err := store.Verify(ctx, blob.Key, blob.Size, blob.SHA256, "application/octet-stream"); err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
 
