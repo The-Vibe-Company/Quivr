@@ -927,12 +927,14 @@ configuration:
 	for i := range operatorRoles {
 		operatorRoles[i].RegistrationID = operator.ID
 	}
-	served, _, err := registry.Resolve(operatorRoles, members)
+	served, registrations, err := registry.Resolve(operatorRoles, members)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := string(served.Ingestion().Configuration); got != `{"body_tokens":512}` {
 		t.Fatalf("active calls received process-local settings: %s", got)
 	}
-
+	if got := string(registrations[served.Ingestion()].Settings.Configuration); got != string(operator.Settings.Configuration) {
+		t.Fatalf("operator registration lost submitted settings: %s", got)
+	}
 }

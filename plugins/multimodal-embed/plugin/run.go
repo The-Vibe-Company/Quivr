@@ -2,6 +2,7 @@
 package plugin
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -135,6 +136,9 @@ func runtimeConfiguration(raw json.RawMessage, manifestPath string) (configurati
 			}
 			for key, value := range local {
 				if schema.Properties[key].ReadOnly {
+					if bytes.Equal(value, []byte("null")) {
+						return configuration{}, fmt.Errorf("local execution setting %s must not be null", key)
+					}
 					fields[key] = value
 				}
 			}

@@ -50,4 +50,13 @@ func TestRuntimeUsesRoleExecutionSettings(t *testing.T) {
 			}
 		})
 	}
+	t.Run("null execution value", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "configuration.json"), []byte(`{"max_concurrent_requests":null}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := runtimeConfiguration(generated.Configuration.Schema, filepath.Join(dir, "quivr-plugin.yaml")); err == nil {
+			t.Fatal("a null execution setting silently selected the default")
+		}
+	})
 }
