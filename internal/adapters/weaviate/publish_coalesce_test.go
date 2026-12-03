@@ -28,6 +28,13 @@ func ingestDocuments(tb testing.TB, g content.Generation, n int) []retrieval.Doc
 	return docs
 }
 
+func publishIngestDocument(ctx context.Context, s *Store, g content.Generation, d retrieval.DocumentProjection) error {
+	if len(d.Embeddings) > 0 {
+		return s.PublishDocuments(ctx, g, batchOrg, "corpus", []retrieval.DocumentProjection{d})
+	}
+	return s.Publish(ctx, g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation)
+}
+
 // publishConcurrently publishes every document from its own goroutine, as
 // concurrent ingestion workers do, and returns each document's result.
 func publishConcurrently(s *Store, g content.Generation, ctxs []context.Context, docs []retrieval.DocumentProjection) []error {
@@ -35,7 +42,7 @@ func publishConcurrently(s *Store, g content.Generation, ctxs []context.Context,
 	var wg sync.WaitGroup
 	for i, d := range docs {
 		wg.Go(func() {
-			errs[i] = s.Publish(ctxs[i], g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation)
+			errs[i] = publishIngestDocument(ctxs[i], s, g, d)
 		})
 	}
 	wg.Wait()
@@ -55,45 +62,50 @@ func sameContext(ctx context.Context, n int) []context.Context {
 // publication leaves. A live publication never waits.
 func TestBulkPublishCoalescesConcurrentCallers(t *testing.T) {
 	g := batchGeneration(true)
-	docs := ingestDocuments(t, g, 32)
-	reference := newFakeWeaviate()
-	for _, d := range docs {
-		if err := reference.store().Publish(context.Background(), g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if reference.batches != 32 {
-		t.Fatalf("live publications sent %d batches, want one each", reference.batches)
-	}
-
-	synctest.Test(t, func(t *testing.T) {
-		f := newFakeWeaviate()
-		s := f.store()
-		bulk := workqueue.WithClass(context.Background(), workqueue.Bulk)
-		start := time.Now()
-		for i, err := range publishConcurrently(s, g, sameContext(bulk, len(docs)), docs) {
-			if err != nil {
-				t.Fatalf("document %d: %v", i, err)
+	for _, tc := range []struct {
+		name string
+		docs []retrieval.DocumentProjection
+	}{
+		{"lexical baseline", ingestDocuments(t, g, 32)},
+		{"baseline with vectors", batchDocuments(t, g, 32, 2, 8, 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			docs := tc.docs
+			reference := newFakeWeaviate()
+			if err := publishEach(t.Context(), reference.store(), g, docs); err != nil {
+				t.Fatal(err)
 			}
-		}
-		if waited := time.Since(start); waited != publishCoalesceWait {
-			t.Fatalf("bulk publications waited %v, want one %v window", waited, publishCoalesceWait)
-		}
-		if f.batches > 2 || f.searches != 1 {
-			t.Fatalf("32 bulk publications sent %d batches and %d lookups, want at most 2 and 1", f.batches, f.searches)
-		}
-		sameSnapshots(t, f.snapshot(t), reference.snapshot(t))
 
-		live := newFakeWeaviate()
-		start = time.Now()
-		d := docs[0]
-		if err := live.store().Publish(context.Background(), g, batchOrg, "corpus", d.Namespace, d.Version, d.Segmentation); err != nil {
-			t.Fatal(err)
-		}
-		if waited := time.Since(start); waited != 0 {
-			t.Fatalf("live publication waited %v, want 0", waited)
-		}
-	})
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeWeaviate()
+				s := f.store()
+				bulk := workqueue.WithClass(context.Background(), workqueue.Bulk)
+				start := time.Now()
+				for i, err := range publishConcurrently(s, g, sameContext(bulk, len(docs)), docs) {
+					if err != nil {
+						t.Fatalf("document %d: %v", i, err)
+					}
+				}
+				if waited := time.Since(start); waited != publishCoalesceWait {
+					t.Fatalf("bulk publications waited %v, want one %v window", waited, publishCoalesceWait)
+				}
+				if f.batches != 1 || f.searches != 1 {
+					t.Fatalf("32 bulk publications sent %d batches and %d lookups, want 1 each", f.batches, f.searches)
+				}
+				sameSnapshots(t, f.snapshot(t), reference.snapshot(t))
+
+				live := newFakeWeaviate()
+				start = time.Now()
+				d := docs[0]
+				if err := publishIngestDocument(context.Background(), live.store(), g, d); err != nil {
+					t.Fatal(err)
+				}
+				if waited := time.Since(start); waited != 0 {
+					t.Fatalf("live publication waited %v, want 0", waited)
+				}
+			})
+		})
+	}
 }
 
 // A full window flushes without waiting for its timer.

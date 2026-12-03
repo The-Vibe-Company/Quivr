@@ -1,5 +1,5 @@
 id: connector.object_storage_archive
-version: 1.1.0
+version: 1.2.0
 description: Streams members of immutable archives under an S3-compatible prefix through upload grants.
 compatibility:
   engine: ">=0.1.0 <0.3.0"
@@ -13,6 +13,19 @@ contributions:
           type: object
           additionalProperties: false
           required: [bucket, prefix, region, media_type]
+          if:
+            required: [archive_concurrency]
+            properties:
+              archive_concurrency: {minimum: 2}
+          then:
+            required: [source_position_pattern]
+          allOf:
+            - if: {required: [archive_concurrency], properties: {archive_concurrency: {const: 2}}}
+              then: {properties: {batch_size: {maximum: 500}}}
+            - if: {required: [archive_concurrency], properties: {archive_concurrency: {const: 3}}}
+              then: {properties: {batch_size: {maximum: 333}}}
+            - if: {required: [archive_concurrency], properties: {archive_concurrency: {const: 4}}}
+              then: {properties: {batch_size: {maximum: 250}}}
           properties:
             bucket: {type: string, minLength: 1, maxLength: 255, title: Bucket}
             prefix: {type: string, maxLength: 512, title: Object prefix}
@@ -51,6 +64,13 @@ contributions:
               description: Go regular expression with exactly one capture group of non-negative decimal digits on the URL-decoded member path. Defaults to a matching-member ordinal across archives; use that only when archive order is revision order.
             batch_size: {type: integer, minimum: 1, maximum: 1000, default: 100, title: Members per batch}
             concurrency: {type: integer, minimum: 1, maximum: 32, default: 1, title: Concurrent submissions}
+            archive_concurrency:
+              type: integer
+              minimum: 1
+              maximum: 4
+              default: 1
+              title: Concurrent archives
+              description: Number of archives to read per page. Above 1, requires source_position_pattern and batch_size times archive_concurrency at most 1000. Concurrent submissions scale with active archives, up to 32 per page.
             members_total:
               type: integer
               minimum: 0

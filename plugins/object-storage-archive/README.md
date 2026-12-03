@@ -15,7 +15,10 @@ must sort after the completed key; create a separate Connector Instance to
 import an earlier range.
 
 A live gzip stream and at most 64 MiB of matching member bytes per page are
-cached. A pending member can add at most 25 MiB. Eight stream slots bound the
+cached in serial mode. The per-stream limit is the larger of 25 MiB and
+64 MiB divided by `archive_concurrency`. With two, three or four streams the
+combined page can cache up to 64 MiB, 75 MiB or 100 MiB, respectively.
+A pending member can add at most 25 MiB per stream. Eight stream slots bound the
 process cache; idle entries expire after 15 minutes. Restarting discards this
 cache and scans the pinned compressed archive to the checkpoint once. A cache
 loss between fetch and upload rebuilds a bounded batch from the attachment
@@ -28,6 +31,17 @@ be checkpointed. Plugin API 0.19 admits repeated revisions within a page and
 submits them in source order; only independent Record Keys run concurrently.
 The default ordinal Source Position is correct only when archive order is
 revision order; capture a numeric source revision when that is not true.
+
+Use `archive_concurrency` (default 1, maximum 4) to open several immutable
+archives in one instance. Parallel mode requires `source_position_pattern`
+and keeps the existing Record Key, revision and Source Position for each item.
+Each archive contributes up to `batch_size` items, with a combined limit of
+1,000. At most `concurrency` submissions per active archive and 32 per page
+can run at once. The engine still submits a repeated Record Key in page order.
+Each archive has its own offset and pinned ETag. The engine commits them
+together after the merged page settles. The next archive group starts after
+the current one finishes. Keep the parallel-capable sidecar for instances that
+have written a parallel checkpoint.
 
 Build and run from this directory (the commands were tested locally):
 
@@ -73,6 +87,10 @@ traversed members from unique accepted commands, records expected final
 positions and archive checksums, and treats record-level processing milestones
 as informational: an earlier revision's event cannot prove the final revision
 is ready. End-to-end processing remains covered by the simple fixture.
+Use `--fixture parallel --items 2000 --archive-concurrency 2` to measure two
+balanced archives. Omit `--archive-concurrency` for a serial baseline with
+the same fixture and source marker. Add `--search-probe` to report lexical
+search p95 and errors during acquisition.
 
 To measure NewsML-G2 normalization, start each isolated local stack with
 `QUIVR_NORMALIZER=newsml-g2 QUIVR_OBJECT_STORAGE_ARCHIVE=on make dev-fast`.

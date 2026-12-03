@@ -37,6 +37,11 @@ type bufferedMember struct {
 	offset int64
 	data   []byte
 }
+type archivePage struct {
+	*quivrplugin.Page
+	end   checkpoint
+	bytes int64
+}
 type archiveSession struct {
 	mu      sync.Mutex
 	reader  *archiveReader
@@ -44,7 +49,7 @@ type archiveSession struct {
 	pending *bufferedMember
 	cache   map[string][]byte
 	input   string
-	page    *quivrplugin.Page
+	page    *archivePage
 	expires time.Time
 	timer   *time.Timer
 }
@@ -126,12 +131,36 @@ func (a *ArchiveConnector) Close() {
 }
 func cpJSON(cp checkpoint) string { b, _ := json.Marshal(cp); return string(b) }
 func decodeCheckpoint(req *quivrplugin.FetchRequest, c archiveConfig) (checkpoint, error) {
-	var cp checkpoint
-	if req.DecodeCheckpoint(&cp) != nil || cp.MemberOffset < 0 || cp.MembersDone < 0 || cp.ArchiveMembersDone < 0 || cp.ObjectSize < 0 || (cp.Archive != "" && (!strings.HasPrefix(cp.Archive, c.Prefix) || !c.acceptsArchive(cp.Archive) || cp.ETag == "")) {
-		return cp, quivrplugin.SourceError("invalid_checkpoint", "archive checkpoint is invalid")
+	var serial struct {
+		checkpoint
+		ParallelVersion json.RawMessage `json:"parallel_version"`
+		After           json.RawMessage `json:"after"`
+		Archives        json.RawMessage `json:"archives"`
 	}
-	return cp, nil
+	// Parallel fields require a recognized version. Treating one as a serial
+	// cursor would lose the completed prefix and all active offsets.
+	if req.DecodeCheckpoint(&serial) != nil || serial.ParallelVersion != nil ||
+		serial.After != nil || serial.Archives != nil || !validCheckpoint(serial.checkpoint, c) {
+		return checkpoint{}, quivrplugin.SourceError("invalid_checkpoint", "archive checkpoint is invalid")
+	}
+	return serial.checkpoint, nil
 }
+func validCheckpoint(cp checkpoint, c archiveConfig) bool {
+	return cp.MemberOffset >= 0 && cp.MembersDone >= 0 && cp.ArchiveMembersDone >= 0 && cp.ObjectSize >= 0 &&
+		(cp.Archive == "" || validArchiveKey(cp.Archive, c) && cp.ETag != "")
+}
+
+func validArchiveKey(key string, c archiveConfig) bool {
+	return strings.HasPrefix(key, c.Prefix) && c.acceptsArchive(key)
+}
+
+func archiveSessionKey(base, archive string, c archiveConfig) string {
+	if c.ArchiveConcurrency > 1 {
+		return base + archive
+	}
+	return base
+}
+
 func (a *ArchiveConnector) Fetch(ctx context.Context, req *quivrplugin.FetchRequest) (*quivrplugin.Page, error) {
 	c, err := decodeConfig(req.Connector.Config)
 	if err != nil {
@@ -142,11 +171,24 @@ func (a *ArchiveConnector) Fetch(ctx context.Context, req *quivrplugin.FetchRequ
 		return nil, err
 	}
 	defer store.close()
+	key := sessionKey(req.OrganizationID, req.Connector.ID, req.Connector.Config, req.Credential)
+	if c.ArchiveConcurrency > 1 {
+		return a.fetchParallel(ctx, req, store, key)
+	}
 	cp, err := decodeCheckpoint(req, c)
 	if err != nil {
 		return nil, err
 	}
-	s, err := a.session(sessionKey(req.OrganizationID, req.Connector.ID, req.Connector.Config, req.Credential))
+	result, err := a.fetchPage(ctx, store, key, cp, true)
+	if err != nil {
+		return nil, err
+	}
+	return result.Page, nil
+}
+
+func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key string, cp checkpoint, follow bool) (*archivePage, error) {
+	c := store.cfg
+	s, err := a.session(archiveSessionKey(key, cp.Archive, c))
 	if err != nil {
 		return nil, err
 	}
@@ -159,14 +201,16 @@ func (a *ArchiveConnector) Fetch(ctx context.Context, req *quivrplugin.FetchRequ
 		s.retain()
 		return s.page, nil
 	}
-	if cp.Archive == "" || cp.Complete {
-		obj, ok, err := store.next(ctx, cp.Archive)
+	if follow && (cp.Archive == "" || cp.Complete) {
+		archives, err := store.archivesAfter(ctx, cp.Archive, 1)
 		if err != nil {
 			return nil, err
 		}
-		if !ok {
-			return &quivrplugin.Page{Checkpoint: cp, Diagnostics: diagnostics(cp, nil, c), SubmissionConcurrency: c.Concurrency}, nil
+		if len(archives) == 0 {
+			page := &quivrplugin.Page{Checkpoint: cp, Diagnostics: diagnostics(cp, nil, c), SubmissionConcurrency: c.Concurrency}
+			return &archivePage{Page: page, end: cp}, nil
 		}
+		obj := archives[0]
 		cp = checkpoint{Archive: obj.Key, ETag: obj.ETag, ObjectSize: obj.Size, MembersDone: cp.MembersDone}
 	}
 	if s.reader == nil || cpJSON(s.cursor) != cpJSON(cp) {
@@ -210,7 +254,7 @@ func (a *ArchiveConnector) Fetch(ctx context.Context, req *quivrplugin.FetchRequ
 	page := &quivrplugin.Page{SubmissionConcurrency: c.Concurrency, AllowRepeatedRecordKeys: true}
 	cut := "batch_size"
 	var cached int64
-	fail := func(err error) (*quivrplugin.Page, error) { s.reset(); return nil, archiveError(err) }
+	fail := func(err error) (*archivePage, error) { s.reset(); return nil, archiveError(err) }
 	for len(page.Items) < c.BatchSize {
 		if err := ctx.Err(); err != nil {
 			return fail(quivrplugin.TransientError("archive_cancelled", "archive read was interrupted"))
@@ -262,7 +306,7 @@ func (a *ArchiveConnector) Fetch(ctx context.Context, req *quivrplugin.FetchRequ
 			return fail(err)
 		}
 		// API 0.19 preserves each record's source order inside the page.
-		if cached+int64(len(pending.data)) > maxPageBytes {
+		if cached+int64(len(pending.data)) > c.pageBytes() {
 			cut = "page_bytes"
 			s.pending = pending
 			break
@@ -314,9 +358,9 @@ func (a *ArchiveConnector) Fetch(ctx context.Context, req *quivrplugin.FetchRequ
 	page.Diagnostics = detail
 	s.cursor = cp
 	s.input = input
-	s.page = page
+	s.page = &archivePage{Page: page, end: cp, bytes: cached}
 	s.retain()
-	return page, nil
+	return s.page, nil
 }
 func diagnostics(cp checkpoint, r *archiveReader, c archiveConfig) map[string]any {
 	read := int64(0)
@@ -367,7 +411,7 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 		return nil, quivrplugin.SourceError("invalid_attachment_ref", "archive member reference is invalid")
 	}
 	key := sessionKey(req.OrganizationID, req.Connector.ID, req.Connector.Config, req.Credential)
-	session, err := a.session(key)
+	session, err := a.session(archiveSessionKey(key, ref.Archive, c))
 	if err != nil {
 		return nil, err
 	}
@@ -421,7 +465,7 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 			m.close()
 			return nil, quivrplugin.SourceError("invalid_attachment_ref", "referenced member cannot be uploaded")
 		}
-		if cached+m.size > maxPageBytes {
+		if cached+m.size > c.pageBytes() {
 			m.close()
 			break
 		}

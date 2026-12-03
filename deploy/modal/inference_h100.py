@@ -32,17 +32,21 @@ Routes (all need `Authorization: Bearer $INFERENCE_API_KEY`, held only by the CP
   GET  /health         readiness; never wakes the GPU.
 
 One GPU thread runs bounded slices in strict L0 > L1 > L2 order. Bulk embeds from different
-requests pool into length buckets (64/128/256/384/512/640) under `bulk_token_budget`, which a
-closed loop halves when L0's p95 queue wait passes 10 ms and regrows by 10%. A full bulk queue
+requests pool into length buckets (64/128/256/384/512/640/768) under `bulk_token_budget`, which a
+closed loop halves when L0's p95 queue wait passes 50 ms and regrows by 10%. A full bulk queue
 returns HTTP 429 with Retry-After. Image and joint text+image slices keep their own throughput
 estimate, a 4,096-token floor and at most 16 items. Aging keeps L0 bursts from starving the others: an L1 head
 queued for 500 ms (L2: 2 s) runs ahead of L0, one slice at a time, never two in a row. While the
 GPU thread runs one embed slice, a single CPU thread tokenizes / patch-preprocesses the next queued
 embed slice (1-deep prefetch). That held slice keeps its place as the head of its lane: an L0
-arrival still goes first and preprocesses inline, never waiting for the held slice's CPU work. Slice timing targets (15-20 ms) and the VRAM footprint are
-design targets that have NOT been measured on a live H100; confirm them at rollout.
+arrival still goes first and preprocesses inline, never waiting for the held slice's CPU work.
+Confirm slice timing and VRAM usage on an H100 under mixed search and ingestion load.
 
-Settings (environment at deploy time): INFERENCE_MIN_CONTAINERS (default 1),
+Settings (environment at deploy time): INFERENCE_SLICE_TARGET_MS (default 50, use 20 for
+the previous target) trims L2 slices using measured throughput. INFERENCE_BULK_TEXT_MAX_ITEMS
+(default 64) accepts 128 for an opt-in bulk text experiment, pairing it with multimodal.embed
+`batch_size: 128`. The token budget can split a request into smaller GPU slices. L0 can
+preempt queued bulk work at slice boundaries. INFERENCE_MIN_CONTAINERS (default 1),
 INFERENCE_MAX_CONTAINERS (default 1, never above 1), RERANKER_MODEL (Qwen3-Reranker-4B or 0.6B),
 RERANKER_ATTN ("sdpa" default, "fa2" for FlashAttention-2, or "fa3" for FlashAttention-3; fa2/fa3
 enable padding-free 1-row varlen packing via cu_seqlens + position_ids resets when prefix-KV does
@@ -168,6 +172,8 @@ DEPLOY_ENV = {
     'INFERENCE_PRIORITIZE_SEARCH': PRIORITIZE_SEARCH,
     # Preserve raw overrides and let the core supply defaults for omitted keys.
     **{key: os.environ[key] for key in (
+        'INFERENCE_SLICE_TARGET_MS',
+        'INFERENCE_BULK_TEXT_MAX_ITEMS',
         'MM_ASPECT_VERIFY',
         'MM_ASPECT_TOP_K',
         'MM_ASPECT_IMAGE_EDGE',
@@ -177,6 +183,7 @@ DEPLOY_ENV = {
         'MM_WEAK_CAPTION_IMAGE_ONLY',
     ) if key in os.environ},
 }
+SCHEDULER_CONFIG = core.scheduler_config_from_env(DEPLOY_ENV)
 core.mm_aspect_config_from_env(DEPLOY_ENV)
 core.mm_weak_caption_image_only_from_env(DEPLOY_ENV)
 
@@ -785,6 +792,7 @@ class Inference:
                     return await loop.run_in_executor(self.mm_cpu_thread, self._prepare_mm_request, score)
 
             self.frontend = core.InferenceFrontend(execute, estimate_tokens=core.estimate_tokens_by_bytes,
+                                                   config=SCHEDULER_CONFIG,
                                                    prefetch=prefetch, prepare_score=prepare_score,
                                                    prepare_mm_score=prepare_mm_score)
         return self.frontend
@@ -1556,4 +1564,5 @@ def web():
                            mm_reranker_revision=MM_RERANKER_REVISION,
                            mm_image_max_edge=MM_IMAGE_MAX_EDGE,
                            paired_embeddings=PAIRED_IMAGE_EMBEDDINGS == '1',
-                           prioritize_search=PRIORITIZE_SEARCH == '1')
+                           prioritize_search=PRIORITIZE_SEARCH == '1',
+                           bulk_text_max_items=SCHEDULER_CONFIG.bulk_text_max_units)

@@ -352,6 +352,38 @@ func TestDocumentBatchSparseTrafficPaysOnlyTheWindow(t *testing.T) {
 	}
 }
 
+// One full call in flight and 40 queued passages used to miss the hold
+// threshold. Late arrivals should fill the second bulk request.
+func TestDocumentBatchFillsSecond64ItemRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rig := newCoalesceRig(t, coalesceOptions{
+			holdDepth: defaultCoalesceDepth, holdDemand: defaultCoalesceDemand,
+			batchSize: 64, batchWaitMS: 25, concurrent: 4,
+		})
+		rig.block = make(chan struct{})
+		var jobs []<-chan error
+		for range 52 {
+			jobs = append(jobs, rig.submit(t.Context(), "org", 2))
+		}
+		time.Sleep(30 * time.Millisecond) // virtual time, after the initial window
+		synctest.Wait()
+		for range 12 {
+			jobs = append(jobs, rig.submit(t.Context(), "org", 2))
+		}
+		synctest.Wait()
+		got := rig.callSizes()
+		close(rig.block)
+		for _, job := range jobs {
+			if err := <-job; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if !slices.Equal(got, []int{64, 64}) {
+			t.Fatalf("calls before releasing the provider = %v, want [64 64]", got)
+		}
+	})
+}
+
 // Protects the hold rule with an explicit barrier instead of timing: with
 // BatchSize 4, two full calls in flight and one input waiting is 9 outstanding
 // inputs, above two batches, so the partial batch is held until it fills, a

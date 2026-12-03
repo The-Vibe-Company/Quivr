@@ -320,12 +320,25 @@ func (s Service) minRerankBudget() time.Duration {
 }
 
 func (s Service) Index(ctx context.Context, org string, v content.Version, seg content.Segmentation) error {
+	return s.IndexWithEmbeddings(ctx, org, v, seg, content.Generation{}, nil)
+}
+
+// IndexWithEmbeddings publishes the final search objects when baseline
+// derivation already persisted their vectors. Canonical promotion and the
+// subsequent enrichment commit retain their existing responsibilities.
+func (s Service) IndexWithEmbeddings(ctx context.Context, org string, v content.Version, seg content.Segmentation, derivedFor content.Generation, data []content.EmbeddingData) error {
 	r, g, err := processing.VersionRoute(ctx, org, v, s.Content, s.Routing)
 	if err != nil {
 		return err
 	}
 	v.RecordACL = r.ACL
-	if err = s.Projection.Publish(ctx, g, org, r.Source.CorpusID, r.Source.Namespace, v, seg); err != nil {
+	if len(data) > 0 && g.ID == derivedFor.ID && g.ItemKeywordsProjected && content.CheckCoverage(seg, g, data) == nil {
+		docs := []DocumentProjection{{Namespace: r.Source.Namespace, Version: v, Segmentation: seg, Embeddings: data}}
+		err = PublishDocuments(ctx, s.Projection, g, org, r.Source.CorpusID, docs)
+	} else {
+		err = s.Projection.Publish(ctx, g, org, r.Source.CorpusID, r.Source.Namespace, v, seg)
+	}
+	if err != nil {
 		return err
 	}
 	return s.Content.Promote(ctx, org, seg, g)

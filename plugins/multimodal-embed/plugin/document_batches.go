@@ -16,7 +16,7 @@ type documentResult struct {
 
 type documentRequest struct {
 	ctx        context.Context
-	org        string
+	key        documentBatchKey
 	inputs     []string
 	tokens     int
 	invocation string
@@ -32,7 +32,6 @@ type documentBatchKey struct {
 
 type documentBatch struct {
 	key           documentBatchKey
-	organization  string
 	requests      []documentRequest
 	items, tokens int
 	ctx           context.Context
@@ -59,6 +58,7 @@ const (
 	// throughput there, and changes nothing at 16, 64 or 128.
 	// See TestDocumentBatchCoalescePolicies.
 	defaultCoalesceDemand = 2
+	bulkTextSliceItems    = 64
 )
 
 // minCoalesceCap floors the longest a held batch may wait, so a provider round
@@ -70,8 +70,8 @@ const minCoalesceCap = 150 * time.Millisecond
 // with queries. No worker is kept alive when the queue is idle.
 //
 // Coalescing is queue-aware. A batch whose BatchWaitMS window closes is sent at
-// once unless its Organization both has a document call in flight and more than
-// defaultCoalesceDemand full batches of inputs outstanding. Sparse traffic and
+// once unless its bulk lane has a call in flight and enough outstanding demand
+// to justify coalescing. Sparse traffic and
 // modest concurrency therefore pay only the window, as before. Under bulk load
 // the batch keeps collecting until it is full, a call completes, or the bounded
 // cap elapses. Nothing here is a configuration key: it changes when a call is
@@ -87,10 +87,10 @@ type documentBatcher struct {
 	holdDemand int
 	mu         sync.Mutex
 	pending    map[documentBatchKey]*documentBatch
-	// inflight counts batches committed to a provider call, per Organization.
-	inflight map[string]int
-	// outstanding counts inputs and tokens submitted but not yet answered.
-	outstanding map[string]demand
+	// inflight counts batches committed to a provider call for each lane
+	// of an Organization. outstanding counts inputs and tokens still owed.
+	inflight    map[documentBatchKey]int
+	outstanding map[documentBatchKey]demand
 }
 
 type demand struct{ items, tokens int }
@@ -106,8 +106,8 @@ func newDocumentBatcher(p provider) *documentBatcher {
 		holdDepth:   defaultCoalesceDepth,
 		holdDemand:  defaultCoalesceDemand,
 		pending:     map[documentBatchKey]*documentBatch{},
-		inflight:    map[string]int{},
-		outstanding: map[string]demand{},
+		inflight:    map[documentBatchKey]int{},
+		outstanding: map[documentBatchKey]demand{},
 	}
 }
 
@@ -123,11 +123,18 @@ func (b *documentBatcher) holdCap() time.Duration {
 // is a live batch: an interactive upload pays only the window.
 func (b *documentBatcher) shouldHoldLocked(key documentBatchKey) bool {
 	c := b.provider.config
-	if key.lane == laneLive || b.holdDepth <= 0 || c.BatchWaitMS <= 0 || b.inflight[key.organization] < b.holdDepth {
+	if key.lane == laneLive || b.holdDepth <= 0 || c.BatchWaitMS <= 0 || b.inflight[key] < b.holdDepth {
 		return false
 	}
-	d := b.outstanding[key.organization]
-	return d.items > b.holdDemand*c.BatchSize || d.tokens > b.holdDemand*c.BatchTokens
+	d := b.outstanding[key]
+	items := b.holdDemand*c.BatchSize + 1
+	if c.BatchSize >= bulkTextSliceItems {
+		// With a large batch already in flight, start holding when at least
+		// half of another 64-item slice could be queued. Waiting for two
+		// full calls' worth of demand sends these partial batches too soon.
+		items = min(items, c.BatchSize+bulkTextSliceItems/2)
+	}
+	return d.items >= items || d.tokens > b.holdDemand*c.BatchTokens
 }
 
 // windowClosed runs when a batch's BatchWaitMS window ends.
@@ -159,23 +166,20 @@ func (b *documentBatcher) dispatchLocked(batch *documentBatch) {
 	}
 	batch.dispatched = true
 	batch.timer.Stop()
-	b.inflight[batch.organization]++
+	b.inflight[batch.key]++
 	go b.flush(batch)
 }
 
 // finish records a completed call and releases a held batch that no longer has
 // to wait, so the provider does not idle behind a closed window.
-func (b *documentBatcher) finish(organization string) {
+func (b *documentBatcher) finish(key documentBatchKey) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.inflight[organization]--; b.inflight[organization] <= 0 {
-		delete(b.inflight, organization)
+	if b.inflight[key]--; b.inflight[key] <= 0 {
+		delete(b.inflight, key)
 	}
-	for _, lane := range []string{laneBulk, laneLive} {
-		key := documentBatchKey{organization: organization, lane: lane}
-		if batch := b.pending[key]; batch != nil && batch.held && !b.shouldHoldLocked(key) {
-			b.dispatchLocked(batch)
-		}
+	if batch := b.pending[key]; batch != nil && batch.held && !b.shouldHoldLocked(key) {
+		b.dispatchLocked(batch)
 	}
 }
 
@@ -212,8 +216,8 @@ func (b *documentBatcher) submit(ctx context.Context, organization string, input
 			return nil, err
 		}
 	}
-	job := documentRequest{ctx: ctx, org: organization, inputs: inputs, tokens: tokens, invocation: invocation, result: make(chan documentResult, 1)}
 	key := documentBatchKey{organization: organization, lane: documentLane(ctx)}
+	job := documentRequest{ctx: ctx, key: key, inputs: inputs, tokens: tokens, invocation: invocation, result: make(chan documentResult, 1)}
 	b.mu.Lock()
 	batch := b.pending[key]
 	if batch != nil && (batch.items+len(inputs) > c.BatchSize || batch.tokens+tokens > c.BatchTokens) {
@@ -222,13 +226,13 @@ func (b *documentBatcher) submit(ctx context.Context, organization string, input
 		batch = nil
 	}
 	if batch == nil {
-		batch = &documentBatch{key: key, organization: organization, ctx: context.WithoutCancel(ctx)}
+		batch = &documentBatch{key: key, ctx: context.WithoutCancel(ctx)}
 		b.pending[key] = batch
 		batch.timer = time.AfterFunc(time.Duration(c.BatchWaitMS)*time.Millisecond, func() { b.windowClosed(batch) })
 	}
 	batch.requests = append(batch.requests, job)
-	d := b.outstanding[organization]
-	b.outstanding[organization] = demand{d.items + len(inputs), d.tokens + tokens}
+	d := b.outstanding[key]
+	b.outstanding[key] = demand{d.items + len(inputs), d.tokens + tokens}
 	batch.items += len(inputs)
 	batch.tokens += tokens
 	if batch.items == c.BatchSize || batch.tokens == c.BatchTokens {
@@ -240,7 +244,7 @@ func (b *documentBatcher) submit(ctx context.Context, organization string, input
 }
 
 func (b *documentBatcher) flush(batch *documentBatch) {
-	defer b.finish(batch.organization)
+	defer b.finish(batch.key)
 	ctx, cancel := context.WithTimeout(batch.ctx, time.Duration(b.provider.config.CallBudgetMS)*time.Millisecond)
 	defer cancel()
 	// Keep collecting into this bounded batch while another provider call
@@ -321,11 +325,11 @@ func (b *documentBatcher) send(ctx context.Context, jobs []documentRequest, admi
 
 func (b *documentBatcher) reply(job documentRequest, result documentResult) {
 	b.mu.Lock()
-	d := b.outstanding[job.org]
+	d := b.outstanding[job.key]
 	if d.items -= len(job.inputs); d.items <= 0 {
-		delete(b.outstanding, job.org)
+		delete(b.outstanding, job.key)
 	} else {
-		b.outstanding[job.org] = demand{d.items, d.tokens - job.tokens}
+		b.outstanding[job.key] = demand{d.items, d.tokens - job.tokens}
 	}
 	b.mu.Unlock()
 	job.result <- result

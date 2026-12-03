@@ -97,7 +97,7 @@ def resolve_embed_lane(body, header_value, item_count):
 
 # --------------------------------------------------------------------------- length bucketing
 
-LENGTH_BUCKETS = (64, 128, 256, 384, 512, 640)
+LENGTH_BUCKETS = (64, 128, 256, 384, 512, 640, 768)
 _OVERSIZE_STEP = 128  # beyond the last bucket, pad to the next multiple (model window is 2,048)
 
 
@@ -191,10 +191,11 @@ class SchedulerConfig:
     # text, so their bulk slices get their own lower floor and a hard item cap: the text floor of
     # 16,384 tokens would otherwise force 64-image slices next to the resident reranker.
     bulk_image_max_units: int = 16
+    bulk_text_max_units: int = emb.MAX_TEXT_ITEMS
     bulk_image_budget_min: int = 4096
     l0_wait_target_ms: float = 50.0
     l2_queue_cap_units: int = 8192
-    slice_target_ms: float = 20.0  # bulk micro-batch wall time the budget is trimmed to
+    slice_target_ms: float = 50.0  # bulk micro-batch wall time the budget is trimmed to
     classify_chunk_alerts: int = 16  # canonical pairs are all full length: bound one slice
     l1_starvation_ms: float = 500.0  # an L1 head this old goes ahead of L0 (once)
     l2_starvation_ms: float = 2000.0  # an L2 head this old goes ahead of L0 (once)
@@ -202,6 +203,26 @@ class SchedulerConfig:
     busy_window_s: float = 60.0
     retry_after_min_s: int = 1
     retry_after_max_s: int = 30
+
+
+def scheduler_config_from_env(env):
+    config = SchedulerConfig()
+    key = 'INFERENCE_SLICE_TARGET_MS'
+    try:
+        config.slice_target_ms = float(env.get(key, config.slice_target_ms))
+        if not math.isfinite(config.slice_target_ms) or config.slice_target_ms <= 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError(f'{key} must be a positive finite number') from None
+
+    key = 'INFERENCE_BULK_TEXT_MAX_ITEMS'
+    try:
+        config.bulk_text_max_units = int(env.get(key, config.bulk_text_max_units))
+        if config.bulk_text_max_units not in (emb.MAX_TEXT_ITEMS, 128):
+            raise ValueError
+    except ValueError:
+        raise ValueError(f'{key} must be 64 or 128') from None
+    return config
 
 
 class Job:
@@ -395,7 +416,7 @@ class PriorityScheduler:
         budget = self.aimd.budget
         tokens_per_ms = self._tokens_per_ms[cost]
         if tokens_per_ms:
-            budget = min(budget, int(tokens_per_ms * cfg.slice_target_ms))
+            budget = int(min(budget, tokens_per_ms * cfg.slice_target_ms))
         if cost == 'text':
             return max(cfg.bulk_token_budget_min, budget)
         floor = min(cfg.bulk_token_budget_min, cfg.bulk_image_budget_min, _IMAGE_BUDGET_FLOOR_MAX)
@@ -408,9 +429,11 @@ class PriorityScheduler:
             return self.config.l1_token_budget
         return self.bulk_budget(modality)
 
-    def _max_units(self, modality):
-        """Hard per-slice item cap: images and joint items never exceed `bulk_image_max_units`."""
-        return None if _cost_class(modality) == 'text' else max(1, self.config.bulk_image_max_units)
+    def _max_units(self, lane, modality):
+        """Keep image slices bounded on every lane and cap pooled bulk text slices."""
+        if _cost_class(modality) != 'text':
+            return max(1, self.config.bulk_image_max_units)
+        return self.config.bulk_text_max_units if lane is Lane.L2 else None
 
     def _aged_lane(self, held=None):
         """The lane whose head has waited past its starvation bound, L1 before L2; else None.
@@ -493,7 +516,7 @@ class PriorityScheduler:
         else:
             modality, bucket = head.key
             budget = self._budget(lane, modality)
-            max_units = self._max_units(modality)
+            max_units = self._max_units(lane, modality)
             chosen = []
             max_bucket = bucket
             for unit in queue:
@@ -558,7 +581,7 @@ class PriorityScheduler:
 
     def _full_slice(self, piece):
         """A slice that filled half its token budget, or its item cap, measures real throughput."""
-        max_units = self._max_units(piece.key[0])
+        max_units = self._max_units(piece.lane, piece.key[0])
         return (piece.padded_tokens >= 0.5 * piece.budget
                 or (max_units is not None and len(piece.units) >= max_units))
 
@@ -1732,7 +1755,8 @@ class ModalBackend:
 
 def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision,
                mm_reranker_model=None, mm_reranker_revision=None, mm_image_max_edge=None,
-               mm_weak_caption_image_only=None, paired_embeddings=False, prioritize_search=False):
+               mm_weak_caption_image_only=None, paired_embeddings=False, prioritize_search=False,
+               bulk_text_max_items=emb.MAX_TEXT_ITEMS):
     """Authenticate, validate on CPU, then hand whole requests to `backend` in one call each.
 
     `backend` provides `async embed(items, lane)`, `async rerank(request)`,
@@ -1832,7 +1856,7 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
                     break
             parsed = json.loads(raw, object_pairs_hook=emb.unique_members)
             if embedding:
-                items = emb.request_inputs(parsed)
+                items = emb.request_inputs(parsed, max_items=bulk_text_max_items)
                 if paired:
                     if any(item['type'] != 'image_base64' or 'text' not in item for item in items):
                         raise InvalidRequest('input')
@@ -1850,6 +1874,9 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
                         name.lower() == WORKLOAD_HEADER and value.strip().lower() == b'ingestion'
                         for name, value in headers)):
                     lane = Lane.L2
+                if len(items) > emb.MAX_TEXT_ITEMS and (lane is not Lane.L2 or
+                        any(item['type'] != 'text' for item in items)):
+                    raise InvalidRequest('input')
                 request = items
             elif path == '/rerank':
                 request = rr.parse_request(parsed)

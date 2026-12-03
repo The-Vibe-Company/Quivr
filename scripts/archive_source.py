@@ -87,6 +87,13 @@ def seed(stack, bucket='synthetic-archive-source', prefix='inbox/', count=10, ma
         archives, total = [('2026-01.tar.gz', members, 'tar.gz')], count
         expected = {'unique_commands': count, 'unique_records': count}
         media_type = 'application/vnd.iptc.g2.newsitem+xml'
+    elif fixture == 'parallel':
+        fillers = first[1:]
+        middle = count // 2
+        archives = [('2026-01.tar.gz', fillers[:middle], 'tar.gz'),
+                    ('2026-02.tar.gz', fillers[middle:], 'tar.gz')]
+        total = count
+        expected = {'unique_commands': count, 'unique_records': count}
     elif fixture != 'simple':
         raise ValueError('unknown archive fixture')
     checksums = {}

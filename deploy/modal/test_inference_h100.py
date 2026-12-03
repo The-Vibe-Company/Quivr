@@ -186,12 +186,16 @@ class DeployEnvTest(unittest.TestCase):
         'MM_WEAK_CAPTION_IMAGE_ONLY': 'on',
         'MM_IMAGE_MAX_EDGE': '320',
         'INFERENCE_PRIORITIZE_SEARCH': '1',
+        'INFERENCE_SLICE_TARGET_MS': '35',
+        'INFERENCE_BULK_TEXT_MAX_ITEMS': '128',
     }
 
     def test_core_overrides_reach_both_images(self):
         module, recorded = load_entrypoint(self.CORE_OVERRIDES)
         (gpu_cls,) = recorded['cls']
         (gateway,) = recorded['function']
+        self.assertEqual(module.SCHEDULER_CONFIG.slice_target_ms, 35)
+        self.assertEqual(module.SCHEDULER_CONFIG.bulk_text_max_units, 128)
         for key, value in self.CORE_OVERRIDES.items():
             with self.subTest(key=key):
                 self.assertEqual(module.DEPLOY_ENV[key], value)
@@ -221,6 +225,8 @@ class DeployEnvTest(unittest.TestCase):
             'MM_ASPECT_INSTRUCTION': ' ',
             'MM_WEAK_CAPTION_IMAGE_ONLY': 'yes',
             'INFERENCE_PRIORITIZE_SEARCH': 'yes',
+            'INFERENCE_SLICE_TARGET_MS': 'nan',
+            'INFERENCE_BULK_TEXT_MAX_ITEMS': '129',
         }.items():
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_entrypoint({key: value})
@@ -238,8 +244,9 @@ class BucketingTest(unittest.TestCase):
     def test_bucket_lengths(self):
         self.assertEqual([core.bucket_length(n) for n in (1, 64, 65, 128, 129, 256, 300, 384, 400, 512, 513, 640)],
                          [64, 64, 128, 128, 256, 256, 384, 384, 512, 512, 640, 640])
-        self.assertEqual((core.bucket_length(641), core.bucket_length(1024), core.bucket_length(1025)),
-                         (768, 1024, 1152))
+        self.assertEqual((core.bucket_length(641), core.bucket_length(768), core.bucket_length(769)),
+                         (768, 768, 896))
+        self.assertEqual((core.bucket_length(1024), core.bucket_length(1025)), (1024, 1152))
 
     def test_microbatches_group_by_bucket_sorted_and_split_by_budget(self):
         lengths = [500, 60, 130, 62, 100, 120, 510, 61]
@@ -459,28 +466,32 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scheduler.bulk_budget('text'), 16384)  # trimmed, then held at the text floor
         self.assertEqual(scheduler.bulk_budget('image'), 4096)
 
-    async def test_default_slice_target_ms_is_20ms_and_bounds_slow_l2_slices_for_l0_fairness(self):
-        defaults = core.SchedulerConfig()
-        self.assertEqual(defaults.slice_target_ms, 20.0)
-        clock = FakeClock()
-        scheduler = core.PriorityScheduler(clock=clock)
-        # Simulate a 32,768-token bulk text slice taking 40 ms (819.2 tokens/ms).
-        # With slice_target_ms=20.0, budget trims immediately to ~16,384 instead of allowing 65k slices.
-        scheduler.submit_embed(Lane.L2, embed_entries(64, 512))
-        piece = scheduler.next_slice()
-        self.assertEqual(piece.padded_tokens, 32768)
-        scheduler.finish_slice(piece, [None] * 64, 0.040)
-        self.assertEqual(scheduler.bulk_budget('text'), int(32768 / 40.0 * 20.0))
-        # L0 still preempts L2, while aged L1/L2 still receive single-slice starvation promotion.
-        scheduler.submit_embed(Lane.L2, embed_entries(32, 512))
-        scheduler.submit_score(Lane.L0, ['live-rerank'])
-        self.assertEqual(scheduler.next_slice().lane, Lane.L0)
-        clock.advance_ms(defaults.l2_starvation_ms)
-        scheduler.submit_score(Lane.L0, ['live-rerank-2'])
-        promoted = scheduler.next_slice()
-        self.assertEqual(promoted.lane, Lane.L2)
-        self.assertLessEqual(promoted.padded_tokens, int(32768 / 40.0 * 20.0))
-        self.assertEqual(scheduler.next_slice().lane, Lane.L0)
+    async def test_bulk_slice_target_and_item_cap_preserve_l0_dispatch(self):
+        for env, target, cap, expected in (
+                ({}, 50, 64, 64),
+                ({'INFERENCE_BULK_TEXT_MAX_ITEMS': '128'}, 50, 128, 100),
+                ({'INFERENCE_SLICE_TARGET_MS': '20', 'INFERENCE_BULK_TEXT_MAX_ITEMS': '128'}, 20, 128, 40)):
+            with self.subTest(env=env):
+                clock = FakeClock()
+                config = core.scheduler_config_from_env(env)
+                config.bulk_token_budget_initial = config.bulk_token_budget_cap
+                scheduler = core.PriorityScheduler(clock=clock, config=config)
+                self.assertEqual(config.slice_target_ms, target)
+                self.assertEqual(config.bulk_text_max_units, cap)
+                # A simulated 1280 padded tokens/ms makes the target bind at 100 or 40 items.
+                scheduler.submit_embed(Lane.L2, embed_entries(64, 600))
+                first = scheduler.next_slice()
+                scheduler.submit_score(Lane.L0, ['live-rerank'])
+                clock.advance_ms(first.padded_tokens / 1280)
+                scheduler.finish_slice(first, [None] * len(first.units), first.padded_tokens / 1280000)
+                self.assertEqual(scheduler.next_slice().lane, Lane.L0)
+                scheduler.submit_embed(Lane.L2, embed_entries(128, 600))
+                clock.advance_ms(config.l2_starvation_ms)
+                scheduler.submit_score(Lane.L0, ['live-rerank-2'])
+                promoted = scheduler.next_slice()
+                self.assertEqual(promoted.lane, Lane.L2)
+                self.assertEqual(len(promoted.units), expected)
+                self.assertEqual(scheduler.next_slice().lane, Lane.L0)
 
     async def test_run_loop_serves_l0_before_queued_bulk_and_returns_results(self):
         calls = []
@@ -662,10 +673,11 @@ class FakeBackend:
 
 class AppTestCase(unittest.IsolatedAsyncioTestCase):
     async def call(self, path, body=None, *, method='POST', backend=None, token=f'Bearer {TOKEN}', raw=None,
-                   headers=(), paired_embeddings=False, prioritize_search=False):
+                   headers=(), paired_embeddings=False, prioritize_search=False, **app_options):
         backend = backend or FakeBackend()
         app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev',
-                              paired_embeddings=paired_embeddings, prioritize_search=prioritize_search)
+                              paired_embeddings=paired_embeddings, prioritize_search=prioritize_search,
+                              **app_options)
         messages = []
         payload = json.dumps(body).encode() if raw is None else raw
 
@@ -785,6 +797,16 @@ class EmbeddingsRouteTest(AppTestCase):
             '/v1/embeddings', {**self.body, 'input': [f'text {i}' for i in range(65)]})
         self.assertEqual((status, err_body['error']['param']), (400, 'input'))
         self.assertEqual(backend.calls, [])
+        expanded = {**body, 'input': ['passage'] * 128}
+        status, _, _, backend = await self.json_call('/v1/embeddings', expanded, bulk_text_max_items=128)
+        self.assertEqual(status, 200)
+        (call,) = backend.calls
+        self.assertEqual((call[0], len(call[1]), call[2]), ('embed', 128, int(Lane.L2)))
+        for oversized in ({**expanded, 'priority': 'live'}, {**body, 'input': ['passage'] * 129}):
+            status, err_body, _, backend = await self.json_call(
+                '/v1/embeddings', oversized, bulk_text_max_items=128)
+            self.assertEqual((status, err_body['error']['param']), (400, 'input'))
+            self.assertEqual(backend.calls, [])
         _, _, _, backend = await self.json_call('/v1/embeddings', {**body, 'priority': 'live'})
         self.assertEqual(backend.calls[0][2], int(Lane.L0))
         _, _, _, backend = await self.json_call('/v1/embeddings', self.body,

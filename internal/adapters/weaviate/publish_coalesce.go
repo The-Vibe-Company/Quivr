@@ -241,12 +241,17 @@ type publishCoalescer = coalescer[publishKey, publishRequest]
 func newPublishCoalescer(s *Store, docs int, wait time.Duration) *publishCoalescer {
 	return &publishCoalescer{
 		docs: docs, wait: wait, open: map[publishKey]*window[publishKey, publishRequest]{},
-		direct: func(ctx context.Context, r publishRequest) error {
-			return s.publishDirect(ctx, r.g, r.org, r.corpusID, r.doc.Namespace, r.doc.Version, r.doc.Segmentation)
-		},
+		direct:     s.publishRequestDirect,
 		group:      s.publishGroup,
 		compatible: func(a, b publishRequest) bool { return reflect.DeepEqual(a.g, b.g) },
 	}
+}
+
+func (s *Store) publishRequestDirect(ctx context.Context, r publishRequest) error {
+	if len(r.doc.Embeddings) > 0 {
+		return s.publishDocumentsDirect(ctx, r.g, r.org, r.corpusID, []retrieval.DocumentProjection{r.doc})
+	}
+	return s.publishDirect(ctx, r.g, r.org, r.corpusID, r.doc.Namespace, r.doc.Version, r.doc.Segmentation)
 }
 
 // publishGroup publishes reqs together and, when the call fails for a reason
@@ -257,14 +262,14 @@ func newPublishCoalescer(s *Store, docs int, wait time.Duration) *publishCoalesc
 func (s *Store) publishGroup(ctx context.Context, reqs []publishRequest, errs []error) {
 	r := reqs[0]
 	if len(reqs) == 1 {
-		errs[0] = s.publishDirect(ctx, r.g, r.org, r.corpusID, r.doc.Namespace, r.doc.Version, r.doc.Segmentation)
+		errs[0] = s.publishRequestDirect(ctx, r)
 		return
 	}
 	docs := make([]retrieval.DocumentProjection, len(reqs))
 	for i, req := range reqs {
 		docs[i] = req.doc
 	}
-	err := s.PublishDocuments(ctx, r.g, r.org, r.corpusID, docs)
+	err := s.publishDocumentsDirect(ctx, r.g, r.org, r.corpusID, docs)
 	if err == nil {
 		return
 	}
