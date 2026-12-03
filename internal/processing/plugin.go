@@ -270,7 +270,11 @@ func (d PluginDeriver) segmentBaseline(ctx context.Context, org, corpusID string
 		if err == nil && withData && len(spaces) > 0 && (!first || d.descriptor.Paged) {
 			// A whole-item refusal can also have taken the vectors-first
 			// branch. Reuse complete artifacts on a publication retry.
-			data, _, err = d.stored(ctx, org, corpusID, v, seg, spaces)
+			var complete bool
+			data, complete, err = d.stored(ctx, org, corpusID, v, seg, spaces)
+			if err == nil && complete {
+				err = d.completeStoredPages(ctx, org, v, spaces)
+			}
 		}
 		return
 	}

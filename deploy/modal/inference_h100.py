@@ -33,14 +33,14 @@ Routes (all need `Authorization: Bearer $INFERENCE_API_KEY`, held only by the CP
 
 One GPU thread runs bounded slices in strict L0 > L1 > L2 order. Bulk embeds from different
 requests pool into length buckets (64/128/256/384/512/640/768) under `bulk_token_budget`, which a
-closed loop halves when L0's p95 queue wait passes 10 ms and regrows by 10%. A full bulk queue
+closed loop halves when L0's p95 queue wait passes 50 ms and regrows by 10%. A full bulk queue
 returns HTTP 429 with Retry-After. Image and joint text+image slices keep their own throughput
 estimate, a 4,096-token floor and at most 16 items. Aging keeps L0 bursts from starving the others: an L1 head
 queued for 500 ms (L2: 2 s) runs ahead of L0, one slice at a time, never two in a row. While the
 GPU thread runs one embed slice, a single CPU thread tokenizes / patch-preprocesses the next queued
 embed slice (1-deep prefetch). That held slice keeps its place as the head of its lane: an L0
-arrival still goes first and preprocesses inline, never waiting for the held slice's CPU work. Slice timing targets (15-20 ms) and the VRAM footprint are
-design targets that have NOT been measured on a live H100; confirm them at rollout.
+arrival still goes first and preprocesses inline, never waiting for the held slice's CPU work.
+Confirm slice timing and VRAM usage on an H100 under mixed search and ingestion load.
 
 Settings (environment at deploy time): INFERENCE_SLICE_TARGET_MS (default 50, use 20 for
 the previous target) trims L2 slices using measured throughput. INFERENCE_BULK_TEXT_MAX_ITEMS

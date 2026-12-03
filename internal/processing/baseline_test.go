@@ -151,46 +151,72 @@ func (baselineDatabaseError) SQLState() string { return "08006" }
 // Failing publication must leave readiness uncommitted. A retry projects the
 // same durable vectors and can promote the Version without another plugin call.
 func TestBaselinePublishesStoredVectorsBeforePromotion(t *testing.T) {
-	ctx := t.Context()
-	owner := &imageItemOwner{}
-	store := &vectorBaseline{
-		pagedSegmentationStore: pagedSegmentationStore{
-			lexicalMemoryBaseline: &lexicalMemoryBaseline{stored: map[string]content.Segmentation{}},
-			pages:                 map[int]content.IngestionPage{},
-		},
-	}
-	artifacts := &memoryArtifacts{byDerivation: map[string]content.Embedding{}, blobs: map[string][]byte{}}
-	contents := content.Service{
-		Materialization: &store.version, Receipts: &store.version, RecordStore: &store.version, Versions: &store.version,
-		Baseline: store, Embeddings: artifacts, Blobs: baselineBlobs{&store.version, artifacts},
-	}
-	route := baselineRouting{generationRoute{generation: content.Generation{
-		ID: "generation", SpaceID: photoSpace, ItemKeywordsProjected: true,
-	}}}
-	unavailable := errors.New("index unavailable")
-	projection := &baselineProjection{nextErr: unavailable}
-	service := processing.Service{
-		Content: contents, Routing: route, Plugin: &processing.PluginDeriver{Content: contents, Plugin: owner},
-		Retrieval: retrieval.Service{Content: contents, Routing: route, Projection: projection},
-	}
+	photo := content.Manifest{Kind: "manifest", Parts: append(slices.Clone(manifest.Parts),
+		content.Part{Key: "image", Role: "image", Content: content.Text{
+			Kind: "blob", BlobID: "image", MediaType: "image/jpeg", BlobSHA256: strings.Repeat("a", 64),
+		}})}
+	for _, tc := range []struct {
+		name           string
+		source         content.Manifest
+		owner          *imageItemOwner
+		vectors, calls int
+		recoveryPage   bool
+	}{
+		{name: "paged text", source: manifest, owner: &imageItemOwner{}, vectors: 1, calls: 1},
+		{name: "whole image needs vectors first", source: photo, owner: &imageItemOwner{images: true, maxResponse: 1}, vectors: 2, calls: 2, recoveryPage: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := &vectorBaseline{
+				pagedSegmentationStore: pagedSegmentationStore{
+					lexicalMemoryBaseline: &lexicalMemoryBaseline{stored: map[string]content.Segmentation{}},
+					pages:                 map[int]content.IngestionPage{},
+				},
+			}
+			artifacts := &memoryArtifacts{byDerivation: map[string]content.Embedding{}, blobs: map[string][]byte{}}
+			contents := content.Service{
+				Materialization: &store.version, Receipts: &store.version, RecordStore: &store.version, Versions: &store.version,
+				Baseline: store, Embeddings: artifacts, Blobs: baselineBlobs{tc.source, artifacts},
+			}
+			route := baselineRouting{generationRoute{generation: content.Generation{
+				ID: "generation", SpaceID: photoSpace, ItemKeywordsProjected: true,
+			}}}
+			unavailable := errors.New("index unavailable")
+			projection := &baselineProjection{nextErr: unavailable}
+			service := processing.Service{
+				Content: contents, Routing: route, Plugin: &processing.PluginDeriver{Content: contents, Plugin: tc.owner},
+				Retrieval: retrieval.Service{Content: contents, Routing: route, Projection: projection},
+			}
 
-	if err := service.Run(ctx, "org", "receipt"); !errors.Is(err, unavailable) {
-		t.Fatalf("first attempt: got %v, want index unavailable", err)
-	}
-	if store.promotions != 0 || len(artifacts.byDerivation) != 1 {
-		t.Fatalf("failed publication: promotions=%d stored vectors=%d, want 0 and 1", store.promotions, len(artifacts.byDerivation))
-	}
-	if err := service.Run(ctx, "org", "receipt"); err != nil {
-		t.Fatalf("retry: %v", err)
-	}
-	if store.promotions != 1 || len(owner.calls)+owner.pageCalls != 1 || len(projection.docs) != 2 {
-		t.Fatalf("after retry: promotions=%d plugin calls=%d publications=%d, want 1, 1 and 2", store.promotions, len(owner.calls)+owner.pageCalls, len(projection.docs))
-	}
-	for _, doc := range projection.docs {
-		if len(doc.Embeddings) != 1 || content.CheckCoverage(doc.Segmentation, route.generation, doc.Embeddings) != nil ||
-			!slices.Equal(doc.Embeddings[0].Vector, []float32{1, 0}) {
-			t.Fatalf("publication carried %v, want the verified Stage-1 vector covering its segment", doc.Embeddings)
-		}
+			if err := service.Run(ctx, "org", "receipt"); !errors.Is(err, unavailable) {
+				t.Fatalf("first attempt: got %v, want index unavailable", err)
+			}
+			if store.promotions != 0 || len(artifacts.byDerivation) != tc.vectors {
+				t.Fatalf("failed publication: promotions=%d stored vectors=%d, want 0 and %d", store.promotions, len(artifacts.byDerivation), tc.vectors)
+			}
+			if tc.recoveryPage {
+				// Model a prior attempt that stopped after storing vectors and
+				// before retiring the recovery page for the same input.
+				store.pages[0] = content.IngestionPage{}
+			}
+			if err := service.Run(ctx, "org", "receipt"); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+			calls := len(tc.owner.calls) + tc.owner.pageCalls
+			if store.promotions != 1 || calls != tc.calls || len(projection.docs) != 2 || len(store.pages) > 0 {
+				t.Fatalf("after retry: promotions=%d plugin calls=%d publications=%d recovery pages=%d, want 1, %d, 2 and 0", store.promotions, calls, len(projection.docs), len(store.pages), tc.calls)
+			}
+			for _, doc := range projection.docs {
+				if len(doc.Embeddings) != tc.vectors || content.CheckCoverage(doc.Segmentation, route.generation, doc.Embeddings) != nil {
+					t.Fatalf("publication carried %d vectors, want %d verified Stage-1 vectors covering the segments", len(doc.Embeddings), tc.vectors)
+				}
+				for _, vector := range doc.Embeddings {
+					if !slices.Equal(vector.Vector, []float32{1, 0}) {
+						t.Fatalf("published vector %v, want [1 0]", vector.Vector)
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -210,7 +236,7 @@ func (s *vectorBaseline) Promote(context.Context, string, content.Segmentation, 
 }
 
 type baselineBlobs struct {
-	versions  *baselineVersion
+	source    content.Manifest
 	artifacts *memoryArtifacts
 }
 
@@ -219,8 +245,11 @@ func (b baselineBlobs) Put(ctx context.Context, org string, data []byte) (conten
 }
 
 func (b baselineBlobs) Read(ctx context.Context, blob content.Blob) ([]byte, error) {
-	if blob.Key == "manifest" || blob.Key == "text" {
-		return b.versions.Read(ctx, blob)
+	switch blob.Key {
+	case "manifest":
+		return json.Marshal(b.source)
+	case "text":
+		return []byte(content.NormalizedText(b.source)), nil
 	}
 	return b.artifacts.Read(ctx, blob)
 }
