@@ -80,7 +80,7 @@ func TestDeriveTimingGroupsPGXWork(t *testing.T) {
 	}
 	b := &pgx.Batch{}
 	b.Queue("SELECT 1")
-	b.Queue("SELECT id FROM records FOR UPDATE")
+	b.Queue("SELECT pg_try_advisory_xact_lock($1)")
 	q = batch.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: b})
 	batch.TraceBatchEnd(q, nil, pgx.TraceBatchEndData{})
 	timing.Log(ctx, "receipt", 8, true)

@@ -31,7 +31,7 @@ func deriveBackendPID(conn *pgx.Conn) uint32 {
 
 func deriveQueryOperation(sql string) telemetry.DeriveOperation {
 	switch {
-	case strings.Contains(sql, "pg_advisory"):
+	case strings.Contains(sql, "pg_advisory"), strings.Contains(sql, "pg_try_advisory"):
 		return telemetry.DeriveSQLAdvisory
 	case strings.Contains(sql, "FOR UPDATE"), strings.Contains(sql, "FOR SHARE"), strings.Contains(sql, "FOR NO KEY UPDATE"), strings.Contains(sql, "FOR KEY SHARE"):
 		return telemetry.DeriveSQLRowLock

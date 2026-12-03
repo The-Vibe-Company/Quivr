@@ -13,7 +13,6 @@ import (
 	"slices"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
@@ -278,10 +277,8 @@ const PriorityHeader = "X-Quivr-Priority"
 // in PriorityHeader.
 func InvokeSegmentAndEmbed(ctx context.Context, baseURL string, request []byte, maxResponseBytes int, check func(body []byte) []plugins.Issue) (*Result, error) {
 	header := http.Header{PriorityHeader: {workqueue.Class(ctx)}}
-	if timing := telemetry.DeriveTimingFrom(ctx); timing != nil {
+	if telemetry.DeriveTimingFrom(ctx) != nil {
 		header.Set(telemetry.EmbeddingTimingTrailer, "1")
-		start := time.Now()
-		defer func() { timing.Record(telemetry.DerivePluginHTTP, time.Since(start)) }()
 	}
 	return invokeWithHeader(ctx, baseURL, plugins.SegmentAndEmbedRoute, request, maxResponseBytes, check, header)
 }

@@ -21,6 +21,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 // Baseline owns the operator diagnostic and retry contract across routing,
@@ -142,14 +143,18 @@ func (*baselineVersion) SaveSegmentation(context.Context, string, content.Segmen
 }
 
 type baselineOwner struct {
-	err   error
-	delay time.Duration
+	err    error
+	delay  time.Duration
+	before func()
 }
 
 func (baselineOwner) Descriptor() processing.IngestionDescriptor {
 	return processing.IngestionDescriptor{Recipe: "plugin:example.baseline@1", SegmentsOnly: true, VectorSpaces: map[string]content.VectorSpace{"example.baseline.text@1": {ID: "example.baseline.text@1"}}}
 }
 func (p baselineOwner) SegmentAndEmbed(context.Context, string, string, content.Version, []string) ([]processing.PluginSegment, error) {
+	if p.before != nil {
+		p.before()
+	}
 	time.Sleep(p.delay)
 	return []processing.PluginSegment{{SegmentInput: content.SegmentInput{PartKey: "body", End: 14}}}, p.err
 }
@@ -304,10 +309,11 @@ func TestBaselineDeriveLogsOnlySlowSuccess(t *testing.T) {
 		for _, delay := range []time.Duration{time.Second, 5 * time.Second} {
 			store := &baselineVersion{}
 			contents := content.Service{Materialization: store, Receipts: store, RecordStore: store, Versions: store, Blobs: store, Baseline: store}
-			owner := baselineOwner{delay: delay}
+			limiter := workqueue.NewBulkLimiter(workqueue.AIMDConfig{Initial: 12})
+			owner := baselineOwner{delay: delay, before: func() { limiter.RecordOutcome(context.DeadlineExceeded) }}
 			router := generationRoute{generation: content.Generation{ID: "generation", SpaceID: "example.baseline.text@1"}}
 			s := processing.Service{Content: contents, Routing: router, Retrieval: baselineIndex{}, Plugin: &processing.PluginDeriver{Content: contents, Plugin: owner}}
-			if err := s.Run(t.Context(), "org", "receipt"); err != nil {
+			if err := s.Run(workqueue.WithBulkLimiter(t.Context(), limiter), "org", "receipt"); err != nil {
 				t.Fatal(err)
 			}
 			got := strings.Count(logs.String(), "baseline derive timing")
@@ -317,6 +323,22 @@ func TestBaselineDeriveLogsOnlySlowSuccess(t *testing.T) {
 			}
 			if got != want {
 				t.Fatalf("derive timing records after %v = %d, want %d: %s", delay, got, want, &logs)
+			}
+			if want == 1 {
+				var event struct {
+					Elapsed int `json:"elapsed_ms"`
+					Limit   int `json:"bulk_limit_at_start"`
+				}
+				for line := range strings.SplitSeq(logs.String(), "\n") {
+					if strings.Contains(line, "baseline derive timing") {
+						if err := json.Unmarshal([]byte(line), &event); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if event.Elapsed != 5000 || event.Limit != 12 {
+					t.Fatalf("derive timing = %+v, want 5000 ms and starting limit 12", event)
+				}
 			}
 		}
 	})

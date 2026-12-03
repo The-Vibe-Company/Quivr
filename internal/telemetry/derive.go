@@ -44,8 +44,9 @@ type DeriveTiming struct {
 		elapsed time.Duration
 	}
 	// Provider measurements sum shared work as seen by this invocation.
-	provider    [5]int64
-	backendPIDs [8]uint32
+	provider             [5]int64
+	backendPIDs          [8]uint32
+	backendPIDsTruncated bool
 }
 
 func StartDeriveTiming(ctx context.Context) (context.Context, *DeriveTiming) {
@@ -72,6 +73,9 @@ func (d *DeriveTiming) RecordSQL(op DeriveOperation, elapsed time.Duration, pid 
 			if seen == 0 {
 				d.backendPIDs[i] = pid
 				break
+			}
+			if i == len(d.backendPIDs)-1 {
+				d.backendPIDsTruncated = true
 			}
 		}
 	}
@@ -129,7 +133,7 @@ func (d *DeriveTiming) Log(ctx context.Context, receiptID string, bulkLimit int,
 		attrs = append(attrs, slog.Group(deriveOperationNames[i],
 			"count", stat.count, "elapsed_ms", float64(stat.elapsed)/float64(time.Millisecond)))
 	}
-	provider := d.provider
+	provider, truncated := d.provider, d.backendPIDsTruncated
 	var pids []uint32
 	for _, pid := range d.backendPIDs {
 		if pid == 0 {
@@ -140,7 +144,7 @@ func (d *DeriveTiming) Log(ctx context.Context, receiptID string, bulkLimit int,
 	d.mu.Unlock()
 	slog.WarnContext(ctx, "baseline derive timing",
 		"receipt_id", receiptID, "bulk_limit_at_start", bulkLimit,
-		"failed", failed, "elapsed_ms", elapsed.Milliseconds(), "postgres_backend_pids", pids,
+		"failed", failed, "elapsed_ms", elapsed.Milliseconds(), "postgres_backend_pids", pids, "postgres_backend_pids_truncated", truncated,
 		slog.Attr{Key: "substeps", Value: slog.GroupValue(attrs...)},
 		slog.Group("embedding", "timed_responses", provider[0],
 			"admission_ms", float64(provider[1])/1000,
