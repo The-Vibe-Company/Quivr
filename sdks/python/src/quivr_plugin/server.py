@@ -635,15 +635,16 @@ class Plugin:
             typed_response = isinstance(result, NormalizerResponse)
             response = result if typed_response else NormalizerResponse.from_dict(result)
             document = response.to_dict()
+            payload = None
+            if (limit_error := self._normalizer_response_limit_error) is not None:
+                payload = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
+                if len(payload) > manifest.max_response_bytes:
+                    log.warning("normalizer failed: %s", limit_error.message,
+                                extra={"code": limit_error.code, "retryable": limit_error.retryable})
+                    return _from_exception(limit_error)
         except (TypeError, ValueError) as exc:
             log.error("normalizer returned an invalid response: %s", exc)
             return _error(500, "invalid_response", f"the normalizer returned an invalid response: {exc}")
-        limit_error = self._normalizer_response_limit_error
-        payload = None
-        if limit_error is not None:
-            payload = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
-            if len(payload) > manifest.max_response_bytes:
-                return _from_exception(limit_error)
         problems = normalizer_response_errors(
             document, engine_checks_parts=typed_response and self._engine_checks_normalizer_parts,
         )

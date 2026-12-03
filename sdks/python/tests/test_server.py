@@ -162,6 +162,23 @@ class ErrorMapping(Base):
         self.assertEnvelope(reply, 422, "source_too_large", False)
         self.assertEqual(reply.body["message"], "Submit a smaller source")
 
+    def test_custom_size_limit_handles_unserializable_response(self):
+        self.plugin = Plugin(MANIFEST, normalizer_response_limit_error=TerminalError(
+            "source_too_large", "Submit a smaller source",
+        ))
+
+        @self.plugin.normalizer
+        def normalize(_):
+            return {
+                "manifest": {"kind": "manifest", "parts": [
+                    {"key": "body", "role": "body", "content": {"kind": "text", "text": "Hello"}},
+                ]},
+                "extensions": {"test": {"schema_version": "1", "data": {"topics": {"news"}}}},
+            }
+
+        with self.assertLogs("quivr_plugin.server", logging.ERROR):
+            self.assertEnvelope(self.invoke(), 500, "invalid_response", False)
+
     def test_invalid_request_body(self):
         self.assertEnvelope(self.plugin.handle("POST", "/v0/contributions/normalizer", b"{"), 400, "invalid_request", False)
         bad = json.loads((REPO / "contracts/plugins/v0/fixtures/requests/inline-content.json").read_text())
