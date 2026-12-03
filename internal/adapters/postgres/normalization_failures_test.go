@@ -174,6 +174,8 @@ func (w *pluginWorld) version(receiptID string) (content.Receipt, content.Versio
 // Temporal activity does: nothing is recorded by the lost invocation and the
 // Version ends with exactly one published Manifest.
 func TestPluginKilledMidInvocationConvergesOnOneManifest(t *testing.T) {
+	// This test owns durable recovery independently of discovery expiry.
+	t.Setenv("QUIVR_PLUGIN_DISCOVERY_TTL", "0")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	w := newPluginWorld(t, ctx, "normalizer-kill")
