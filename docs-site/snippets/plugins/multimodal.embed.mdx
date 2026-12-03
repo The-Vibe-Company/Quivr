@@ -32,17 +32,13 @@ export const plugin = {
       "key": "batch_size",
       "type": "integer",
       "required": false,
-      "allowedValues": [
-        32
-      ]
+      "default": 16
     },
     {
       "key": "batch_wait_ms",
       "type": "integer",
       "required": false,
-      "allowedValues": [
-        25
-      ]
+      "default": 25
     },
     {
       "key": "body_tokens",
@@ -56,9 +52,7 @@ export const plugin = {
       "key": "call_budget_ms",
       "type": "integer",
       "required": false,
-      "allowedValues": [
-        90000
-      ]
+      "default": 30000
     },
     {
       "key": "contextual_anchor",
@@ -113,9 +107,11 @@ export const plugin = {
       "type": "string",
       "required": false,
       "allowedValues": [
+        "",
         "float",
-        ""
-      ]
+        "base64"
+      ],
+      "default": ""
     },
     {
       "key": "format",
@@ -153,17 +149,13 @@ export const plugin = {
       "key": "mark_ingestion_workload",
       "type": "boolean",
       "required": false,
-      "allowedValues": [
-        false
-      ]
+      "default": false
     },
     {
       "key": "max_batch_tokens",
       "type": "integer",
       "required": false,
-      "allowedValues": [
-        65536
-      ]
+      "default": 8192
     },
     {
       "key": "max_chunks",
@@ -177,17 +169,13 @@ export const plugin = {
       "key": "max_concurrent_requests",
       "type": "integer",
       "required": false,
-      "allowedValues": [
-        16
-      ]
+      "default": 4
     },
     {
       "key": "max_retries",
       "type": "integer",
       "required": false,
-      "allowedValues": [
-        2
-      ]
+      "default": 2
     },
     {
       "key": "max_tokens_per_segment",
@@ -241,9 +229,7 @@ export const plugin = {
       "key": "paired_image_vision_reuse",
       "type": "boolean",
       "required": false,
-      "allowedValues": [
-        false
-      ]
+      "default": false
     },
     {
       "key": "plugin_id",
@@ -289,9 +275,7 @@ export const plugin = {
       "key": "request_timeout_ms",
       "type": "integer",
       "required": false,
-      "allowedValues": [
-        10000
-      ]
+      "default": 4000
     },
     {
       "key": "send_dimensions",
@@ -338,9 +322,7 @@ export const plugin = {
       "key": "tokenizer_processes",
       "type": "integer",
       "required": false,
-      "allowedValues": [
-        0
-      ]
+      "default": 0
     },
     {
       "key": "usd_per_million_tokens",
