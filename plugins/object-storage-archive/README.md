@@ -77,10 +77,11 @@ is ready. End-to-end processing remains covered by the simple fixture.
 
 The engine adds per-page `acquisition` timing to connector diagnostics and
 structured logs: fetch, grant, plugin upload, stored-byte verification and
-durable acceptance. Concurrent worker stage times are summed. On concurrent bulk pages with
-independent Record Keys, acceptance groups up to 25 commands per transaction.
-`accept_ms` counts each group once and `page_ms` is elapsed time. Run limits and the configured interval are also
-reported so acquisition work can be distinguished from scheduled idle time.
+durable acceptance. Concurrent worker stage times are summed. On concurrent
+bulk pages, up to 25 independent first revisions can share one transaction.
+Replays, corrections and withdrawals follow the existing acceptance path.
+`accept_ms` counts each group once and `page_ms` is elapsed time. Run limits and
+the configured interval distinguish acquisition work from scheduled idle time.
 A successful run that reaches its page, time or byte bound continues in a new
 leased run immediately when its last page reports more and
 advances both the page's input and the run's starting checkpoint. Pages that only traverse filtered entries can continue when their cursor advances.

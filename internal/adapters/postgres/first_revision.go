@@ -91,6 +91,9 @@ func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.
 		if err != nil || !created {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		return tx.Commit(ctx)
 	})
 	if err != nil || !created {

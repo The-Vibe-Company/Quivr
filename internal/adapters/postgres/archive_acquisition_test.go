@@ -26,8 +26,9 @@ import (
 type acquisitionWork struct{ Statements, Exchanges, Begins, Commits, Rollbacks int }
 
 type acquisitionTrace struct {
-	mu   sync.Mutex
-	work acquisitionWork
+	mu             sync.Mutex
+	work           acquisitionWork
+	cancelAfterSQL context.CancelFunc
 }
 
 func (p *acquisitionTrace) record(sqls []string) {
@@ -66,7 +67,11 @@ func (p *acquisitionTrace) TraceBatchStart(ctx context.Context, _ *pgx.Conn, d p
 	return ctx
 }
 func (*acquisitionTrace) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
-func (*acquisitionTrace) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData)     {}
+func (p *acquisitionTrace) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData) {
+	if p.cancelAfterSQL != nil {
+		p.cancelAfterSQL()
+	}
+}
 
 type archiveBlobRoutes struct{}
 
@@ -385,6 +390,27 @@ func TestTrustedAcceptBatchDurability(t *testing.T) {
  FROM records WHERE organization=$1 AND id=$2`, org, accepted[2].Receipt.RecordID).Scan(&desired, &receipts, &events)
 			if err != nil || desired != "10" || receipts != fresh+2 || events != 2*(fresh+2) {
 				t.Fatalf("mixed batch left position=%s, receipts=%d events=%d: %v", desired, receipts, events, err)
+			}
+
+			if !parallel {
+				cancelledCtx, cancel := context.WithCancel(bulk)
+				defer cancel()
+				probe.cancelAfterSQL = cancel
+				probe.reset()
+				for i := range commands {
+					commands[i].Key += "-cancelled"
+					commands[i].Source.RecordKey += "-cancelled"
+				}
+				cancelled := ingest.TrustedAcceptBatch(cancelledCtx, org, c.ID, commands, 4)
+				probe.cancelAfterSQL = nil
+				if work := probe.snapshot(); work.Commits != 0 || work.Rollbacks != 1 {
+					t.Fatalf("cancellation after SQL execution must roll back before commit: %+v", work)
+				}
+				for i, result := range cancelled {
+					if !errors.Is(result.Err, context.Canceled) || result.Receipt.ID != "" {
+						t.Fatalf("cancelled entry %d returned %+v", i, result)
+					}
+				}
 			}
 		})
 	}
