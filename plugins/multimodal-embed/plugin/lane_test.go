@@ -88,8 +88,9 @@ func TestDocumentBatcherSeparatesLanes(t *testing.T) {
 func TestDocumentBatcherNeverHoldsLive(t *testing.T) {
 	c := testConfig("openai", "http://embeddings.invalid")
 	b := newDocumentBatcher(newIngester(c, "key", slog.New(slog.DiscardHandler)).provider)
-	b.inflight["org"] = b.holdDepth
-	b.outstanding["org"] = demand{items: (b.holdDemand + 1) * c.BatchSize}
+	key := documentBatchKey{organization: "org", lane: laneBulk}
+	b.inflight[key] = b.holdDepth
+	b.outstanding[key] = demand{items: (b.holdDemand + 1) * c.BatchSize}
 	if !b.shouldHoldLocked(documentBatchKey{organization: "org", lane: laneBulk}) {
 		t.Fatal("bulk batch under load is not held")
 	}

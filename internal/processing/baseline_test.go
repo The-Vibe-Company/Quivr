@@ -9,13 +9,16 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/logging"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
 // Baseline owns the operator diagnostic and retry contract across routing,
@@ -144,3 +147,130 @@ type baselineDatabaseError struct{}
 
 func (baselineDatabaseError) Error() string    { return "private submitted error marker" }
 func (baselineDatabaseError) SQLState() string { return "08006" }
+
+// Failing publication must leave readiness uncommitted. A retry projects the
+// same durable vectors and can promote the Version without another plugin call.
+func TestBaselinePublishesStoredVectorsBeforePromotion(t *testing.T) {
+	photo := content.Manifest{Kind: "manifest", Parts: append(slices.Clone(manifest.Parts),
+		content.Part{Key: "image", Role: "image", Content: content.Text{
+			Kind: "blob", BlobID: "image", MediaType: "image/jpeg", BlobSHA256: strings.Repeat("a", 64),
+		}})}
+	for _, tc := range []struct {
+		name           string
+		source         content.Manifest
+		owner          *imageItemOwner
+		vectors, calls int
+		recoveryPage   bool
+	}{
+		{name: "paged text", source: manifest, owner: &imageItemOwner{}, vectors: 1, calls: 1},
+		{name: "whole image needs vectors first", source: photo, owner: &imageItemOwner{images: true, maxResponse: 1}, vectors: 2, calls: 2, recoveryPage: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			store := &vectorBaseline{
+				pagedSegmentationStore: pagedSegmentationStore{
+					lexicalMemoryBaseline: &lexicalMemoryBaseline{stored: map[string]content.Segmentation{}},
+					pages:                 map[int]content.IngestionPage{},
+				},
+			}
+			artifacts := &memoryArtifacts{byDerivation: map[string]content.Embedding{}, blobs: map[string][]byte{}}
+			contents := content.Service{
+				Materialization: &store.version, Receipts: &store.version, RecordStore: &store.version, Versions: &store.version,
+				Baseline: store, Embeddings: artifacts, Blobs: baselineBlobs{tc.source, artifacts},
+			}
+			route := baselineRouting{generationRoute{generation: content.Generation{
+				ID: "generation", SpaceID: photoSpace, ItemKeywordsProjected: true,
+			}}}
+			unavailable := errors.New("index unavailable")
+			projection := &baselineProjection{nextErr: unavailable}
+			service := processing.Service{
+				Content: contents, Routing: route, Plugin: &processing.PluginDeriver{Content: contents, Plugin: tc.owner},
+				Retrieval: retrieval.Service{Content: contents, Routing: route, Projection: projection},
+			}
+
+			if err := service.Run(ctx, "org", "receipt"); !errors.Is(err, unavailable) {
+				t.Fatalf("first attempt: got %v, want index unavailable", err)
+			}
+			if store.promotions != 0 || len(artifacts.byDerivation) != tc.vectors {
+				t.Fatalf("failed publication: promotions=%d stored vectors=%d, want 0 and %d", store.promotions, len(artifacts.byDerivation), tc.vectors)
+			}
+			if tc.recoveryPage {
+				// Model a prior attempt that stopped after storing vectors and
+				// before retiring the recovery page for the same input.
+				store.pages[0] = content.IngestionPage{}
+			}
+			if err := service.Run(ctx, "org", "receipt"); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+			calls := len(tc.owner.calls) + tc.owner.pageCalls
+			if store.promotions != 1 || calls != tc.calls || len(projection.docs) != 2 || len(store.pages) > 0 {
+				t.Fatalf("after retry: promotions=%d plugin calls=%d publications=%d recovery pages=%d, want 1, %d, 2 and 0", store.promotions, calls, len(projection.docs), len(store.pages), tc.calls)
+			}
+			for _, doc := range projection.docs {
+				if len(doc.Embeddings) != tc.vectors || content.CheckCoverage(doc.Segmentation, route.generation, doc.Embeddings) != nil {
+					t.Fatalf("publication carried %d vectors, want %d verified Stage-1 vectors covering the segments", len(doc.Embeddings), tc.vectors)
+				}
+				for _, vector := range doc.Embeddings {
+					if !slices.Equal(vector.Vector, []float32{1, 0}) {
+						t.Fatalf("published vector %v, want [1 0]", vector.Vector)
+					}
+				}
+			}
+		})
+	}
+}
+
+type vectorBaseline struct {
+	version baselineVersion
+	pagedSegmentationStore
+	promotions int
+}
+
+func (s *vectorBaseline) BaselineProgress(ctx context.Context, org, version, state, code string, quarantined bool) error {
+	return s.version.BaselineProgress(ctx, org, version, state, code, quarantined)
+}
+
+func (s *vectorBaseline) Promote(context.Context, string, content.Segmentation, content.Generation) error {
+	s.promotions++
+	return nil
+}
+
+type baselineBlobs struct {
+	source    content.Manifest
+	artifacts *memoryArtifacts
+}
+
+func (b baselineBlobs) Put(ctx context.Context, org string, data []byte) (content.Blob, error) {
+	return b.artifacts.Put(ctx, org, data)
+}
+
+func (b baselineBlobs) Read(ctx context.Context, blob content.Blob) ([]byte, error) {
+	switch blob.Key {
+	case "manifest":
+		return json.Marshal(b.source)
+	case "text":
+		return []byte(content.NormalizedText(b.source)), nil
+	}
+	return b.artifacts.Read(ctx, blob)
+}
+
+type baselineRouting struct{ generationRoute }
+
+func (baselineRouting) Authorize(context.Context, corpus.Scope, []string) error { return nil }
+
+type baselineProjection struct {
+	retrieval.Projection
+	nextErr error
+	docs    []retrieval.DocumentProjection
+}
+
+func (p *baselineProjection) Publish(context.Context, content.Generation, string, string, string, content.Version, content.Segmentation) error {
+	return errors.New("baseline sent a lexical seed after deriving vectors")
+}
+
+func (p *baselineProjection) PublishDocuments(_ context.Context, _ content.Generation, _, _ string, docs []retrieval.DocumentProjection) error {
+	p.docs = append(p.docs, docs...)
+	err := p.nextErr
+	p.nextErr = nil
+	return err
+}

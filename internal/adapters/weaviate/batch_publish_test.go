@@ -38,6 +38,7 @@ type fakeWeaviate struct {
 	mu      sync.Mutex
 	objects map[string]*fakeObject
 	clock   int64
+	deleted int
 	// beforeSearch, when set, runs before each read with its 1-based count
 	// since the last reset and fails the read with a non-nil error.
 	beforeSearch func(n int) error
@@ -268,6 +269,7 @@ func (f *fakeWeaviate) RoundTrip(r *http.Request) (*http.Response, error) {
 			return reply(http.StatusNotFound, nil)
 		}
 		delete(f.objects, key)
+		f.deleted++
 		return reply(http.StatusNoContent, nil)
 	case r.Method == http.MethodDelete && r.URL.Path == "/v1/batch/objects":
 		f.rest["batch-delete"]++
@@ -288,6 +290,7 @@ func (f *fakeWeaviate) RoundTrip(r *http.Request) (*http.Response, error) {
 		for _, operand := range body.Match.Where.Operands {
 			if _, ok := f.objects[fakeKey(tenant, operand.ValueText)]; ok {
 				delete(f.objects, fakeKey(tenant, operand.ValueText))
+				f.deleted++
 				matched++
 			}
 		}
@@ -614,9 +617,9 @@ func TestPublishEmbeddingsBatchCoalescesDocuments(t *testing.T) {
 // result, including none of the document split across the chunk boundary.
 func TestPublishEmbeddingsBatchCancellationKeepsCompletedDocuments(t *testing.T) {
 	g := batchGeneration(true)
-	// 40 documents of 3 segments: the first chunk holds documents 0-32 and
-	// the first segment of document 33; the second chunk the rest.
-	docs := batchDocuments(t, g, 40, 3, 4, 1)
+	// 90 documents of 3 segments: the first chunk holds documents 0-82 and
+	// the first segment of document 83; the second chunk the rest.
+	docs := batchDocuments(t, g, 90, 3, 4, 1)
 	data := make([][]content.EmbeddingData, len(docs))
 	f := newFakeWeaviate()
 	s := f.store()
@@ -640,15 +643,15 @@ func TestPublishEmbeddingsBatchCancellationKeepsCompletedDocuments(t *testing.T)
 	}
 	errs := s.PublishEmbeddingsBatch(ctx, g, batchOrg, data)
 	for i, err := range errs {
-		if i < 33 && err != nil {
+		if i < 83 && err != nil {
 			t.Fatalf("completed document %d error=%v, want nil", i, err)
 		}
-		if i >= 33 && !errors.Is(err, context.Canceled) {
+		if i >= 83 && !errors.Is(err, context.Canceled) {
 			t.Fatalf("interrupted document %d error=%v, want context.Canceled", i, err)
 		}
 	}
-	if kinds := f.kinds(); kinds["segment+vectors"] != 100 {
-		t.Fatalf("stored kinds=%v, want the first chunk's 100 segments enriched", kinds)
+	if kinds := f.kinds(); kinds["segment+vectors"] != 250 {
+		t.Fatalf("stored kinds=%v, want the first chunk's 250 segments enriched", kinds)
 	}
 }
 
@@ -775,6 +778,9 @@ func BenchmarkPublishDocuments(b *testing.B) {
 			}
 			b.ReportMetric(float64(grpcCalls)/float64(b.N), "grpc-calls/op")
 			b.ReportMetric(float64(restCalls)/float64(b.N), "rest-calls/op")
+			documents := float64(b.N * len(docs))
+			b.ReportMetric(float64(f.clock)/documents, "objects-written/doc")
+			b.ReportMetric(float64(f.deleted)/documents, "objects-deleted/doc")
 		})
 	}
 }
