@@ -1,6 +1,14 @@
 package postgres
 
-import "github.com/jackc/pgx/v5"
+import (
+	"strings"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// The reconciler and explicit backfills still use the ungated key set.
+var legacyQueueObservationKeysSQL = strings.Replace(queueObservationKeysSQL,
+	" ORDER BY", " WHERE NOT "+parallelJournalSQL+" ORDER BY", 1)
 
 // Canonical locks precede ledger locks. Lock the entire ledger set in one
 // statement, then read canonical state in the next READ COMMITTED snapshot.

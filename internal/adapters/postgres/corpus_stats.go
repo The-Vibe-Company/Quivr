@@ -79,7 +79,8 @@ func recordCountQueryError(ctx context.Context, err error) error {
 }
 
 // Bootstrap visits one bounded page in one corpus. Canonical writers never
-// take this progress lock, and maintain their own observations immediately.
+// take this progress lock. Legacy writers observe changes synchronously;
+// parallel writers mark Records for the queue reconciler.
 // Call only after all canonical writers have been upgraded.
 func (s CorpusStatsStore) Bootstrap(ctx context.Context, limit int) (bool, error) {
 	if limit < 1 || limit > 1000 {

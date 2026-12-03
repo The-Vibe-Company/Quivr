@@ -703,8 +703,8 @@ WHERE organization=$1 AND id=$2`, org, id, o.Accepted, o.Carried, class, code, o
 }
 
 // FinishRun ends a live run: it records its outcome, schedules the next run
-// one interval later (or after the failure's RetryAfter when longer),
-// releases the lease and commits re-evaluated health.
+// releases the lease and commits re-evaluated health. Bulk queue deferrals
+// poll again within five seconds; source RetryAfter keeps its own schedule.
 func (s ConnectorStore) FinishRun(ctx context.Context, org, id string, run int64, failure *connectors.RunError) error {
 	err := retryJournalWrite(ctx, "FinishRun", func(ctx context.Context) error {
 		return s.finishRunAttempt(ctx, org, id, run, failure, false)
@@ -746,18 +746,29 @@ func (s ConnectorStore) finishRunAttempt(ctx context.Context, org, id string, ru
 	// failures only update the last error.
 	success := failure == nil || failure.Completed
 	var code, class any
+	var deferralReason string
 	retry := 0.0
-	if failure != nil && !failure.Skipped {
-		code, class, retry = failure.Code, string(failure.Class), failure.RetryAfter.Seconds()
+	if failure != nil {
+		deferralReason = failure.DeferralReason
+		if !failure.Skipped && (deferralReason == "" || failure.Code != "") {
+			code, class, retry = failure.Code, string(failure.Class), failure.RetryAfter.Seconds()
+		}
 	}
 	// Healthy push relaxes pull to the kind's reported poll interval.
-	_, err = tx.Exec(ctx, `UPDATE connector_instances SET run_sequence=run_sequence+1,lease_until=NULL,next_run_at=CASE WHEN $7 THEN now() ELSE now()+make_interval(secs => GREATEST(interval_seconds::double precision,$6::double precision,
+	_, err = tx.Exec(ctx, `UPDATE connector_instances SET run_sequence=run_sequence+1,lease_until=NULL,next_run_at=CASE WHEN $7 THEN now()
+ WHEN $8<>'' THEN now()+make_interval(secs => LEAST(interval_seconds,5))
+ ELSE now()+make_interval(secs => GREATEST(interval_seconds::double precision,$6::double precision,
   CASE WHEN push_state='active' AND push_error_code IS NULL THEN COALESCE(push_poll_interval_seconds,0) ELSE 0 END::double precision)) END,
+ diagnostics=CASE WHEN $8='' THEN diagnostics ELSE
+  (CASE WHEN jsonb_typeof(diagnostics)='object' THEN diagnostics ELSE '{}'::jsonb END) ||
+  jsonb_build_object('acquisition',
+   (CASE WHEN jsonb_typeof(diagnostics->'acquisition')='object' THEN diagnostics->'acquisition' ELSE '{}'::jsonb END) ||
+   jsonb_build_object('continuation',false,'continuation_reason',$8::text)) END,
  last_success_at=CASE WHEN $3 THEN now() ELSE last_success_at END,last_run_at=now(),
  retry_until=CASE WHEN $6::double precision>0 THEN now()+make_interval(secs => $6::double precision) END,
  access_error_at=CASE WHEN $3 THEN NULL WHEN $5='access' THEN now() ELSE access_error_at END,
  last_error_code=COALESCE($4,last_error_code),last_error_class=COALESCE($5,last_error_class),last_error_at=CASE WHEN $4::text IS NULL THEN last_error_at ELSE now() END
-WHERE organization=$1 AND id=$2`, org, id, success, code, class, retry, continuation)
+WHERE organization=$1 AND id=$2`, org, id, success, code, class, retry, continuation, deferralReason)
 	if err != nil {
 		return err
 	}

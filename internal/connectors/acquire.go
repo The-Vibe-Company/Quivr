@@ -275,6 +275,7 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 	var stored int64
 	var rejected string
 	var notice string
+	var deferralReason string
 	continuationStore, canContinue := a.Store.(RunContinuationStore)
 	continueNext := false
 	reads := target.ReadsToday
@@ -289,9 +290,10 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 	for i := 0; i < pages; i++ {
 		if reason := a.bulkDeferral(ctx, target.WorkQueue); reason != "" {
 			continueNext = false
+			deferralReason = reason
 			slog.Info("connector run deferred", "connector_id", id, "run", run, "continuation_reason", reason)
 			if i == 0 {
-				return a.Store.FinishRun(ctx, org, id, run, &RunError{Skipped: true, At: a.now()})
+				return a.Store.FinishRun(ctx, org, id, run, &RunError{Skipped: true, At: a.now(), DeferralReason: reason})
 			}
 			break
 		}
@@ -432,11 +434,14 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 	}
 	if notice != "" && rejected == "" {
 		slog.Info("connector run notice", "connector_id", id, "code", notice)
-		return a.Store.FinishRun(ctx, org, id, run, &RunError{Class: ClassSource, Code: notice, At: a.now(), Completed: true})
+		return a.Store.FinishRun(ctx, org, id, run, &RunError{Class: ClassSource, Code: notice, At: a.now(), Completed: true, DeferralReason: deferralReason})
 	}
 	if rejected != "" {
 		slog.Warn("connector item rejected", "connector_id", id, "code", rejected)
-		return a.Store.FinishRun(ctx, org, id, run, &RunError{Class: ClassSource, Code: rejected, At: a.now(), Completed: true})
+		return a.Store.FinishRun(ctx, org, id, run, &RunError{Class: ClassSource, Code: rejected, At: a.now(), Completed: true, DeferralReason: deferralReason})
+	}
+	if deferralReason != "" {
+		return a.Store.FinishRun(ctx, org, id, run, &RunError{Completed: true, At: a.now(), DeferralReason: deferralReason})
 	}
 	if continueNext {
 		return continuationStore.ContinueRun(ctx, org, id, run)
@@ -485,6 +490,12 @@ func (a Acquirer) submitConcurrentPage(ctx context.Context, org string, rc runCo
 	if workers <= 1 {
 		return nil
 	}
+	if batch, ok := a.Ingest.(batchIngestor); ok && rc.target.WorkQueue == workqueue.Bulk {
+		if results := a.submitBatchedPage(ctx, org, rc, page.Items, workers, batch); results != nil {
+			return results
+		}
+	}
+
 	chains := make([][]int, 0, len(page.Items))
 	byKey := make(map[string]int, len(page.Items))
 	for index, item := range page.Items {
@@ -566,6 +577,24 @@ type runContext struct {
 func (a Acquirer) submit(ctx context.Context, org string, rc runContext, item Item) (int64, content.Receipt, error) {
 	inst := rc.target.Instance
 	source := content.Source{CorpusID: inst.CorpusID, Namespace: inst.Namespace, RecordKey: item.RecordKey}
+	if item.Withdraw {
+		done := a.measure(rc.timing, stageAccept)
+		defer done()
+		receipt, err := a.Ingest.TrustedWithdraw(ctx, org, inst.CorpusID, content.Withdrawal{Key: KeyPrefix + content.StableID("withdraw", inst.ID, item.RecordKey, itemRevision(item)), Source: source, Reason: "source_withdrawn"})
+		receipt.NewRevision = false
+		return 0, receipt, err
+	}
+	size, command, err := a.prepareSubmission(ctx, org, rc, item)
+	if err != nil {
+		return 0, content.Receipt{}, err
+	}
+	done := a.measure(rc.timing, stageAccept)
+	defer done()
+	receipt, err := a.Ingest.TrustedAccept(ctx, org, inst.CorpusID, command)
+	return size, receipt, err
+}
+
+func itemRevision(item Item) string {
 	revision := item.Revision
 	if revision == "" {
 		type attachmentShape struct{ Key, Role, MediaType string }
@@ -581,13 +610,15 @@ func (a Acquirer) submit(ctx context.Context, org string, rc runContext, item It
 		}{item.Content, item.Manifest, item.Extensions, shapes})
 		revision = "sha256:" + content.Hash(b)
 	}
-	if item.Withdraw {
-		done := a.measure(rc.timing, stageAccept)
-		defer done()
-		receipt, err := a.Ingest.TrustedWithdraw(ctx, org, inst.CorpusID, content.Withdrawal{Key: KeyPrefix + content.StableID("withdraw", inst.ID, item.RecordKey, revision), Source: source, Reason: "source_withdrawn"})
-		receipt.NewRevision = false
-		return 0, receipt, err
-	}
+	return revision
+}
+
+// prepareSubmission finishes attachment verification before a command can enter
+// a durable acceptance transaction.
+func (a Acquirer) prepareSubmission(ctx context.Context, org string, rc runContext, item Item) (int64, content.Command, error) {
+	inst := rc.target.Instance
+	source := content.Source{CorpusID: inst.CorpusID, Namespace: inst.Namespace, RecordKey: item.RecordKey}
+	revision := itemRevision(item)
 	// An attachment-only item is raw input for the normalizer, rather than
 	// a pre-normalized Manifest. Its canonical source descriptor carries no
 	// Part metadata that would be lost when converted to a Blob command.
@@ -600,7 +631,7 @@ func (a Acquirer) submit(ctx context.Context, org string, rc runContext, item It
 			shapes[i] = content.RawInputAttachment{Key: at.Key, Role: at.Role, ParentKey: at.ParentKey, Extensions: len(at.Extensions) != 0}
 		}
 		if err := content.CheckRawInput(shapes, true); err != nil || item.Manifest != nil && len(item.Manifest.Relations) != 0 {
-			return 0, content.Receipt{}, fmt.Errorf("%w: attachment-only input requires one source attachment, then only companion attachments, without relations, a parent or Part extensions", content.ErrUnsupported)
+			return 0, content.Command{}, fmt.Errorf("%w: attachment-only input requires one source attachment, then only companion attachments, without relations, a parent or Part extensions", content.ErrUnsupported)
 		}
 	}
 	if item.Manifest != nil && len(item.Manifest.Relations) > 0 {
@@ -626,15 +657,15 @@ func (a Acquirer) submit(ctx context.Context, org string, rc runContext, item It
 			known, err := a.Receipts.HasReceipt(ctx, org, key)
 			done()
 			if err != nil {
-				return 0, content.Receipt{}, err
+				return 0, content.Command{}, err
 			}
 			if known {
-				return 0, content.Receipt{}, errSkipped
+				return 0, content.Command{}, errSkipped
 			}
 		}
 		exchanger := rc.descriptor.Attachments
 		if exchanger == nil || a.Blobs == nil {
-			return 0, content.Receipt{}, content.ErrUnsupported
+			return 0, content.Command{}, content.ErrUnsupported
 		}
 		m := content.Manifest{Kind: "manifest"}
 		if manifest != nil {
@@ -646,11 +677,11 @@ func (a Acquirer) submit(ctx context.Context, org string, rc runContext, item It
 				RecordKey: item.RecordKey, Revision: revision, Extensions: item.Extensions, Attachment: at}
 			blobID, size, skip, err := a.transfer(ctx, exchanger, rc.descriptor.MaxAttachmentBytes, rc.target.RunSequence, key, req, rc.timing)
 			if err != nil {
-				return 0, content.Receipt{}, err
+				return 0, content.Command{}, err
 			}
 			if skip != nil {
 				if rawInput {
-					return 0, content.Receipt{}, errAttachmentInvalid
+					return 0, content.Command{}, errAttachmentInvalid
 				}
 				if skip.ItemExtensions != nil {
 					item.Extensions = skip.ItemExtensions
@@ -674,10 +705,7 @@ func (a Acquirer) submit(ctx context.Context, org string, rc runContext, item It
 	if c.Manifest != nil {
 		c.Content = content.Text{Kind: "manifest"}
 	}
-	done := a.measure(rc.timing, stageAccept)
-	defer done()
-	receipt, err := a.Ingest.TrustedAccept(ctx, org, inst.CorpusID, c)
-	return stored, receipt, err
+	return stored, c, nil
 }
 
 // errAttachmentInvalid rejects only the item: its attachment can never be

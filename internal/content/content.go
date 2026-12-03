@@ -469,17 +469,31 @@ func (s Service) Accept(ctx context.Context, scope corpus.Scope, c Command) (Rec
 }
 
 func (s Service) accept(ctx context.Context, scope corpus.Scope, c Command, reveal bool) (Receipt, error) {
+	c, err := s.prepareAccept(ctx, scope, c)
+	if err != nil {
+		return Receipt{}, err
+	}
+	result, err := s.acceptPrepared(ctx, scope, c)
+	if !reveal {
+		result.RecordID = ""
+		result.VersionID = ""
+		result.Availability = nil
+	}
+	return result, err
+}
+
+func (s Service) prepareAccept(ctx context.Context, scope corpus.Scope, c Command) (Command, error) {
 	if !scope.Contains(c.Source.CorpusID) {
-		return Receipt{}, corpus.ErrNotFound
+		return Command{}, corpus.ErrNotFound
 	}
 	acl, ok := visibility.Normalize(c.ACL)
 	if !ok || c.ACL != nil && len(acl) == 0 {
-		return Receipt{}, ErrInvalid
+		return Command{}, ErrInvalid
 	}
 	c.ACL = acl
 	if _, forged := c.Provenance["normalization"]; forged {
 		// Normalization provenance is engine-owned; only publication writes it.
-		return Receipt{}, ErrInvalid
+		return Command{}, ErrInvalid
 	}
 	c.SourceMediaType = "text/plain"
 	if c.Content.Kind == "blob" {
@@ -488,11 +502,11 @@ func (s Service) accept(ctx context.Context, scope corpus.Scope, c Command, reve
 	switch c.Content.Kind {
 	case "text":
 		if len(c.Companions) > 0 {
-			return Receipt{}, ErrUnsupported
+			return Command{}, ErrUnsupported
 		}
 		// Inline text cannot assert Blob provenance; only verified references may.
 		if ids, ok := c.Provenance["source_blob_ids"].([]any); ok && len(ids) > 0 {
-			return Receipt{}, ErrUnsupported
+			return Command{}, ErrUnsupported
 		}
 	case "blob":
 		if s.Routes != nil && s.Routes.Routed(ctx, c.Content.MediaType) {
@@ -500,7 +514,7 @@ func (s Service) accept(ctx context.Context, scope corpus.Scope, c Command, reve
 			// Version identity derives from the verified submitted input.
 			checksum, err := s.verifyPartBlob(ctx, scope.Organization, c.Content)
 			if err != nil {
-				return Receipt{}, err
+				return Command{}, err
 			}
 			if c.Provenance == nil {
 				c.Provenance = map[string]any{}
@@ -508,7 +522,7 @@ func (s Service) accept(ctx context.Context, scope corpus.Scope, c Command, reve
 			ids := []any{c.Content.BlobID}
 			companions, err := s.verifyCompanions(ctx, scope.Organization, c.Companions)
 			if err != nil {
-				return Receipt{}, err
+				return Command{}, err
 			}
 			for _, p := range companions {
 				ids = append(ids, p.Content.BlobID)
@@ -520,11 +534,11 @@ func (s Service) accept(ctx context.Context, scope corpus.Scope, c Command, reve
 		}
 		if len(c.Companions) > 0 {
 			// Only a normalizer publishes companions; the built-in text path has none.
-			return Receipt{}, ErrUnsupported
+			return Command{}, ErrUnsupported
 		}
 		verified, err := s.resolveBlob(ctx, scope.Organization, c.Content)
 		if err != nil {
-			return Receipt{}, err
+			return Command{}, err
 		}
 		if c.Provenance == nil {
 			c.Provenance = map[string]any{}
@@ -533,46 +547,51 @@ func (s Service) accept(ctx context.Context, scope corpus.Scope, c Command, reve
 		c.Content = Text{Kind: "text", Text: string(verified)}
 	case "manifest":
 		if c.Manifest == nil {
-			return Receipt{}, ErrInvalid
+			return Command{}, ErrInvalid
 		}
 		if len(c.Companions) > 0 {
-			return Receipt{}, ErrUnsupported
+			return Command{}, ErrUnsupported
 		}
 		if err := s.validateManifest(ctx, scope.Organization, c.Manifest); err != nil {
-			return Receipt{}, err
+			return Command{}, err
 		}
 		if err := s.validateSourceBlobIDs(ctx, scope.Organization, c.Provenance); err != nil {
-			return Receipt{}, err
+			return Command{}, err
 		}
 	default:
-		return Receipt{}, ErrUnsupported
+		return Command{}, ErrUnsupported
 	}
 	if c.Key == "" || c.Source.CorpusID == "" || c.Source.Namespace == "" || c.Source.RecordKey == "" {
-		return Receipt{}, ErrInvalid
+		return Command{}, ErrInvalid
 	}
 	if c.Content.Kind == "text" && (c.Content.Text == "" || !ValidText(c.Content.Text)) {
-		return Receipt{}, ErrInvalid
+		return Command{}, ErrInvalid
 	}
 	if err := s.validateExtensions(ctx, c.Extensions); err != nil {
-		return Receipt{}, err
+		return Command{}, err
 	}
 	if c.Position != "" {
 		n, ok := new(big.Int).SetString(c.Position, 10)
 		if !ok || n.Sign() < 0 || len(c.Position) > 1000 {
-			return Receipt{}, ErrInvalid
+			return Command{}, ErrInvalid
 		}
 		c.Position = n.String()
 	}
+	return c, nil
+}
+
+func (s Service) acceptPrepared(ctx context.Context, scope corpus.Scope, c Command) (Receipt, error) {
 	result, err := s.Submissions.Accept(ctx, scope, c)
-	if err == nil && result.NewRevision && s.Received != nil {
-		s.Received(scope.Organization, c.Source.Namespace)
-	}
-	if !reveal {
-		result.RecordID = ""
-		result.VersionID = ""
-		result.Availability = nil
+	if err == nil {
+		s.received(scope, c, result)
 	}
 	return result, err
+}
+
+func (s Service) received(scope corpus.Scope, c Command, result Receipt) {
+	if result.NewRevision && s.Received != nil {
+		s.Received(scope.Organization, c.Source.Namespace)
+	}
 }
 
 // Withdraw durably fences a Record identity. The record may exist already or be

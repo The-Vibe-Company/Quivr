@@ -916,18 +916,19 @@ func (q *acquisitionQueue) QueueBacklog(context.Context) ([]workqueue.Status, er
 }
 func TestBulkAcquisitionDefersBeforeFetchingWhenIngestionWaits(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		queue     acquisitionQueue
-		live      bool
-		nilReader bool
-		wantPages int
+		name       string
+		queue      acquisitionQueue
+		live       bool
+		nilReader  bool
+		wantPages  int
+		wantReason string
 	}{
 		{name: "operation backlog does not block", wantPages: 2},
-		{name: "ingestion watermark", queue: acquisitionQueue{pressureAfter: 1}},
-		{name: "pressure after committed page", queue: acquisitionQueue{pressureAfter: 2}, wantPages: 1},
-		{name: "unavailable snapshot", queue: acquisitionQueue{unavailable: true}},
-		{name: "missing split", queue: acquisitionQueue{missing: true}},
-		{name: "missing reader", nilReader: true},
+		{name: "ingestion watermark", queue: acquisitionQueue{pressureAfter: 1}, wantReason: "ingestion_backpressure"},
+		{name: "pressure after committed page", queue: acquisitionQueue{pressureAfter: 2}, wantPages: 1, wantReason: "ingestion_backpressure"},
+		{name: "unavailable snapshot", queue: acquisitionQueue{unavailable: true}, wantReason: "queue_unavailable"},
+		{name: "missing split", queue: acquisitionQueue{missing: true}, wantReason: "queue_unavailable"},
+		{name: "missing reader", nilReader: true, wantReason: "queue_unavailable"},
 		{name: "live source ignores bulk pressure", queue: acquisitionQueue{pressureAfter: 1}, live: true, wantPages: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -950,12 +951,14 @@ func TestBulkAcquisitionDefersBeforeFetchingWhenIngestionWaits(t *testing.T) {
 			if len(source.requests) != tc.wantPages || len(runs.checkpoints) != tc.wantPages || len(runs.finished) != 1 {
 				t.Fatalf("fetches=%d checkpoints=%v finishes=%d; want %d committed pages and an interval finish", len(source.requests), runs.checkpoints, len(runs.finished), tc.wantPages)
 			}
-			if tc.wantPages == 0 {
-				if runs.finished[0] == nil || !runs.finished[0].Skipped {
-					t.Fatal("an unpolled source must finish as skipped")
+			finished := runs.finished[0]
+			if tc.wantReason == "" {
+				if finished != nil {
+					t.Fatalf("ordinary run reported an outcome: %+v", finished)
 				}
-			} else if runs.finished[0] != nil {
-				t.Fatalf("deferral after committed progress is not a source failure: %+v", runs.finished[0])
+			} else if finished == nil || finished.DeferralReason != tc.wantReason ||
+				finished.Skipped != (tc.wantPages == 0) || finished.Completed != (tc.wantPages > 0) || finished.Code != "" {
+				t.Fatalf("deferral reason=%q after %d pages, got %+v", tc.wantReason, tc.wantPages, finished)
 			}
 		})
 	}
