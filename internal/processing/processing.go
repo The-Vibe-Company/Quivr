@@ -14,6 +14,8 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/logging"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 type Indexer interface {
@@ -243,10 +245,13 @@ func (s Service) Run(ctx context.Context, org, receiptID string) error {
 	if err == nil {
 		step = "derive"
 		legacy := rt.legacy || rt.recipeMismatch
-		out = Derive(ctx, org, s.Plugin, s.Content, DerivationRequest{
+		bulkLimit := workqueue.BulkLimiterFrom(ctx).Limit()
+		deriveCtx, timing := telemetry.StartDeriveTiming(ctx)
+		out = Derive(deriveCtx, org, s.Plugin, s.Content, DerivationRequest{
 			CorpusID: rt.corpusID, Version: v, Target: rt.generation, Kind: Segments, AllowLegacy: legacy,
 			baselineVectors: supportsVectors && rt.generation.ItemKeywordsProjected && !legacy,
 		})
+		timing.Log(ctx, receiptID, bulkLimit, out.Retry != nil || out.Terminal != nil)
 		err = out.Retry
 		if out.Terminal != nil {
 			s.outcome(ctx, org, "baseline", "blocked", receiptID, v, started, out.Terminal.Code)

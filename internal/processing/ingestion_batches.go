@@ -2,8 +2,11 @@ package processing
 
 import (
 	"context"
-	"github.com/The-Vibe-Company/quivr/internal/content"
 	"time"
+
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 type preparedIndexer interface {
@@ -44,7 +47,10 @@ func (s Service) runPrepared(ctx context.Context, org, receiptID string) (bool, 
 			return false, nil
 		}
 	}
-	seg, supported, err := s.Plugin.PrepareSegments(prepare, org, entry.Work.Command.Source.CorpusID, v)
+	bulkLimit := workqueue.BulkLimiterFrom(prepare).Limit()
+	deriveCtx, timing := telemetry.StartDeriveTiming(prepare)
+	seg, supported, err := s.Plugin.PrepareSegments(deriveCtx, org, entry.Work.Command.Source.CorpusID, v)
+	timing.Log(prepare, receiptID, bulkLimit, err != nil)
 	if err != nil || !supported {
 		return false, nil
 	}

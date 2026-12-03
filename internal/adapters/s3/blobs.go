@@ -152,6 +152,7 @@ func (s *Store) ReadVectorFile(ctx context.Context, b content.Blob) ([]byte, err
 }
 
 func (s *Store) read(ctx context.Context, b content.Blob, limit int64) ([]byte, error) {
+	defer telemetry.MeasureDerive(ctx, telemetry.DeriveBlobRead)()
 	if b.Size < 0 || b.Size > limit {
 		return nil, errors.New("unsupported canonical object size")
 	}
