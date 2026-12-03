@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.19.2](https://github.com/The-Vibe-Company/quivr/compare/v2.19.1...v2.19.2) (2026-12-03)
+
+
+### Performance Improvements
+
+* **connectors:** accept acquired items in batches ([#4282](https://github.com/The-Vibe-Company/quivr/issues/4282)) ([22e06da](https://github.com/The-Vibe-Company/quivr/commit/22e06da0e6f6f7ec624344364a9df57801c1dfad))
+* **connectors:** run archive acquisition concurrently ([#4283](https://github.com/The-Vibe-Company/quivr/issues/4283)) ([40594f6](https://github.com/The-Vibe-Company/quivr/commit/40594f6feb7aa3d0c3e5c93dfd7ddaad1355089c))
+* **ingestion:** publish final vectors and fill bulk batches ([#4281](https://github.com/The-Vibe-Company/quivr/issues/4281)) ([8d16d9d](https://github.com/The-Vibe-Company/quivr/commit/8d16d9d7371adb6372971f8b11504b5b2062bd69))
+
 ## [2.19.1](https://github.com/The-Vibe-Company/quivr/compare/v2.19.0...v2.19.1) (2026-12-02)
 
 
