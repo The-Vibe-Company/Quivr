@@ -1,5 +1,18 @@
 # Changelog
 
+## [2.19.3](https://github.com/The-Vibe-Company/quivr/compare/v2.19.2...v2.19.3) (2026-12-03)
+
+
+### Bug Fixes
+
+* **plugins:** isolate role execution settings and recover stale sidecars ([#4280](https://github.com/The-Vibe-Company/quivr/issues/4280)) ([7bbeda4](https://github.com/The-Vibe-Company/quivr/commit/7bbeda4e13e32c4df9a119b08b6ac6b7691fb84c))
+
+
+### Performance Improvements
+
+* **newsml-g2:** normalize items with less CPU ([#4278](https://github.com/The-Vibe-Company/quivr/issues/4278)) ([0b6395f](https://github.com/The-Vibe-Company/quivr/commit/0b6395f95b5dee04c60406712988eb50b80fb647))
+* **storage:** streamline Azure Blob upload verification ([#4279](https://github.com/The-Vibe-Company/quivr/issues/4279)) ([8b5dcad](https://github.com/The-Vibe-Company/quivr/commit/8b5dcad8cfd7df7fe5d0b2660078ff4d78044488))
+
 ## [2.19.2](https://github.com/The-Vibe-Company/quivr/compare/v2.19.1...v2.19.2) (2026-12-03)
 
 
