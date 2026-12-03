@@ -30,6 +30,7 @@ node_modules
 **/*_test.go
 plugins/*/tests
 plugins/*/examples
+!plugins/multimodal-embed/examples/embeddinggemma-2.json
 plugins/*/README.md
 sdks/python/tests
 sdks/*/examples
