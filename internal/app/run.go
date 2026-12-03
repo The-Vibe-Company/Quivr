@@ -1077,13 +1077,18 @@ func Run(command string, args ...string) error {
 	pruneMetrics := &telemetry.ChangePrune{}
 	evaluationMetrics := &monitoring.EvaluationMetrics{}
 	purgeMetrics := retrieval.NewPurgeMetrics()
+	var bulkLimiter *workqueue.BulkLimiter
 	if command == "worker" {
 		// Delivery attempt outcomes and admissible backlog, processing outcomes and
 		// acceptance-to-searchable durations, in Prometheus text format.
+		bulkLimiter = workqueue.BulkLimiterFor(workerSettings.BulkLimiter)
 		processingMetrics := telemetry.NewProcessing()
 		processor.Observer = processingObserver{metrics: processingMetrics, store: materialization, steps: recorder}
 		deliveryMetrics.Extra = func(w io.Writer) {
 			processingMetrics.Write(w)
+			if workerSettings.Serves(workqueue.Bulk) {
+				telemetry.Gauge(w, "quivr_worker_bulk_limit", "Current AIMD bulk concurrency limit for this worker.", float64(bulkLimiter.Limit()))
+			}
 			pruneMetrics.Write(w)
 			purgeMetrics.Write(w)
 			evaluationMetrics.Write(w)
@@ -1192,7 +1197,6 @@ func Run(command string, args ...string) error {
 		})
 		// One bulk limiter bounds bulk documents across every bulk activity of
 		// this process; live work keeps priority over it.
-		bulkLimiter := workqueue.BulkLimiterFor(workerSettings.BulkLimiter)
 		if bounds := bulkLimiter.Stats(); command == "worker" && workerSettings.Serves(workqueue.Bulk) {
 			slog.Info("bulk limiter configured", "event", "quivr.worker.bulk_limiter", "min", bounds.Min, "initial", bounds.Limit, "max", bounds.Max)
 		}

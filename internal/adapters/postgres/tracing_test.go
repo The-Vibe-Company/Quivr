@@ -2,6 +2,8 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
+	"log/slog"
 	"strings"
 	"testing"
 
@@ -51,5 +53,49 @@ func TestAttachDependencyMetricsCountsQueriesAndBatches(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("missing %q in\n%s", want, text)
 		}
+	}
+}
+
+// The PGX callbacks own the production grouping used in the slow derive log.
+// A batch with a lock is charged once, even if it contains several statements.
+func TestDeriveTimingGroupsPGXWork(t *testing.T) {
+	var logs strings.Builder
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	cfg, err := pgxpool.ParseConfig("postgres://localhost/bench?sslmode=disable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	AttachDependencyMetrics(cfg, telemetry.NewDependencyMetrics())
+	query := cfg.ConnConfig.Tracer.(pgx.QueryTracer)
+	batch := cfg.ConnConfig.Tracer.(pgx.BatchTracer)
+	acquire := cfg.ConnConfig.Tracer.(pgxpool.AcquireTracer)
+	ctx, timing := telemetry.StartDeriveTiming(t.Context())
+	q := acquire.TraceAcquireStart(ctx, nil, pgxpool.TraceAcquireStartData{})
+	acquire.TraceAcquireEnd(q, nil, pgxpool.TraceAcquireEndData{Err: context.DeadlineExceeded})
+	for _, sql := range []string{"SELECT 'private-statement-marker'", "SELECT pg_advisory_xact_lock($1)", "COMMIT"} {
+		q = query.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: sql})
+		query.TraceQueryEnd(q, nil, pgx.TraceQueryEndData{})
+	}
+	b := &pgx.Batch{}
+	b.Queue("SELECT 1")
+	b.Queue("SELECT id FROM records FOR UPDATE")
+	q = batch.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: b})
+	batch.TraceBatchEnd(q, nil, pgx.TraceBatchEndData{})
+	timing.Log(ctx, "receipt", 8, true)
+	var event struct {
+		Substeps map[string]struct{ Count int }
+	}
+	if err := json.Unmarshal([]byte(logs.String()), &event); err != nil {
+		t.Fatal(err)
+	}
+	for _, group := range []string{"pool_acquire", "sql_read", "sql_advisory_lock", "sql_commit", "sql_batch_with_lock"} {
+		if got := event.Substeps[group].Count; got != 1 {
+			t.Errorf("%s count = %d, want 1: %s", group, got, &logs)
+		}
+	}
+	if strings.Contains(logs.String(), "private-statement-marker") {
+		t.Fatalf("derive log exposed SQL: %s", &logs)
 	}
 }

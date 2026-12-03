@@ -15,6 +15,7 @@ type documentResult struct {
 }
 
 type documentRequest struct {
+	queued     time.Time
 	ctx        context.Context
 	key        documentBatchKey
 	inputs     []string
@@ -31,6 +32,7 @@ type documentBatchKey struct {
 }
 
 type documentBatch struct {
+	dispatchedAt  time.Time
 	key           documentBatchKey
 	requests      []documentRequest
 	items, tokens int
@@ -165,6 +167,7 @@ func (b *documentBatcher) dispatchLocked(batch *documentBatch) {
 		return
 	}
 	batch.dispatched = true
+	batch.dispatchedAt = time.Now()
 	batch.timer.Stop()
 	b.inflight[batch.key]++
 	go b.flush(batch)
@@ -199,9 +202,17 @@ func (b *documentBatcher) embed(ctx context.Context, organization string, inputs
 // submit transfers a bounded subrequest to the queue. Its slot is retained
 // until dispatch completes, even when the caller cancels while waiting.
 func (b *documentBatcher) submit(ctx context.Context, organization string, inputs []string, invocation string, knownCost ...int) (<-chan documentResult, error) {
+	timing := embeddingTimingFrom(ctx)
+	start := timing.start()
 	select {
 	case b.slots <- struct{}{}:
+		if timing != nil {
+			timing.add(embeddingSample{admission: time.Since(start)})
+		}
 	case <-ctx.Done():
+		if timing != nil {
+			timing.add(embeddingSample{admission: time.Since(start)})
+		}
 		return nil, quivrplugin.RetryableIngestError("provider_unavailable", "document admission cancelled")
 	}
 	c := b.provider.config
@@ -217,7 +228,7 @@ func (b *documentBatcher) submit(ctx context.Context, organization string, input
 		}
 	}
 	key := documentBatchKey{organization: organization, lane: documentLane(ctx)}
-	job := documentRequest{ctx: ctx, key: key, inputs: inputs, tokens: tokens, invocation: invocation, result: make(chan documentResult, 1)}
+	job := documentRequest{queued: timing.start(), ctx: ctx, key: key, inputs: inputs, tokens: tokens, invocation: invocation, result: make(chan documentResult, 1)}
 	b.mu.Lock()
 	batch := b.pending[key]
 	if batch != nil && (batch.items+len(inputs) > c.BatchSize || batch.tokens+tokens > c.BatchTokens) {
@@ -250,12 +261,16 @@ func (b *documentBatcher) flush(batch *documentBatch) {
 	// Keep collecting into this bounded batch while another provider call
 	// occupies admission. Sparse traffic waits only the configured window.
 	err := b.provider.gate.acquire(ctx, "document")
+	admittedAt := time.Now()
 	b.mu.Lock()
 	if b.pending[batch.key] == batch {
 		delete(b.pending, batch.key)
 	}
 	requests := batch.requests
 	b.mu.Unlock()
+	for _, job := range requests {
+		recordBatchWait(job.ctx, job.queued, batch.dispatchedAt, admittedAt)
+	}
 	if err != nil {
 		for _, job := range requests {
 			b.reply(job, documentResult{err: quivrplugin.RetryableIngestError("provider_unavailable", "provider admission cancelled")})
@@ -302,7 +317,24 @@ func (b *documentBatcher) send(ctx context.Context, jobs []documentRequest, admi
 		invocations = append(invocations, job.invocation)
 		totalTokens += job.tokens
 	}
-	vectors, err := b.provider.requestWithCost(ctx, inputs, "document", invocations, admitted, &totalTokens)
+	var shared *embeddingTiming
+	for _, job := range jobs {
+		if embeddingTimingFrom(job.ctx) != nil {
+			shared = &embeddingTiming{}
+			break
+		}
+	}
+	callCtx := ctx
+	if shared != nil || embeddingTimingFrom(ctx) != nil {
+		callCtx = context.WithValue(ctx, embeddingTimingKey{}, shared)
+	}
+	vectors, err := b.provider.requestWithCost(callCtx, inputs, "document", invocations, admitted, &totalTokens)
+	if shared != nil {
+		sample := shared.snapshot()
+		for _, job := range jobs {
+			embeddingTimingFrom(job.ctx).add(sample)
+		}
+	}
 	var refusal *inputRefusal
 	if err != nil && len(jobs) > 1 && errors.As(err, &refusal) {
 		// A provider may refuse one member of a combined request. Isolate it

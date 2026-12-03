@@ -683,6 +683,9 @@ func invokeWithHeader(ctx context.Context, baseURL, route string, request []byte
 	if err != nil {
 		return nil, &TransportError{fmt.Errorf("read %s response: %w", route, err)}
 	}
+	if timing := telemetry.DeriveTimingFrom(ctx); timing != nil {
+		timing.RecordEmbeddingTiming(resp.Trailer.Get(telemetry.EmbeddingTimingTrailer))
+	}
 	result := &Result{Status: resp.StatusCode, Body: body}
 	if len(body) > maxResponseBytes {
 		result.Body = nil

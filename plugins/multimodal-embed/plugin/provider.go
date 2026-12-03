@@ -282,9 +282,15 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 	if client == nil {
 		client = newProviderHTTPClient(time.Duration(c.RequestTimeoutMS)*time.Millisecond, c.MaxConcurrentRequests)
 	}
+	timing := embeddingTimingFrom(ctx)
 	for attempt := 0; attempt <= c.MaxRetries; attempt++ {
 		if !admitted {
-			if err := p.gate.acquire(ctx, mode); err != nil {
+			start := timing.start()
+			err := p.gate.acquire(ctx, mode)
+			if timing != nil {
+				timing.add(embeddingSample{admission: time.Since(start)})
+			}
+			if err != nil {
 				return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider admission cancelled")
 			}
 		}
@@ -319,8 +325,12 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 		} else if c.Auth == "api-key" {
 			req.Header.Set("api-key", p.key)
 		}
+		start := timing.start()
 		res, err := client.Do(req)
 		if err != nil {
+			if timing != nil {
+				timing.add(embeddingSample{httpTime: time.Since(start), batchSize: count})
+			}
 			if isTimeoutError(err) {
 				p.gate.onBackoff()
 			}
@@ -346,6 +356,9 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 		}
 		data, readErr := io.ReadAll(io.LimitReader(res.Body, 16<<20+1))
 		_ = res.Body.Close()
+		if timing != nil {
+			timing.add(embeddingSample{httpTime: time.Since(start), batchSize: count})
+		}
 		delay := time.Duration(100*(1<<attempt)) * time.Millisecond
 		if v, ok := retryAfter(res.Header.Get("Retry-After"), time.Now()); ok {
 			delay = v

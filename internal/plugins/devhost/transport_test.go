@@ -3,8 +3,11 @@ package devhost
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -14,6 +17,7 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 )
 
 func TestDefaultClientRetainsConnectionsForConcurrentInvocations(t *testing.T) {
@@ -208,4 +212,37 @@ func (r oneByteThenErrReader) Read(p []byte) (int, error) {
 	}
 	p[0] = r.b
 	return 1, r.err
+}
+
+// The response trailer arrives only after the HTTP body has been consumed.
+func TestSegmentAndEmbedDeriveTimingReadsTrailer(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Quivr-Embedding-Timing"); got != "1" {
+			t.Errorf("timing request header = %q, want 1", got)
+		}
+		w.Header().Add("Trailer", "Quivr-Embedding-Timing")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "{}")
+		w.Header().Set("Quivr-Embedding-Timing", "1,2500,15000,9000,4")
+	}))
+	defer server.Close()
+	var logs strings.Builder
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	ctx, timing := telemetry.StartDeriveTiming(t.Context())
+	if _, err := InvokeSegmentAndEmbed(ctx, server.URL, []byte("{}"), 256, func([]byte) []plugins.Issue { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	timing.Log(ctx, "receipt", 8, true)
+	var diagnostic struct {
+		Embedding map[string]float64
+	}
+	if err := json.Unmarshal([]byte(logs.String()), &diagnostic); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]float64{"timed_responses": 1, "admission_ms": 2.5, "http_ms": 15, "batch_hold_ms": 9, "max_batch_size": 4}
+	if !maps.Equal(diagnostic.Embedding, want) {
+		t.Fatalf("embedding timings = %v, want %v", diagnostic.Embedding, want)
+	}
 }

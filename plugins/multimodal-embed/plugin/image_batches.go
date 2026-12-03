@@ -16,6 +16,7 @@ type imageResult struct {
 
 // imageRequest is one Version's bounded run of image inputs, all of one kind.
 type imageRequest struct {
+	queued     time.Time
 	ctx        context.Context
 	inputs     []imageInput
 	bytes      int64
@@ -36,12 +37,13 @@ type imageBatchKey struct {
 }
 
 type imageBatch struct {
-	key      imageBatchKey
-	requests []imageRequest
-	items    int
-	bytes    int64
-	ctx      context.Context
-	timer    *time.Timer
+	dispatchedAt time.Time
+	key          imageBatchKey
+	requests     []imageRequest
+	items        int
+	bytes        int64
+	ctx          context.Context
+	timer        *time.Timer
 	// dispatched is set once, under imageBatcher.mu, when the batch is
 	// committed to a provider call.
 	dispatched bool
@@ -80,16 +82,24 @@ func newImageBatcher(p *provider) *imageBatcher {
 // submit queues inputs, which must fit one provider request. Its slot is held
 // until the request is answered, even when the caller cancels first.
 func (b *imageBatcher) submit(ctx context.Context, organization string, joint bool, inputs []imageInput, invocation string) (<-chan imageResult, error) {
+	timing := embeddingTimingFrom(ctx)
+	start := timing.start()
 	select {
 	case b.slots <- struct{}{}:
+		if timing != nil {
+			timing.add(embeddingSample{admission: time.Since(start)})
+		}
 	case <-ctx.Done():
+		if timing != nil {
+			timing.add(embeddingSample{admission: time.Since(start)})
+		}
 		return nil, quivrplugin.RetryableIngestError("provider_unavailable", "image admission cancelled")
 	}
 	var size int64
 	for _, in := range inputs {
 		size += int64(len(in.data))
 	}
-	job := imageRequest{ctx: ctx, inputs: inputs, bytes: size, invocation: invocation, result: make(chan imageResult, 1)}
+	job := imageRequest{queued: timing.start(), ctx: ctx, inputs: inputs, bytes: size, invocation: invocation, result: make(chan imageResult, 1)}
 	key := imageBatchKey{organization: organization, joint: joint, paired: imageOutputWidth(inputs) == 2, lane: documentLane(ctx)}
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -126,6 +136,7 @@ func (b *imageBatcher) dispatchLocked(batch *imageBatch) {
 		return
 	}
 	batch.dispatched = true
+	batch.dispatchedAt = time.Now()
 	batch.timer.Stop()
 	go b.flush(batch)
 }
@@ -134,12 +145,16 @@ func (b *imageBatcher) flush(batch *imageBatch) {
 	ctx, cancel := context.WithTimeout(batch.ctx, time.Duration(b.provider.config.CallBudgetMS)*time.Millisecond)
 	defer cancel()
 	err := b.provider.gate.acquire(ctx, "document")
+	admittedAt := time.Now()
 	b.mu.Lock()
 	if b.pending[batch.key] == batch {
 		delete(b.pending, batch.key)
 	}
 	requests := batch.requests
 	b.mu.Unlock()
+	for _, job := range requests {
+		recordBatchWait(job.ctx, job.queued, batch.dispatchedAt, admittedAt)
+	}
 	if err != nil {
 		for _, job := range requests {
 			b.reply(job, imageResult{err: quivrplugin.RetryableIngestError("provider_unavailable", "provider admission cancelled")})
@@ -172,7 +187,24 @@ func (b *imageBatcher) send(ctx context.Context, jobs []imageRequest, admitted b
 		inputs = append(inputs, job.inputs...)
 		invocations = append(invocations, job.invocation)
 	}
-	vectors, err := b.provider.requestImages(ctx, inputs, "document", invocations, admitted)
+	var shared *embeddingTiming
+	for _, job := range jobs {
+		if embeddingTimingFrom(job.ctx) != nil {
+			shared = &embeddingTiming{}
+			break
+		}
+	}
+	callCtx := ctx
+	if shared != nil || embeddingTimingFrom(ctx) != nil {
+		callCtx = context.WithValue(ctx, embeddingTimingKey{}, shared)
+	}
+	vectors, err := b.provider.requestImages(callCtx, inputs, "document", invocations, admitted)
+	if shared != nil {
+		sample := shared.snapshot()
+		for _, job := range jobs {
+			embeddingTimingFrom(job.ctx).add(sample)
+		}
+	}
 	var refusal *inputRefusal
 	if err != nil && len(jobs) > 1 && errors.As(err, &refusal) {
 		// The service may refuse one member's image. Isolate it so healthy

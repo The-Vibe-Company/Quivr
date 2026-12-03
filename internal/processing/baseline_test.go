@@ -12,6 +12,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
@@ -66,7 +68,7 @@ func TestBaselineRetryPreservesFailureCause(t *testing.T) {
 			if got := store.progress[len(store.progress)-1]; got != "retrying baseline_unavailable" {
 				t.Fatalf("baseline progress = %q; want retrying baseline_unavailable", got)
 			}
-			var outcome map[string]any
+			var outcome, diagnostic map[string]any
 			decoder := json.NewDecoder(&logs)
 			for {
 				var record map[string]any
@@ -78,12 +80,25 @@ func TestBaselineRetryPreservesFailureCause(t *testing.T) {
 				if strings.Contains(fmt.Sprint(record), "private submitted error marker") {
 					t.Fatalf("dependency message leaked into log: %v", record)
 				}
+				if record["msg"] == "baseline derive timing" {
+					if diagnostic != nil {
+						t.Fatal("duplicate derive timing")
+					}
+					diagnostic = record
+				}
 				if record["msg"] == "processing outcome" && record["code"] == "baseline_unavailable" {
 					if outcome != nil {
 						t.Fatal("duplicate baseline retry outcome")
 					}
 					outcome = record
 				}
+			}
+			if tc.step == "derive" {
+				if diagnostic["failed"] != true || diagnostic["receipt_id"] != "receipt" || diagnostic["bulk_limit_at_start"] == nil {
+					t.Fatalf("missing derive measurement: %v", diagnostic)
+				}
+			} else if diagnostic != nil {
+				t.Fatalf("unexpected derive measurement for %s failure: %v", tc.step, diagnostic)
 			}
 			if outcome["code"] != "baseline_unavailable" || outcome["stage"] != "baseline" || outcome["outcome"] != "retrying" || outcome["failure_step"] != tc.step || outcome["failure_kind"] != tc.kind || outcome["receipt_id"] != "receipt" || outcome["version_id"] != "version" {
 				t.Fatalf("missing correlated failure diagnostic: %v", outcome)
@@ -126,12 +141,16 @@ func (*baselineVersion) SaveSegmentation(context.Context, string, content.Segmen
 	return nil
 }
 
-type baselineOwner struct{ err error }
+type baselineOwner struct {
+	err   error
+	delay time.Duration
+}
 
 func (baselineOwner) Descriptor() processing.IngestionDescriptor {
 	return processing.IngestionDescriptor{Recipe: "plugin:example.baseline@1", SegmentsOnly: true, VectorSpaces: map[string]content.VectorSpace{"example.baseline.text@1": {ID: "example.baseline.text@1"}}}
 }
 func (p baselineOwner) SegmentAndEmbed(context.Context, string, string, content.Version, []string) ([]processing.PluginSegment, error) {
+	time.Sleep(p.delay)
 	return []processing.PluginSegment{{SegmentInput: content.SegmentInput{PartKey: "body", End: 14}}}, p.err
 }
 
@@ -273,4 +292,32 @@ func (p *baselineProjection) PublishDocuments(_ context.Context, _ content.Gener
 	err := p.nextErr
 	p.nextErr = nil
 	return err
+}
+
+// Slow successful work reports diagnostics even though it needs no retry.
+func TestBaselineDeriveLogsOnlySlowSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var logs bytes.Buffer
+		previous := slog.Default()
+		slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, nil)))
+		t.Cleanup(func() { slog.SetDefault(previous) })
+		for _, delay := range []time.Duration{time.Second, 5 * time.Second} {
+			store := &baselineVersion{}
+			contents := content.Service{Materialization: store, Receipts: store, RecordStore: store, Versions: store, Blobs: store, Baseline: store}
+			owner := baselineOwner{delay: delay}
+			router := generationRoute{generation: content.Generation{ID: "generation", SpaceID: "example.baseline.text@1"}}
+			s := processing.Service{Content: contents, Routing: router, Retrieval: baselineIndex{}, Plugin: &processing.PluginDeriver{Content: contents, Plugin: owner}}
+			if err := s.Run(t.Context(), "org", "receipt"); err != nil {
+				t.Fatal(err)
+			}
+			got := strings.Count(logs.String(), "baseline derive timing")
+			want := 0
+			if delay == 5*time.Second {
+				want = 1
+			}
+			if got != want {
+				t.Fatalf("derive timing records after %v = %d, want %d: %s", delay, got, want, &logs)
+			}
+		}
+	})
 }

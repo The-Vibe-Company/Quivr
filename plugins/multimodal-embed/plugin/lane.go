@@ -41,6 +41,6 @@ func laneHandler(next http.Handler) http.Handler {
 		if lane := r.Header.Get(priorityHeader); lane != "" {
 			r = r.WithContext(withLane(r.Context(), lane))
 		}
-		next.ServeHTTP(w, r)
+		serveEmbeddingTiming(next, w, r)
 	})
 }
