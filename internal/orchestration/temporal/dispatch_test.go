@@ -226,7 +226,7 @@ func TestConnectorDispatchRetriesFailedStartsUnderTheSameRun(t *testing.T) {
 	s := &schedulerFake{runs: []connectors.ConnectorRun{run}}
 	tc := &mocks.Client{}
 	options := mock.MatchedBy(func(o client.StartWorkflowOptions) bool {
-		return o.ID == "connector:org_a:connector_1:7" && o.TaskQueue == workqueue.TaskQueue(workqueue.Bulk) && o.WorkflowIDReusePolicy == enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY
+		return o.ID == "connector:org_a:connector_1:7" && o.TaskQueue == "quivr-connectors-v1" && o.WorkflowIDReusePolicy == enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY
 	})
 	in := AcquireInput{Organization: run.Organization, ConnectorID: run.ConnectorID, Run: run.Run, WorkQueue: run.WorkQueue}
 	tc.On("ExecuteWorkflow", mock.Anything, options, acquireWorkflow, in).Return(nil, errors.New("start unavailable")).Once()

@@ -303,7 +303,7 @@ func (r *Runtime) connectorIntents(classes ...string) IntentSource {
 		intents := make([]Intent, 0, len(runs))
 		for _, run := range runs {
 			intents = append(intents, dispatchIntent{
-				options: client.StartWorkflowOptions{ID: acquisitionWorkflowID(run), TaskQueue: workqueue.TaskQueue(run.WorkQueue), WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY},
+				options: client.StartWorkflowOptions{ID: acquisitionWorkflowID(run), TaskQueue: connectorTaskQueue, WorkflowIDReusePolicy: enumspb.WORKFLOW_ID_REUSE_POLICY_ALLOW_DUPLICATE_FAILED_ONLY},
 				name:    acquireWorkflow, input: AcquireInput{Organization: run.Organization, ConnectorID: run.ConnectorID, Run: run.Run, WorkQueue: run.WorkQueue},
 				complete: func(context.Context) error { return nil }, // Run completion advances its schedule.
 				retry: func(ctx context.Context) error {

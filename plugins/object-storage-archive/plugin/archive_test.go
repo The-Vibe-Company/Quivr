@@ -13,10 +13,12 @@ import (
 	"math/rand"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
@@ -55,14 +57,32 @@ func objectServer(t *testing.T, data []byte, keys ...string) *httptest.Server {
 	if len(keys) > 0 {
 		objectKey = keys[0]
 	}
+	return objectSetServer(t, map[string][]byte{objectKey: data})
+}
+
+func objectSetServer(t *testing.T, objects map[string][]byte) *httptest.Server {
+	t.Helper()
+	keys := make([]string, 0, len(objects))
+	for key := range objects {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Query().Get("list-type") == "2" {
 			w.Header().Set("Content-Type", "application/xml")
-			objects := ""
-			if r.URL.Query().Get("start-after") == "" {
-				objects = fmt.Sprintf(`<Contents><Key>%s</Key><ETag>&quot;immutable&quot;</ETag><Size>%d</Size></Contents>`, objectKey, len(data))
+			fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated>`)
+			after := r.URL.Query().Get("start-after")
+			for _, key := range keys {
+				if key > after {
+					fmt.Fprintf(w, `<Contents><Key>%s</Key><ETag>&quot;immutable&quot;</ETag><Size>%d</Size></Contents>`, key, len(objects[key]))
+				}
 			}
-			fmt.Fprintf(w, `<ListBucketResult><IsTruncated>false</IsTruncated>%s</ListBucketResult>`, objects)
+			fmt.Fprint(w, `</ListBucketResult>`)
+			return
+		}
+		data, ok := objects[strings.TrimPrefix(r.URL.Path, "/archive/")]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
 			return
 		}
 		if r.Header.Get("If-Match") != `"immutable"` {
@@ -105,6 +125,99 @@ func fetchRequest(t *testing.T, endpoint string, cp any, extra string) *quivrplu
 		t.Fatal(err)
 	}
 	return &req
+}
+
+func TestParallelArchiveWindowReplaysAndResumes(t *testing.T) {
+	srv := objectSetServer(t, map[string][]byte{
+		"inbox/a.tar.gz": syntheticTar(t, "A-10.xml", "A-15.xml", "A-20.xml"),
+		"inbox/b.tar.gz": syntheticTar(t, "A-5.xml"),
+		"inbox/c.tar.gz": syntheticTar(t, "C-9.xml"),
+	})
+	// No first stream can return bytes until both opens reach storage. The
+	// request deadline bounds a regression to serial reads without a sleep.
+	opened := make(chan struct{})
+	var reads atomic.Int64
+	var changed atomic.Bool
+	handler := srv.Config.Handler
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if changed.Load() && r.URL.Path == "/archive/inbox/a.tar.gz" {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "" {
+			if reads.Add(1) == 2 {
+				close(opened)
+			}
+			select {
+			case <-opened:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		handler.ServeHTTP(w, r)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	settings := `,"archive_concurrency":2,"concurrency":8,"record_key_pattern":"^([A-Z])-","source_position_pattern":"-([0-9]+)"`
+	fetch := func(source *ArchiveConnector, cp any, want ...string) *quivrplugin.Page {
+		t.Helper()
+		page, err := source.Fetch(ctx, fetchRequest(t, srv.URL, cp, settings))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var items []string
+		for _, item := range page.Items {
+			items = append(items, item.RecordKey+":"+item.SourcePosition)
+		}
+		if !slices.Equal(items, want) {
+			t.Fatalf("items %v, want %v", items, want)
+		}
+		return page
+	}
+	original := NewArchiveConnector()
+	t.Cleanup(original.Close)
+	first := fetch(original, nil, "A:10", "A:15", "A:5")
+	if first.SubmissionConcurrency != 16 || !first.AllowRepeatedRecordKeys {
+		t.Fatalf("merged page did not preserve per-key ordering and parallel submissions: %+v", first)
+	}
+	original.Close()
+	restarted := NewArchiveConnector()
+	t.Cleanup(restarted.Close)
+	req := fetchRequest(t, srv.URL, nil, settings)
+	for i, want := range []string{"A-10.xml", "A-15.xml", "A-5.xml"} {
+		at := first.Items[i].Attachments[0]
+		body, err := restarted.OpenAttachment(ctx, &quivrplugin.AttachmentRequest{
+			OrganizationID: req.OrganizationID, Connector: req.Connector, Credential: req.Credential, Attachment: at,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(body)
+		body.Close()
+		if err != nil || string(got) != "<item>"+want+"</item>" {
+			t.Fatalf("attachment %d after restart: %q, %v", i, got, err)
+		}
+	}
+	replayed := fetch(restarted, nil, "A:10", "A:15", "A:5")
+	originalJSON, _ := json.Marshal(first)
+	replayedJSON, _ := json.Marshal(replayed)
+	if !bytes.Equal(originalJSON, replayedJSON) {
+		t.Fatalf("replay changed the page or revision: %s / %s", originalJSON, replayedJSON)
+	}
+	restarted.Close()
+	resumed := NewArchiveConnector()
+	t.Cleanup(resumed.Close)
+	changed.Store(true)
+	if page, err := resumed.Fetch(ctx, fetchRequest(t, srv.URL, first.Checkpoint, settings)); err == nil || page != nil {
+		t.Fatalf("changed pinned archive returned a committable page: %+v, %v", page, err)
+	}
+	changed.Store(false)
+	second := fetch(resumed, first.Checkpoint, "A:20")
+	third := fetch(resumed, second.Checkpoint, "C:9")
+	final := fetch(resumed, third.Checkpoint)
+	if final.More || final.Diagnostics["members_done"] != int64(5) {
+		t.Fatalf("final page: %+v", final)
+	}
 }
 func TestArchivePagesReplayAndResumeAfterLostCache(t *testing.T) {
 	for _, format := range []string{"tar.gz", "zip", "tar.gz_ref_budget"} {

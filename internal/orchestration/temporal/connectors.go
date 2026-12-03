@@ -16,6 +16,8 @@ import (
 )
 
 const (
+	connectorTaskQueue           = "quivr-connectors-v1"
+	connectorActivitySlots       = 2
 	acquireWorkflow              = "connector-acquire-v1"
 	acquireActivity              = "connector-acquire"
 	acquirePinnedActivity        = "connector-acquire-v2"

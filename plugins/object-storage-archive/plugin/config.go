@@ -16,6 +16,8 @@ const Kind = "object_storage_archive"
 const maxMemberBytes int64 = 25 << 20
 const maxPageBytes int64 = 64 << 20
 const maxStreams = 8
+const maxArchiveConcurrency = 4
+const maxPageItems = 1000
 
 type archiveConfig struct {
 	Bucket                string   `json:"bucket"`
@@ -29,10 +31,17 @@ type archiveConfig struct {
 	SourcePositionPattern string   `json:"source_position_pattern"`
 	BatchSize             int      `json:"batch_size"`
 	Concurrency           int      `json:"concurrency"`
+	ArchiveConcurrency    int      `json:"archive_concurrency"`
 	MembersTotal          *int64   `json:"members_total"`
 	archives              []*regexp.Regexp
 	members               *regexp.Regexp
 	key, position         *regexp.Regexp
+}
+
+// Preserve the single-stream budget and divide it across parallel streams
+// where possible. A stream must still fit one maximum-size member.
+func (c archiveConfig) pageBytes() int64 {
+	return max(maxMemberBytes, maxPageBytes/int64(c.ArchiveConcurrency))
 }
 
 // Globs are slash-aware; ** matches across directory boundaries.
@@ -63,9 +72,15 @@ func glob(pattern string) (*regexp.Regexp, error) {
 	return regexp.Compile(b.String())
 }
 func decodeConfig(raw json.RawMessage) (archiveConfig, error) {
-	c := archiveConfig{ArchivePatterns: []string{"**/*.tar.gz", "**/*.zip"}, MemberPattern: "**", BatchSize: 100, Concurrency: 1}
-	if json.Unmarshal(raw, &c) != nil || c.Bucket == "" || c.Region == "" || c.MediaType == "" || c.BatchSize < 1 || c.BatchSize > 1000 || c.Concurrency < 1 || c.Concurrency > 32 || len(c.ArchivePatterns) == 0 || c.MemberPattern == "" || (c.MembersTotal != nil && *c.MembersTotal < 0) {
+	c := archiveConfig{ArchivePatterns: []string{"**/*.tar.gz", "**/*.zip"}, MemberPattern: "**", BatchSize: 100, Concurrency: 1, ArchiveConcurrency: 1}
+	if json.Unmarshal(raw, &c) != nil || c.Bucket == "" || c.Region == "" || c.MediaType == "" || c.BatchSize < 1 || c.BatchSize > maxPageItems || c.Concurrency < 1 || c.Concurrency > 32 || len(c.ArchivePatterns) == 0 || c.MemberPattern == "" || (c.MembersTotal != nil && *c.MembersTotal < 0) {
 		return c, quivrplugin.SourceError("invalid_config", "invalid archive configuration")
+	}
+	if c.ArchiveConcurrency < 1 || c.ArchiveConcurrency > maxArchiveConcurrency || c.BatchSize*c.ArchiveConcurrency > maxPageItems {
+		return c, quivrplugin.SourceError("invalid_config", "archive_concurrency must be 1 to 4 and batch_size times archive_concurrency must be at most 1000")
+	}
+	if c.ArchiveConcurrency > 1 && c.SourcePositionPattern == "" {
+		return c, quivrplugin.SourceError("invalid_config", "parallel archives require explicit numeric source positions")
 	}
 	if c.Endpoint != "" {
 		u, err := url.Parse(c.Endpoint)

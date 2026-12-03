@@ -140,6 +140,7 @@ func Start(ctx context.Context, address string, service processing.Service, rebu
 		registerIngestionBatches(w, service, pins)
 		registerRebuild(w, rebuilder, pins)
 		if conns != nil {
+			// Drain workflows and activities scheduled on core queues by older workers.
 			registerConnectors(w, conns, pins)
 		}
 		if len(options) > 0 && options[0].Routing != nil {
@@ -165,6 +166,11 @@ func Start(ctx context.Context, address string, service processing.Service, rebu
 				break
 			}
 		}
+	}
+	if err == nil && conns != nil {
+		err = startWorker(connectorTaskQueue, "", connectorActivitySlots, func(w worker.Worker) {
+			registerConnectors(w, conns, pins)
+		})
 	}
 	if err != nil {
 		for _, w := range runtime.QueueWorkers {

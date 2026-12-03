@@ -2,7 +2,7 @@
 
 export const plugin = {
   "id": "connector.object_storage_archive",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "apiRange": ">=0.19.0 <0.20.0",
   "contributions": [
     "connector"
@@ -16,6 +16,12 @@ export const plugin = {
     {
       "kind": "object_storage_archive",
       "settings": [
+        {
+          "key": "archive_concurrency",
+          "type": "integer",
+          "required": false,
+          "default": 1
+        },
         {
           "key": "archive_patterns",
           "type": "array",
