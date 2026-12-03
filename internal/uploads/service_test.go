@@ -37,25 +37,38 @@ func (m *memoryStore) Get(_ context.Context, org, id string) (uploads.Meta, erro
 }
 
 // Writes refuse a cancelled context, as PostgreSQL writes do.
-func (m *memoryStore) SetState(ctx context.Context, org, id, state, blobID, code string) error {
+func (m *memoryStore) SetState(ctx context.Context, org, id, state, code string) (uploads.Meta, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return uploads.Meta{}, err
 	}
-	if _, ok := m.sessions[org+"/"+id]; !ok {
-		return uploads.ErrNotFound
+	meta, err := m.Get(ctx, org, id)
+	if err != nil || meta.State == "verified" || meta.State == "rejected" || meta.State == "expired" {
+		return meta, err
 	}
-	meta := m.sessions[org+"/"+id]
-	meta.State, meta.BlobID, meta.ErrorCode = state, blobID, code
+	meta.State, meta.ErrorCode = state, code
 	m.sessions[org+"/"+id] = meta
-	return nil
+	return meta, nil
 }
 
-func (m *memoryStore) SaveBlob(ctx context.Context, org, id, objectKey, sha256 string, size int64, mediaType string) error {
+func (m *memoryStore) SaveVerified(ctx context.Context, org, id, blobID string) (uploads.Meta, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return uploads.Meta{}, err
 	}
-	m.blobs[org+"/"+id] = uploads.Meta{ID: id, State: "verified", ObjectKey: objectKey, SHA256: sha256, SizeBytes: size, MediaType: mediaType, BlobID: id}
-	return nil
+	meta, err := m.Get(ctx, org, id)
+	if err != nil || meta.State == "verified" || meta.State == "rejected" || meta.State == "expired" {
+		return meta, err
+	}
+	blobKey := org + "/" + blobID
+	existing, exists := m.blobs[blobKey]
+	if exists && (existing.SHA256 != meta.SHA256 || existing.SizeBytes != meta.SizeBytes || existing.MediaType != meta.MediaType) {
+		return uploads.Meta{}, uploads.ErrConflict
+	}
+	meta.State, meta.BlobID, meta.ErrorCode = "verified", blobID, ""
+	m.sessions[org+"/"+id] = meta
+	if !exists {
+		m.blobs[blobKey] = meta
+	}
+	return meta, nil
 }
 
 func (m *memoryStore) Blob(_ context.Context, org, id string) (uploads.Meta, error) {
@@ -124,7 +137,7 @@ func TestGrantReusesAVerifiedBlobOrIssuesAnUpload(t *testing.T) {
 	if err != nil || granted.State != "awaiting_upload" || granted.UploadURL == "" || granted.BlobID != "" {
 		t.Fatalf("first grant %+v %v", granted, err)
 	}
-	confirmed, err := service.Confirm(context.Background(), "org_a", granted.ID)
+	confirmed, err := service.ConfirmGrant(context.Background(), "org_a", granted.ID)
 	if err != nil || confirmed.State != "verified" {
 		t.Fatalf("confirm %+v %v", confirmed, err)
 	}
@@ -138,6 +151,49 @@ func TestGrantReusesAVerifiedBlobOrIssuesAnUpload(t *testing.T) {
 	}
 	if _, err := service.Grant(context.Background(), "org_a", uploads.Request{Key: "x", SizeBytes: 5, SHA256: "nope", MediaType: "text/plain"}); !errors.Is(err, uploads.ErrInvalid) {
 		t.Fatalf("invalid expectation: %v", err)
+	}
+}
+
+type stagedTransfer struct {
+	fakeTransfer
+	present bool
+	probes  int
+}
+
+func (f *stagedTransfer) HasUpload(context.Context, string) (bool, error) {
+	f.probes++
+	return f.present, nil
+}
+
+func TestGrantReplayUsesTheStagedUploadAsItsVerificationMarker(t *testing.T) {
+	ctx := t.Context()
+	store := newMemoryStore()
+	transfer := &stagedTransfer{}
+	service := uploads.Service{Store: store, Transfer: transfer}
+	req := uploads.Request{Key: "connector:staged-attachment", SizeBytes: 5, SHA256: digest, MediaType: "text/plain"}
+
+	first, err := service.Grant(ctx, "org_a", req)
+	if err != nil || first.UploadURL == "" || transfer.probes != 0 {
+		t.Fatalf("fresh grant must issue a URL without reading storage: %+v, probes=%d, err=%v", first, transfer.probes, err)
+	}
+	pending, err := service.Grant(ctx, "org_a", req)
+	if err != nil || pending.ID != first.ID || pending.UploadURL == "" {
+		t.Fatalf("retry before transfer must still issue a URL: %+v, err=%v", pending, err)
+	}
+	transfer.present = true
+	transfer.onVerify = func() {
+		replay, err := service.Grant(ctx, "org_a", req)
+		if err != nil || replay.ID != first.ID || replay.State != "verifying" || replay.UploadURL != "" {
+			t.Fatalf("retry during verification must reuse staged bytes: %+v, err=%v", replay, err)
+		}
+		meta, err := store.Get(ctx, "org_a", first.ID)
+		if err != nil || meta.State != "awaiting_upload" {
+			t.Fatalf("the retry marker must not change durable session state: %+v, err=%v", meta, err)
+		}
+	}
+	confirmed, err := service.ConfirmGrant(ctx, "org_a", first.ID)
+	if err != nil || confirmed.State != "verified" {
+		t.Fatalf("verification failed: %+v, err=%v", confirmed, err)
 	}
 }
 

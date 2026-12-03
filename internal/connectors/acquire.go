@@ -56,7 +56,7 @@ const DefaultSoftRunLimit = 2 * time.Minute
 // Blob when one with the same identity exists, and uploads nothing.
 type BlobGrants interface {
 	Grant(ctx context.Context, org string, req uploads.Request) (uploads.Session, error)
-	Confirm(ctx context.Context, org, id string) (uploads.Session, error)
+	ConfirmGrant(ctx context.Context, org, id string) (uploads.Session, error)
 }
 
 // ReceiptChecker reports whether an ingestion idempotency key already has a
@@ -769,6 +769,7 @@ func (a Acquirer) transfer(ctx context.Context, ex AttachmentExchanger, maxBytes
 		// Only a session awaiting its bytes carries an upload URL. A replayed
 		// one whose verification was interrupted (a worker stopped mid-Confirm)
 		// already holds them: confirm it again instead of uploading.
+		var uploadErr error
 		if session.State == "awaiting_upload" {
 			release, active, err := a.beginPoll(ctx, req.Organization, req.InstanceID, run)
 			if err != nil {
@@ -788,17 +789,25 @@ func (a Acquirer) transfer(ctx context.Context, ex AttachmentExchanger, maxBytes
 				continue
 			}
 			if err != nil {
-				return "", 0, nil, err
+				// A repeated create-only PUT can be refused, or a completed
+				// PUT can lose its response. Check the same grant's durable
+				// bytes before returning the original storage failure.
+				if !errors.As(err, &typed) || (typed.Code != "upload_refused" && typed.Code != "upload_unavailable") {
+					return "", 0, nil, err
+				}
+				uploadErr = err
 			}
 		}
 		done = a.measure(timing, stageVerify)
-		verified, err := a.Blobs.Confirm(ctx, req.Organization, session.ID)
+		verified, err := a.Blobs.ConfirmGrant(ctx, req.Organization, session.ID)
 		done()
 		switch {
 		case err != nil:
 			return "", 0, nil, err
 		case verified.State == "verified":
 			return verified.BlobID, d.SizeBytes, nil, nil
+		case uploadErr != nil:
+			return "", 0, nil, uploadErr
 		case verified.State == "rejected":
 			// Storage holds other bytes than the grant allowed: nothing from
 			// this upload is used, and the checkpoint does not move.

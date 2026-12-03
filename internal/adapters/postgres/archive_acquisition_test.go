@@ -194,7 +194,7 @@ func TestArchiveAcquisitionWorkBudget(t *testing.T) {
 					return err
 				})
 				var grant uploads.Session
-				measure("grant", acquisitionWork{3, 3, 0, 0, 0}, func() error {
+				measure("grant", acquisitionWork{2, 2, 0, 0, 0}, func() error {
 					var err error
 					grant, err = uploader.Grant(ctx, org, uploads.Request{Key: key, SizeBytes: int64(len(data)), SHA256: content.Hash(data), MediaType: "application/xml"})
 					return err
@@ -215,7 +215,7 @@ func TestArchiveAcquisitionWorkBudget(t *testing.T) {
 					t.Fatalf("PUT: %d", response.StatusCode)
 				}
 				var verified uploads.Session
-				measure("confirm", acquisitionWork{4, 4, 0, 0, 0}, func() error { var err error; verified, err = uploader.Confirm(ctx, org, grant.ID); return err })
+				measure("confirm", acquisitionWork{2, 2, 0, 0, 0}, func() error { var err error; verified, err = uploader.ConfirmGrant(ctx, org, grant.ID); return err })
 				if verified.State != "verified" {
 					t.Fatalf("verification: %+v", verified)
 				}

@@ -54,23 +54,72 @@ func TestUploadSessionsReconcileAndScope(t *testing.T) {
 	if _, _, err = store.Create(ctx, org, "upload_1", changed, "adapter-uploads/object", time.Now().Add(time.Minute)); !errors.Is(err, uploads.ErrConflict) {
 		t.Fatal("conflicting expectation was accepted", err)
 	}
-	if err = store.SetState(ctx, org, meta.ID, "verified", "blob_1", ""); err != nil {
-		t.Fatal(err)
+	if settled, err := store.SaveVerified(ctx, org, meta.ID, "blob_1"); err != nil || settled.State != "verified" || settled.BlobID != "blob_1" {
+		t.Fatal("verification did not settle the session", settled, err)
 	}
 	// A late rollback from another Confirm cannot leave a terminal state.
-	if err = store.SetState(ctx, org, meta.ID, "awaiting_upload", "", "verification_unavailable"); err != nil {
+	if _, err = store.SetState(ctx, org, meta.ID, "awaiting_upload", "verification_unavailable"); err != nil {
 		t.Fatal(err)
 	}
 	if settled, err := store.Get(ctx, org, meta.ID); err != nil || settled.State != "verified" || settled.BlobID != "blob_1" {
 		t.Fatal("verified session regressed", settled, err)
 	}
-	if err = store.SaveBlob(ctx, org, "blob_1", "adapter-uploads/object", digest, 12, "text/plain"); err != nil {
-		t.Fatal(err)
-	}
 	blob, err := store.Blob(ctx, org, "blob_1")
 	if err != nil || blob.SHA256 != digest || blob.SizeBytes != 12 {
 		t.Fatal(blob, err)
 	}
+	req.Key = "same-content"
+	duplicate, _, err := store.Create(ctx, org, "upload_2", req, "adapter-uploads/duplicate", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := store.SaveVerified(ctx, org, duplicate.ID, "blob_1"); err != nil || settled.State != "verified" || settled.BlobID != "blob_1" {
+		t.Fatal("duplicate upload did not converge", settled, err)
+	}
+	if existing, err := store.Blob(ctx, org, "blob_1"); err != nil || existing.ObjectKey != blob.ObjectKey {
+		t.Fatal("duplicate upload replaced the published object", existing, err)
+	}
+
+	req.Key = "conflicting-identity"
+	req.SizeBytes++
+	conflict, _, err := store.Create(ctx, org, "upload_3", req, "adapter-uploads/conflict", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SaveVerified(ctx, org, conflict.ID, "blob_1"); !errors.Is(err, uploads.ErrConflict) {
+		t.Fatal("conflicting Blob identity was accepted", err)
+	}
+	if pending, err := store.Get(ctx, org, conflict.ID); err != nil || pending.State != "awaiting_upload" || pending.BlobID != "" {
+		t.Fatal("failed publication changed the session", pending, err)
+	}
+	if _, err := store.SetState(ctx, org, conflict.ID, "rejected", "verification_failed"); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := store.SaveVerified(ctx, org, conflict.ID, "blob_2"); err != nil || settled.State != "rejected" || settled.BlobID != "" {
+		t.Fatal("a late confirmation overrode rejection", settled, err)
+	}
+	if _, err := store.Blob(ctx, org, "blob_2"); !errors.Is(err, uploads.ErrNotFound) {
+		t.Fatal("a rejected upload published a Blob", err)
+	}
+
+	req.Key = "expired-upload"
+	expiring, _, err := store.Create(ctx, org, "upload_4", req, "adapter-uploads/expired", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetState(ctx, org, expiring.ID, "expired", "upload_expired"); err != nil {
+		t.Fatal(err)
+	}
+	if observed, err := store.SetState(ctx, org, expiring.ID, "verifying", ""); err != nil || observed.State != "expired" {
+		t.Fatal("a stale confirmation reopened an expired session", observed, err)
+	}
+	if settled, err := store.SaveVerified(ctx, org, expiring.ID, "blob_3"); err != nil || settled.State != "expired" || settled.BlobID != "" {
+		t.Fatal("a late confirmation overrode expiry", settled, err)
+	}
+	if _, err := store.Blob(ctx, org, "blob_3"); !errors.Is(err, uploads.ErrNotFound) {
+		t.Fatal("an expired upload published a Blob", err)
+	}
+
 	if _, err = store.Blob(ctx, "other-org", "blob_1"); !errors.Is(err, uploads.ErrNotFound) {
 		t.Fatal("Blob crossed Organization")
 	}

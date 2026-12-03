@@ -30,6 +30,7 @@ type fakeSource struct {
 	skip       *AttachmentDescription
 	storage    *fakeGrants
 	onDescribe func()
+	createOnly bool
 }
 
 func (c exchangingConnector) Fetch(context.Context, FetchRequest) (Page, error) {
@@ -101,6 +102,9 @@ func (c exchangingConnector) UploadAttachment(_ context.Context, r AttachmentReq
 	if content.Hash([]byte(b)) != g.SHA256 {
 		return SourceError(CodeAttachmentChanged)
 	}
+	if _, exists := c.src.storage.stored[g.URL]; exists && c.src.createOnly {
+		return SourceError("upload_refused")
+	}
 	c.src.storage.put(g.URL, b)
 	return nil
 }
@@ -114,9 +118,9 @@ type fakeGrants struct {
 	expected map[string]string // session id -> sha256
 	tamper   bool
 	fail     error
-	// interrupt stops that many Confirms mid-verification, as a stopped
-	// worker does, leaving their sessions verifying.
-	interrupt int
+	// interrupt stops that many Confirms mid-verification.
+	interrupt       int
+	legacyVerifying bool
 }
 
 func newFakeGrants() *fakeGrants {
@@ -144,12 +148,14 @@ func (g *fakeGrants) Grant(_ context.Context, org string, req uploads.Request) (
 	return s, nil
 }
 
-func (g *fakeGrants) Confirm(_ context.Context, org, id string) (uploads.Session, error) {
+func (g *fakeGrants) ConfirmGrant(_ context.Context, org, id string) (uploads.Session, error) {
 	s := g.sessions[id]
 	if g.interrupt > 0 {
 		g.interrupt--
-		s.State = "verifying"
-		g.sessions[id] = s
+		if g.legacyVerifying {
+			s.State = "verifying"
+			g.sessions[id] = s
+		}
 		return uploads.Session{}, context.Canceled
 	}
 	b, ok := g.stored[s.UploadURL]
@@ -271,25 +277,47 @@ func TestBytesAlreadyStoredAsABlobAreNotUploadedAgain(t *testing.T) {
 	}
 }
 
-// A worker stopped mid-verification leaves the upload session verifying, and
-// the retried run replays it without an upload URL. Its stored bytes are
-// confirmed again; the plugin is never sent a grant without a URL (THE-1314).
-func TestAVerificationInterruptedByARestartIsConfirmedWithoutAnotherUpload(t *testing.T) {
-	item := mailItem("sha256:r1")
-	item.Attachments = item.Attachments[:1]
-	a, runs, ingest, src := exchangingAcquirer(t, func() []Item { return []Item{item} })
-	src.storage.interrupt = 1
-	// The same run sequence twice: the activity retry after the restart.
-	for range 2 {
-		if err := a.Run(context.Background(), "org_a", "connector_1", 3); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if last := runs.finished[len(runs.finished)-1]; src.uploads != 1 || len(ingest.accepted) != 1 || last != nil {
-		t.Fatalf("uploaded %d accepted %d last run error %+v; the retry must confirm the stored bytes", src.uploads, len(ingest.accepted), last)
-	}
-	if p := ingest.accepted[0].Manifest.Parts[1]; src.storage.blobs[p.Content.BlobID] != bodyBytes {
-		t.Fatalf("part %+v is not the verified Blob", p)
+// Replay works both for legacy verifying sessions and create-only staging
+// whose session remained awaiting_upload when a worker stopped.
+func TestAnInterruptedVerificationReusesStagedBytes(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		legacyVerifying bool
+		attempts        int
+	}{
+		{name: "legacy verifying", legacyVerifying: true, attempts: 1},
+		{name: "awaiting upload", attempts: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			item := mailItem("sha256:r1")
+			item.Attachments = item.Attachments[:1]
+			a, runs, ingest, src := exchangingAcquirer(t, func() []Item { return []Item{item} })
+			src.createOnly = true
+			src.storage.interrupt = 1
+			src.storage.legacyVerifying = tc.legacyVerifying
+			runsCount := 2
+			if !tc.legacyVerifying {
+				src.storage.interrupt = 2
+				runsCount = 3
+			}
+			// Repeat the run sequence as on an activity retry after restart.
+			for i := range runsCount {
+				if err := a.Run(context.Background(), "org_a", "connector_1", 3); err != nil {
+					t.Fatal(err)
+				}
+				if i < runsCount-1 {
+					if last := runs.finished[len(runs.finished)-1]; last == nil || last.Class != ClassTransient || len(runs.checkpoints) != 0 {
+						t.Fatalf("interrupted verification must stay retryable before a checkpoint: %+v, checkpoints %v", last, runs.checkpoints)
+					}
+				}
+			}
+			if last := runs.finished[len(runs.finished)-1]; src.uploads != tc.attempts || len(ingest.accepted) != 1 || last != nil {
+				t.Fatalf("upload attempts %d, accepted %d, last run error %+v; the retry must confirm the original staged bytes", src.uploads, len(ingest.accepted), last)
+			}
+			if part := ingest.accepted[0].Manifest.Parts[1]; src.storage.blobs[part.Content.BlobID] != bodyBytes {
+				t.Fatalf("part %+v is not the verified Blob", part)
+			}
+		})
 	}
 }
 
@@ -465,9 +493,9 @@ func (g timedGrants) Grant(ctx context.Context, org string, req uploads.Request)
 	g.advance(3 * time.Millisecond)
 	return g.fakeGrants.Grant(ctx, org, req)
 }
-func (g timedGrants) Confirm(ctx context.Context, org, id string) (uploads.Session, error) {
+func (g timedGrants) ConfirmGrant(ctx context.Context, org, id string) (uploads.Session, error) {
 	g.advance(7 * time.Millisecond)
-	return g.fakeGrants.Confirm(ctx, org, id)
+	return g.fakeGrants.ConfirmGrant(ctx, org, id)
 }
 
 type timedIngest struct {

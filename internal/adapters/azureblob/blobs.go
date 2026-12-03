@@ -40,6 +40,8 @@ type Store struct {
 	name      string
 	metrics   atomic.Pointer[telemetry.DependencyMetrics]
 
+	stagingDeletes chan struct{}
+
 	delegationMu sync.Mutex
 	delegation   *service.UserDelegationCredential
 	keyExpiry    time.Time
@@ -88,7 +90,7 @@ func newStore(cfg Config, credential azcore.TokenCredential, transport http.Roun
 	if err != nil {
 		return nil, errors.New("Azure Blob client setup failed")
 	}
-	return &Store{service: client, container: client.NewContainerClient(cfg.Container), name: cfg.Container}, nil
+	return &Store{service: client, container: client.NewContainerClient(cfg.Container), name: cfg.Container, stagingDeletes: make(chan struct{}, 16)}, nil
 }
 
 func (s *Store) SetMetrics(m *telemetry.DependencyMetrics) {
