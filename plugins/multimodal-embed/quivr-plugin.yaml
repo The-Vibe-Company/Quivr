@@ -5,17 +5,17 @@
   },
   "configuration": {
     "execution_keys": [
-      "tokenizer_processes",
-      "max_concurrent_requests",
       "batch_size",
-      "max_batch_tokens",
-      "request_timeout_ms",
-      "call_budget_ms",
       "batch_wait_ms",
-      "max_retries",
+      "call_budget_ms",
       "encoding_format",
+      "mark_ingestion_workload",
+      "max_batch_tokens",
+      "max_concurrent_requests",
+      "max_retries",
       "paired_image_vision_reuse",
-      "mark_ingestion_workload"
+      "request_timeout_ms",
+      "tokenizer_processes"
     ],
     "schema": {
       "additionalProperties": false,
@@ -27,16 +27,28 @@
           "const": "https://embeddings.example.org/v1"
         },
         "batch_size": {
-          "const": 32
+          "default": 16,
+          "maximum": 128,
+          "minimum": 1,
+          "readOnly": true,
+          "type": "integer"
         },
         "batch_wait_ms": {
-          "const": 25
+          "default": 25,
+          "maximum": 100,
+          "minimum": 0,
+          "readOnly": true,
+          "type": "integer"
         },
         "body_tokens": {
           "const": 512
         },
         "call_budget_ms": {
-          "const": 90000
+          "default": 30000,
+          "maximum": 90000,
+          "minimum": 100,
+          "readOnly": true,
+          "type": "integer"
         },
         "contextual_anchor": {
           "const": ""
@@ -57,16 +69,16 @@
           "const": true
         },
         "encoding_format": {
+          "default": "",
           "enum": [
+            "",
             "float",
-            ""
-          ]
+            "base64"
+          ],
+          "readOnly": true
         },
         "format": {
           "const": "openai"
-        },
-        "paired_image_vision_reuse": {
-          "const": false
         },
         "image_max_edge": {
           "const": 512
@@ -78,19 +90,33 @@
           "const": 0
         },
         "mark_ingestion_workload": {
-          "const": false
+          "default": false,
+          "readOnly": true,
+          "type": "boolean"
         },
         "max_batch_tokens": {
-          "const": 65536
+          "default": 8192,
+          "maximum": 1048576,
+          "minimum": 2048,
+          "readOnly": true,
+          "type": "integer"
         },
         "max_chunks": {
           "const": 256
         },
         "max_concurrent_requests": {
-          "const": 16
+          "default": 4,
+          "maximum": 64,
+          "minimum": 1,
+          "readOnly": true,
+          "type": "integer"
         },
         "max_retries": {
-          "const": 2
+          "default": 2,
+          "maximum": 5,
+          "minimum": 0,
+          "readOnly": true,
+          "type": "integer"
         },
         "max_tokens_per_segment": {
           "const": 2048
@@ -110,6 +136,10 @@
         "overlap_tokens": {
           "const": 0
         },
+        "paired_image_vision_reuse": {
+          "const": false,
+          "readOnly": true
+        },
         "plugin_id": {
           "const": "multimodal.embed"
         },
@@ -126,7 +156,11 @@
           "const": true
         },
         "request_timeout_ms": {
-          "const": 10000
+          "default": 4000,
+          "maximum": 30000,
+          "minimum": 100,
+          "readOnly": true,
+          "type": "integer"
         },
         "send_dimensions": {
           "const": true
@@ -147,7 +181,11 @@
           "const": null
         },
         "tokenizer_processes": {
-          "const": 0
+          "default": 0,
+          "maximum": 32,
+          "minimum": 0,
+          "readOnly": true,
+          "type": "integer"
         },
         "usd_per_million_tokens": {
           "const": null

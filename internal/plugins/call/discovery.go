@@ -3,6 +3,7 @@ package call
 import (
 	"context"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"strings"
 	"sync"
@@ -12,7 +13,10 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins/devhost"
 )
 
-const defaultDiscoveryTTL = 30 * time.Second
+const (
+	defaultDiscoveryTTL  = 30 * time.Second
+	negativeDiscoveryTTL = 500 * time.Millisecond
+)
 
 func discoveryTTL() time.Duration {
 	raw := os.Getenv("QUIVR_PLUGIN_DISCOVERY_TTL")
@@ -43,15 +47,15 @@ func keyFor(pin *plugins.Pin) discoveryKey {
 }
 
 type discoveryEntry struct {
-	done     chan struct{}
-	served   string
-	err      error
-	retry    bool
-	verified time.Time
+	done    chan struct{}
+	served  string
+	err     error
+	retry   bool
+	expires time.Time
 }
 
-// One entry coalesces concurrent misses and retains a successful verification.
-// A failed flight can serve its current waiters but is removed before they wake.
+// One entry coalesces concurrent misses and briefly retains failures.
+// The leader's cancellation is never cached.
 type discoveryCache struct {
 	mu        sync.Mutex
 	entries   map[discoveryKey]*discoveryEntry
@@ -75,18 +79,18 @@ func (c *discoveryCache) get(ctx context.Context, key discoveryKey, pin *plugins
 		now := time.Now()
 		if !now.Before(c.nextSweep) {
 			for k, entry := range c.entries {
-				if !entry.verified.IsZero() && now.Sub(entry.verified) >= ttl {
+				if !entry.expires.IsZero() && !now.Before(entry.expires) {
 					delete(c.entries, k)
 				}
 			}
 			c.nextSweep = now.Add(ttl)
 		}
 		entry := c.entries[key]
-		if entry == nil || (!entry.verified.IsZero() && now.Sub(entry.verified) >= ttl) {
+		if entry == nil || (!entry.expires.IsZero() && !now.Before(entry.expires)) {
 			entry = &discoveryEntry{done: make(chan struct{})}
 			c.entries[key] = entry
 			c.mu.Unlock()
-			return c.verify(ctx, key, pin, entry)
+			return c.verify(ctx, key, pin, entry, ttl)
 		}
 		c.mu.Unlock()
 
@@ -103,7 +107,7 @@ func (c *discoveryCache) get(ctx context.Context, key discoveryKey, pin *plugins
 	}
 }
 
-func (c *discoveryCache) verify(ctx context.Context, key discoveryKey, pin *plugins.Pin, entry *discoveryEntry) (string, error) {
+func (c *discoveryCache) verify(ctx context.Context, key discoveryKey, pin *plugins.Pin, entry *discoveryEntry, ttl time.Duration) (string, error) {
 	served, err := verifyDiscovery(ctx, pin)
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -116,10 +120,16 @@ func (c *discoveryCache) verify(ctx context.Context, key discoveryKey, pin *plug
 		if err == nil {
 			err = fmt.Errorf("%w: discovery was invalidated during verification", plugins.ErrUnavailable)
 		}
-	} else if err != nil {
+	} else if entry.retry {
 		delete(c.entries, key)
 	} else {
-		entry.verified = time.Now()
+		if err != nil {
+			ttl = min(ttl, negativeDiscoveryTTL+rand.N(negativeDiscoveryTTL))
+		}
+		entry.expires = time.Now().Add(ttl)
+		if err != nil && entry.expires.Before(c.nextSweep) {
+			c.nextSweep = entry.expires
+		}
 	}
 	if err != nil {
 		served = ""

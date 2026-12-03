@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -844,5 +845,96 @@ configuration:
 				}
 			}
 		})
+	}
+}
+
+func TestStartupRolesShareRegistrationForLocalExecutionSettings(t *testing.T) {
+	raw, err := os.ReadFile("../../../sdks/go/examples/hash-embedder/quivr-plugin.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	schema := string(raw) + `
+configuration:
+  execution_keys: [max_concurrent_requests]
+  schema:
+    type: object
+    additionalProperties: false
+    required: [body_tokens]
+    properties:
+      max_concurrent_requests: {type: integer, minimum: 1, readOnly: true}
+      body_tokens: {type: integer}
+`
+	seed := func(manifest, configuration string) registry.Seed {
+		t.Helper()
+		pin, err := plugins.LoadPinManifest([]byte(manifest), "embedder", plugins.PinConfig{
+			Endpoint: "http://127.0.0.1:9900", Configuration: json.RawMessage(configuration),
+			Spaces: map[string]string{"example.hash_embedder.small": plugins.SpaceServed},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		set, err := plugins.NewPinSet([]*plugins.Pin{pin})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return registry.FromPins(set)
+	}
+	legacy := seed(strings.Replace(schema, "{type: integer, minimum: 1, readOnly: true}", "{const: 4}", 1),
+		`{"max_concurrent_requests":4,"body_tokens":512}`)
+	api := seed(schema, `{"max_concurrent_requests":2,"body_tokens":512}`)
+	bulk := seed(schema, `{"max_concurrent_requests":16,"body_tokens":512}`)
+	omitted := seed(schema, `{"body_tokens":512}`)
+	members := map[string]registry.Registration{}
+	for _, s := range []registry.Seed{legacy, api, bulk, omitted} {
+		for _, r := range s.Registrations {
+			members[r.ID] = r
+		}
+	}
+	previous := registry.Plan{Roles: legacy.Roles}
+	upgrade := registry.Reconcile(api, legacy.Snapshot(), &previous, members)
+	if !upgrade.Changed {
+		t.Fatal("expected one upgrade from the legacy manifest")
+	}
+	active := registry.Plan{Roles: upgrade.Roles}
+	active.Roles, err = registry.BindIngestionRecipes(previous, active, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _, err := registry.Resolve(previous.Roles, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, _, err := registry.Resolve(active.Roles, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if registry.IngestionRecipe(before.Ingestion()) != registry.IngestionRecipe(after.Ingestion()) {
+		t.Fatal("upgrading execution settings changed the existing ingestion recipe")
+	}
+	for _, next := range []registry.Seed{bulk, omitted, api} {
+		if result := registry.Reconcile(next, api.Snapshot(), &active, members); result.Changed {
+			t.Fatalf("a different role's local tuning replaced the active plan: %+v", result)
+		}
+	}
+
+	// Operator checks retain the submitted configuration, while active calls
+	// only send the shared settings.
+	operator := api.Registrations[0]
+	operator.Settings.Configuration = json.RawMessage(`{"body_tokens":512,"max_concurrent_requests":32}`)
+	operator.ID = registry.RegistrationID(operator.PluginID, operator.Version, operator.ManifestDigest, operator.Endpoint, operator.Settings.Digest())
+	members[operator.ID] = operator
+	operatorRoles := slices.Clone(active.Roles)
+	for i := range operatorRoles {
+		operatorRoles[i].RegistrationID = operator.ID
+	}
+	served, registrations, err := registry.Resolve(operatorRoles, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(served.Ingestion().Configuration); got != `{"body_tokens":512}` {
+		t.Fatalf("active calls received process-local settings: %s", got)
+	}
+	if got := string(registrations[served.Ingestion()].Settings.Configuration); got != string(operator.Settings.Configuration) {
+		t.Fatalf("operator registration lost submitted settings: %s", got)
 	}
 }

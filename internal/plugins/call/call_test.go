@@ -27,7 +27,7 @@ import (
 func TestInvocationRefusesDiscoveryMismatch(t *testing.T) {
 	for _, mismatch := range []string{"digest", "version"} {
 		t.Run(mismatch, func(t *testing.T) {
-			var gets, posts atomic.Int32
+			var posts atomic.Int32
 			pin := policyPin()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if r.Method == http.MethodPost {
@@ -35,7 +35,6 @@ func TestInvocationRefusesDiscoveryMismatch(t *testing.T) {
 					_, _ = w.Write([]byte(`{}`))
 					return
 				}
-				gets.Add(1)
 				digest, version := pin.ManifestDigest, pin.Manifest.Version
 				if mismatch == "digest" {
 					digest = "sha256:" + strings.Repeat("0", 64)
@@ -51,9 +50,6 @@ func TestInvocationRefusesDiscoveryMismatch(t *testing.T) {
 				if err == nil || posts.Load() != 0 {
 					t.Fatalf("%s with %s mismatch: error %v, posts %d; want refusal and no POST", operation, mismatch, err, posts.Load())
 				}
-			}
-			if got := int(gets.Load()); got != len(operations) {
-				t.Fatalf("discovery requests after mismatch = %d, want %d", got, len(operations))
 			}
 		})
 	}

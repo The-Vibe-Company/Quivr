@@ -443,6 +443,16 @@ func TestSpaceIdentityAndConfigurationBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tuned.MaxConcurrentRequests = 16
+	tuned.BatchSize = 32
+	tuned.EncodingFormat = "base64"
+	tunedManifest, err := tuned.manifest([]string{"multimodal-embed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(tunedManifest, manifest) {
+		t.Fatal("API and bulk execution settings generated different discovery digests")
+	}
 	var declared struct {
 		Configuration struct {
 			ExecutionKeys []string `json:"execution_keys"`
@@ -690,7 +700,6 @@ func TestConfigAndContentRefusals(t *testing.T) {
 		{`{"format":"cohere","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"enable_images":true,"emit_joint_image_vector":true,"paired_image_vision_reuse":true}`, "paired_image_vision_reuse requires OpenAI image and joint embedding"},
 		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"batch_wait_ms":-1}`, "batch_wait_ms must be between 0 and 100"},
 		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"batch_wait_ms":101}`, "batch_wait_ms must be between 0 and 100"},
-		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"batch_wait_ms":100,"call_budget_ms":100}`, "batch_wait_ms must be less than call_budget_ms"},
 		{`{"format":"openai","base_url":"https://key@example.org","auth":"bearer","model":"m","dimensions":8}`, "base_url must be an HTTP(S) base without credentials"},
 		{`{"format":"openai","base_url":"http://example.org","auth":"bearer","model":"m","dimensions":8,"api_key":"secret"}`, "configuration must contain only declared fields"},
 		{`{"format":"openai","base_url":"http://example.org","auth":"none","model":"m","dimensions":8,"overlap":512}`, "configuration must contain only declared fields"},

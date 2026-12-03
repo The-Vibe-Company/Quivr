@@ -53,8 +53,8 @@ func BenchmarkEncodeSegments(b *testing.B) {
 // multimodal-embed plugin's configuration schema and an identical configuration on
 // every call, as the engine sends it.
 func BenchmarkReadIngestionConfiguration(b *testing.B) {
-	// The shipped manifest is JSON and pins each key with const or enum;
-	// the first allowed value of every key is a valid configuration.
+	// The shipped manifest is JSON. Build a representative request from its
+	// constants, allowed values and execution defaults.
 	manifest := "../../../plugins/multimodal-embed/quivr-plugin.yaml"
 	raw, err := os.ReadFile(manifest)
 	if err != nil {
@@ -64,8 +64,9 @@ func BenchmarkReadIngestionConfiguration(b *testing.B) {
 		Configuration struct {
 			Schema struct {
 				Properties map[string]struct {
-					Const any   `json:"const"`
-					Enum  []any `json:"enum"`
+					Const   json.RawMessage   `json:"const"`
+					Enum    []json.RawMessage `json:"enum"`
+					Default json.RawMessage   `json:"default"`
 				} `json:"properties"`
 			} `json:"schema"`
 		} `json:"configuration"`
@@ -73,11 +74,15 @@ func BenchmarkReadIngestionConfiguration(b *testing.B) {
 	if err := json.Unmarshal(raw, &declared); err != nil {
 		b.Fatal(err)
 	}
-	config := map[string]any{}
+	config := map[string]json.RawMessage{}
 	for key, property := range declared.Configuration.Schema.Properties {
-		config[key] = property.Const
-		if len(property.Enum) > 0 {
+		switch {
+		case len(property.Const) > 0:
+			config[key] = property.Const
+		case len(property.Enum) > 0:
 			config[key] = property.Enum[0]
+		case len(property.Default) > 0:
+			config[key] = property.Default
 		}
 	}
 	p, err := New(manifest)

@@ -152,7 +152,7 @@ func loadPin(report Report, raw []byte, c PinConfig) (*Pin, error) {
 	issues = append(issues, ValidateConfiguration(m, config)...)
 	if u, err := url.Parse(c.Endpoint); err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		issues = append(issues, Issue{Code: CodeInvalidPin, Path: "/endpoint", Message: fmt.Sprintf("endpoint %q must be an http(s) base URL such as http://127.0.0.1:9900", c.Endpoint)})
-	} else if m.Contributions.Connector != nil && u.Scheme != "https" && !loopbackHost(u.Hostname()) {
+	} else if m.Contributions.Connector != nil && u.Scheme != "https" && !IsLoopbackHost(u.Hostname()) {
 		// A connector receives Deposited Credentials in its request bodies.
 		issues = append(issues, Issue{Code: CodeInvalidPin, Path: "/endpoint", Message: fmt.Sprintf("endpoint %q: a connector plugin receives credentials; use https:// or a loopback address (127.0.0.1, ::1, localhost)", c.Endpoint)})
 	}
@@ -371,9 +371,9 @@ func namespacesOf(m *Manifest) []string {
 	return namespaces
 }
 
-// loopbackHost reports whether an endpoint host is a loopback literal or
+// IsLoopbackHost reports whether an endpoint host is a loopback literal or
 // localhost, where plain HTTP never leaves the machine.
-func loopbackHost(host string) bool {
+func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") {
 		return true
 	}

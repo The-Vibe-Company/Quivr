@@ -554,8 +554,45 @@ func RegistrationID(pluginID, version, manifestDigest, endpoint, settingsDigest 
 func registrationOf(pin *plugins.Pin, state string) Registration {
 	m := pin.Manifest
 	settings := SettingsOf(pin)
+	if state == StateActive {
+		settings.Configuration = sharedPluginConfiguration(&m, settings.Configuration)
+	}
 	return Registration{ID: RegistrationID(m.ID, m.Version, pin.ManifestDigest, pin.Endpoint, settings.Digest()), PluginID: m.ID, Version: m.Version, Endpoint: pin.Endpoint,
 		ManifestDigest: pin.ManifestDigest, Manifest: pin.Source, Settings: settings, Contributions: m.Contributions.Names(), Roles: declaredRoles(m), State: state, Origin: OriginConfiguration}
+}
+
+// An execution key annotated readOnly belongs to the running plugin process.
+// Keep it out of shared startup registrations and active invocations.
+func sharedPluginConfiguration(manifest *plugins.Manifest, raw json.RawMessage) json.RawMessage {
+	declaration := manifest.Configuration
+	if declaration == nil || len(declaration.ExecutionKeys) == 0 {
+		return raw
+	}
+	var schema struct {
+		Properties map[string]struct {
+			ReadOnly bool `json:"readOnly"`
+		} `json:"properties"`
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(declaration.Schema, &schema) != nil || json.Unmarshal(raw, &fields) != nil {
+		return raw
+	}
+	changed := false
+	for _, key := range declaration.ExecutionKeys {
+		if _, exists := fields[key]; exists && schema.Properties[key].ReadOnly {
+			delete(fields, key)
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	config, _ := json.Marshal(fields)
+	// An annotation cannot override a schema constraint requiring the value.
+	if len(plugins.ValidateConfiguration(manifest, config)) != 0 {
+		return raw
+	}
+	return config
 }
 
 // FromPins derives the seed of the startup pins: one active registration per

@@ -11,7 +11,12 @@ import (
 )
 
 // ErrUnavailable means the pinned plugin could not serve an invocation.
-var ErrUnavailable = errors.New("plugin_unavailable")
+var ErrUnavailable error = unavailable{}
+
+type unavailable struct{}
+
+func (unavailable) Error() string      { return "plugin_unavailable" }
+func (unavailable) PluginUnavailable() {}
 
 // ErrCallDeadline distinguishes a plugin invocation deadline from an outage.
 var ErrCallDeadline = errors.New("plugin call reached its deadline")

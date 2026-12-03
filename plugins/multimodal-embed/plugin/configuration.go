@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -133,8 +134,12 @@ func (c configuration) maxSegments() int {
 // imageMediaTypes are the image Blob Parts the model reads.
 var imageMediaTypes = map[string]bool{"image/jpeg": true, "image/png": true, "image/webp": true}
 
+func defaultConfiguration() configuration {
+	return configuration{PluginID: pluginID, SendDimensions: true, Metric: "cosine", Revision: "1", PluginVersion: "1.2.0", MaxTokens: 512, BatchSize: 16, BatchWaitMS: 25, BatchTokens: 8192, RequestTimeoutMS: 4000, CallBudgetMS: 30000, MaxRetries: 2, MaxConcurrentRequests: 4, BodyTokens: 512, MaxChunks: 4, RebalanceTail: true, TailMinFraction: 0.25, TitleSource: "title", DocumentTemplate: "{prefix}{text}", QueryTemplate: "{prefix}{query}"}
+}
+
 func parseConfiguration(raw []byte) (configuration, error) {
-	c := configuration{PluginID: pluginID, SendDimensions: true, Metric: "cosine", Revision: "1", PluginVersion: "1.2.0", MaxTokens: 512, BatchSize: 16, BatchWaitMS: 25, BatchTokens: 8192, RequestTimeoutMS: 4000, CallBudgetMS: 30000, MaxRetries: 2, MaxConcurrentRequests: 4, BodyTokens: 512, MaxChunks: 4, RebalanceTail: true, TailMinFraction: 0.25, TitleSource: "title", DocumentTemplate: "{prefix}{text}", QueryTemplate: "{prefix}{query}"}
+	c := defaultConfiguration()
 	input := struct {
 		*configuration
 		EnableImages json.RawMessage `json:"enable_images"`
@@ -233,11 +238,7 @@ func parseConfiguration(raw []byte) (configuration, error) {
 	if c.Dimensions < 1 || c.Dimensions > 4096 || (c.Metric != "cosine" && c.Metric != "dot" && c.Metric != "l2") {
 		return c, fmt.Errorf("invalid dimensions or metric")
 	}
-	maxBatchSize := 128
-	if c.Format == "cohere" {
-		maxBatchSize = 96
-	}
-	if c.MaxTokens < 8 || c.MaxTokens > 32768 || c.BatchSize < 1 || c.BatchSize > maxBatchSize || c.BatchTokens < c.MaxTokens || c.BatchTokens > 1048576 {
+	if c.MaxTokens < 8 || c.MaxTokens > 32768 || c.BatchSize < 1 || c.BatchSize > c.maxBatchSize() || c.BatchTokens < c.MaxTokens || c.BatchTokens > 1048576 {
 		return c, fmt.Errorf("invalid segment or batch limits")
 	}
 	// Without a tokenizer, UTF-8 bytes conservatively count as tokens. The
@@ -362,6 +363,17 @@ func (c configuration) spaceID() string {
 	return owner + "." + slug + suffix
 }
 
+func (c configuration) maxBatchSize() int {
+	if c.Format == "cohere" {
+		return 96
+	}
+	return 128
+}
+
+func executionInteger(minimum, maximum, fallback int) map[string]any {
+	return map[string]any{"type": "integer", "minimum": minimum, "maximum": maximum, "default": fallback}
+}
+
 func (c configuration) manifest(command []string) ([]byte, error) {
 	raw, _ := json.Marshal(c)
 	var fields map[string]any
@@ -385,21 +397,48 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	if c.InputPrice == nil {
 		props["usd_per_million_tokens"] = map[string]any{"const": nil}
 	}
-	// An omitted encoding_format is the "float" default; both spellings stay valid.
-	if c.EncodingFormat == "" || c.EncodingFormat == "float" {
-		props["encoding_format"] = map[string]any{"enum": []string{"float", ""}}
+	// Process-owned execution settings remain valid in existing engine pins,
+	// but their values are loaded from the role's local file at startup.
+	encodingFormats := []string{"", "float"}
+	if c.Format == "openai" {
+		encodingFormats = append(encodingFormats, "base64")
 	}
+	defaults := defaultConfiguration()
+	execution := map[string]map[string]any{
+		"tokenizer_processes":       executionInteger(0, 32, defaults.TokenizerProcesses),
+		"max_concurrent_requests":   executionInteger(1, 64, defaults.MaxConcurrentRequests),
+		"batch_size":                executionInteger(1, c.maxBatchSize(), defaults.BatchSize),
+		"max_batch_tokens":          executionInteger(c.MaxTokens, 1048576, max(c.MaxTokens, defaults.BatchTokens)),
+		"request_timeout_ms":        executionInteger(100, 30000, defaults.RequestTimeoutMS),
+		"call_budget_ms":            executionInteger(100, 90000, defaults.CallBudgetMS),
+		"batch_wait_ms":             executionInteger(0, 100, defaults.BatchWaitMS),
+		"max_retries":               executionInteger(0, 5, defaults.MaxRetries),
+		"encoding_format":           {"enum": encodingFormats, "default": defaults.EncodingFormat},
+		"paired_image_vision_reuse": {"type": "boolean", "default": defaults.PairedImageVisionReuse},
+		"mark_ingestion_workload":   {"type": "boolean", "default": defaults.MarkIngestionWorkload},
+	}
+	if c.Format != "openai" {
+		execution["mark_ingestion_workload"] = map[string]any{"const": false}
+	}
+	if c.Format != "openai" || !c.EnableImages || !c.EmitJointImageVector {
+		execution["paired_image_vision_reuse"] = map[string]any{"const": false}
+	}
+	keys := make([]string, 0, len(execution))
+	for key, schema := range execution {
+		schema["readOnly"] = true
+		props[key] = schema
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
 	// Keep optional packing fields valid in schema even when serialized with
 	// omitempty zero values so explicit default keys pass additionalProperties: false.
 	for k, def := range map[string]any{
-		"overlap_tokens":            0,
-		"lead_max_tokens":           0,
-		"include_title_in_lead":     false,
-		"contextual_anchor":         "",
-		"normalize_wire_text":       false,
-		"dual_lead_segment":         false,
-		"paired_image_vision_reuse": false,
-		"mark_ingestion_workload":   false,
+		"overlap_tokens":        0,
+		"lead_max_tokens":       0,
+		"include_title_in_lead": false,
+		"contextual_anchor":     "",
+		"normalize_wire_text":   false,
+		"dual_lead_segment":     false,
 	} {
 		if _, ok := props[k]; !ok {
 			props[k] = map[string]any{"const": def}
@@ -425,7 +464,7 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	if c.EnableImages {
 		description = "Text passages and images embedded in a shared vector space."
 	}
-	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": description, "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": []string{"tokenizer_processes", "max_concurrent_requests", "batch_size", "max_batch_tokens", "request_timeout_ms", "call_budget_ms", "batch_wait_ms", "max_retries", "encoding_format", "paired_image_vision_reuse", "mark_ingestion_workload"}}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
+	m := map[string]any{"id": c.PluginID, "version": c.PluginVersion, "description": description, "compatibility": map[string]string{"engine": ">=0.1.0 <0.3.0", "plugin_api": pluginAPI}, "contributions": map[string]any{"ingestion": map[string]any{"paging": true, "spaces": map[string]any{c.spaceID(): space}, "timeout_ms": 120000, "query_timeout_ms": 10000, "limits": map[string]int{"max_segments": c.maxSegments()}}}, "configuration": map[string]any{"schema": schema, "execution_keys": keys}, "secrets": []any{map[string]any{"name": "EMBED_API_KEY", "required": c.Auth != "none", "description": "Provider key from the plugin environment; required by bearer and api-key authentication. Never put it in configuration."}}, "run": map[string]any{"command": command}}
 	return json.MarshalIndent(m, "", "  ")
 }
 

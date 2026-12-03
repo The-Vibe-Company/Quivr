@@ -398,9 +398,12 @@ class NativeConfirmation:
         effective = {'baseline': baseline, 'candidate': promotion._candidate_settings(
             checkout, candidate, self.store.policy(self.name)['baseline'], 'ranked')}
         manifest = promotion.HostedManifestBuilder()(checkout, baseline['hosted'])
-        locked = {k: v.get('const') for k, v in manifest['configuration']['schema']['properties'].items()}
+        declaration = manifest['configuration']
+        local_keys = promotion.process_execution_keys(declaration)
+        defaults = {k: v.get('default') if k in local_keys else v.get('const')
+                    for k, v in declaration['schema']['properties'].items()}
         for side, settings in effective.items():
-            hosted = {**locked, **settings['hosted']}
+            hosted = {**defaults, **settings['hosted']}
             ingestion = self.request['effective_' + side]['ingestion']
             retrieve = {**settings['retrieve']}
             if retrieve['candidate_count'] == 'request_limit':

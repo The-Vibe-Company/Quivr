@@ -354,6 +354,7 @@ docker run --rm --read-only --tmpfs /tmp:rw,nosuid,nodev,size=64m \
   --mount "type=bind,src=$HOSTED_TOKENIZER_FILE,dst=/tokenizer/tokenizer.json,readonly" \
   --mount "type=bind,src=$PWD/.scratch/multimodal-embed,dst=/config,readonly" \
   -e QUIVR_PLUGIN_MANIFEST=/config/quivr-plugin.yaml \
+  -e QUIVR_MULTIMODAL_EMBED_CONFIG=/config/image-configuration.json \
   -e QUIVR_PLUGIN_SIGNING_KEYS \
   -p 8081:8080 "$HOSTED_IMAGE"
 ```
@@ -367,6 +368,16 @@ health alone does not establish a working engine connection. Keep key values
 out of configuration files. Use `image-configuration.json` in the engine pin too: its settings
 must match the generated manifest. The image runs as UID/GID 10001, so mounted
 files must be readable by that user.
+
+Keep each role's execution settings in `configuration.json` next to its
+manifest, or use `QUIVR_MULTIMODAL_EMBED_CONFIG` to point to the file. The
+plugin reads execution settings such as batch size, request concurrency and
+wire encoding at startup. These settings can differ across roles with the
+same manifest and Pipeline Plan. The semantic configuration still comes from
+the manifest. Regenerate the manifest when semantic settings change, and
+restart the plugin after local execution changes. A generated manifest without
+a local file uses execution defaults. Older const-based manifests continue
+to supply their own execution values.
 
 For EmbeddingGemma 2, choose `examples/embeddinggemma-2.json`. It specifies
 `title: {title} | text: {text}` and `task: search result | query: {query}`,

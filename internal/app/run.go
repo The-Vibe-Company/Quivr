@@ -753,6 +753,7 @@ func Run(command string, args ...string) error {
 	connectorStore := postgres.ConnectorStore{Pool: pool}
 	acquisition := &orchestration.Connectors{Scheduler: connectorStore, Acquirer: connectors.Acquirer{PublicURL: cfg.PublicURL, Store: connectorStore, Registry: registry, Sealer: sealer, Ingest: contents, Blobs: uploadService, Receipts: receipts}}
 	var runtime atomic.Pointer[orchestration.Runtime]
+	sidecars := &sidecarReadiness{live: live, configured: pins}
 	schemaReady := func(ctx context.Context) error { return postgres.SchemaReady(ctx, pool) }
 	// The api is ready once its query encoding is warm, or warmBound passed.
 	settled := make(chan struct{})
@@ -764,6 +765,9 @@ func Run(command string, args ...string) error {
 		}
 		if !warmed(warming) {
 			return errWarming
+		}
+		if err := sidecars.ready(); err != nil {
+			return err
 		}
 		err := schemaReady(ctx)
 		if err == nil && command == "worker" {
@@ -1222,6 +1226,8 @@ func Run(command string, args ...string) error {
 		}
 		go func(s *http.Server, l net.Listener) { failures <- s.Serve(l) }(server, listener)
 	}
+	sidecarFailures := make(chan error, 1)
+	loops.Go(func(ctx context.Context) { sidecars.run(ctx, sidecarFailures) })
 	loops.Go(func(ctx context.Context) {
 		tick := time.NewTicker(250 * time.Millisecond)
 		defer tick.Stop()
@@ -1242,6 +1248,8 @@ func Run(command string, args ...string) error {
 	})
 	select {
 	case <-ctx.Done():
+	case err = <-sidecarFailures:
+		return err
 	case err = <-failures:
 		if !errors.Is(err, http.ErrServerClosed) {
 			return errors.New("HTTP server stopped")
