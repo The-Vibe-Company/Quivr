@@ -78,11 +78,13 @@ func TestDeriveTimingGroupsPGXWork(t *testing.T) {
 		q = query.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: sql})
 		query.TraceQueryEnd(q, nil, pgx.TraceQueryEndData{})
 	}
-	b := &pgx.Batch{}
-	b.Queue("SELECT 1")
-	b.Queue("SELECT pg_try_advisory_xact_lock($1)")
-	q = batch.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: b})
-	batch.TraceBatchEnd(q, nil, pgx.TraceBatchEndData{})
+	for _, lock := range []string{"SELECT id FROM records FOR UPDATE", "SELECT pg_try_advisory_xact_lock($1)"} {
+		b := &pgx.Batch{}
+		b.Queue("SELECT 1")
+		b.Queue(lock)
+		q = batch.TraceBatchStart(ctx, nil, pgx.TraceBatchStartData{Batch: b})
+		batch.TraceBatchEnd(q, nil, pgx.TraceBatchEndData{})
+	}
 	timing.Log(ctx, "receipt", 8, true)
 	var event struct {
 		Substeps map[string]struct{ Count int }
@@ -90,10 +92,13 @@ func TestDeriveTimingGroupsPGXWork(t *testing.T) {
 	if err := json.Unmarshal([]byte(logs.String()), &event); err != nil {
 		t.Fatal(err)
 	}
-	for _, group := range []string{"pool_acquire", "sql_read", "sql_advisory_lock", "sql_commit", "sql_batch_with_lock"} {
+	for _, group := range []string{"pool_acquire", "sql_read", "sql_advisory_lock", "sql_commit"} {
 		if got := event.Substeps[group].Count; got != 1 {
 			t.Errorf("%s count = %d, want 1: %s", group, got, &logs)
 		}
+	}
+	if got := event.Substeps["sql_batch_with_lock"].Count; got != 2 {
+		t.Errorf("locking batch count = %d, want 2: %s", got, &logs)
 	}
 	if strings.Contains(logs.String(), "private-statement-marker") {
 		t.Fatalf("derive log exposed SQL: %s", &logs)
