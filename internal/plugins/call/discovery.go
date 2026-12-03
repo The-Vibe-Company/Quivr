@@ -127,6 +127,9 @@ func (c *discoveryCache) verify(ctx context.Context, key discoveryKey, pin *plug
 			ttl = min(ttl, negativeDiscoveryTTL+rand.N(negativeDiscoveryTTL))
 		}
 		entry.expires = time.Now().Add(ttl)
+		if err != nil && entry.expires.Before(c.nextSweep) {
+			c.nextSweep = entry.expires
+		}
 	}
 	if err != nil {
 		served = ""

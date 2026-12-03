@@ -371,11 +371,7 @@ func (c configuration) maxBatchSize() int {
 }
 
 func executionInteger(minimum, maximum, fallback int) map[string]any {
-	schema := map[string]any{"type": "integer", "minimum": minimum, "maximum": maximum}
-	if fallback >= minimum && fallback <= maximum {
-		schema["default"] = fallback
-	}
-	return schema
+	return map[string]any{"type": "integer", "minimum": minimum, "maximum": maximum, "default": fallback}
 }
 
 func (c configuration) manifest(command []string) ([]byte, error) {
@@ -412,7 +408,7 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 		"tokenizer_processes":       executionInteger(0, 32, defaults.TokenizerProcesses),
 		"max_concurrent_requests":   executionInteger(1, 64, defaults.MaxConcurrentRequests),
 		"batch_size":                executionInteger(1, c.maxBatchSize(), defaults.BatchSize),
-		"max_batch_tokens":          executionInteger(c.MaxTokens, 1048576, defaults.BatchTokens),
+		"max_batch_tokens":          executionInteger(c.MaxTokens, 1048576, max(c.MaxTokens, defaults.BatchTokens)),
 		"request_timeout_ms":        executionInteger(100, 30000, defaults.RequestTimeoutMS),
 		"call_budget_ms":            executionInteger(100, 90000, defaults.CallBudgetMS),
 		"batch_wait_ms":             executionInteger(0, 100, defaults.BatchWaitMS),
@@ -420,6 +416,12 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 		"encoding_format":           {"enum": encodingFormats, "default": defaults.EncodingFormat},
 		"paired_image_vision_reuse": {"type": "boolean", "default": defaults.PairedImageVisionReuse},
 		"mark_ingestion_workload":   {"type": "boolean", "default": defaults.MarkIngestionWorkload},
+	}
+	if c.Format != "openai" {
+		execution["mark_ingestion_workload"] = map[string]any{"const": false}
+	}
+	if c.Format != "openai" || !c.EnableImages || !c.EmitJointImageVector {
+		execution["paired_image_vision_reuse"] = map[string]any{"const": false}
 	}
 	keys := make([]string, 0, len(execution))
 	for key, schema := range execution {

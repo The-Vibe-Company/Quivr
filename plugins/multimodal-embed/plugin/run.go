@@ -101,6 +101,7 @@ func runtimeConfiguration(raw json.RawMessage, manifestPath string) (configurati
 	var schema struct {
 		Properties map[string]struct {
 			Const    json.RawMessage `json:"const"`
+			Default  json.RawMessage `json:"default"`
 			ReadOnly bool            `json:"readOnly"`
 		} `json:"properties"`
 	}
@@ -111,8 +112,11 @@ func runtimeConfiguration(raw json.RawMessage, manifestPath string) (configurati
 	fields := map[string]json.RawMessage{}
 	hasLocalSettings := false
 	for key, property := range schema.Properties {
-		if len(property.Const) > 0 {
+		switch {
+		case len(property.Const) > 0:
 			fields[key] = property.Const
+		case property.ReadOnly && len(property.Default) > 0:
+			fields[key] = property.Default
 		}
 		hasLocalSettings = hasLocalSettings || property.ReadOnly
 	}

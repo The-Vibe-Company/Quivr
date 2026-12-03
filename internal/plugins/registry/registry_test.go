@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -915,4 +916,23 @@ configuration:
 			t.Fatalf("a different role's local tuning replaced the active plan: %+v", result)
 		}
 	}
+
+	// Operator checks retain the submitted configuration, while active calls
+	// only send the shared settings.
+	operator := api.Registrations[0]
+	operator.Settings.Configuration = json.RawMessage(`{"body_tokens":512,"max_concurrent_requests":32}`)
+	operator.ID = registry.RegistrationID(operator.PluginID, operator.Version, operator.ManifestDigest, operator.Endpoint, operator.Settings.Digest())
+	members[operator.ID] = operator
+	operatorRoles := slices.Clone(active.Roles)
+	for i := range operatorRoles {
+		operatorRoles[i].RegistrationID = operator.ID
+	}
+	served, _, err := registry.Resolve(operatorRoles, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(served.Ingestion().Configuration); got != `{"body_tokens":512}` {
+		t.Fatalf("active calls received process-local settings: %s", got)
+	}
+
 }

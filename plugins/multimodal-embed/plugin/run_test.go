@@ -11,7 +11,8 @@ func TestRuntimeUsesRoleExecutionSettings(t *testing.T) {
 	t.Setenv("QUIVR_MULTIMODAL_EMBED_CONFIG", "")
 	c, err := parseConfiguration([]byte(`{
 		"format":"openai","base_url":"http://127.0.0.1:8081/v1","auth":"none",
-		"model":"google/embeddinggemma-2","dimensions":768,"max_concurrent_requests":16
+		"model":"google/embeddinggemma-2","dimensions":768,"max_concurrent_requests":16,
+		"max_tokens_per_segment":9000,"max_batch_tokens":12000
 	}`))
 	if err != nil {
 		t.Fatal(err)
@@ -29,10 +30,11 @@ func TestRuntimeUsesRoleExecutionSettings(t *testing.T) {
 	for _, role := range []struct {
 		name, local string
 		concurrency int
+		batchTokens int
 	}{
-		{"api", `{"max_concurrent_requests":2,"model":"wrong-model","body_tokens":256}`, 2},
-		{"bulk", `{"max_concurrent_requests":16}`, 16},
-		{"defaults", `{}`, 4},
+		{"api", `{"max_concurrent_requests":2,"model":"wrong-model","body_tokens":256}`, 2, 9000},
+		{"bulk", `{"max_concurrent_requests":16,"max_batch_tokens":12000}`, 16, 12000},
+		{"defaults", `{}`, 4, 9000},
 	} {
 		t.Run(role.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -43,8 +45,8 @@ func TestRuntimeUsesRoleExecutionSettings(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if runtime.MaxConcurrentRequests != role.concurrency || runtime.Model != c.Model || runtime.BodyTokens != c.BodyTokens {
-				t.Fatalf("runtime concurrency=%d, model=%q, body_tokens=%d", runtime.MaxConcurrentRequests, runtime.Model, runtime.BodyTokens)
+			if runtime.MaxConcurrentRequests != role.concurrency || runtime.BatchTokens != role.batchTokens || runtime.Model != c.Model || runtime.BodyTokens != c.BodyTokens {
+				t.Fatalf("runtime concurrency=%d, max_batch_tokens=%d, model=%q, body_tokens=%d", runtime.MaxConcurrentRequests, runtime.BatchTokens, runtime.Model, runtime.BodyTokens)
 			}
 		})
 	}

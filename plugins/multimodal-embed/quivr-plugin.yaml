@@ -137,9 +137,8 @@
           "const": 0
         },
         "paired_image_vision_reuse": {
-          "default": false,
-          "readOnly": true,
-          "type": "boolean"
+          "const": false,
+          "readOnly": true
         },
         "plugin_id": {
           "const": "multimodal.embed"

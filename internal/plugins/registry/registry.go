@@ -555,16 +555,15 @@ func registrationOf(pin *plugins.Pin, state string) Registration {
 	m := pin.Manifest
 	settings := SettingsOf(pin)
 	if state == StateActive {
-		settings.Configuration = sharedStartupConfiguration(&m, settings.Configuration)
+		settings.Configuration = sharedPluginConfiguration(&m, settings.Configuration)
 	}
 	return Registration{ID: RegistrationID(m.ID, m.Version, pin.ManifestDigest, pin.Endpoint, settings.Digest()), PluginID: m.ID, Version: m.Version, Endpoint: pin.Endpoint,
 		ManifestDigest: pin.ManifestDigest, Manifest: pin.Source, Settings: settings, Contributions: m.Contributions.Names(), Roles: declaredRoles(m), State: state, Origin: OriginConfiguration}
 }
 
 // An execution key annotated readOnly belongs to the running plugin process.
-// Keep it out of the shared startup registration even when a deployment still
-// supplies it in each role's pin.
-func sharedStartupConfiguration(manifest *plugins.Manifest, raw json.RawMessage) json.RawMessage {
+// Keep it out of shared startup registrations and active invocations.
+func sharedPluginConfiguration(manifest *plugins.Manifest, raw json.RawMessage) json.RawMessage {
 	declaration := manifest.Configuration
 	if declaration == nil || len(declaration.ExecutionKeys) == 0 {
 		return raw

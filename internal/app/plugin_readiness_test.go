@@ -51,6 +51,7 @@ func TestReadinessRejectsStaleSidecarAndRequestsRecoverableRestart(t *testing.T)
 		}
 	}
 	digest := "sha256:" + strings.Repeat("a", 64)
+	version := pin.Manifest.Version
 	t.Cleanup(func() { devhost.SetTransport(nil) })
 	devhost.SetTransport(discoveryRoundTripper(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Path != "/v0/discovery" {
@@ -58,7 +59,7 @@ func TestReadinessRejectsStaleSidecarAndRequestsRecoverableRestart(t *testing.T)
 		}
 		body, _ := json.Marshal(map[string]any{
 			"plugin_api":      pin.PluginAPI(),
-			"plugin":          map[string]string{"id": pin.Manifest.ID, "version": pin.Manifest.Version},
+			"plugin":          map[string]string{"id": pin.Manifest.ID, "version": version},
 			"manifest_digest": digest,
 			"contributions":   pin.Manifest.Contributions.Names(),
 		})
@@ -79,4 +80,7 @@ func TestReadinessRejectsStaleSidecarAndRequestsRecoverableRestart(t *testing.T)
 		t.Fatal("recovered sidecar still needs a restart")
 	}
 	assertStatus(http.StatusNoContent)
+	version = "99.0.0"
+	watch.poll(t.Context())
+	assertStatus(http.StatusServiceUnavailable)
 }

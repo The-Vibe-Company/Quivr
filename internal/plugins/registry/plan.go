@@ -42,6 +42,9 @@ func Resolve(roles []Assignment, registrations map[string]Registration) (*plugin
 		return nil, nil, err
 	}
 	for _, pin := range set.Pins() {
+		// Operator registrations retain the settings used to check them.
+		// Calls under a plan leave process-owned values to the running plugin.
+		pin.Configuration = sharedPluginConfiguration(&pin.Manifest, pin.Configuration)
 		for _, a := range canonicalRoles(roles, registrations) {
 			if a.RegistrationID == pin.Registration && a.Role == ingestionMembershipRole(pin.Manifest.ID) {
 				pin.IngestionDerivation = a.IngestionDerivation

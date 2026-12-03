@@ -36,7 +36,7 @@ func (s *sidecarReadiness) ready() error {
 		return errors.New("checking local plugin discovery")
 	}
 	if len(result.mismatch) > 0 {
-		return errors.New("local plugin discovery does not match the active plan")
+		return errors.New("local plugin discovery is incompatible with the active plan")
 	}
 	return nil
 }
@@ -58,7 +58,7 @@ func (s *sidecarReadiness) poll(ctx context.Context) *plugins.Pin {
 			continue
 		}
 		wg.Go(func() {
-			observed, mismatch := sidecarDigest(ctx, pin)
+			observed, mismatch := checkSidecarDiscovery(ctx, pin)
 			count := 0
 			if previous != nil && previous.plan == plan {
 				count = previous.mismatch[pin]
@@ -97,14 +97,16 @@ func (s *sidecarReadiness) poll(ctx context.Context) *plugins.Pin {
 	return nil
 }
 
-func sidecarDigest(ctx context.Context, pin *plugins.Pin) (observed, mismatch bool) {
+func checkSidecarDiscovery(ctx context.Context, pin *plugins.Pin) (observed, mismatch bool) {
 	signed, err := plugins.SigningContext(ctx, pin)
 	if err != nil {
 		return false, false
 	}
 	_, issues, err := devhost.Discover(signed, pin.Endpoint, pin.Report())
 	for _, issue := range issues {
-		if issue.Code == devhost.CodeDiscoveryMismatch && issue.Path == "/manifest_digest" {
+		// A non-200 response has no discovery document. A document with
+		// validation issues is incompatible even when its digest matches.
+		if issue.Code != devhost.CodeDiscoveryMismatch || issue.Path != "" {
 			return true, true
 		}
 	}
@@ -119,7 +121,7 @@ func (s *sidecarReadiness) run(ctx context.Context, failures chan<- error) {
 			// Packaged entrypoints supervise the engine and sidecars as a
 			// group. Exiting through Run's drain path recycles that group.
 			select {
-			case failures <- fmt.Errorf("restart required: local plugin %s serves a stale manifest", pin.Manifest.ID):
+			case failures <- fmt.Errorf("restart required: local plugin %s serves incompatible discovery", pin.Manifest.ID):
 			case <-ctx.Done():
 			}
 			return
