@@ -98,7 +98,13 @@ func TestAzuriteObjectStorage(t *testing.T) {
 					t.Fatalf("staging PUT returned HTTP %d", status)
 				}
 			}
+			if present, err := store.HasUpload(ctx, key); err != nil || present {
+				t.Fatalf("new upload presence = %t, %v", present, err)
+			}
 			stage(data)
+			if present, err := store.HasUpload(ctx, key); err != nil || !present {
+				t.Fatalf("staged upload presence = %t, %v", present, err)
+			}
 			// The retained SAS cannot overwrite a staged object even without the
 			// cooperative If-None-Match header.
 			delete(headers, "If-None-Match")
@@ -114,6 +120,15 @@ func TestAzuriteObjectStorage(t *testing.T) {
 				t.Fatalf("oversized staged body verified: %v", err)
 			}
 			awaitDelete()
+			for _, object := range []string{stagingPrefix + key, key} {
+				body, err := store.OpenVerified(ctx, content.Blob{Key: object, Size: size, SHA256: digest})
+				if body != nil {
+					body.Close()
+				}
+				if !errors.Is(err, content.ErrArtifactMissing) {
+					t.Fatalf("size mismatch left %s accessible after cleanup: %v", object, err)
+				}
+			}
 			stage(data)
 			if err := verifier.Verify(ctx, key, size, content.Hash([]byte("wrong bytes")), "text/plain"); !errors.Is(err, uploads.ErrVerificationMismatch) {
 				t.Fatalf("wrong staged checksum verified: %v", err)
@@ -149,6 +164,9 @@ func TestAzuriteObjectStorage(t *testing.T) {
 				t.Fatal(err)
 			}
 			awaitDelete()
+			if present, err := store.HasUpload(ctx, key); err != nil || !present {
+				t.Fatalf("promoted upload presence after staging cleanup = %t, %v", present, err)
+			}
 			if err := verifier.Verify(ctx, key, size, digest, "text/plain"); err != nil {
 				t.Fatalf("confirmation replay failed after cleanup: %v", err)
 			}

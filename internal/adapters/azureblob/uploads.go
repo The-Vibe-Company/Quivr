@@ -14,6 +14,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/service"
@@ -98,6 +99,25 @@ func (s *Store) signingCredential(ctx context.Context, expires time.Time) (*serv
 	}
 	s.delegation, s.keyExpiry = credential, keyExpiry
 	return credential, nil
+}
+
+// HasUpload checks whether a replay can proceed directly to verification.
+// Check staging first because promotion creates the destination before cleanup
+// removes staging. Presence only suppresses a new upload grant.
+func (s *Store) HasUpload(ctx context.Context, key string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
+	for _, object := range []string{stagingPrefix + key, key} {
+		s.recordCall(telemetry.OpHeadObject)
+		_, err := s.container.NewBlobClient(object).GetProperties(ctx, nil)
+		if err == nil {
+			return true, nil
+		}
+		if !bloberror.HasCode(err, bloberror.BlobNotFound) {
+			return false, errors.New("Azure Blob upload presence unavailable")
+		}
+	}
+	return false, nil
 }
 
 // Verify validates the staged type, length and SHA-256 before publishing

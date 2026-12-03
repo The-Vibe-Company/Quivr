@@ -88,6 +88,11 @@ type Transfer interface {
 	Verify(ctx context.Context, objectKey string, size int64, sha256, mediaType string) error
 }
 
+// uploadPresence is implemented by transfers with immutable staged uploads.
+type uploadPresence interface {
+	HasUpload(ctx context.Context, objectKey string) (bool, error)
+}
+
 // Service applies validation, verification and the upload state machine.
 type Service struct {
 	Store    Store
@@ -130,13 +135,17 @@ func (s Service) Create(ctx context.Context, org string, req Request) (Session, 
 	if !valid(req) {
 		return Session{}, ErrInvalid
 	}
-	id := content.StableID("upload", org, req.Key)
-	objectKey := content.Hash([]byte(org)) + "/uploads/" + id
-	meta, _, err := s.Store.Create(ctx, org, id, req, objectKey, s.now().Add(s.ttl()))
+	meta, _, err := s.create(ctx, org, req)
 	if err != nil {
 		return Session{}, err
 	}
 	return s.session(ctx, meta)
+}
+
+func (s Service) create(ctx context.Context, org string, req Request) (Meta, bool, error) {
+	id := content.StableID("upload", org, req.Key)
+	objectKey := content.Hash([]byte(org)) + "/uploads/" + id
+	return s.Store.Create(ctx, org, id, req, objectKey, s.now().Add(s.ttl()))
 }
 
 // Grant is Create for bytes collected on the Organization's behalf, such as
@@ -157,7 +166,27 @@ func (s Service) Grant(ctx context.Context, org string, req Request) (Session, e
 	case err != nil && !errors.Is(err, ErrNotFound):
 		return Session{}, err
 	}
-	return s.Create(ctx, org, req)
+	meta, fresh, err := s.create(ctx, org, req)
+	if err != nil {
+		return Session{}, err
+	}
+	if !fresh && meta.State == "awaiting_upload" {
+		if presence, ok := s.Transfer.(uploadPresence); ok {
+			if s.now().After(meta.ExpiresAt) {
+				return s.setState(ctx, org, meta.ID, "expired", "upload_expired")
+			}
+			present, err := presence.HasUpload(ctx, meta.ObjectKey)
+			if err != nil {
+				return Session{}, err
+			}
+			if present {
+				// The immutable upload is the in-flight marker. Return
+				// a confirmation-only grant without another database write.
+				meta.State = "verifying"
+			}
+		}
+	}
+	return s.session(ctx, meta)
 }
 
 // Confirm starts or observes checksum and size verification.

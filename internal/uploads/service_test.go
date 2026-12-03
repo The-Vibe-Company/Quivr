@@ -154,6 +154,49 @@ func TestGrantReusesAVerifiedBlobOrIssuesAnUpload(t *testing.T) {
 	}
 }
 
+type stagedTransfer struct {
+	fakeTransfer
+	present bool
+	probes  int
+}
+
+func (f *stagedTransfer) HasUpload(context.Context, string) (bool, error) {
+	f.probes++
+	return f.present, nil
+}
+
+func TestGrantReplayUsesTheStagedUploadAsItsVerificationMarker(t *testing.T) {
+	ctx := t.Context()
+	store := newMemoryStore()
+	transfer := &stagedTransfer{}
+	service := uploads.Service{Store: store, Transfer: transfer}
+	req := uploads.Request{Key: "connector:staged-attachment", SizeBytes: 5, SHA256: digest, MediaType: "text/plain"}
+
+	first, err := service.Grant(ctx, "org_a", req)
+	if err != nil || first.UploadURL == "" || transfer.probes != 0 {
+		t.Fatalf("fresh grant must issue a URL without reading storage: %+v, probes=%d, err=%v", first, transfer.probes, err)
+	}
+	pending, err := service.Grant(ctx, "org_a", req)
+	if err != nil || pending.ID != first.ID || pending.UploadURL == "" {
+		t.Fatalf("retry before transfer must still issue a URL: %+v, err=%v", pending, err)
+	}
+	transfer.present = true
+	transfer.onVerify = func() {
+		replay, err := service.Grant(ctx, "org_a", req)
+		if err != nil || replay.ID != first.ID || replay.State != "verifying" || replay.UploadURL != "" {
+			t.Fatalf("retry during verification must reuse staged bytes: %+v, err=%v", replay, err)
+		}
+		meta, err := store.Get(ctx, "org_a", first.ID)
+		if err != nil || meta.State != "awaiting_upload" {
+			t.Fatalf("the retry marker must not change durable session state: %+v, err=%v", meta, err)
+		}
+	}
+	confirmed, err := service.ConfirmGrant(ctx, "org_a", first.ID)
+	if err != nil || confirmed.State != "verified" {
+		t.Fatalf("verification failed: %+v, err=%v", confirmed, err)
+	}
+}
+
 func TestConfirmVerifiesAndIsRepeatable(t *testing.T) {
 	store := newMemoryStore()
 	service := uploads.Service{Store: store, Transfer: &fakeTransfer{}}
