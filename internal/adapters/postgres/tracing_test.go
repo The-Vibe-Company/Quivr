@@ -86,7 +86,7 @@ func TestDeriveTimingGroupsPGXWork(t *testing.T) {
 		q = query.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: sql})
 		query.TraceQueryEnd(q, nil, pgx.TraceQueryEndData{CommandTag: pgconn.NewCommandTag(tag)})
 	}
-	for _, lock := range []string{"SELECT id FROM records FOR UPDATE", "SELECT pg_try_advisory_xact_lock($1)"} {
+	for _, lock := range []string{"select id from records for update", "SELECT pg_TRY_advisory_xact_lock($1)"} {
 		b := &pgx.Batch{}
 		b.Queue("SELECT 1")
 		b.Queue(lock)
