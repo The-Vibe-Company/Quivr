@@ -92,7 +92,9 @@ var recordObservationSQL = func() []string {
 	}
 	observations = append(observations, queueRecordObservationSQL...)
 	observations = append(observations, queueRecordMetricObservationSQL...)
-	observations = append(observations, corpusRecordObservationSQL...)
+	for _, sql := range corpusRecordObservationSQL {
+		observations = append(observations, strings.ReplaceAll(sql, queueObservationKeysSQL, legacyQueueObservationKeysSQL))
+	}
 	return observations
 }()
 

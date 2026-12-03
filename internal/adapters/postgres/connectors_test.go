@@ -757,3 +757,92 @@ func TestAcquisitionDrainsConsecutiveRunsThenWaitsForItsInterval(t *testing.T) {
 		t.Fatalf("next run did not reload the replaced credential")
 	}
 }
+
+// A bulk deferral finishes the lease with a bounded delay and exposes the
+// reason through connector health, including after a committed checkpoint.
+func TestConnectorBulkDeferralScheduleAndDiagnostics(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pool := adapterPool(t, ctx)
+	store := postgres.ConnectorStore{Pool: pool}
+	registry, _ := connectors.NewRegistry(fakeplugin.FixtureConnector{})
+	sealer, err := connectors.NewSealer("adapter-test-credential-key-0123456789")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service := connectors.Service{Store: store, Registry: registry, Sealer: sealer, MinInterval: time.Second}
+	scope := corpus.Scope{Organization: fmt.Sprintf("adapter-deferral-%d", time.Now().UnixNano()),
+		Actions: []string{"connectors:write"}, Corpora: []string{"*"}}
+	c, _, err := (postgres.Store{Pool: pool}).Create(ctx, scope.Organization, corpus.CreateInput{Key: "bulk", Name: "Bulk"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name      string
+		reason    string
+		interval  int
+		wantDelay int
+		page      bool
+	}{
+		{name: "long interval after a page", reason: "ingestion_backpressure", interval: 60, wantDelay: 5, page: true},
+		{name: "short interval before a page", reason: "queue_unavailable", interval: 2, wantDelay: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			in, err := service.Create(ctx, scope, connectors.CreateInput{
+				Key: tc.name, CorpusID: c.ID, Namespace: tc.reason, Kind: "fixture",
+				Config: json.RawMessage(`{"script":[]}`), IntervalSeconds: &tc.interval, WorkQueue: workqueue.Bulk,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := store.LoadRun(ctx, scope.Organization, in.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.page {
+				ok, err := store.CommitCheckpoint(ctx, scope.Organization, in.ID, target.RunSequence, connectors.Progress{
+					Checkpoint:  json.RawMessage(`{"step":4}`),
+					Diagnostics: json.RawMessage(`{"members":4,"acquisition":{"continuation_reason":"run_in_progress","page_ms":10}}`),
+				})
+				if !ok || err != nil {
+					t.Fatalf("commit page: %t %v", ok, err)
+				}
+			}
+			err = store.FinishRun(ctx, scope.Organization, in.ID, target.RunSequence,
+				&connectors.RunError{Skipped: !tc.page, Completed: tc.page, DeferralReason: tc.reason})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ended, err := store.LoadRun(ctx, scope.Organization, in.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var diagnostics struct {
+				Members     int `json:"members"`
+				Acquisition struct {
+					Reason       string `json:"continuation_reason"`
+					Continuation *bool  `json:"continuation"`
+					PageMS       int    `json:"page_ms"`
+				} `json:"acquisition"`
+			}
+			err = json.Unmarshal(ended.Health.Diagnostics, &diagnostics)
+			if err != nil || diagnostics.Acquisition.Reason != tc.reason ||
+				diagnostics.Acquisition.Continuation == nil || *diagnostics.Acquisition.Continuation ||
+				ended.Health.LastError != nil || (ended.Health.LastSuccessAt != nil) != tc.page {
+				t.Fatalf("deferral persisted in health as %s, success=%v, last error=%+v: %v",
+					ended.Health.Diagnostics, ended.Health.LastSuccessAt != nil, ended.Health.LastError, err)
+			}
+			if tc.page && (diagnostics.Members != 4 || diagnostics.Acquisition.PageMS != 10 || string(ended.Checkpoint) != `{"step": 4}`) {
+				t.Fatalf("deferral lost committed progress: checkpoint=%s diagnostics=%s", ended.Checkpoint, ended.Health.Diagnostics)
+			}
+			var delay int
+			var released bool
+			err = pool.QueryRow(ctx, `SELECT extract(epoch FROM next_run_at-last_run_at)::int,lease_until IS NULL
+ FROM connector_instances WHERE organization=$1 AND id=$2`, scope.Organization, in.ID).Scan(&delay, &released)
+			if err != nil || delay != tc.wantDelay || !released || ended.RunSequence != target.RunSequence+1 {
+				t.Fatalf("deferral delay=%d lease released=%t sequence=%d, want %d seconds and a new run: %v",
+					delay, released, ended.RunSequence, tc.wantDelay, err)
+			}
+		})
+	}
+}

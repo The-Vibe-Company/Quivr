@@ -17,7 +17,7 @@ const (
 	DefaultCredentialWarning = 14 * 24 * time.Hour
 )
 
-// RunError is the last acquisition failure recorded on an instance.
+// RunError carries an acquisition failure or scheduling outcome.
 type RunError struct {
 	Class ErrorClass
 	Code  string
@@ -31,6 +31,8 @@ type RunError struct {
 	Skipped bool
 	// RetryAfter defers the next run beyond the interval (source rate limit).
 	RetryAfter time.Duration
+	// DeferralReason records a bulk queue deferral without marking it as a source error.
+	DeferralReason string
 }
 
 // HealthInput is everything Connector Health depends on.
