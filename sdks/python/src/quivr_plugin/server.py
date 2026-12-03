@@ -645,6 +645,7 @@ class Plugin:
         except (TypeError, ValueError) as exc:
             log.error("normalizer returned an invalid response: %s", exc)
             return _error(500, "invalid_response", f"the normalizer returned an invalid response: {exc}")
+        # CheckNormalizerOutput in Quivr enforces negotiated derivative support.
         problems = normalizer_response_errors(
             document, engine_checks_parts=typed_response and self._engine_checks_normalizer_parts,
         )

@@ -960,6 +960,8 @@ def main(argv=None):
     if not (directory / "config.json").exists():
         raise SystemExit("start the named local stack first")
     stack = Stack(args.stack)
+    if args.fixture == "newsml" and stack.state.get("normalizer") != "newsml-g2":
+        raise SystemExit("the newsml fixture requires a stack started with QUIVR_NORMALIZER=newsml-g2")
     if args.hosted_fake and not _running(stack):
         raise SystemExit("the named local stack must be running")
     run = uuid.uuid4().hex[:12]
