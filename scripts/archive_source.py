@@ -75,8 +75,7 @@ def seed(stack, bucket='synthetic-archive-source', prefix='inbox/', count=10, ma
         archives, total = [('2026-01.tar.gz', members, 'tar.gz')], count
     elif fixture == 'newsml':
         fixtures = pathlib.Path(__file__).resolve().parents[1] / 'plugins/newsml-g2/fixtures'
-        samples = [(fixtures / f'{name}.xml').read_bytes()
-                   for name in ('sample', 'message', 'multi-item', 'photo')]
+        samples = [(fixtures / f'{name}.xml').read_bytes() for name in ('sample', 'photo')]
         # Hyphens are valid in a source marker, but consecutive hyphens
         # are forbidden inside an XML comment.
         comment_marker = suffix.replace(b'-', b'_') if b'--' in suffix else suffix

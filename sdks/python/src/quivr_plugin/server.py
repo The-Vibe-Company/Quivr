@@ -277,9 +277,9 @@ class Plugin:
     ) -> None:
         """Load the manifest file (or directory), defaulting to QUIVR_PLUGIN_MANIFEST.
 
-        A normalizer that constructs valid Parts and serves only to the engine
-        may rely on its Part validation. Set a limit error when oversize output
-        should be reported as a terminal input failure.
+        A normalizer that returns typed responses with valid Parts and serves
+        only to the engine may rely on its Part validation. Dict responses still
+        get full validation. Set a limit error for oversized serialized responses.
         """
         if manifest is None:
             manifest = os.environ.get("QUIVR_PLUGIN_MANIFEST")

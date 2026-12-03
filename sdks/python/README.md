@@ -49,11 +49,11 @@ if __name__ == "__main__":
     plugin.serve()   # QUIVR_PLUGIN_HOST / QUIVR_PLUGIN_PORT, else 127.0.0.1:8080
 ```
 
-A normalizer that constructs valid Parts and serves only to Quivr can set
+A normalizer that returns typed responses with valid Parts and serves only to Quivr can set
 `engine_checks_normalizer_parts=True` on `Plugin`. Quivr validates each Part
-before publication, and the SDK still validates the response envelope. Set
-`normalizer_response_limit_error` to a `TerminalError` to give oversize inputs a
-plugin-specific rejection code when their serialized response exceeds the limit.
+before publication, and the SDK still validates the response envelope. Dict
+responses receive full SDK validation. Set `normalizer_response_limit_error` to
+a `TerminalError` to give oversized serialized responses a plugin-specific rejection code.
 
 ## An alert rule
 

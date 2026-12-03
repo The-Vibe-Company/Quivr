@@ -75,9 +75,13 @@ as informational: an earlier revision's event cannot prove the final revision
 is ready. End-to-end processing remains covered by the simple fixture.
 
 To measure NewsML-G2 normalization, start each isolated local stack with
-`QUIVR_NORMALIZER=newsml-g2 QUIVR_OBJECT_STORAGE_ARCHIVE=on make dev-fast`
-and pass `--fixture newsml --items 2000` with the same `--source-marker` on both
-runs. The archive uses the checked-in text, message and picture samples.
+`QUIVR_NORMALIZER=newsml-g2 QUIVR_OBJECT_STORAGE_ARCHIVE=on make dev-fast`.
+Run the same command on both stacks with their respective stack names.
+The fixture uses the checked-in text and picture news items.
+
+```sh
+make measure-archive args='--stack <local-stack-name> --fixture newsml --items 2000 --batch-size 100 --concurrency 8 --source-marker newsml-cpu'
+```
 
 
 The engine adds per-page `acquisition` timing to connector diagnostics and
