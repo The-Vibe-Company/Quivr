@@ -443,6 +443,16 @@ func TestSpaceIdentityAndConfigurationBinding(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	tuned.MaxConcurrentRequests = 16
+	tuned.BatchSize = 32
+	tuned.EncodingFormat = "base64"
+	tunedManifest, err := tuned.manifest([]string{"multimodal-embed"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(tunedManifest, manifest) {
+		t.Fatal("API and bulk execution settings generated different discovery digests")
+	}
 	var declared struct {
 		Configuration struct {
 			ExecutionKeys []string `json:"execution_keys"`

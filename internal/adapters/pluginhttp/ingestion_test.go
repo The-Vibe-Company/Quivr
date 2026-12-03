@@ -262,6 +262,8 @@ func TestObserverSeesEveryInvocationOutcome(t *testing.T) {
 // imports and operations retain the exact pin through an incompatible redeploy's
 // outage, beyond the legacy attempt budget, and recover when it returns.
 func TestPinnedImportRecoversWhenItsBuildReturns(t *testing.T) {
+	// This test owns historical work recovery, independently of discovery expiry.
+	t.Setenv("QUIVR_PLUGIN_DISCOVERY_TTL", "0")
 	for _, kind := range []string{plugins.WorkIngestion, plugins.WorkOperation} {
 		t.Run(kind, func(t *testing.T) { testPinnedWorkRecoversWhenItsBuildReturns(t, kind) })
 	}

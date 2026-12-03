@@ -155,9 +155,9 @@ func (a *aimdController) onBackoff(admittedEpoch uint64) (int, bool) {
 
 // IsSaturationError reports whether err represents a retryable downstream
 // saturation signal (HTTP 429, HTTP 503, provider_unavailable, overload,
-// rate limit, or deadline exceeded) that should trigger AIMD multiplicative
-// backoff. Caller cancellation (context.Canceled) and non-retryable errors
-// return false.
+// rate limit, plugin unavailability, or deadline exceeded) that triggers AIMD
+// multiplicative backoff. Caller cancellation (context.Canceled) and
+// non-retryable errors return false.
 func IsSaturationError(err error) bool {
 	if err == nil {
 		return false
@@ -165,7 +165,7 @@ func IsSaturationError(err error) bool {
 	if errors.Is(err, context.Canceled) {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || isPluginUnavailable(err) {
 		return true
 	}
 	var timeoutErr interface{ Timeout() bool }
@@ -217,4 +217,11 @@ func IsSaturationError(err error) bool {
 		}
 	}
 	return false
+}
+
+// The marker lets the queue recognize a plugin outage without depending on
+// plugin packages, which themselves use the queue.
+func isPluginUnavailable(err error) bool {
+	var unavailable interface{ PluginUnavailable() }
+	return errors.As(err, &unavailable)
 }

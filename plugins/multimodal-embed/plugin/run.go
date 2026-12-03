@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -56,28 +57,18 @@ func Run(args []string, runCommand []string) error {
 		return fmt.Errorf("usage: multimodal-embed [configure configuration.json]")
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
-	p, err := quivrplugin.New("", quivrplugin.WithLogger(logger))
+	manifestPath := os.Getenv(quivrplugin.EnvManifest)
+	if manifestPath == "" {
+		manifestPath = "quivr-plugin.yaml"
+	}
+	p, err := quivrplugin.New(manifestPath, quivrplugin.WithLogger(logger))
 	if err != nil {
 		return err
-	}
-	// Reconstruct the settings from the generated configuration's const values.
-	var schema struct {
-		Properties map[string]struct {
-			Const json.RawMessage `json:"const"`
-		} `json:"properties"`
 	}
 	if p.Manifest().Configuration == nil || p.Manifest().Ingestion == nil {
 		return fmt.Errorf("generate a manifest with configure first")
 	}
-	if err := json.Unmarshal(p.Manifest().Configuration.Schema, &schema); err != nil {
-		return err
-	}
-	fields := map[string]json.RawMessage{}
-	for k, v := range schema.Properties {
-		fields[k] = v.Const
-	}
-	raw, _ := json.Marshal(fields)
-	c, err := parseConfiguration(raw)
+	c, err := runtimeConfiguration(p.Manifest().Configuration.Schema, manifestPath)
 	if err != nil {
 		return err
 	}
@@ -102,6 +93,56 @@ func Run(args []string, runCommand []string) error {
 		return err
 	}
 	return serve(p)
+}
+
+// Semantic settings always come from the manifest. Older manifests also
+// carry execution constants and continue to start without a local file.
+func runtimeConfiguration(raw json.RawMessage, manifestPath string) (configuration, error) {
+	var schema struct {
+		Properties map[string]struct {
+			Const    json.RawMessage `json:"const"`
+			ReadOnly bool            `json:"readOnly"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(raw, &schema); err != nil {
+		return configuration{}, err
+	}
+
+	fields := map[string]json.RawMessage{}
+	hasLocalSettings := false
+	for key, property := range schema.Properties {
+		if len(property.Const) > 0 {
+			fields[key] = property.Const
+		}
+		hasLocalSettings = hasLocalSettings || property.ReadOnly
+	}
+	if hasLocalSettings {
+		path := os.Getenv("QUIVR_MULTIMODAL_EMBED_CONFIG")
+		explicit := path != ""
+		if !explicit {
+			path = filepath.Join(filepath.Dir(manifestPath), "configuration.json")
+		}
+		data, err := os.ReadFile(path)
+		switch {
+		case err == nil:
+			var local map[string]json.RawMessage
+			if err := json.Unmarshal(data, &local); err != nil || local == nil {
+				return configuration{}, fmt.Errorf("local execution configuration must be a JSON object")
+			}
+			for key, value := range local {
+				if schema.Properties[key].ReadOnly {
+					fields[key] = value
+				}
+			}
+		case explicit || !os.IsNotExist(err):
+			return configuration{}, fmt.Errorf("cannot read local execution configuration: %w", err)
+		}
+	}
+	data, err := json.Marshal(fields)
+	if err != nil {
+		return configuration{}, err
+	}
+	return parseConfiguration(data)
 }
 
 // serve runs p like quivrplugin.Plugin.Serve, with laneHandler in front so

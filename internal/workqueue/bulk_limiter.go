@@ -6,7 +6,10 @@ import (
 	"time"
 )
 
-const defaultLiveYieldGrace = 500 * time.Millisecond
+const (
+	defaultLiveYieldGrace     = 500 * time.Millisecond
+	pluginUnavailableCooldown = time.Second
+)
 
 type bulkWaiter struct {
 	ch chan uint64
@@ -34,15 +37,16 @@ type BulkLimiterStats struct {
 // Already running bulk work finishes cleanly without deadlock, and waiting bulk
 // callers honor ctx.Done() without leaking slots or goroutines.
 type BulkLimiter struct {
-	mu             sync.Mutex
-	aimd           aimdController
-	bulkInUse      int
-	liveActive     int
-	liveGen        uint64
-	floorActive    bool
-	floorTimer     *time.Timer
-	liveYieldGrace time.Duration
-	waiters        []*bulkWaiter
+	mu               sync.Mutex
+	aimd             aimdController
+	bulkInUse        int
+	liveActive       int
+	liveGen          uint64
+	floorActive      bool
+	floorTimer       *time.Timer
+	unavailableTimer *time.Timer
+	liveYieldGrace   time.Duration
+	waiters          []*bulkWaiter
 }
 
 // NewBulkLimiter constructs an AIMD BulkLimiter with normalized bounds.
@@ -226,6 +230,16 @@ func (l *BulkLimiter) recordOutcomeLocked(admittedEpoch uint64, err error) {
 	case err == nil:
 		l.aimd.onSuccess(admittedEpoch)
 	case IsSaturationError(err):
+		if admittedEpoch == l.aimd.epoch && isPluginUnavailable(err) && l.unavailableTimer == nil {
+			// Even at the AIMD floor, fast failures need a pause before
+			// releasing another wave of bulk work into the same outage.
+			l.unavailableTimer = time.AfterFunc(pluginUnavailableCooldown, func() {
+				l.mu.Lock()
+				defer l.mu.Unlock()
+				l.unavailableTimer = nil
+				l.wakeLocked()
+			})
+		}
 		l.aimd.onBackoff(admittedEpoch)
 	}
 }
@@ -302,6 +316,9 @@ func (l *BulkLimiter) armFloorTimerLocked() {
 }
 
 func (l *BulkLimiter) effectiveLimitLocked() int {
+	if l.unavailableTimer != nil {
+		return 0
+	}
 	if l.liveActive == 0 {
 		return l.aimd.limit
 	}

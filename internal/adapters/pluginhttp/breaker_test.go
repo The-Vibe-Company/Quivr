@@ -213,6 +213,8 @@ func TestBreakerStateMachine(t *testing.T) {
 }
 
 func TestBreakerFastFailAndHalfOpenRecovery(t *testing.T) {
+	// The breaker has its own fake clock. Discovery expiry is covered separately.
+	t.Setenv("QUIVR_PLUGIN_DISCOVERY_TTL", "0")
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

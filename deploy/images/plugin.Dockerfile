@@ -108,6 +108,7 @@ LABEL org.opencontainers.image.source="https://github.com/The-Vibe-Company/quivr
 FROM python-runtime AS multimodal-embed
 COPY --from=hosted-tokenizer /opt/tokenizer /opt/tokenizer
 COPY --from=go-build /out/quivr-plugin.yaml /app/quivr-plugin.yaml
+COPY --from=go-build /src/plugins/multimodal-embed/examples/embeddinggemma-2.json /app/configuration.json
 COPY --from=go-build /out/plugin /usr/local/bin/plugin
 ENTRYPOINT ["/usr/local/bin/plugin"]
 ARG VERSION=dev

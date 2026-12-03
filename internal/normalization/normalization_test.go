@@ -401,6 +401,8 @@ func outageAnswer(int) (int, any) { return 502, "bad gateway" }
 // Pinned imports retry normalizer outages beyond the old plan budget, then
 // normalize on their original build when it returns.
 func TestUnavailablePluginNeverQuarantines(t *testing.T) {
+	// This test owns the import state across failures, independently of discovery expiry.
+	t.Setenv("QUIVR_PLUGIN_DISCOVERY_TTL", "0")
 	for name, edit := range map[string]func(*fixture){
 		"discovery digest mismatch": func(f *fixture) { f.plugin.digest = "sha256:" + strings.Repeat("0", 64) },
 		"5xx without an envelope":   func(f *fixture) { f.plugin.answer = outageAnswer },

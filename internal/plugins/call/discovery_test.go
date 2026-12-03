@@ -142,24 +142,43 @@ func TestDiscoveryCacheTTLConfiguration(t *testing.T) {
 	}
 }
 
-func TestDiscoveryTransportFailureIsNotCached(t *testing.T) {
-	pin := policyPin()
-	pin.Endpoint = freshEndpoint()
-	document := discoveryDocument(t, pin)
-	gets := 0
-	t.Cleanup(func() { devhost.SetTransport(nil) })
-	devhost.SetTransport(roundTrip(func(r *http.Request) (*http.Response, error) {
-		gets++
-		if gets == 1 {
-			return nil, io.ErrUnexpectedEOF
-		}
-		return wireResponse(http.StatusOK, document), nil
-	}))
-	if _, err := call.Discover(t.Context(), pin); !errors.Is(err, plugins.ErrUnavailable) {
-		t.Fatalf("transport failure = %v, want plugin unavailable", err)
-	}
-	if served, err := call.Discover(t.Context(), pin); err != nil || served != pin.PluginAPI() || gets != 2 {
-		t.Fatalf("retry API=%q, error=%v, requests=%d, want successful fresh discovery", served, err, gets)
+func TestDiscoveryCachesOutagesBriefly(t *testing.T) {
+	for _, incident := range []string{"transport failure", "stale digest"} {
+		t.Run(incident, func(t *testing.T) {
+			t.Setenv("QUIVR_PLUGIN_DISCOVERY_TTL", "")
+			synctest.Test(t, func(t *testing.T) {
+				pin := policyPin()
+				pin.Endpoint = freshEndpoint()
+				matching := discoveryDocument(t, pin)
+				stale := policyPin()
+				stale.ManifestDigest = "sha256:" + strings.Repeat("b", 64)
+				mismatched := discoveryDocument(t, stale)
+				gets := 0
+				defer devhost.SetTransport(nil)
+				devhost.SetTransport(roundTrip(func(r *http.Request) (*http.Response, error) {
+					gets++
+					if gets > 1 {
+						return wireResponse(http.StatusOK, matching), nil
+					}
+					if incident == "transport failure" {
+						return nil, io.ErrUnexpectedEOF
+					}
+					return wireResponse(http.StatusOK, mismatched), nil
+				}))
+				for range 10 {
+					if _, err := call.Discover(t.Context(), pin); !errors.Is(err, plugins.ErrUnavailable) {
+						t.Fatalf("outage error = %v, want plugin unavailable", err)
+					}
+				}
+				if gets != 1 {
+					t.Fatalf("outage fetched discovery %d times, want 1", gets)
+				}
+				<-time.After(time.Second)
+				if served, err := call.Discover(t.Context(), pin); err != nil || served != pin.PluginAPI() || gets != 2 {
+					t.Fatalf("recovery API=%q, error=%v, requests=%d, want a fresh successful discovery", served, err, gets)
+				}
+			})
+		})
 	}
 }
 
