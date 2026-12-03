@@ -49,12 +49,16 @@ func TestAzuriteObjectStorage(t *testing.T) {
 			var beforeCopy func()
 			verifier, err := newStore(Config{Endpoint: store.service.URL(), Container: store.name}, emulatorCredential{}, testRoundTripper(func(req *http.Request) (*http.Response, error) {
 				if req.Method == http.MethodPut && req.URL.Path == "/objects/"+key {
+					length := req.Header.Get("Content-Length")
+					if length == "" {
+						length = strconv.FormatInt(req.ContentLength, 10)
+					}
 					if !tc.copy {
-						if req.Header.Get("Content-Length") != strconv.Itoa(tc.bodySize) || headerValue(req.Header, "Content-MD5") != base64.StdEncoding.EncodeToString(checksum[:]) {
+						if length != strconv.Itoa(tc.bodySize) || headerValue(req.Header, "Content-MD5") != base64.StdEncoding.EncodeToString(checksum[:]) {
 							t.Error("verified upload must use one checksum-validated PUT")
 						}
 					} else {
-						if req.Header.Get("Content-Length") != "0" || headerValue(req.Header, "x-ms-copy-source") == "" {
+						if length != "0" || headerValue(req.Header, "x-ms-copy-source") == "" {
 							t.Error("verified upload must use a copy without an upload body")
 						}
 						if beforeCopy != nil {
