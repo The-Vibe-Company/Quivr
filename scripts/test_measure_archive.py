@@ -155,17 +155,19 @@ class MeasureArchiveCLITest(unittest.TestCase):
         if hosted:
             self.fake = _Fake()
             self.proxy = mock.Mock(server_port=43211)
-            hosted_embed = types.SimpleNamespace(
-                build=mock.Mock(return_value=self.root / "multimodal-embed"),
-                signing=lambda: contextlib.nullcontext("fixture-signing-ring"),
-            )
             plugin_environment = types.SimpleNamespace(inherited=mock.Mock(return_value={}))
             ports = types.SimpleNamespace(allocate=mock.Mock(return_value=43212))
             ingestion_plugin = types.SimpleNamespace(
                 await_healthy=mock.Mock(),
                 stop_plugin=mock.Mock(),
             )
-            subprocess = types.SimpleNamespace(Popen=mock.Mock(return_value=_Plugin()))
+            def spawn(_argv, *, env, **_options):
+                engine_keys = json.loads(os.environ.get("QUIVR_ENGINE_PLUGIN_KEYS", "{}"))
+                plugin_keys = json.loads(env.get("QUIVR_PLUGIN_SIGNING_KEYS", "{}"))
+                self.signed_plugin_matches_engine = engine_keys.get("multimodal.embed") == plugin_keys
+                return _Plugin()
+
+            subprocess = types.SimpleNamespace(Popen=spawn)
 
             def start_proxy(_fake, _latency_ms, log_path):
                 log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -174,7 +176,8 @@ class MeasureArchiveCLITest(unittest.TestCase):
 
             patches.extend([
                 mock.patch.object(measure_archive, "_running", return_value=True, create=True),
-                mock.patch.object(measure_archive, "multimodal_embed_plugin", hosted_embed, create=True),
+                mock.patch.object(measure_archive.multimodal_embed_plugin, "build",
+                                  return_value=self.root / "multimodal-embed"),
                 mock.patch.object(measure_archive, "Fake", return_value=self.fake, create=True),
                 mock.patch.object(measure_archive, "_start_proxy", side_effect=start_proxy, create=True),
                 mock.patch.object(measure_archive, "_stop_proxy", create=True),
@@ -221,6 +224,7 @@ class MeasureArchiveCLITest(unittest.TestCase):
         self.assertEqual(report["timeout_seconds"], 1200)
         self.assertEqual(report["hosted_fake"], {"provider_latency_ms": 7, "batch_wait_ms": 0})
         self.assertEqual(report["provider_log"]["requests"], 0)
+        self.assertTrue(self.signed_plugin_matches_engine)
         self.assertEqual(len(list(self.stack.directory.glob("archive-measure-*.json"))), 1)
         self.assertEqual(self.stack.events, ["stop", "start", "stop", "start"])
         for name, value in self.original.items():

@@ -27,12 +27,14 @@
           "const": "https://embeddings.example.org/v1"
         },
         "batch_size": {
+          "default": 16,
           "maximum": 128,
           "minimum": 1,
           "readOnly": true,
           "type": "integer"
         },
         "batch_wait_ms": {
+          "default": 25,
           "maximum": 100,
           "minimum": 0,
           "readOnly": true,
@@ -42,6 +44,7 @@
           "const": 512
         },
         "call_budget_ms": {
+          "default": 30000,
           "maximum": 90000,
           "minimum": 100,
           "readOnly": true,
@@ -66,6 +69,7 @@
           "const": true
         },
         "encoding_format": {
+          "default": "",
           "enum": [
             "",
             "float",
@@ -86,10 +90,12 @@
           "const": 0
         },
         "mark_ingestion_workload": {
+          "default": false,
           "readOnly": true,
           "type": "boolean"
         },
         "max_batch_tokens": {
+          "default": 8192,
           "maximum": 1048576,
           "minimum": 2048,
           "readOnly": true,
@@ -99,12 +105,14 @@
           "const": 256
         },
         "max_concurrent_requests": {
+          "default": 4,
           "maximum": 64,
           "minimum": 1,
           "readOnly": true,
           "type": "integer"
         },
         "max_retries": {
+          "default": 2,
           "maximum": 5,
           "minimum": 0,
           "readOnly": true,
@@ -129,6 +137,7 @@
           "const": 0
         },
         "paired_image_vision_reuse": {
+          "default": false,
           "readOnly": true,
           "type": "boolean"
         },
@@ -148,6 +157,7 @@
           "const": true
         },
         "request_timeout_ms": {
+          "default": 4000,
           "maximum": 30000,
           "minimum": 100,
           "readOnly": true,
@@ -172,6 +182,7 @@
           "const": null
         },
         "tokenizer_processes": {
+          "default": 0,
           "maximum": 32,
           "minimum": 0,
           "readOnly": true,

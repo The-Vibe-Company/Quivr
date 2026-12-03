@@ -173,15 +173,24 @@ class HostedManifestBuilder:
             return json.loads(_run([str(binary), 'configure', str(path)], checkout))
 
 
+def process_execution_keys(declaration):
+    """Only explicitly process-owned settings are supplied by the local file."""
+    properties = declaration['schema']['properties']
+    return {key for key in declaration.get('execution_keys', ())
+            if properties.get(key, {}).get('readOnly') is True}
+
+
 def _check_manifest(manifest, effective):
     try:
         hosted = effective['hosted']
-        properties = manifest['configuration']['schema']['properties']
+        declaration = manifest['configuration']
+        properties = declaration['schema']['properties']
+        local_keys = process_execution_keys(declaration)
         spaces = list(manifest['contributions']['ingestion']['spaces'].values())
         if (len(spaces) != 1 or spaces[0]['model'] != hosted['model']
                 or spaces[0]['dimensions'] != hosted['dimensions']
                 or spaces[0]['input_price']['usd_per_million_tokens'] != hosted['usd_per_million_tokens']
-                or any(properties[k]['const'] != value for k, value in hosted.items())):
+                or any(properties[k]['const'] != value for k, value in hosted.items() if k not in local_keys)):
             raise Refused()
     except (KeyError, TypeError, ValueError):
         raise Refused('generated hosted manifest does not match confirmed settings') from None

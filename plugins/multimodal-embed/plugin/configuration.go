@@ -134,8 +134,12 @@ func (c configuration) maxSegments() int {
 // imageMediaTypes are the image Blob Parts the model reads.
 var imageMediaTypes = map[string]bool{"image/jpeg": true, "image/png": true, "image/webp": true}
 
+func defaultConfiguration() configuration {
+	return configuration{PluginID: pluginID, SendDimensions: true, Metric: "cosine", Revision: "1", PluginVersion: "1.2.0", MaxTokens: 512, BatchSize: 16, BatchWaitMS: 25, BatchTokens: 8192, RequestTimeoutMS: 4000, CallBudgetMS: 30000, MaxRetries: 2, MaxConcurrentRequests: 4, BodyTokens: 512, MaxChunks: 4, RebalanceTail: true, TailMinFraction: 0.25, TitleSource: "title", DocumentTemplate: "{prefix}{text}", QueryTemplate: "{prefix}{query}"}
+}
+
 func parseConfiguration(raw []byte) (configuration, error) {
-	c := configuration{PluginID: pluginID, SendDimensions: true, Metric: "cosine", Revision: "1", PluginVersion: "1.2.0", MaxTokens: 512, BatchSize: 16, BatchWaitMS: 25, BatchTokens: 8192, RequestTimeoutMS: 4000, CallBudgetMS: 30000, MaxRetries: 2, MaxConcurrentRequests: 4, BodyTokens: 512, MaxChunks: 4, RebalanceTail: true, TailMinFraction: 0.25, TitleSource: "title", DocumentTemplate: "{prefix}{text}", QueryTemplate: "{prefix}{query}"}
+	c := defaultConfiguration()
 	input := struct {
 		*configuration
 		EnableImages json.RawMessage `json:"enable_images"`
@@ -366,8 +370,12 @@ func (c configuration) maxBatchSize() int {
 	return 128
 }
 
-func executionInteger(minimum, maximum int) map[string]any {
-	return map[string]any{"type": "integer", "minimum": minimum, "maximum": maximum}
+func executionInteger(minimum, maximum, fallback int) map[string]any {
+	schema := map[string]any{"type": "integer", "minimum": minimum, "maximum": maximum}
+	if fallback >= minimum && fallback <= maximum {
+		schema["default"] = fallback
+	}
+	return schema
 }
 
 func (c configuration) manifest(command []string) ([]byte, error) {
@@ -399,18 +407,19 @@ func (c configuration) manifest(command []string) ([]byte, error) {
 	if c.Format == "openai" {
 		encodingFormats = append(encodingFormats, "base64")
 	}
+	defaults := defaultConfiguration()
 	execution := map[string]map[string]any{
-		"tokenizer_processes":       executionInteger(0, 32),
-		"max_concurrent_requests":   executionInteger(1, 64),
-		"batch_size":                executionInteger(1, c.maxBatchSize()),
-		"max_batch_tokens":          executionInteger(c.MaxTokens, 1048576),
-		"request_timeout_ms":        executionInteger(100, 30000),
-		"call_budget_ms":            executionInteger(100, 90000),
-		"batch_wait_ms":             executionInteger(0, 100),
-		"max_retries":               executionInteger(0, 5),
-		"encoding_format":           {"enum": encodingFormats},
-		"paired_image_vision_reuse": {"type": "boolean"},
-		"mark_ingestion_workload":   {"type": "boolean"},
+		"tokenizer_processes":       executionInteger(0, 32, defaults.TokenizerProcesses),
+		"max_concurrent_requests":   executionInteger(1, 64, defaults.MaxConcurrentRequests),
+		"batch_size":                executionInteger(1, c.maxBatchSize(), defaults.BatchSize),
+		"max_batch_tokens":          executionInteger(c.MaxTokens, 1048576, defaults.BatchTokens),
+		"request_timeout_ms":        executionInteger(100, 30000, defaults.RequestTimeoutMS),
+		"call_budget_ms":            executionInteger(100, 90000, defaults.CallBudgetMS),
+		"batch_wait_ms":             executionInteger(0, 100, defaults.BatchWaitMS),
+		"max_retries":               executionInteger(0, 5, defaults.MaxRetries),
+		"encoding_format":           {"enum": encodingFormats, "default": defaults.EncodingFormat},
+		"paired_image_vision_reuse": {"type": "boolean", "default": defaults.PairedImageVisionReuse},
+		"mark_ingestion_workload":   {"type": "boolean", "default": defaults.MarkIngestionWorkload},
 	}
 	keys := make([]string, 0, len(execution))
 	for key, schema := range execution {
