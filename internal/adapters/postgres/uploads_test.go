@@ -102,6 +102,24 @@ func TestUploadSessionsReconcileAndScope(t *testing.T) {
 		t.Fatal("a rejected upload published a Blob", err)
 	}
 
+	req.Key = "expired-upload"
+	expiring, _, err := store.Create(ctx, org, "upload_4", req, "adapter-uploads/expired", time.Now().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SetState(ctx, org, expiring.ID, "expired", "upload_expired"); err != nil {
+		t.Fatal(err)
+	}
+	if observed, err := store.SetState(ctx, org, expiring.ID, "verifying", ""); err != nil || observed.State != "expired" {
+		t.Fatal("a stale confirmation reopened an expired session", observed, err)
+	}
+	if settled, err := store.SaveVerified(ctx, org, expiring.ID, "blob_3"); err != nil || settled.State != "expired" || settled.BlobID != "" {
+		t.Fatal("a late confirmation overrode expiry", settled, err)
+	}
+	if _, err := store.Blob(ctx, org, "blob_3"); !errors.Is(err, uploads.ErrNotFound) {
+		t.Fatal("an expired upload published a Blob", err)
+	}
+
 	if _, err = store.Blob(ctx, "other-org", "blob_1"); !errors.Is(err, uploads.ErrNotFound) {
 		t.Fatal("Blob crossed Organization")
 	}

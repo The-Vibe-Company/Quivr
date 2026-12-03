@@ -50,11 +50,11 @@ func TestAzuriteObjectStorage(t *testing.T) {
 			verifier, err := newStore(Config{Endpoint: store.service.URL(), Container: store.name}, emulatorCredential{}, testRoundTripper(func(req *http.Request) (*http.Response, error) {
 				if req.Method == http.MethodPut && req.URL.Path == "/objects/"+key {
 					if !tc.copy {
-						if req.Header.Get("Content-Length") != strconv.Itoa(tc.bodySize) || !hasHeaderValue(req.Header, "Content-MD5", base64.StdEncoding.EncodeToString(checksum[:])) {
+						if req.Header.Get("Content-Length") != strconv.Itoa(tc.bodySize) || headerValue(req.Header, "Content-MD5") != base64.StdEncoding.EncodeToString(checksum[:]) {
 							t.Error("verified upload must use one checksum-validated PUT")
 						}
 					} else {
-						if req.Header.Get("Content-Length") != "0" || len(req.Header["x-ms-copy-source"]) == 0 {
+						if req.Header.Get("Content-Length") != "0" || headerValue(req.Header, "x-ms-copy-source") == "" {
 							t.Error("verified upload must use a copy without an upload body")
 						}
 						if beforeCopy != nil {
@@ -107,6 +107,11 @@ func TestAzuriteObjectStorage(t *testing.T) {
 			}
 			if err := verifier.Verify(ctx, key, size, digest, "image/png"); !errors.Is(err, uploads.ErrVerificationMismatch) {
 				t.Fatalf("wrong staged content type verified: %v", err)
+			}
+			awaitDelete()
+			stage(data)
+			if err := verifier.Verify(ctx, key, size-1, digest, "text/plain"); !errors.Is(err, uploads.ErrVerificationMismatch) {
+				t.Fatalf("oversized staged body verified: %v", err)
 			}
 			awaitDelete()
 			stage(data)
@@ -238,13 +243,13 @@ func TestAzuriteObjectStorage(t *testing.T) {
 
 type testRoundTripper func(*http.Request) (*http.Response, error)
 
-func hasHeaderValue(headers http.Header, name, value string) bool {
+func headerValue(headers http.Header, name string) string {
 	for key, values := range headers {
-		if strings.EqualFold(key, name) && len(values) == 1 && values[0] == value {
-			return true
+		if strings.EqualFold(key, name) && len(values) == 1 {
+			return values[0]
 		}
 	}
-	return false
+	return ""
 }
 
 func (f testRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }

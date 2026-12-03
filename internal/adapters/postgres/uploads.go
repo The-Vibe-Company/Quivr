@@ -59,7 +59,7 @@ func (s UploadStore) scanUpload(row pgx.Row) (uploads.Meta, error) {
 // whose caller was cancelled, cannot turn a verified session back.
 func (s UploadStore) SetState(ctx context.Context, org, id, state, code string) (uploads.Meta, error) {
 	meta, err := s.scanUpload(s.Pool.QueryRow(ctx, `UPDATE uploads SET state=$3,error_code=$4
-		WHERE organization=$1 AND id=$2 AND state NOT IN ('verified','rejected') RETURNING `+uploadColumns, org, id, state, code))
+		WHERE organization=$1 AND id=$2 AND state IN ('awaiting_upload','verifying') RETURNING `+uploadColumns, org, id, state, code))
 	if errors.Is(err, uploads.ErrNotFound) {
 		return s.Get(ctx, org, id)
 	}
@@ -67,13 +67,13 @@ func (s UploadStore) SetState(ctx context.Context, org, id, state, code string) 
 }
 
 // SaveVerified publishes the Blob and settles its session in one commit. Lock
-// the session before publishing so a rejected session cannot publish a Blob.
+// the session before publishing to honor a concurrent rejection or expiry.
 // If a different session won the Blob identity, keep its original object key.
 func (s UploadStore) SaveVerified(ctx context.Context, org, id, blobID string) (uploads.Meta, error) {
 	meta, err := s.scanUpload(s.Pool.QueryRow(ctx, `
 		WITH pending AS (
 			SELECT object_key,sha256,byte_length,media_type FROM uploads
-			WHERE organization=$1 AND id=$2 AND state NOT IN ('verified','rejected')
+			WHERE organization=$1 AND id=$2 AND state IN ('awaiting_upload','verifying')
 			FOR UPDATE
 		), published AS (
 			INSERT INTO verified_blobs(organization,blob_id,object_key,sha256,byte_length,media_type)
@@ -90,7 +90,7 @@ func (s UploadStore) SaveVerified(ctx context.Context, org, id, blobID string) (
 		return meta, err
 	}
 	meta, err = s.Get(ctx, org, id)
-	if err == nil && meta.State != "verified" && meta.State != "rejected" {
+	if err == nil && (meta.State == "awaiting_upload" || meta.State == "verifying") {
 		return uploads.Meta{}, uploads.ErrConflict
 	}
 	return meta, err

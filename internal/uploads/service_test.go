@@ -42,7 +42,7 @@ func (m *memoryStore) SetState(ctx context.Context, org, id, state, code string)
 		return uploads.Meta{}, err
 	}
 	meta, err := m.Get(ctx, org, id)
-	if err != nil || meta.State == "verified" || meta.State == "rejected" {
+	if err != nil || meta.State == "verified" || meta.State == "rejected" || meta.State == "expired" {
 		return meta, err
 	}
 	meta.State, meta.ErrorCode = state, code
@@ -55,13 +55,18 @@ func (m *memoryStore) SaveVerified(ctx context.Context, org, id, blobID string) 
 		return uploads.Meta{}, err
 	}
 	meta, err := m.Get(ctx, org, id)
-	if err != nil || meta.State == "verified" || meta.State == "rejected" {
+	if err != nil || meta.State == "verified" || meta.State == "rejected" || meta.State == "expired" {
 		return meta, err
+	}
+	blobKey := org + "/" + blobID
+	existing, exists := m.blobs[blobKey]
+	if exists && (existing.SHA256 != meta.SHA256 || existing.SizeBytes != meta.SizeBytes || existing.MediaType != meta.MediaType) {
+		return uploads.Meta{}, uploads.ErrConflict
 	}
 	meta.State, meta.BlobID, meta.ErrorCode = "verified", blobID, ""
 	m.sessions[org+"/"+id] = meta
-	if _, exists := m.blobs[org+"/"+blobID]; !exists {
-		m.blobs[org+"/"+blobID] = meta
+	if !exists {
+		m.blobs[blobKey] = meta
 	}
 	return meta, nil
 }
