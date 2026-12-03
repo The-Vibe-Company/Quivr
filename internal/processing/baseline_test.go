@@ -9,13 +9,16 @@ import (
 	"io"
 	"log/slog"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/logging"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
+	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 )
 
 // Baseline owns the operator diagnostic and retry contract across routing,
@@ -144,3 +147,101 @@ type baselineDatabaseError struct{}
 
 func (baselineDatabaseError) Error() string    { return "private submitted error marker" }
 func (baselineDatabaseError) SQLState() string { return "08006" }
+
+// Failing publication must leave readiness uncommitted. A retry projects the
+// same durable vectors and can promote the Version without another plugin call.
+func TestBaselinePublishesStoredVectorsBeforePromotion(t *testing.T) {
+	ctx := t.Context()
+	owner := &imageItemOwner{}
+	store := &vectorBaseline{
+		pagedSegmentationStore: pagedSegmentationStore{
+			lexicalMemoryBaseline: &lexicalMemoryBaseline{stored: map[string]content.Segmentation{}},
+			pages:                 map[int]content.IngestionPage{},
+		},
+	}
+	artifacts := &memoryArtifacts{byDerivation: map[string]content.Embedding{}, blobs: map[string][]byte{}}
+	contents := content.Service{
+		Materialization: &store.version, Receipts: &store.version, RecordStore: &store.version, Versions: &store.version,
+		Baseline: store, Embeddings: artifacts, Blobs: baselineBlobs{&store.version, artifacts},
+	}
+	route := baselineRouting{generationRoute{generation: content.Generation{
+		ID: "generation", SpaceID: photoSpace, ItemKeywordsProjected: true,
+	}}}
+	unavailable := errors.New("index unavailable")
+	projection := &baselineProjection{nextErr: unavailable}
+	service := processing.Service{
+		Content: contents, Routing: route, Plugin: &processing.PluginDeriver{Content: contents, Plugin: owner},
+		Retrieval: retrieval.Service{Content: contents, Routing: route, Projection: projection},
+	}
+
+	if err := service.Run(ctx, "org", "receipt"); !errors.Is(err, unavailable) {
+		t.Fatalf("first attempt: got %v, want index unavailable", err)
+	}
+	if store.promotions != 0 || len(artifacts.byDerivation) != 1 {
+		t.Fatalf("failed publication: promotions=%d stored vectors=%d, want 0 and 1", store.promotions, len(artifacts.byDerivation))
+	}
+	if err := service.Run(ctx, "org", "receipt"); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if store.promotions != 1 || len(owner.calls)+owner.pageCalls != 1 || len(projection.docs) != 2 {
+		t.Fatalf("after retry: promotions=%d plugin calls=%d publications=%d, want 1, 1 and 2", store.promotions, len(owner.calls)+owner.pageCalls, len(projection.docs))
+	}
+	for _, doc := range projection.docs {
+		if len(doc.Embeddings) != 1 || content.CheckCoverage(doc.Segmentation, route.generation, doc.Embeddings) != nil ||
+			!slices.Equal(doc.Embeddings[0].Vector, []float32{1, 0}) {
+			t.Fatalf("publication carried %v, want the verified Stage-1 vector covering its segment", doc.Embeddings)
+		}
+	}
+}
+
+type vectorBaseline struct {
+	version baselineVersion
+	pagedSegmentationStore
+	promotions int
+}
+
+func (s *vectorBaseline) BaselineProgress(ctx context.Context, org, version, state, code string, quarantined bool) error {
+	return s.version.BaselineProgress(ctx, org, version, state, code, quarantined)
+}
+
+func (s *vectorBaseline) Promote(context.Context, string, content.Segmentation, content.Generation) error {
+	s.promotions++
+	return nil
+}
+
+type baselineBlobs struct {
+	versions  *baselineVersion
+	artifacts *memoryArtifacts
+}
+
+func (b baselineBlobs) Put(ctx context.Context, org string, data []byte) (content.Blob, error) {
+	return b.artifacts.Put(ctx, org, data)
+}
+
+func (b baselineBlobs) Read(ctx context.Context, blob content.Blob) ([]byte, error) {
+	if blob.Key == "manifest" || blob.Key == "text" {
+		return b.versions.Read(ctx, blob)
+	}
+	return b.artifacts.Read(ctx, blob)
+}
+
+type baselineRouting struct{ generationRoute }
+
+func (baselineRouting) Authorize(context.Context, corpus.Scope, []string) error { return nil }
+
+type baselineProjection struct {
+	retrieval.Projection
+	nextErr error
+	docs    []retrieval.DocumentProjection
+}
+
+func (p *baselineProjection) Publish(context.Context, content.Generation, string, string, string, content.Version, content.Segmentation) error {
+	return errors.New("baseline sent a lexical seed after deriving vectors")
+}
+
+func (p *baselineProjection) PublishDocuments(_ context.Context, _ content.Generation, _, _ string, docs []retrieval.DocumentProjection) error {
+	p.docs = append(p.docs, docs...)
+	err := p.nextErr
+	p.nextErr = nil
+	return err
+}

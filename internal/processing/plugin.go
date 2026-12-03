@@ -246,27 +246,43 @@ func (d PluginDeriver) owns(space string) bool { return d.Plugin != nil && d.des
 // generation it does not serve, in the spaces the deployment enables. A
 // paged plugin does the same except for a Version with image Blob Parts that
 // fits one whole-item call (segmentsFirst).
-func (d PluginDeriver) Segment(ctx context.Context, org, corpusID string, v content.Version, g content.Generation) (seg content.Segmentation, err error) {
+func (d PluginDeriver) Segment(ctx context.Context, org, corpusID string, v content.Version, g content.Generation) (content.Segmentation, error) {
+	seg, _, err := d.segmentBaseline(ctx, org, corpusID, v, g, false)
+	return seg, err
+}
+
+// segmentBaseline can also return the vectors already needed to establish the
+// baseline. A segments-first owner still never calls the embedding provider
+// to publish its lexical baseline.
+func (d PluginDeriver) segmentBaseline(ctx context.Context, org, corpusID string, v content.Version, g content.Generation, withData bool) (seg content.Segmentation, data []content.EmbeddingData, err error) {
 	d = d.forVersion(ctx, v)
 	defer func() { err = d.failure(err) }()
 	if err = d.bind(ctx); err != nil {
 		return
 	}
 	if d.Plugin == nil {
-		return seg, ErrSpaceUnowned
+		return seg, nil, ErrSpaceUnowned
 	}
 	first := d.segmentsFirst(v)
+	spaces := d.owned(g)
 	seg, err = d.Content.PluginSegmentationOf(ctx, org, v, d.descriptor.Recipe)
 	if !errors.Is(err, corpus.ErrNotFound) && (err != nil || !d.descriptor.Paged || first) {
-		return seg, err
+		if err == nil && withData && len(spaces) > 0 && (!first || d.descriptor.Paged) {
+			// A whole-item refusal can also have taken the vectors-first
+			// branch. Reuse complete artifacts on a publication retry.
+			data, _, err = d.stored(ctx, org, corpusID, v, seg, spaces)
+		}
+		return
 	}
-	withVectors := func() (content.Segmentation, error) {
-		spaces := d.owned(g)
+	withVectors := func() (content.Segmentation, []content.EmbeddingData, error) {
 		if len(spaces) == 0 {
 			spaces = d.descriptor.Spaces
 		}
-		seg, _, err := d.derive(ctx, org, corpusID, v, spaces)
-		return seg, err
+		seg, data, err := d.derive(ctx, org, corpusID, v, spaces)
+		if !withData {
+			data = nil
+		}
+		return seg, data, err
 	}
 	if !first {
 		return withVectors()
@@ -287,9 +303,10 @@ func (d PluginDeriver) Segment(ctx context.Context, org, corpusID string, v cont
 		segments, _, err = d.segmentAndEmbed(ctx, org, corpusID, v, nil)
 	}
 	if err != nil {
-		return seg, err
+		return seg, nil, err
 	}
-	return d.save(ctx, org, v, segments)
+	seg, err = d.save(ctx, org, v, segments)
+	return seg, nil, err
 }
 
 // vectorAnswerFits estimates whether a whole-item answer with segments and a

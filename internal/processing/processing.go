@@ -20,6 +20,10 @@ type Indexer interface {
 	Index(context.Context, string, content.Version, content.Segmentation) error
 }
 
+type baselineVectorIndexer interface {
+	IndexWithEmbeddings(context.Context, string, content.Version, content.Segmentation, content.Generation, []content.EmbeddingData) error
+}
+
 // Service runs the baseline (segments, searchable by keyword) and the
 // enrichment (vectors) of each Version through the pinned ingestion plugin.
 // The engine segments and embeds nothing itself.
@@ -234,11 +238,16 @@ func (s Service) Run(ctx context.Context, org, receiptID string) error {
 	started := time.Now()
 	step := "route"
 	rt, err := s.route(ctx, org, v)
-	var result content.Segmentation
+	var out DerivationResult
+	indexer, supportsVectors := s.Retrieval.(baselineVectorIndexer)
 	if err == nil {
 		step = "derive"
-		out := Derive(ctx, org, s.Plugin, s.Content, DerivationRequest{CorpusID: rt.corpusID, Version: v, Target: rt.generation, Kind: Segments, AllowLegacy: rt.legacy || rt.recipeMismatch})
-		result, err = out.Segmentation, out.Retry
+		legacy := rt.legacy || rt.recipeMismatch
+		out = Derive(ctx, org, s.Plugin, s.Content, DerivationRequest{
+			CorpusID: rt.corpusID, Version: v, Target: rt.generation, Kind: Segments, AllowLegacy: legacy,
+			baselineVectors: supportsVectors && rt.generation.ItemKeywordsProjected && !legacy,
+		})
+		err = out.Retry
 		if out.Terminal != nil {
 			s.outcome(ctx, org, "baseline", "blocked", receiptID, v, started, out.Terminal.Code)
 			return s.Content.QuarantineVersion(ctx, org, v.ID, *out.Terminal)
@@ -246,7 +255,11 @@ func (s Service) Run(ctx context.Context, org, receiptID string) error {
 	}
 	if err == nil {
 		step = "index"
-		err = s.Retrieval.Index(ctx, org, v, result)
+		if len(out.Data) > 0 {
+			err = indexer.IndexWithEmbeddings(ctx, org, v, out.Segmentation, rt.generation, out.Data)
+		} else {
+			err = s.Retrieval.Index(ctx, org, v, out.Segmentation)
+		}
 	}
 	if err != nil {
 		details := append([]any{"failure_step", logging.Diagnostic(step)}, baselineFailure(err)...)

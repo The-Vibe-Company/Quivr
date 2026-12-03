@@ -1694,12 +1694,12 @@ func (s *Store) embeddingObject(g content.Generation, org, segment string, vecto
 // partial writes and in-flight replacements in the bounded inventory.
 const embeddingInventoryLimit = 3 * projectionBatch
 
-func (s *Store) embeddingRows(ctx context.Context, g content.Generation, where filter, order searchOrder) ([]projectionRow, error) {
+func (s *Store) embeddingRows(ctx context.Context, g content.Generation, where filter, order searchOrder, limit int) ([]projectionRow, error) {
 	properties := []string{"segmentId", embeddingRevision}
 	if g.ItemKeywordsProjected {
 		properties = append(properties, itemKind)
 	}
-	rows, err := s.projectionRows(ctx, g.Collection, where, embeddingInventoryLimit, order, properties, true)
+	rows, err := s.projectionRows(ctx, g.Collection, where, limit, order, properties, true)
 	if err != nil {
 		return nil, err
 	}
@@ -1713,14 +1713,15 @@ func (s *Store) embeddingRows(ctx context.Context, g content.Generation, where f
 
 func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation, org string, segments []string, bySegment map[string][]encodedEmbedding) error {
 	scope := generationFilter(ctx, org, g.ID)
+	inventoryLimit := max(embeddingInventoryLimit, 3*len(segments))
 	inventory := func(segments []string) ([]projectionRow, error) {
-		return s.embeddingRows(ctx, g, and(scope, containsAny("segmentId", segments)), searchOrder{})
+		return s.embeddingRows(ctx, g, and(scope, containsAny("segmentId", segments)), searchOrder{}, inventoryLimit)
 	}
 	rows, err := inventory(segments)
 	if err != nil {
 		return err
 	}
-	full := len(rows) >= embeddingInventoryLimit
+	full := len(rows) >= inventoryLimit
 	rowsBySegment := make(map[string][]projectionRow, len(segments))
 	for _, row := range rows {
 		rowsBySegment[row.SegmentID] = append(rowsBySegment[row.SegmentID], row)
@@ -1746,7 +1747,7 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		if full {
 			// Read the highest revisions for each segment independently when
 			// the bounded inventory could have omitted them.
-			rows, err = s.embeddingRows(ctx, g, and(scope, equal("segmentId", segment)), searchOrder{field: embeddingRevision, desc: true})
+			rows, err = s.embeddingRows(ctx, g, and(scope, equal("segmentId", segment)), searchOrder{field: embeddingRevision, desc: true}, embeddingInventoryLimit)
 			if err != nil {
 				return err
 			}
@@ -1772,7 +1773,7 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		if replacing || hasSeed {
 			replacements = append(replacements, segment)
 		}
-		if len(rows) >= embeddingInventoryLimit && !found {
+		if full && len(rows) >= embeddingInventoryLimit && !found {
 			// An older object with the requested ID may be beyond the page.
 			if _, found, err = s.object(ctx, g.Collection, object.ID); err != nil {
 				return err
@@ -1824,7 +1825,7 @@ func (s *Store) publishEmbeddingBatch(ctx context.Context, g content.Generation,
 		if err != nil {
 			return err
 		}
-		if len(rows) >= embeddingInventoryLimit {
+		if len(rows) >= inventoryLimit {
 			for _, segment := range replacements {
 				if err := s.removeStaleEnrichedOverflow(ctx, g, org, scope, segment); err != nil {
 					return err
@@ -1936,7 +1937,7 @@ func (s *Store) removeSegmentSeeds(ctx context.Context, collection string, ids [
 func (s *Store) removeStaleEnrichedOverflow(ctx context.Context, g content.Generation, org string, scope filter, segment string) error {
 	where := and(scope, equal("segmentId", segment))
 	for {
-		rows, err := s.embeddingRows(ctx, g, where, searchOrder{})
+		rows, err := s.embeddingRows(ctx, g, where, searchOrder{}, embeddingInventoryLimit)
 		if err != nil {
 			return err
 		}

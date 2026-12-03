@@ -108,13 +108,13 @@ def request_texts(body):
     return texts
 
 
-def request_inputs(body):
+def request_inputs(body, *, max_items=MAX_TEXT_ITEMS):
     """Validate OpenAI text and multimodal inputs using pure stdlib checks."""
     _validate_envelope(body)
     raw_input = body.get('input')
     if isinstance(raw_input, str):
         return [{'type': 'text', 'text': _validate_text(raw_input)}]
-    if not isinstance(raw_input, list) or not 1 <= len(raw_input) <= MAX_TEXT_ITEMS:
+    if not isinstance(raw_input, list) or not 1 <= len(raw_input) <= max_items:
         raise InvalidRequest('input')
 
     items = []

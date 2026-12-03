@@ -24,10 +24,11 @@ type DerivationRequest struct {
 	Kind     DerivationKind
 	// Current lets a rebuild preserve lexical-only availability when its owner
 	// keeps the same served space. Nil requires vectors for a Vectors request.
-	Current      *content.Generation
-	Segmentation content.Segmentation
-	Spaces       []string
-	AllowLegacy  bool
+	Current         *content.Generation
+	Segmentation    content.Segmentation
+	Spaces          []string
+	AllowLegacy     bool
+	baselineVectors bool
 }
 
 type DerivationDriver interface {
@@ -100,7 +101,9 @@ func Derive(ctx context.Context, org string, plugin DerivationDriver, counter De
 	if err == nil {
 		switch kind {
 		case Segments:
-			if driver, ok := plugin.(segmentDriver); ok {
+			if driver, ok := plugin.(PluginDeriver); ok && req.baselineVectors {
+				out.Segmentation, out.Data, err = driver.segmentBaseline(ctx, org, req.CorpusID, req.Version, req.Target, true)
+			} else if driver, ok := plugin.(segmentDriver); ok {
 				out.Segmentation, err = driver.Segment(ctx, org, req.CorpusID, req.Version, req.Target)
 			} else {
 				err = content.ErrInvalid

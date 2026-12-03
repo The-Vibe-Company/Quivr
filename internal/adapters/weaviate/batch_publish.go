@@ -17,6 +17,7 @@ const (
 	grpcInsertBatch     = 250
 	grpcInsertMaxBytes  = 16 << 20
 	grpcClassifyBatch   = 250
+	embeddingBatch      = 250
 	classifyConcurrency = 4
 )
 
@@ -45,6 +46,14 @@ func (s *Store) PublishDocuments(ctx context.Context, g content.Generation, org,
 	if len(docs) == 0 {
 		return nil
 	}
+	if len(docs) == 1 && s.publishes.coalesces(ctx) {
+		key := publishKey{org: org, corpusID: corpusID, generation: g.ID, collection: g.Collection}
+		return s.publishes.submit(ctx, key, publishRequest{g: g, org: org, corpusID: corpusID, doc: docs[0]})
+	}
+	return s.publishDocumentsDirect(ctx, g, org, corpusID, docs)
+}
+
+func (s *Store) publishDocumentsDirect(ctx context.Context, g content.Generation, org, corpusID string, docs []retrieval.DocumentProjection) error {
 	tctx, err := tenantContext(ctx, g.Collection, org, corpusID, g.ID)
 	if err != nil {
 		return err
@@ -561,7 +570,7 @@ func (s *Store) PublishEmbeddingsBatch(ctx context.Context, g content.Generation
 		group.order = append(group.order, order...)
 	}
 	for _, group := range groups {
-		for segments := range slices.Chunk(group.order, projectionBatch) {
+		for segments := range slices.Chunk(group.order, embeddingBatch) {
 			if err := s.publishEmbeddingChunk(ctx, g, org, group, segments, progress); err != nil {
 				return fail(err)
 			}
