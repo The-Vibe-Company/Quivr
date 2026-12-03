@@ -49,12 +49,6 @@ if __name__ == "__main__":
     plugin.serve()   # QUIVR_PLUGIN_HOST / QUIVR_PLUGIN_PORT, else 127.0.0.1:8080
 ```
 
-A normalizer that returns typed responses with valid Parts and serves only to Quivr can set
-`engine_checks_normalizer_parts=True` on `Plugin`. Quivr validates each Part
-before publication, and the SDK still validates the response envelope. Dict
-responses receive full SDK validation. Set `normalizer_response_limit_error` to
-a `TerminalError` to give oversized serialized responses a plugin-specific rejection code.
-
 ## An alert rule
 
 An alert rule is the `subscription` Contribution. It receives one Record
@@ -114,7 +108,7 @@ routes without a helper. Unnamed webhook deliveries still use `receive`.
 | Routes | `GET /v0/discovery` (identity, Contributions, highest admitted Plugin API from the feature history, exact manifest `sha256:` digest), `GET /v0/health`, `POST /v0/contributions/normalizer`, `POST /v0/contributions/subscription`, `POST /v0/contributions/connector/{fetch,check_credential,receive,describe_attachment,upload_attachment}`, `POST /v0/contributions/retrieval/search`, ingestion `segment_and_embed` and `embed_query` |
 | Request checks | Request schema → 400 `invalid_request`; media type not declared → 400 `unsupported_media_type`; configuration against the manifest configuration schema → 400 `invalid_configuration`; a subscription expression or evaluation configuration against the declared schemas → 400 `invalid_expression` or `invalid_subscription_configuration` |
 | Errors | `RetryableError` → 503, `retryable: true`. `TerminalError` → 422, `retryable: false`. Unexpected exception → 500 `internal_error`, `retryable: false`. Always the protocol error envelope |
-| Response checks | Before sending: response schema (500 `invalid_response`) and the declared `max_response_bytes` (500 `response_too_large`). The engine still applies its own Manifest validation. For a subscription, also one decision per evaluation, evidence for every match, Part keys that exist and details of at most 16 KiB (500 `invalid_response`) |
+| Response checks | The SDK checks the schema (500 `invalid_response`) and `max_response_bytes` (500 `response_too_large`). A normalizer serving only Quivr can use `Plugin(engine_checks_normalizer_parts=True)` to rely on engine validation of Parts in typed responses. Dict responses receive full SDK validation. Set `normalizer_response_limit_error` to a `TerminalError` to customize oversize response errors. Subscriptions also require one decision per evaluation, match evidence, valid Part keys and details of at most 16 KiB |
 | Input Blob | `Invocation.read_input()` reads `file://` or signed http(s) references, at most `size_bytes + 1` bytes. Transport errors and 401/403/408/425/429/5xx raise `RetryableError("input_unavailable")`; a size or SHA-256 mismatch raises `TerminalError` |
 | Logging | `serve()` logs JSON lines to stderr. Every record emitted during an invocation carries `invocation_id` and `idempotency_key`; use `invocation.logger` or any logger |
 | Health | `@plugin.health_check` may raise a `PluginError` to answer 503 while not ready |
