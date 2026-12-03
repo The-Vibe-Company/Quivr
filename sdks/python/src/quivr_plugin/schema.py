@@ -7,7 +7,7 @@ from functools import cache, lru_cache
 from importlib import resources
 from typing import Any
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, validators
 from referencing import Registry, Resource
 from referencing.jsonschema import DRAFT202012
 
@@ -109,6 +109,33 @@ def _registry() -> Registry:
 @cache
 def _validator(schema_file: str) -> Draft202012Validator:
     return Draft202012Validator({"$ref": f"{_BASE}plugins/v0/{schema_file}"}, registry=_registry())
+
+
+def _items_with_engine_checked_parts(validator, items, instance, schema):
+    if items != {"$ref": "#/$defs/Part"}:
+        yield from Draft202012Validator.VALIDATORS["items"](validator, items, instance, schema)
+
+
+_EngineCheckedPartsValidator = validators.extend(
+    Draft202012Validator, {"items": _items_with_engine_checked_parts},
+)
+
+
+@cache
+def _engine_checked_parts_validator():
+    # Enter the bundled response schema through its resource so relative refs
+    # resolve normally, while retaining the alternate items keyword.
+    uri = f"{_BASE}plugins/v0/normalizer-response.schema.json"
+    registry = _registry()
+    return _EngineCheckedPartsValidator(
+        {"$id": uri, **registry[uri].contents}, registry=registry,
+    )
+
+
+def normalizer_response_errors(value: Any, *, engine_checks_parts: bool = False) -> list[str]:
+    if engine_checks_parts:
+        return validate_with(_engine_checked_parts_validator(), value)
+    return protocol_errors("normalizer-response.schema.json", value)
 
 
 def _format(errors) -> list[str]:

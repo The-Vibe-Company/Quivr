@@ -69,9 +69,24 @@ def seed(stack, bucket='synthetic-archive-source', prefix='inbox/', count=10, ma
     expected = {'unique_commands': count + 3, 'unique_records': count + 2}
     archives = [('2026-01.tar.gz', first, 'tar.gz'), ('2026-02.zip', second, 'zip')]
     total = count + 3
+    media_type = 'text/plain'
     if fixture == 'corrections':
         members, expected = correction_members(count, min(31, count - 2), marker)
         archives, total = [('2026-01.tar.gz', members, 'tar.gz')], count
+    elif fixture == 'newsml':
+        fixtures = pathlib.Path(__file__).resolve().parents[1] / 'plugins/newsml-g2/fixtures'
+        samples = [(fixtures / f'{name}.xml').read_bytes() for name in ('sample', 'photo')]
+        # Hyphens are valid in a source marker, but consecutive hyphens
+        # are forbidden inside an XML comment.
+        comment_marker = suffix.replace(b'-', b'_') if b'--' in suffix else suffix
+        members = [
+            (f'2026/01/01/10/urn%3Aexample%3AITEM{i}-1.xml',
+             samples[i % len(samples)] + b'\n<!-- archive item ' + str(i).encode() + comment_marker + b' -->\n')
+            for i in range(count)
+        ]
+        archives, total = [('2026-01.tar.gz', members, 'tar.gz')], count
+        expected = {'unique_commands': count, 'unique_records': count}
+        media_type = 'application/vnd.iptc.g2.newsitem+xml'
     elif fixture == 'parallel':
         fillers = first[1:]
         middle = count // 2
@@ -87,7 +102,7 @@ def seed(stack, bucket='synthetic-archive-source', prefix='inbox/', count=10, ma
         checksums[name] = hashlib.sha256(body).hexdigest()
         s3_request(*args, 'PUT', '/' + bucket + '/' + prefix + name, body)
     source = {'bucket': bucket, 'prefix': prefix, 'region': 'us-east-1', 'endpoint': cfg['endpoint'],
-              'media_type': 'text/plain', 'member_pattern': '**/*.xml',
+              'media_type': media_type, 'member_pattern': '**/*.xml',
               'record_key_pattern': r'urn:example:([A-Z0-9]+)-',
               'source_position_pattern': r'-([0-9]+)\.xml$', 'members_total': total}
     private = stack.directory / 'archive-source.json'

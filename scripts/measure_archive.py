@@ -497,6 +497,7 @@ def _find_plugins(items: list[dict], operation: str | None = None, prefix: str |
 def _stage_evidence(report: dict, worker: dict, provider: dict | None) -> dict:
     after = report["rollups"]["delta"]
     times = report["finish_times_seconds"]
+    newsml = report["workload"]["fixture"] == "newsml"
     return {
         "acquisition": {
             "members": report["members"],
@@ -506,7 +507,8 @@ def _stage_evidence(report: dict, worker: dict, provider: dict | None) -> dict:
             "timing_basis": "client wall clock from connector submission to all record.accepted events and source checkpoint completion",
         },
         "normalization/materialization": {
-            "normalization": "built-in text/plain normalization; no external normalization plugin call is timed",
+            "normalization": "external NewsML-G2 normalizer" if newsml else "built-in text/plain normalization",
+            "plugin_rollups": _find_plugins(after["plugins"], prefix="newsml-g2"),
             "materialized_records": report["materialized_records"],
             "finish_seconds": times["materialized"],
             "step_rollups": _find_steps(after["steps"], "materialized"),
@@ -611,7 +613,7 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
     samples = []
     search_latencies = []
     search_errors = 0
-    search_term = "Synthetic" if args.fixture == "corrections" else "Harbourlight"
+    search_term = {"corrections": "Synthetic", "newsml": "ferry"}.get(args.fixture, "Harbourlight")
     expected = fixture["members_total"]
     expected_records = fixture["expected"]["unique_records"]
     expected_commands = fixture["expected"]["unique_commands"]
@@ -942,8 +944,9 @@ def _arguments(argv=None):
                         help="Explicit 1..32 override; omitted uses the plugin default (32 with --hosted-fake)")
     parser.add_argument("--archive-concurrency", type=int, default=1,
                         help="Parallel archive streams, 1..4; 1 uses the stock serial connector configuration")
-    parser.add_argument("--fixture", choices=("simple", "corrections", "parallel"), default="simple",
-                        help="simple: items plus three revisions; corrections: ordered revisions and replay; parallel: unique records across two balanced archives")
+    parser.add_argument("--fixture", choices=("simple", "corrections", "parallel", "newsml"), default="simple",
+                        help="simple: items plus three revisions; corrections: ordered revisions and replay; "
+                             "parallel: unique records across two balanced archives; newsml: NewsML-G2 items")
     parser.add_argument("--source-marker", help="Fixed payload seed for identical bytes on isolated before/after stacks")
     parser.add_argument("--search-probe", action="store_true",
                         help="Sample lexical search on the measurement corpus while acquisition is active")
@@ -991,6 +994,8 @@ def main(argv=None):
     if not (directory / "config.json").exists():
         raise SystemExit("start the named local stack first")
     stack = Stack(args.stack)
+    if args.fixture == "newsml" and stack.state.get("normalizer") != "newsml-g2":
+        raise SystemExit("the newsml fixture requires a stack started with QUIVR_NORMALIZER=newsml-g2")
     if args.hosted_fake and not _running(stack):
         raise SystemExit("the named local stack must be running")
     run = uuid.uuid4().hex[:12]

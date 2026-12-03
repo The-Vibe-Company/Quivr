@@ -110,6 +110,7 @@ class Normalizer(unittest.TestCase):
             ('<broken>', 'invalid_xml'),
             ('<!DOCTYPE newsItem [<!ENTITY e SYSTEM "file:///etc/passwd">]><newsItem>&e;</newsItem>', 'unsafe_xml'),
             ('<!DOCTYPE newsItem><newsItem/>', 'unsafe_xml'),
+            ('<?xml version="1.0" encoding="UTF-16"?><!DOCTYPE newsItem><newsItem/>'.encode('utf-16'), 'unsafe_xml'),
             ('<newsItem/>', 'unsupported_document'),
             (f'<newsMessage xmlns="{NAR}"><itemSet/></newsMessage>', 'item_count'),
             (f'<newsMessage xmlns="{NAR}"><itemSet><newsItem/><packageItem/></itemSet></newsMessage>', 'item_count'),
@@ -118,6 +119,12 @@ class Normalizer(unittest.TestCase):
             with self.subTest(code=code, xml=xml):
                 reply = self.invoke(xml)
                 self.assertEqual((reply.status, reply.body['code'], reply.body['retryable']), (422, code, False))
+
+    def test_invalid_response_language_is_rejected_at_the_sdk_boundary(self):
+        reply = self.invoke(f'<newsItem xmlns="{NAR}" xml:lang="invalid_language"/>')
+        self.assertEqual((reply.status, reply.body['code'], reply.body['retryable']),
+                         (500, 'invalid_response', False))
+        self.assertIn('/language:', reply.body['message'])
 
     def test_input_tree_and_output_limits_fail_without_silent_loss(self):
         for xml, config, code in [

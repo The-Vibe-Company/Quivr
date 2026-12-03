@@ -47,9 +47,9 @@ from .connector import (
 from .errors import PluginError, TerminalError
 from .ingestion import EMBED_QUERY_PATH, MAX_INGESTION_REQUEST_BYTES, SEGMENT_AND_EMBED_PATH, invoke_ingestion
 from .logs import configure_logging, invocation_context
-from .manifest import LoadedManifest, load_manifest
+from .manifest import LoadedManifest, load_manifest, negotiate_plugin_api
 from .models import Discovery, Health, NormalizerRequest, NormalizerResponse, PluginIdentity, SearchRequest, SearchResponse, SubscriptionRequest
-from .schema import protocol_errors
+from .schema import normalizer_response_errors, protocol_errors
 from .subscription import SubscriptionInvocation, as_response, response_problems
 from .signing import ENV_KEYS, verify
 from .api_versions import FEATURE_SINCE
@@ -268,13 +268,26 @@ def _from_exception(exc: PluginError) -> Reply:
 class Plugin:
     """A plugin process: one manifest, its Contributions' handlers, the Plugin Protocol v0 routes."""
 
-    def __init__(self, manifest: str | Path | None = None) -> None:
-        """Load the manifest file (or directory). Without an argument, QUIVR_PLUGIN_MANIFEST is used."""
+    def __init__(
+        self,
+        manifest: str | Path | None = None,
+        *,
+        engine_checks_normalizer_parts: bool = False,
+        normalizer_response_limit_error: TerminalError | None = None,
+    ) -> None:
+        """Load the manifest file (or directory), defaulting to QUIVR_PLUGIN_MANIFEST.
+
+        A normalizer that constructs valid Parts and serves only to the engine
+        may rely on its Part validation. Dict responses still undergo model
+        decoding. Set a limit error for oversized serialized responses.
+        """
         if manifest is None:
             manifest = os.environ.get("QUIVR_PLUGIN_MANIFEST")
             if not manifest:
                 raise ValueError("pass the quivr-plugin.yaml path or set QUIVR_PLUGIN_MANIFEST")
         self.manifest = load_manifest(manifest)
+        self._engine_checks_normalizer_parts = engine_checks_normalizer_parts
+        self._normalizer_response_limit_error = normalizer_response_limit_error
         self._normalizer: Normalizer | None = None
         self._subscription: SubscriptionHandler | None = None
         self._retrieval: RetrievalHandler | None = None
@@ -621,14 +634,30 @@ class Plugin:
         try:
             response = result if isinstance(result, NormalizerResponse) else NormalizerResponse.from_dict(result)
             document = response.to_dict()
+            if "part_media" in document or "derivatives" in document:
+                required_api = FEATURE_SINCE["normalizer_derivatives"]
+                negotiated_api = negotiate_plugin_api(manifest.model.compatibility.plugin_api)
+                if negotiated_api is None or tuple(map(int, negotiated_api.split("."))) < tuple(map(int, required_api.split("."))):
+                    return _error(500, "invalid_response",
+                                  f"part_media and derivatives require negotiated Plugin API {required_api}")
+            payload = None
+            if (limit_error := self._normalizer_response_limit_error) is not None:
+                payload = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
+                if len(payload) > manifest.max_response_bytes:
+                    log.warning("normalizer failed: %s", limit_error.message,
+                                extra={"code": limit_error.code, "retryable": limit_error.retryable})
+                    return _from_exception(limit_error)
         except (TypeError, ValueError) as exc:
             log.error("normalizer returned an invalid response: %s", exc)
             return _error(500, "invalid_response", f"the normalizer returned an invalid response: {exc}")
-        problems = protocol_errors("normalizer-response.schema.json", document)
+        problems = normalizer_response_errors(
+            document, engine_checks_parts=self._engine_checks_normalizer_parts,
+        )
         if problems:
             log.error("normalizer response violates the protocol schema", extra={"problems": problems})
             return _error(500, "invalid_response", "the normalizer response violates the protocol schema: " + "; ".join(problems))
-        payload = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
+        if payload is None:
+            payload = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
         if len(payload) > manifest.max_response_bytes:
             return _from_exception(TerminalError(
                 "response_too_large",

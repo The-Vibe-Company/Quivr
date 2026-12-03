@@ -205,6 +205,11 @@ class MeasureArchiveCLITest(unittest.TestCase):
         self.assertEqual(report["timeout_seconds"], 600)
         self.assertNotIn("hosted_fake", report)
 
+    def test_newsml_fixture_requires_the_newsml_normalizer(self):
+        self.stack.state["normalizer"] = "pdf-text"
+        with self.assertRaisesRegex(SystemExit, "requires a stack started with QUIVR_NORMALIZER=newsml-g2"):
+            self._run(["--stack", "demo", "--fixture", "newsml"], _ArchiveAPI())
+
     def test_hosted_fake_is_one_measurement_and_restores_stack(self):
         report = self._run([
             "--hosted-fake", "--stack", "demo", "--items", "2", "--provider-latency-ms", "7", "--batch-wait-ms", "0",

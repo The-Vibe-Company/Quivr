@@ -138,6 +138,50 @@ class Routes(Base):
 
 
 class ErrorMapping(Base):
+    def test_normalizer_derivatives_require_a_compatible_negotiated_api(self):
+        for api_range, expected in ((">=0.21.0 <0.22.0", 500), (">=0.21.0 <0.23.0", 200)):
+            with self.subTest(api_range=api_range):
+                path = Path(self.tmp.name) / "quivr-plugin.yaml"
+                path.write_text(MANIFEST.read_text().replace(">=0.1.0 <0.2.0", api_range))
+                self.plugin = Plugin(path, engine_checks_normalizer_parts=True)
+                for field, value in (
+                    ("part_media", [{"part_key": "source", "width": 1}]),
+                    ("derivatives", [{"part_key": "source", "kind": "image_rendition", "variant": "thumbnail",
+                                      "media_type": "image/png", "width": 1, "height": 1,
+                                      "sha256": "0" * 64, "data": "AAAA"}]),
+                ):
+                    with self.subTest(field=field):
+                        self.plugin.normalizer(lambda _: {
+                            "manifest": {"kind": "manifest", "parts": [
+                                {"key": "source", "role": "source", "content": {
+                                    "kind": "blob", "blob_id": "blob-1", "media_type": "text/plain",
+                                }},
+                            ]},
+                            field: value,
+                        })
+                        reply = self.invoke()
+                        if expected == 500:
+                            self.assertEnvelope(reply, 500, "invalid_response", False)
+                            self.assertIn("require negotiated Plugin API 0.22.0", reply.body["message"])
+                        else:
+                            self.assertEqual(reply.status, 200, reply.body)
+                            self.assertEqual(reply.body[field], value)
+
+    def test_dict_parts_follow_the_engine_validation_opt_in(self):
+        for engine_checks_parts in (False, True):
+            with self.subTest(engine_checks_parts=engine_checks_parts):
+                self.plugin = Plugin(MANIFEST, engine_checks_normalizer_parts=engine_checks_parts)
+                self.plugin.normalizer(lambda _: {"manifest": {"kind": "manifest", "parts": [
+                    {"key": "", "role": "body", "content": {"kind": "text", "text": "Hello"}},
+                ]}})
+                if engine_checks_parts:
+                    reply = self.invoke()
+                    self.assertEqual(reply.status, 200, reply.body)
+                    self.assertEqual(reply.body["manifest"]["parts"][0]["key"], "")
+                else:
+                    with self.assertLogs("quivr_plugin.server", logging.ERROR):
+                        self.assertEnvelope(self.invoke(), 500, "invalid_response", False)
+
     def test_retryable_error(self):
         self.assertEnvelope(self.invoke(configuration={"mode": "retry"}), 503, "backend_busy", True)
 
@@ -155,6 +199,29 @@ class ErrorMapping(Base):
 
     def test_response_over_the_declared_limit(self):
         self.assertEnvelope(self.invoke(configuration={"mode": "large"}), 500, "response_too_large", False)
+        self.plugin = make_plugin(normalizer_response_limit_error=TerminalError(
+            "source_too_large", "Submit a smaller source",
+        ))
+        reply = self.invoke(configuration={"mode": "large"})
+        self.assertEnvelope(reply, 422, "source_too_large", False)
+        self.assertEqual(reply.body["message"], "Submit a smaller source")
+
+    def test_custom_size_limit_handles_unserializable_response(self):
+        self.plugin = Plugin(MANIFEST, normalizer_response_limit_error=TerminalError(
+            "source_too_large", "Submit a smaller source",
+        ))
+
+        @self.plugin.normalizer
+        def normalize(_):
+            return {
+                "manifest": {"kind": "manifest", "parts": [
+                    {"key": "body", "role": "body", "content": {"kind": "text", "text": "Hello"}},
+                ]},
+                "extensions": {"test": {"schema_version": "1", "data": {"topics": {"news"}}}},
+            }
+
+        with self.assertLogs("quivr_plugin.server", logging.ERROR):
+            self.assertEnvelope(self.invoke(), 500, "invalid_response", False)
 
     def test_invalid_request_body(self):
         self.assertEnvelope(self.plugin.handle("POST", "/v0/contributions/normalizer", b"{"), 400, "invalid_request", False)

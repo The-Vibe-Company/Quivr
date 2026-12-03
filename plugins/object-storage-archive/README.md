@@ -92,6 +92,15 @@ balanced archives. Omit `--archive-concurrency` for a serial baseline with
 the same fixture and source marker. Add `--search-probe` to report lexical
 search p95 and errors during acquisition.
 
+To measure NewsML-G2 normalization, start each isolated local stack with
+`QUIVR_NORMALIZER=newsml-g2 QUIVR_OBJECT_STORAGE_ARCHIVE=on make dev-fast`.
+Run the same command on both stacks with their respective stack names.
+The fixture uses the checked-in text and picture news items.
+
+```sh
+make measure-archive args='--stack <local-stack-name> --fixture newsml --items 2000 --batch-size 100 --concurrency 8 --source-marker newsml-cpu'
+```
+
 
 The engine adds per-page `acquisition` timing to connector diagnostics and
 structured logs: fetch, grant, plugin upload, stored-byte verification and

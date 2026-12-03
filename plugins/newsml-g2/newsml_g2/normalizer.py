@@ -1,14 +1,13 @@
 """Map NewsML-G2 items without changing the submitted record identity."""
 from __future__ import annotations
 
-import io
 import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from xml.etree.ElementTree import ParseError
+from xml.etree.ElementTree import ParseError, TreeBuilder
 
-from defusedxml.ElementTree import iterparse
+from defusedxml.ElementTree import DefusedXMLParser
 from defusedxml.common import DefusedXmlException
 from quivr_plugin import (
     BlobContent, ExtensionEntry, Invocation, ManifestContent, NormalizerResponse,
@@ -68,28 +67,44 @@ _IPTC_TOP_LEVEL_TOPICS = {
     '16': 'conflict, war and peace',
     '17': 'weather',
 }
-plugin = Plugin(Path(__file__).resolve().parent.parent / 'quivr-plugin.yaml')
+plugin = Plugin(
+    Path(__file__).resolve().parent.parent / 'quivr-plugin.yaml',
+    engine_checks_normalizer_parts=True,
+    normalizer_response_limit_error=TerminalError(
+        'manifest_too_large', 'Normalized output exceeds the declared response byte limit',
+    ),
+)
 
 
 def _tag(name):
     return f'{{{NAR}}}{name}'
 
 
+class _BoundedTreeBuilder(TreeBuilder):
+    def __init__(self):
+        super().__init__()
+        self.depth = 0
+        self.nodes = 0
+
+    def start(self, tag, attrs):
+        self.depth += 1
+        self.nodes += 1
+        if self.depth > MAX_DEPTH or self.nodes > MAX_NODES:
+            raise TerminalError('xml_too_complex', 'XML exceeds 64 levels or 10000 elements')
+        return super().start(tag, attrs)
+
+    def end(self, tag):
+        self.depth -= 1
+        return super().end(tag)
+
+
 def _parse(data):
-    """Bound the tree as it is constructed; DTDs and entities are forbidden."""
-    depth = nodes = 0
+    """Bound the tree during parsing and retain defusedxml's DTD and entity checks."""
+    parser = DefusedXMLParser(target=_BoundedTreeBuilder(), forbid_dtd=True,
+                              forbid_entities=True, forbid_external=True)
     try:
-        parser = iterparse(io.BytesIO(data), events=('start', 'end'), forbid_dtd=True,
-                           forbid_entities=True, forbid_external=True)
-        for event, _ in parser:
-            if event == 'start':
-                depth += 1
-                nodes += 1
-                if depth > MAX_DEPTH or nodes > MAX_NODES:
-                    raise TerminalError('xml_too_complex', 'XML exceeds 64 levels or 10000 elements')
-            else:
-                depth -= 1
-        return parser.root
+        parser.feed(data)
+        return parser.close()
     except DefusedXmlException as exc:
         raise TerminalError('unsafe_xml', 'DTDs and XML entities are forbidden') from exc
     except ParseError as exc:
@@ -537,10 +552,10 @@ def _extension(data):
 
 def _json_bytes(value):
     """Match Go encoding/json's UTF-8 size, including its default HTML escapes."""
-    encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':'))
-    for char in ('&', '<', '>', '\u2028', '\u2029'):
-        encoded = encoded.replace(char, f'\\u{ord(char):04x}')
-    return len(encoded.encode('utf-8'))
+    encoded = json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode()
+    return (len(encoded)
+            + 5 * (encoded.count(b'&') + encoded.count(b'<') + encoded.count(b'>'))
+            + 3 * (encoded.count(b'\xe2\x80\xa8') + encoded.count(b'\xe2\x80\xa9')))
 
 
 def _bound_fields(data, budget, *, marker=False):
@@ -681,26 +696,29 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
                       content=BlobContent(blob_id=source.blob_id, media_type=source.media_type)))
     document = first_document if first_document is not None else _metadata(item, language)
     common = first_common if first_common is not None else _common_metadata(item, document)
-    extensions = {'newsml-g2.document': _extension(document),
-                  'quivr.metadata': _extension(common),
-                  'newsml-g2.xml': _extension({'root': _tree(root)})}
+    extensions = {'newsml-g2.document': {'schema_version': '1', 'data': document},
+                  'quivr.metadata': {'schema_version': '1', 'data': common},
+                  'newsml-g2.xml': {'schema_version': '1', 'data': {'root': _tree(root)}}}
     if paths := invocation.configuration.get('header_paths'):
-        extensions['newsml-g2.headers'] = _extension(_selected_headers(root, paths))
+        extensions['newsml-g2.headers'] = {'schema_version': '1', 'data': _selected_headers(root, paths)}
     warnings = []
-    if _json_bytes({key: value.to_dict() for key, value in extensions.items()}) > MAX_EXTENSIONS_BYTES:
+    sizes = {namespace: _json_bytes(entry) for namespace, entry in extensions.items()}
+    # The keys are fixed ASCII namespace names. Count braces, commas, quotes
+    # and colons around the already measured entries.
+    if 1 + sum(len(namespace) + 4 + size for namespace, size in sizes.items()) > MAX_EXTENSIONS_BYTES:
         # Omit oversize trees as a whole, keeping required schema fields and a
         # marker. Small trees and metadata remain unchanged. The raw Blob is
         # always the complete source, independent of these advisory views.
         for namespace, entry in extensions.items():
             budget = MAX_COMMON_BYTES if namespace == 'quivr.metadata' else MAX_NAMESPACE_BYTES
-            if _json_bytes(entry.to_dict()) <= budget:
+            if sizes[namespace] <= budget:
                 continue
             if namespace == 'newsml-g2.xml':
-                entry.data = {'root': {}, 'truncated': True}
+                entry['data'] = {'root': {}, 'truncated': True}
             elif namespace == 'newsml-g2.headers':
-                entry.data = {'paths': {}, 'truncated': True}
+                entry['data'] = {'paths': {}, 'truncated': True}
             else:
-                _bound_fields(entry.data, budget - 128,
+                _bound_fields(entry['data'], budget - 128,
                               marker=namespace != 'quivr.metadata')
         context_truncated = True
     if context_truncated:
@@ -709,9 +727,9 @@ def normalize(invocation: Invocation) -> NormalizerResponse:
         warnings.append(ResponseWarning(code='paragraphs_grouped', message='Adjacent body Parts were grouped within 64 text Parts'))
     if not any(role != 'metadata' for _, role, _, _ in candidates):
         warnings.append(ResponseWarning(code='no_text_parts', message='No headline, slugline, caption or supported paragraph text was found; only the source Blob is retained'))
-    response = NormalizerResponse(manifest=ManifestContent(parts=parts), extensions=extensions,
-                                  language=language or None,
-                                  warnings=warnings or None)
-    if len(json.dumps(response.to_dict(), ensure_ascii=False, separators=(',', ':')).encode()) > invocation.manifest.max_response_bytes:
-        raise TerminalError('manifest_too_large', 'Normalized output exceeds the declared response byte limit')
-    return response
+    return NormalizerResponse(
+        manifest=ManifestContent(parts=parts),
+        extensions={key: ExtensionEntry(**entry) for key, entry in extensions.items()},
+        language=language or None,
+        warnings=warnings or None,
+    )
