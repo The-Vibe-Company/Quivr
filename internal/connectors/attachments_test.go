@@ -144,7 +144,7 @@ func (g *fakeGrants) Grant(_ context.Context, org string, req uploads.Request) (
 	return s, nil
 }
 
-func (g *fakeGrants) Confirm(_ context.Context, org, id string) (uploads.Session, error) {
+func (g *fakeGrants) ConfirmGrant(_ context.Context, org, id string) (uploads.Session, error) {
 	s := g.sessions[id]
 	if g.interrupt > 0 {
 		g.interrupt--
@@ -465,9 +465,9 @@ func (g timedGrants) Grant(ctx context.Context, org string, req uploads.Request)
 	g.advance(3 * time.Millisecond)
 	return g.fakeGrants.Grant(ctx, org, req)
 }
-func (g timedGrants) Confirm(ctx context.Context, org, id string) (uploads.Session, error) {
+func (g timedGrants) ConfirmGrant(ctx context.Context, org, id string) (uploads.Session, error) {
 	g.advance(7 * time.Millisecond)
-	return g.fakeGrants.Confirm(ctx, org, id)
+	return g.fakeGrants.ConfirmGrant(ctx, org, id)
 }
 
 type timedIngest struct {

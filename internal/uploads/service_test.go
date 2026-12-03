@@ -37,25 +37,33 @@ func (m *memoryStore) Get(_ context.Context, org, id string) (uploads.Meta, erro
 }
 
 // Writes refuse a cancelled context, as PostgreSQL writes do.
-func (m *memoryStore) SetState(ctx context.Context, org, id, state, blobID, code string) error {
+func (m *memoryStore) SetState(ctx context.Context, org, id, state, code string) (uploads.Meta, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return uploads.Meta{}, err
 	}
-	if _, ok := m.sessions[org+"/"+id]; !ok {
-		return uploads.ErrNotFound
+	meta, err := m.Get(ctx, org, id)
+	if err != nil || meta.State == "verified" || meta.State == "rejected" {
+		return meta, err
 	}
-	meta := m.sessions[org+"/"+id]
-	meta.State, meta.BlobID, meta.ErrorCode = state, blobID, code
+	meta.State, meta.ErrorCode = state, code
 	m.sessions[org+"/"+id] = meta
-	return nil
+	return meta, nil
 }
 
-func (m *memoryStore) SaveBlob(ctx context.Context, org, id, objectKey, sha256 string, size int64, mediaType string) error {
+func (m *memoryStore) SaveVerified(ctx context.Context, org, id, blobID string) (uploads.Meta, error) {
 	if err := ctx.Err(); err != nil {
-		return err
+		return uploads.Meta{}, err
 	}
-	m.blobs[org+"/"+id] = uploads.Meta{ID: id, State: "verified", ObjectKey: objectKey, SHA256: sha256, SizeBytes: size, MediaType: mediaType, BlobID: id}
-	return nil
+	meta, err := m.Get(ctx, org, id)
+	if err != nil || meta.State == "verified" || meta.State == "rejected" {
+		return meta, err
+	}
+	meta.State, meta.BlobID, meta.ErrorCode = "verified", blobID, ""
+	m.sessions[org+"/"+id] = meta
+	if _, exists := m.blobs[org+"/"+blobID]; !exists {
+		m.blobs[org+"/"+blobID] = meta
+	}
+	return meta, nil
 }
 
 func (m *memoryStore) Blob(_ context.Context, org, id string) (uploads.Meta, error) {
@@ -124,7 +132,7 @@ func TestGrantReusesAVerifiedBlobOrIssuesAnUpload(t *testing.T) {
 	if err != nil || granted.State != "awaiting_upload" || granted.UploadURL == "" || granted.BlobID != "" {
 		t.Fatalf("first grant %+v %v", granted, err)
 	}
-	confirmed, err := service.Confirm(context.Background(), "org_a", granted.ID)
+	confirmed, err := service.ConfirmGrant(context.Background(), "org_a", granted.ID)
 	if err != nil || confirmed.State != "verified" {
 		t.Fatalf("confirm %+v %v", confirmed, err)
 	}

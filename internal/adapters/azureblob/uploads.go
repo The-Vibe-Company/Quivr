@@ -1,14 +1,18 @@
 package azureblob
 
 import (
+	"bytes"
 	"context"
+	"crypto/md5"
 	"encoding/hex"
 	"errors"
+	"io"
 	"log/slog"
 	"net/url"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blockblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/sas"
@@ -97,7 +101,7 @@ func (s *Store) signingCredential(ctx context.Context, expires time.Time) (*serv
 }
 
 // Verify validates the staged type, length and SHA-256 before publishing
-// an immutable object. Terminal outcomes remove staging on a best-effort basis.
+// an immutable object. Terminal outcomes schedule best-effort staging cleanup.
 func (s *Store) Verify(ctx context.Context, key string, size int64, digest, mediaType string) (err error) {
 	if key == "" || size < 1 || size > uploads.MaxUploadBytes || mediaType == "" {
 		return errors.New("invalid transfer expectation")
@@ -108,13 +112,7 @@ func (s *Store) Verify(ctx context.Context, key string, size int64, digest, medi
 		if etag == nil || (err != nil && !errors.Is(err, uploads.ErrVerificationMismatch)) {
 			return
 		}
-		cleanup := context.WithoutCancel(ctx)
-		if deleteErr := s.delete(cleanup, staged.Key, &blob.DeleteOptions{
-			DeleteSnapshots:  ptr(blob.DeleteSnapshotsOptionTypeInclude),
-			AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: etag}},
-		}); deleteErr != nil {
-			slog.WarnContext(cleanup, "could not delete Azure Blob upload staging", "event", "quivr.azureblob.staging_cleanup_failed", "error", deleteErr)
-		}
+		s.deleteStagingAsync(context.WithoutCancel(ctx), staged.Key, etag)
 	}()
 
 	if promoteErr == nil {
@@ -135,6 +133,29 @@ func (s *Store) Verify(ctx context.Context, key string, size int64, digest, medi
 	}
 }
 
+// Limit concurrent best-effort deletions so a storage outage cannot build a
+// backlog of goroutines. The staging lifecycle rule catches skipped deletes.
+func (s *Store) deleteStagingAsync(ctx context.Context, key string, etag *azcore.ETag) {
+	select {
+	case s.stagingDeletes <- struct{}{}:
+	default:
+		return
+	}
+	go func() {
+		defer func() { <-s.stagingDeletes }()
+		if err := s.delete(ctx, key, &blob.DeleteOptions{
+			DeleteSnapshots:  ptr(blob.DeleteSnapshotsOptionTypeInclude),
+			AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfMatch: etag}},
+		}); err != nil {
+			slog.WarnContext(ctx, "could not delete Azure Blob upload staging", "event", "quivr.azureblob.staging_cleanup_failed", "error", err)
+		}
+	}()
+}
+
+// Bound memory per concurrent verifier. Larger uploads stream through SHA-256
+// without retaining their bytes in the process.
+const singlePutLimit = 2 << 20
+
 func (s *Store) promote(ctx context.Context, staged content.Blob, key, mediaType string) (*azcore.ETag, error) {
 	source, etag, err := s.openVerified(ctx, staged, mediaType)
 	if err != nil {
@@ -142,15 +163,54 @@ func (s *Store) promote(ctx context.Context, staged content.Blob, key, mediaType
 	}
 	defer source.Close()
 
-	// UploadStream commits only after the verified reader reaches EOF. The
-	// read and write overlap and both use bounded memory.
-	writeCtx, cancel := context.WithTimeout(ctx, transferTimeout(2*staged.Size))
+	target := s.container.NewBlockBlobClient(key)
+	headers := &blob.HTTPHeaders{BlobContentType: &mediaType}
+	metadata := map[string]*string{"sha256": &staged.SHA256}
+	if staged.Size <= singlePutLimit {
+		data := make([]byte, staged.Size)
+		if _, err := io.ReadFull(source, data); err != nil {
+			return etag, err
+		}
+		checksum := md5.Sum(data)
+		writeCtx, cancel := context.WithTimeout(ctx, transferTimeout(staged.Size))
+		defer cancel()
+		s.recordCall(telemetry.OpPutObject)
+		result, err := target.Upload(writeCtx, streaming.NopCloser(bytes.NewReader(data)), &blockblob.UploadOptions{
+			HTTPHeaders:             headers,
+			Metadata:                metadata,
+			TransactionalValidation: blob.TransferValidationTypeMD5(checksum[:]),
+			AccessConditions:        createOnly(),
+		})
+		if err == nil && !bytes.Equal(result.ContentMD5, checksum[:]) {
+			err = errors.New("Azure Blob PUT returned an unexpected checksum")
+		}
+		return etag, err
+	}
+
+	if etag == nil || *etag == "" || *etag == azcore.ETagAny {
+		return nil, errors.New("Azure Blob staging generation unavailable")
+	}
+	if _, err := io.Copy(io.Discard, source); err != nil {
+		return etag, err
+	}
+
+	// The copy is synchronous and conditional on the exact generation read.
+	// A retained grant can recreate staging after deletion, so a key alone
+	// cannot identify the bytes that passed SHA-256 verification.
+	timeout := transferTimeout(staged.Size)
+	writeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	signed, _, err := s.sign(writeCtx, staged.Key, timeout+time.Minute, sas.BlobPermissions{Read: true})
+	if err != nil {
+		return etag, err
+	}
 	s.recordCall(telemetry.OpPutObject)
-	_, err = s.container.NewBlockBlobClient(key).UploadStream(writeCtx, source, &blockblob.UploadStreamOptions{
-		HTTPHeaders:      &blob.HTTPHeaders{BlobContentType: &mediaType},
-		Metadata:         map[string]*string{"sha256": &staged.SHA256},
-		AccessConditions: createOnly(),
+	_, err = target.UploadBlobFromURL(writeCtx, signed, &blockblob.UploadBlobFromURLOptions{
+		HTTPHeaders:                    headers,
+		Metadata:                       metadata,
+		AccessConditions:               createOnly(),
+		CopySourceBlobProperties:       ptr(false),
+		SourceModifiedAccessConditions: &blob.SourceModifiedAccessConditions{SourceIfMatch: etag},
 	})
 	return etag, err
 }

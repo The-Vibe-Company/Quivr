@@ -77,8 +77,8 @@ type BlobInfo struct {
 type Store interface {
 	Create(context.Context, string, string, Request, string, time.Time) (Meta, bool, error)
 	Get(context.Context, string, string) (Meta, error)
-	SetState(context.Context, string, string, string, string, string) error
-	SaveBlob(context.Context, string, string, string, string, int64, string) error
+	SetState(context.Context, string, string, string, string) (Meta, error)
+	SaveVerified(context.Context, string, string, string) (Meta, error)
 	Blob(context.Context, string, string) (Meta, error)
 }
 
@@ -162,6 +162,16 @@ func (s Service) Grant(ctx context.Context, org string, req Request) (Session, e
 
 // Confirm starts or observes checksum and size verification.
 func (s Service) Confirm(ctx context.Context, org, id string) (Session, error) {
+	return s.confirm(ctx, org, id, true)
+}
+
+// ConfirmGrant verifies a connector upload inline. The connector only needs
+// the durable outcome, so there is no separate verifying transition.
+func (s Service) ConfirmGrant(ctx context.Context, org, id string) (Session, error) {
+	return s.confirm(ctx, org, id, false)
+}
+
+func (s Service) confirm(ctx context.Context, org, id string, markVerifying bool) (Session, error) {
 	meta, err := s.Store.Get(ctx, org, id)
 	if err != nil {
 		return Session{}, err
@@ -170,45 +180,41 @@ func (s Service) Confirm(ctx context.Context, org, id string) (Session, error) {
 		return s.session(ctx, meta)
 	}
 	if meta.State == "expired" || s.now().After(meta.ExpiresAt) {
-		_ = s.Store.SetState(ctx, org, id, "expired", "", "upload_expired")
-		meta.State, meta.ErrorCode = "expired", "upload_expired"
-		return s.session(ctx, meta)
+		return s.setState(ctx, org, id, "expired", "upload_expired")
 	}
-	if err = s.Store.SetState(ctx, org, id, "verifying", "", ""); err != nil {
-		return Session{}, err
-	}
-	meta.State = "verifying"
-	err = s.Transfer.Verify(ctx, meta.ObjectKey, meta.SizeBytes, meta.SHA256, meta.MediaType)
-	// Reading storage follows the caller; settling the state does not. A
-	// caller cancelled mid-verification (a stopping worker) must not leave the
-	// session verifying, whose replay carries no upload URL. The bound starts
-	// after the read, however long a large object took.
-	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
-	defer cancel()
-	if err != nil {
-		if !errors.Is(err, ErrVerificationMismatch) {
-			// A temporary transfer-verification failure must stay confirmable, so
-			// the client can retry once storage recovers.
-			if err = s.Store.SetState(settle, org, id, "awaiting_upload", "", "verification_unavailable"); err != nil {
-				return Session{}, err
-			}
-			meta.State, meta.ErrorCode = "awaiting_upload", "verification_unavailable"
-			return s.session(settle, meta)
-		}
-		if err = s.Store.SetState(settle, org, id, "rejected", "", "verification_failed"); err != nil {
+	if markVerifying {
+		meta, err = s.Store.SetState(ctx, org, id, "verifying", "")
+		if err != nil {
 			return Session{}, err
 		}
-		meta.State, meta.ErrorCode = "rejected", "verification_failed"
-		return s.session(settle, meta)
+		if meta.State != "verifying" {
+			return s.session(ctx, meta)
+		}
+	}
+	err = s.Transfer.Verify(ctx, meta.ObjectKey, meta.SizeBytes, meta.SHA256, meta.MediaType)
+	// Settle even after a caller cancels, with a deadline measured from the
+	// end of the storage operation.
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+	switch {
+	case errors.Is(err, ErrVerificationMismatch):
+		return s.setState(settle, org, id, "rejected", "verification_failed")
+	case err != nil:
+		return s.setState(settle, org, id, "awaiting_upload", "verification_unavailable")
 	}
 	blobID := content.StableID("blob", org, meta.SHA256, meta.MediaType)
-	if err = s.Store.SaveBlob(settle, org, blobID, meta.ObjectKey, meta.SHA256, meta.SizeBytes, meta.MediaType); err != nil {
+	meta, err = s.Store.SaveVerified(settle, org, id, blobID)
+	if err != nil {
 		return Session{}, err
 	}
-	if err = s.Store.SetState(settle, org, id, "verified", blobID, ""); err != nil {
+	return s.session(settle, meta)
+}
+
+func (s Service) setState(ctx context.Context, org, id, state, code string) (Session, error) {
+	meta, err := s.Store.SetState(ctx, org, id, state, code)
+	if err != nil {
 		return Session{}, err
 	}
-	meta.State, meta.BlobID = "verified", blobID
 	return s.session(ctx, meta)
 }
 
@@ -219,8 +225,7 @@ func (s Service) Get(ctx context.Context, org, id string) (Session, error) {
 		return Session{}, err
 	}
 	if (meta.State == "awaiting_upload" || meta.State == "verifying") && s.now().After(meta.ExpiresAt) {
-		_ = s.Store.SetState(ctx, org, id, "expired", "", "upload_expired")
-		meta.State, meta.ErrorCode = "expired", "upload_expired"
+		return s.setState(ctx, org, id, "expired", "upload_expired")
 	}
 	return s.session(ctx, meta)
 }

@@ -96,9 +96,6 @@ func Run(t *testing.T, store Store, client *http.Client, stagingPrefix string) {
 		if err := store.Verify(ctx, key, blob.Size, blob.SHA256, mediaType); err != nil {
 			t.Fatal(err)
 		}
-		if stagingPrefix != "" {
-			assertMissing(t, ctx, store, stagingPrefix+key, data)
-		}
 		if err := store.Verify(ctx, key, blob.Size, corrupt.SHA256, mediaType); !errors.Is(err, uploads.ErrVerificationMismatch) {
 			t.Fatalf("wrong upload SHA-256 should fail verification, got %v", err)
 		}
@@ -112,7 +109,7 @@ func Run(t *testing.T, store Store, client *http.Client, stagingPrefix string) {
 	})
 
 	if stagingPrefix != "" {
-		t.Run("oversized staged upload is deleted", func(t *testing.T) {
+		t.Run("oversized staged upload cannot publish", func(t *testing.T) {
 			key := prefix + "uploads/too-large"
 			oversized := bytes.Repeat(data, 2)
 			digest := content.Hash(oversized)
@@ -131,7 +128,6 @@ func Run(t *testing.T, store Store, client *http.Client, stagingPrefix string) {
 			if err := store.Verify(ctx, key, blob.Size, digest, "text/plain"); !errors.Is(err, uploads.ErrVerificationMismatch) {
 				t.Fatalf("oversized body should fail verification, got %v", err)
 			}
-			assertMissing(t, ctx, store, stagingPrefix+key, oversized)
 			assertMissing(t, ctx, store, key, oversized)
 		})
 	}

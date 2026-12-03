@@ -19,37 +19,31 @@ func (s UploadStore) Create(ctx context.Context, org, id string, req uploads.Req
 	if err != nil {
 		return uploads.Meta{}, false, err
 	}
-	tag, err := s.Pool.Exec(ctx, `INSERT INTO uploads(organization,id,request_key,canonical_request,sha256,byte_length,media_type,object_key,expires_at) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING`, org, id, req.Key, canonical, req.SHA256, req.SizeBytes, req.MediaType, objectKey, expires)
-	if err != nil {
+	meta, err := s.scanUpload(s.Pool.QueryRow(ctx, `INSERT INTO uploads(organization,id,request_key,canonical_request,sha256,byte_length,media_type,object_key,expires_at)
+		VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT DO NOTHING RETURNING `+uploadColumns,
+		org, id, req.Key, canonical, req.SHA256, req.SizeBytes, req.MediaType, objectKey, expires))
+	if !errors.Is(err, uploads.ErrNotFound) {
+		return meta, err == nil, err
+	}
+	var previous []byte
+	if err = s.Pool.QueryRow(ctx, `SELECT canonical_request FROM uploads WHERE organization=$1 AND request_key=$2`, org, req.Key).Scan(&previous); err != nil {
 		return uploads.Meta{}, false, err
 	}
-	existing, err := s.Get(ctx, org, id)
-	if err != nil {
-		return uploads.Meta{}, false, err
+	if !bytes.Equal(previous, canonical) {
+		return uploads.Meta{}, false, uploads.ErrConflict
 	}
-	if tag.RowsAffected() == 0 {
-		var previous []byte
-		if err = s.Pool.QueryRow(ctx, `SELECT canonical_request FROM uploads WHERE organization=$1 AND request_key=$2`, org, req.Key).Scan(&previous); err != nil {
-			return uploads.Meta{}, false, err
-		}
-		if !bytes.Equal(previous, canonical) {
-			return uploads.Meta{}, false, uploads.ErrConflict
-		}
-		existing, err = s.getByRequestKey(ctx, org, req.Key)
-		if err != nil {
-			return uploads.Meta{}, false, err
-		}
-		return existing, false, nil
-	}
-	return existing, true, nil
+	meta, err = s.getByRequestKey(ctx, org, req.Key)
+	return meta, false, err
 }
 
+const uploadColumns = "id,state,sha256,byte_length,media_type,object_key,coalesce(blob_id,''),error_code,expires_at"
+
 func (s UploadStore) getByRequestKey(ctx context.Context, org, key string) (uploads.Meta, error) {
-	return s.scanUpload(s.Pool.QueryRow(ctx, `SELECT id,state,sha256,byte_length,media_type,object_key,coalesce(blob_id,''),error_code,expires_at FROM uploads WHERE organization=$1 AND request_key=$2`, org, key))
+	return s.scanUpload(s.Pool.QueryRow(ctx, `SELECT `+uploadColumns+` FROM uploads WHERE organization=$1 AND request_key=$2`, org, key))
 }
 
 func (s UploadStore) Get(ctx context.Context, org, id string) (uploads.Meta, error) {
-	return s.scanUpload(s.Pool.QueryRow(ctx, `SELECT id,state,sha256,byte_length,media_type,object_key,coalesce(blob_id,''),error_code,expires_at FROM uploads WHERE organization=$1 AND id=$2`, org, id))
+	return s.scanUpload(s.Pool.QueryRow(ctx, `SELECT `+uploadColumns+` FROM uploads WHERE organization=$1 AND id=$2`, org, id))
 }
 
 func (s UploadStore) scanUpload(row pgx.Row) (uploads.Meta, error) {
@@ -63,14 +57,43 @@ func (s UploadStore) scanUpload(row pgx.Row) (uploads.Meta, error) {
 
 // SetState never leaves a terminal state: a slower concurrent Confirm, or one
 // whose caller was cancelled, cannot turn a verified session back.
-func (s UploadStore) SetState(ctx context.Context, org, id, state, blobID, code string) error {
-	_, err := s.Pool.Exec(ctx, `UPDATE uploads SET state=$3,blob_id=nullif($4,''),error_code=$5 WHERE organization=$1 AND id=$2 AND state NOT IN ('verified','rejected')`, org, id, state, blobID, code)
-	return err
+func (s UploadStore) SetState(ctx context.Context, org, id, state, code string) (uploads.Meta, error) {
+	meta, err := s.scanUpload(s.Pool.QueryRow(ctx, `UPDATE uploads SET state=$3,error_code=$4
+		WHERE organization=$1 AND id=$2 AND state NOT IN ('verified','rejected') RETURNING `+uploadColumns, org, id, state, code))
+	if errors.Is(err, uploads.ErrNotFound) {
+		return s.Get(ctx, org, id)
+	}
+	return meta, err
 }
 
-func (s UploadStore) SaveBlob(ctx context.Context, org, id, objectKey, sha256 string, size int64, mediaType string) error {
-	_, err := s.Pool.Exec(ctx, `INSERT INTO verified_blobs(organization,blob_id,object_key,sha256,byte_length,media_type) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING`, org, id, objectKey, sha256, size, mediaType)
-	return err
+// SaveVerified publishes the Blob and settles its session in one commit. Lock
+// the session before publishing so a rejected session cannot publish a Blob.
+// If a different session won the Blob identity, keep its original object key.
+func (s UploadStore) SaveVerified(ctx context.Context, org, id, blobID string) (uploads.Meta, error) {
+	meta, err := s.scanUpload(s.Pool.QueryRow(ctx, `
+		WITH pending AS (
+			SELECT object_key,sha256,byte_length,media_type FROM uploads
+			WHERE organization=$1 AND id=$2 AND state NOT IN ('verified','rejected')
+			FOR UPDATE
+		), published AS (
+			INSERT INTO verified_blobs(organization,blob_id,object_key,sha256,byte_length,media_type)
+			SELECT $1,$3,object_key,sha256,byte_length,media_type FROM pending
+			ON CONFLICT (organization,blob_id) DO UPDATE SET blob_id=EXCLUDED.blob_id
+			WHERE (verified_blobs.sha256,verified_blobs.byte_length,verified_blobs.media_type) =
+			      (EXCLUDED.sha256,EXCLUDED.byte_length,EXCLUDED.media_type)
+			RETURNING blob_id
+		)
+		UPDATE uploads SET state='verified',blob_id=$3,error_code=''
+		WHERE organization=$1 AND id=$2 AND EXISTS (SELECT 1 FROM published)
+		RETURNING `+uploadColumns, org, id, blobID))
+	if !errors.Is(err, uploads.ErrNotFound) {
+		return meta, err
+	}
+	meta, err = s.Get(ctx, org, id)
+	if err == nil && meta.State != "verified" && meta.State != "rejected" {
+		return uploads.Meta{}, uploads.ErrConflict
+	}
+	return meta, err
 }
 
 func (s UploadStore) Blob(ctx context.Context, org, id string) (uploads.Meta, error) {

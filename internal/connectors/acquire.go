@@ -56,7 +56,7 @@ const DefaultSoftRunLimit = 2 * time.Minute
 // Blob when one with the same identity exists, and uploads nothing.
 type BlobGrants interface {
 	Grant(ctx context.Context, org string, req uploads.Request) (uploads.Session, error)
-	Confirm(ctx context.Context, org, id string) (uploads.Session, error)
+	ConfirmGrant(ctx context.Context, org, id string) (uploads.Session, error)
 }
 
 // ReceiptChecker reports whether an ingestion idempotency key already has a
@@ -792,7 +792,7 @@ func (a Acquirer) transfer(ctx context.Context, ex AttachmentExchanger, maxBytes
 			}
 		}
 		done = a.measure(timing, stageVerify)
-		verified, err := a.Blobs.Confirm(ctx, req.Organization, session.ID)
+		verified, err := a.Blobs.ConfirmGrant(ctx, req.Organization, session.ID)
 		done()
 		switch {
 		case err != nil:
