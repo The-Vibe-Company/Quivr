@@ -16,6 +16,7 @@ func TestDependencyMetricsKeepDeclaredSeriesOnly(t *testing.T) {
 	m.Add(2, telemetry.DependencyWeaviate, telemetry.ProtocolGRPC, telemetry.OpWrite)
 	m.Record(telemetry.DependencyS3, telemetry.ProtocolHTTP, telemetry.OpGetObject)
 	m.Record(telemetry.DependencyS3, telemetry.ProtocolHTTP, telemetry.OpPutObject)
+	m.Record(telemetry.DependencyAzureBlob, telemetry.ProtocolHTTP, telemetry.OpHeadObject)
 	m.Record(telemetry.DependencyPostgres, telemetry.ProtocolWire, telemetry.OpQuery)
 	m.Add(3, telemetry.DependencyPostgres, telemetry.ProtocolWire, telemetry.OpBatchQuery)
 	// Undeclared tuples (e.g. arbitrary paths or tenant IDs) are dropped.
@@ -37,6 +38,7 @@ func TestDependencyMetricsKeepDeclaredSeriesOnly(t *testing.T) {
 		`quivr_dependency_calls_total{dependency="weaviate",protocol="grpc",operation="write"} 2`,
 		`quivr_dependency_calls_total{dependency="s3",protocol="http",operation="get_object"} 1`,
 		`quivr_dependency_calls_total{dependency="s3",protocol="http",operation="put_object"} 1`,
+		`quivr_dependency_calls_total{dependency="azureblob",protocol="http",operation="head_object"} 1`,
 		`quivr_dependency_calls_total{dependency="postgres",protocol="wire",operation="query"} 1`,
 		`quivr_dependency_calls_total{dependency="postgres",protocol="wire",operation="batch"} 0`,
 		`quivr_dependency_calls_total{dependency="postgres",protocol="wire",operation="batch_query"} 3`,

@@ -108,6 +108,56 @@ func Run(t *testing.T, store Store, client *http.Client, stagingPrefix string) {
 		}
 	})
 
+	if stagingPrefix != "" {
+		t.Run("oversized staged upload is removed before it can publish", func(t *testing.T) {
+			key := prefix + "uploads/oversized"
+			stagedKey := stagingPrefix + key
+			oversized := bytes.Repeat(data, 2)
+			digest := content.Hash(oversized)
+			url, headers, err := store.PresignPut(ctx, key, blob.Size, digest, "text/plain", time.Minute)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if err := store.Delete(context.Background(), stagedKey); err != nil {
+					t.Error(err)
+				}
+			})
+			if code := Request(t, ctx, client, http.MethodPut, url, headers, oversized, "", nil); code/100 != 2 {
+				t.Fatalf("oversized staging PUT returned HTTP %d", code)
+			}
+			if err := store.Verify(ctx, key, blob.Size, digest, "text/plain"); !errors.Is(err, uploads.ErrVerificationMismatch) {
+				t.Fatalf("oversized body should fail verification, got %v", err)
+			}
+
+			// Observe asynchronous cleanup while the test fixture still owns
+			// staging. Cleanup registered above only runs after this assertion.
+			ticker := time.NewTicker(10 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				keys, err := store.ListPrefix(ctx, stagedKey)
+				if err != nil {
+					t.Fatalf("listing staging before cleanup: %v", err)
+				}
+				if !slices.Contains(keys, stagedKey) {
+					break
+				}
+				select {
+				case <-ticker.C:
+				case <-ctx.Done():
+					t.Fatal("staging still exists after size-mismatch verification")
+				}
+			}
+			body, err := store.OpenVerified(ctx, content.Blob{Key: key, Size: int64(len(oversized)), SHA256: digest})
+			if body != nil {
+				body.Close()
+			}
+			if !errors.Is(err, content.ErrArtifactMissing) {
+				t.Fatalf("size mismatch published a destination: %v", err)
+			}
+		})
+	}
+
 	if err := store.Delete(ctx, blob.Key); err != nil {
 		t.Fatal(err)
 	}

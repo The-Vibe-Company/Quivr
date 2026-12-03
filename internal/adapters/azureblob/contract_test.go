@@ -116,20 +116,6 @@ func TestAzuriteObjectStorage(t *testing.T) {
 			}
 			awaitDelete()
 			stage(data)
-			if err := verifier.Verify(ctx, key, size-1, digest, "text/plain"); !errors.Is(err, uploads.ErrVerificationMismatch) {
-				t.Fatalf("oversized staged body verified: %v", err)
-			}
-			awaitDelete()
-			for _, object := range []string{stagingPrefix + key, key} {
-				body, err := store.OpenVerified(ctx, content.Blob{Key: object, Size: size, SHA256: digest})
-				if body != nil {
-					body.Close()
-				}
-				if !errors.Is(err, content.ErrArtifactMissing) {
-					t.Fatalf("size mismatch left %s accessible after cleanup: %v", object, err)
-				}
-			}
-			stage(data)
 			if err := verifier.Verify(ctx, key, size, content.Hash([]byte("wrong bytes")), "text/plain"); !errors.Is(err, uploads.ErrVerificationMismatch) {
 				t.Fatalf("wrong staged checksum verified: %v", err)
 			}

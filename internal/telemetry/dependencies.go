@@ -65,6 +65,7 @@ func NewDependencyMetrics() *DependencyMetrics {
 		{DependencyS3, ProtocolHTTP, OpListObjects},
 		{DependencyAzureBlob, ProtocolHTTP, OpGetObject},
 		{DependencyAzureBlob, ProtocolHTTP, OpPutObject},
+		{DependencyAzureBlob, ProtocolHTTP, OpHeadObject},
 		{DependencyAzureBlob, ProtocolHTTP, OpBucket},
 		{DependencyAzureBlob, ProtocolHTTP, OpDelete},
 		{DependencyAzureBlob, ProtocolHTTP, OpListObjects},
