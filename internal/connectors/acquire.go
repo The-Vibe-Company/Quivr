@@ -802,12 +802,12 @@ func (a Acquirer) transfer(ctx context.Context, ex AttachmentExchanger, maxBytes
 		verified, err := a.Blobs.ConfirmGrant(ctx, req.Organization, session.ID)
 		done()
 		switch {
-		case err == nil && verified.State == "verified":
+		case err != nil:
+			return "", 0, nil, err
+		case verified.State == "verified":
 			return verified.BlobID, d.SizeBytes, nil, nil
 		case uploadErr != nil:
 			return "", 0, nil, uploadErr
-		case err != nil:
-			return "", 0, nil, err
 		case verified.State == "rejected":
 			// Storage holds other bytes than the grant allowed: nothing from
 			// this upload is used, and the checkpoint does not move.

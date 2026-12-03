@@ -286,7 +286,7 @@ func TestAnInterruptedVerificationReusesStagedBytes(t *testing.T) {
 		attempts        int
 	}{
 		{name: "legacy verifying", legacyVerifying: true, attempts: 1},
-		{name: "awaiting upload", attempts: 2},
+		{name: "awaiting upload", attempts: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			item := mailItem("sha256:r1")
@@ -295,10 +295,20 @@ func TestAnInterruptedVerificationReusesStagedBytes(t *testing.T) {
 			src.createOnly = true
 			src.storage.interrupt = 1
 			src.storage.legacyVerifying = tc.legacyVerifying
-			// The same run sequence twice: the activity retry after the restart.
-			for range 2 {
+			runsCount := 2
+			if !tc.legacyVerifying {
+				src.storage.interrupt = 2
+				runsCount = 3
+			}
+			// Repeat the run sequence as on an activity retry after restart.
+			for i := range runsCount {
 				if err := a.Run(context.Background(), "org_a", "connector_1", 3); err != nil {
 					t.Fatal(err)
+				}
+				if i < runsCount-1 {
+					if last := runs.finished[len(runs.finished)-1]; last == nil || last.Class != ClassTransient || len(runs.checkpoints) != 0 {
+						t.Fatalf("interrupted verification must stay retryable before a checkpoint: %+v, checkpoints %v", last, runs.checkpoints)
+					}
 				}
 			}
 			if last := runs.finished[len(runs.finished)-1]; src.uploads != tc.attempts || len(ingest.accepted) != 1 || last != nil {
