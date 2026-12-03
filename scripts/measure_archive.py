@@ -611,6 +611,7 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
     samples = []
     search_latencies = []
     search_errors = 0
+    search_term = "Synthetic" if args.fixture == "corrections" else "Harbourlight"
     expected = fixture["members_total"]
     expected_records = fixture["expected"]["unique_records"]
     expected_commands = fixture["expected"]["unique_commands"]
@@ -622,7 +623,7 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
             if args.search_probe and seen_searchable and accepted_at is None:
                 search_started = time.monotonic()
                 try:
-                    api("POST", "/v0/search", {"query": "Harbourlight", "corpus_ids": [corpus],
+                    api("POST", "/v0/search", {"query": search_term, "corpus_ids": [corpus],
                                                "mode": "lexical", "limit": 10})
                 except RuntimeError:
                     search_errors += 1

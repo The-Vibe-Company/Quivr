@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/rand"
@@ -176,6 +177,10 @@ func TestParallelArchiveWindowReplaysAndResumes(t *testing.T) {
 	}
 	original := NewArchiveConnector()
 	t.Cleanup(original.Close)
+	malformed := json.RawMessage(`{"after":"inbox/a.tar.gz","archives":[]}`)
+	if page, err := original.Fetch(ctx, fetchRequest(t, srv.URL, malformed, settings)); err == nil || page != nil {
+		t.Fatalf("unversioned parallel cursor returned a page: %+v, %v", page, err)
+	}
 	first := fetch(original, nil, "A:10", "A:15", "A:5")
 	if first.SubmissionConcurrency != 16 || !first.AllowRepeatedRecordKeys {
 		t.Fatalf("merged page did not preserve per-key ordering and parallel submissions: %+v", first)
@@ -342,6 +347,47 @@ func TestArchivePagesReplayAndResumeAfterLostCache(t *testing.T) {
 				t.Fatalf("resumed page: %+v", resumed)
 			}
 		})
+	}
+}
+
+func TestParallelArchiveFailureCancelsSiblingRead(t *testing.T) {
+	data := syntheticTar(t, "A-1.xml")
+	srv := objectSetServer(t, map[string][]byte{"inbox/a.tar.gz": data, "inbox/b.tar.gz": data})
+	started := make(chan struct{})
+	canceled := make(chan struct{})
+	handler := srv.Config.Handler
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && r.URL.Path == "/archive/inbox/b.tar.gz":
+			close(started)
+			<-r.Context().Done()
+			close(canceled)
+		case r.Method == http.MethodHead && r.URL.Path == "/archive/inbox/a.tar.gz":
+			select {
+			case <-started:
+				w.WriteHeader(http.StatusPreconditionFailed)
+			case <-r.Context().Done():
+			}
+		default:
+			handler.ServeHTTP(w, r)
+		}
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	source := NewArchiveConnector()
+	t.Cleanup(source.Close)
+	page, err := source.Fetch(ctx, fetchRequest(t, srv.URL, nil, `,"archive_concurrency":2,"source_position_pattern":"-([0-9]+)"`))
+	var sourceErr *quivrplugin.Error
+	if page != nil || !errors.As(err, &sourceErr) || sourceErr.Code != "archive_changed" {
+		t.Fatalf("wanted the triggering source error and no checkpoint, got %+v and %v", page, err)
+	}
+	select {
+	case <-canceled:
+		if ctx.Err() != nil {
+			t.Fatalf("sibling read waited for the request deadline: %v", ctx.Err())
+		}
+	case <-ctx.Done():
+		t.Fatal("sibling read was not canceled")
 	}
 }
 

@@ -67,34 +67,36 @@ func (a *ArchiveConnector) fetchParallel(ctx context.Context, req *quivrplugin.F
 		}
 	}
 
-	type result struct {
-		page *archivePage
-		err  error
-	}
-	results := make([]result, len(state.Archives))
+	readCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	results := make([]*archivePage, len(state.Archives))
 	var streams sync.WaitGroup
 	for i, cp := range state.Archives {
 		if cp.Complete {
 			continue
 		}
 		streams.Go(func() {
-			page, err := a.fetchPage(ctx, store, key, cp, false)
-			results[i] = result{page: page, err: err}
+			page, err := a.fetchPage(readCtx, store, key, cp, false)
+			if err != nil {
+				cancel(err)
+				return
+			}
+			results[i] = page
 		})
 	}
 	streams.Wait()
+	if err := context.Cause(readCtx); err != nil {
+		return nil, err
+	}
 
 	page := &quivrplugin.Page{More: len(state.Archives) > 0, AllowRepeatedRecordKeys: true}
 	var detail []map[string]any
 	var pageBytes int64
 	active := 0
 	complete := true
-	for i, result := range results {
-		if result.err != nil {
-			return nil, result.err
-		}
+	for i, part := range results {
 		cp := state.Archives[i]
-		if part := result.page; part != nil {
+		if part != nil {
 			next := part.end
 			state.MembersDone += next.ArchiveMembersDone - cp.ArchiveMembersDone
 			state.Archives[i] = next

@@ -17,9 +17,6 @@ import (
 )
 
 type checkpoint struct {
-	// Set only by the parallel format. Recognize it when rejecting a downgrade
-	// to serial mode so the connector cannot silently restart from the prefix.
-	ParallelVersion    int    `json:"parallel_version,omitempty"`
 	Archive            string `json:"archive"`
 	ETag               string `json:"etag"`
 	ObjectSize         int64  `json:"object_size"`
@@ -134,14 +131,22 @@ func (a *ArchiveConnector) Close() {
 }
 func cpJSON(cp checkpoint) string { b, _ := json.Marshal(cp); return string(b) }
 func decodeCheckpoint(req *quivrplugin.FetchRequest, c archiveConfig) (checkpoint, error) {
-	var cp checkpoint
-	if req.DecodeCheckpoint(&cp) != nil || !validCheckpoint(cp, c) {
-		return cp, quivrplugin.SourceError("invalid_checkpoint", "archive checkpoint is invalid")
+	var serial struct {
+		checkpoint
+		ParallelVersion json.RawMessage `json:"parallel_version"`
+		After           json.RawMessage `json:"after"`
+		Archives        json.RawMessage `json:"archives"`
 	}
-	return cp, nil
+	// Parallel fields require a recognized version. Treating one as a serial
+	// cursor would lose the completed prefix and all active offsets.
+	if req.DecodeCheckpoint(&serial) != nil || serial.ParallelVersion != nil ||
+		serial.After != nil || serial.Archives != nil || !validCheckpoint(serial.checkpoint, c) {
+		return checkpoint{}, quivrplugin.SourceError("invalid_checkpoint", "archive checkpoint is invalid")
+	}
+	return serial.checkpoint, nil
 }
 func validCheckpoint(cp checkpoint, c archiveConfig) bool {
-	return cp.ParallelVersion == 0 && cp.MemberOffset >= 0 && cp.MembersDone >= 0 && cp.ArchiveMembersDone >= 0 && cp.ObjectSize >= 0 &&
+	return cp.MemberOffset >= 0 && cp.MembersDone >= 0 && cp.ArchiveMembersDone >= 0 && cp.ObjectSize >= 0 &&
 		(cp.Archive == "" || validArchiveKey(cp.Archive, c) && cp.ETag != "")
 }
 

@@ -15,8 +15,9 @@ must sort after the completed key; create a separate Connector Instance to
 import an earlier range.
 
 A live gzip stream and at most 64 MiB of matching member bytes per page are
-cached in serial mode. Parallel mode divides the page's byte budget between
-streams, with a 25 MiB floor per stream to fit the largest supported member.
+cached in serial mode. The per-stream limit is the larger of 25 MiB and
+64 MiB divided by `archive_concurrency`. With two, three or four streams the
+combined page can cache up to 64 MiB, 75 MiB or 100 MiB, respectively.
 A pending member can add at most 25 MiB per stream. Eight stream slots bound the
 process cache; idle entries expire after 15 minutes. Restarting discards this
 cache and scans the pinned compressed archive to the checkpoint once. A cache

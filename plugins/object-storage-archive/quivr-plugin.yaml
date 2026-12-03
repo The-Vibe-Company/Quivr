@@ -19,6 +19,13 @@ contributions:
               archive_concurrency: {minimum: 2}
           then:
             required: [source_position_pattern]
+          allOf:
+            - if: {required: [archive_concurrency], properties: {archive_concurrency: {const: 2}}}
+              then: {properties: {batch_size: {maximum: 500}}}
+            - if: {required: [archive_concurrency], properties: {archive_concurrency: {const: 3}}}
+              then: {properties: {batch_size: {maximum: 333}}}
+            - if: {required: [archive_concurrency], properties: {archive_concurrency: {const: 4}}}
+              then: {properties: {batch_size: {maximum: 250}}}
           properties:
             bucket: {type: string, minLength: 1, maxLength: 255, title: Bucket}
             prefix: {type: string, maxLength: 512, title: Object prefix}
