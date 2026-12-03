@@ -95,7 +95,9 @@ func MeasureDerive(ctx context.Context, op DeriveOperation) func() {
 }
 
 // RecordEmbeddingTiming accepts only bounded numeric metadata from a plugin.
-// Older plugins and canceled HTTP responses may supply no trailer.
+// The fields are version 1, admission microseconds, HTTP microseconds, batch
+// hold microseconds, and maximum batch size. Each valid trailer contributes
+// one timed response. Older plugins and canceled HTTP responses may omit it.
 func (d *DeriveTiming) RecordEmbeddingTiming(value string) {
 	if value == "" || len(value) > 100 {
 		return
@@ -113,7 +115,8 @@ func (d *DeriveTiming) RecordEmbeddingTiming(value string) {
 		return
 	}
 	d.mu.Lock()
-	for i := range 4 {
+	d.provider[0]++
+	for i := 1; i < 4; i++ {
 		d.provider[i] += data[i]
 	}
 	d.provider[4] = max(d.provider[4], data[4])

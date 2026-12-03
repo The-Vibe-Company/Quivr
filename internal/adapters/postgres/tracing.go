@@ -86,7 +86,19 @@ func (t queryTracer) TraceQueryStart(ctx context.Context, conn *pgx.Conn, data p
 
 func (queryTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryEndData) {
 	if start, ok := ctx.Value(deriveQueryKey{}).(deriveQueryTiming); ok {
-		telemetry.DeriveTimingFrom(ctx).RecordSQL(start.op, time.Since(start.start), start.pid)
+		op := start.op
+		// For a successful CTE, PostgreSQL reports the outer command in
+		// its tag. Keep an unknown command unclassified on failure.
+		if op == telemetry.DeriveSQLOther {
+			tag := data.CommandTag
+			switch {
+			case tag.Select():
+				op = telemetry.DeriveSQLRead
+			case tag.Insert(), tag.Update(), tag.Delete(), strings.HasPrefix(tag.String(), "MERGE "):
+				op = telemetry.DeriveSQLWrite
+			}
+		}
+		telemetry.DeriveTimingFrom(ctx).RecordSQL(op, time.Since(start.start), start.pid)
 	}
 	if span, ok := ctx.Value(querySpanKey{}).(trace.Span); ok {
 		telemetry.Fail(span, data.Err)

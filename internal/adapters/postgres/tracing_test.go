@@ -9,6 +9,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -78,6 +79,13 @@ func TestDeriveTimingGroupsPGXWork(t *testing.T) {
 		q = query.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: sql})
 		query.TraceQueryEnd(q, nil, pgx.TraceQueryEndData{})
 	}
+	for sql, tag := range map[string]string{
+		"WITH item AS (SELECT 1 AS id) SELECT id FROM item":                     "SELECT 1",
+		"WITH item AS (SELECT 1 AS id) INSERT INTO records SELECT id FROM item": "INSERT 0 1",
+	} {
+		q = query.TraceQueryStart(ctx, nil, pgx.TraceQueryStartData{SQL: sql})
+		query.TraceQueryEnd(q, nil, pgx.TraceQueryEndData{CommandTag: pgconn.NewCommandTag(tag)})
+	}
 	for _, lock := range []string{"SELECT id FROM records FOR UPDATE", "SELECT pg_try_advisory_xact_lock($1)"} {
 		b := &pgx.Batch{}
 		b.Queue("SELECT 1")
@@ -92,9 +100,9 @@ func TestDeriveTimingGroupsPGXWork(t *testing.T) {
 	if err := json.Unmarshal([]byte(logs.String()), &event); err != nil {
 		t.Fatal(err)
 	}
-	for _, group := range []string{"pool_acquire", "sql_read", "sql_advisory_lock", "sql_commit"} {
-		if got := event.Substeps[group].Count; got != 1 {
-			t.Errorf("%s count = %d, want 1: %s", group, got, &logs)
+	for group, want := range map[string]int{"pool_acquire": 1, "sql_read": 2, "sql_write": 1, "sql_advisory_lock": 1, "sql_commit": 1} {
+		if got := event.Substeps[group].Count; got != want {
+			t.Errorf("%s count = %d, want %d: %s", group, got, want, &logs)
 		}
 	}
 	if got := event.Substeps["sql_batch_with_lock"].Count; got != 2 {
