@@ -613,7 +613,7 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
     samples = []
     search_latencies = []
     search_errors = 0
-    search_term = "Synthetic" if args.fixture == "corrections" else "Harbourlight"
+    search_term = {"corrections": "Synthetic", "newsml": "ferry"}.get(args.fixture, "Harbourlight")
     expected = fixture["members_total"]
     expected_records = fixture["expected"]["unique_records"]
     expected_commands = fixture["expected"]["unique_commands"]
