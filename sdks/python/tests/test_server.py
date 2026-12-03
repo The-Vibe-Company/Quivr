@@ -155,6 +155,12 @@ class ErrorMapping(Base):
 
     def test_response_over_the_declared_limit(self):
         self.assertEnvelope(self.invoke(configuration={"mode": "large"}), 500, "response_too_large", False)
+        self.plugin = make_plugin(normalizer_response_limit_error=TerminalError(
+            "source_too_large", "Submit a smaller source",
+        ))
+        reply = self.invoke(configuration={"mode": "large"})
+        self.assertEnvelope(reply, 422, "source_too_large", False)
+        self.assertEqual(reply.body["message"], "Submit a smaller source")
 
     def test_invalid_request_body(self):
         self.assertEnvelope(self.plugin.handle("POST", "/v0/contributions/normalizer", b"{"), 400, "invalid_request", False)

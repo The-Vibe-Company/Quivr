@@ -496,6 +496,7 @@ def _find_plugins(items: list[dict], operation: str | None = None, prefix: str |
 def _stage_evidence(report: dict, worker: dict, provider: dict | None) -> dict:
     after = report["rollups"]["delta"]
     times = report["finish_times_seconds"]
+    newsml = report["workload"]["fixture"] == "newsml"
     return {
         "acquisition": {
             "members": report["members"],
@@ -505,7 +506,8 @@ def _stage_evidence(report: dict, worker: dict, provider: dict | None) -> dict:
             "timing_basis": "client wall clock from connector submission to all record.accepted events and source checkpoint completion",
         },
         "normalization/materialization": {
-            "normalization": "built-in text/plain normalization; no external normalization plugin call is timed",
+            "normalization": "external NewsML-G2 normalizer" if newsml else "built-in text/plain normalization",
+            "plugin_rollups": _find_plugins(after["plugins"], prefix="newsml-g2"),
             "materialized_records": report["materialized_records"],
             "finish_seconds": times["materialized"],
             "step_rollups": _find_steps(after["steps"], "materialized"),
@@ -914,8 +916,8 @@ def _arguments(argv=None):
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--concurrency", type=int, default=None,
                         help="Explicit 1..32 override; omitted uses the plugin default (32 with --hosted-fake)")
-    parser.add_argument("--fixture", choices=("simple", "corrections"), default="simple",
-                        help="simple: items plus three revisions; corrections: items total across 31 keys, including replay and older position")
+    parser.add_argument("--fixture", choices=("simple", "corrections", "newsml"), default="simple",
+                        help="simple: items plus three revisions; corrections: ordered revisions across 31 keys; newsml: NewsML-G2 items")
     parser.add_argument("--source-marker", help="Fixed payload seed for identical bytes on isolated before/after stacks")
     parser.add_argument("--timeout", type=int, default=None)
     parser.add_argument("--provider-latency-ms", type=int, default=500)

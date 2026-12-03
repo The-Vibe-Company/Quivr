@@ -21,8 +21,8 @@ DATA = Path(__file__).resolve().parent / "data"
 MANIFEST = DATA / "quivr-plugin.yaml"
 
 
-def make_plugin() -> Plugin:
-    plugin = Plugin(MANIFEST)
+def make_plugin(**options) -> Plugin:
+    plugin = Plugin(MANIFEST, **options)
 
     @plugin.normalizer
     def normalize(invocation: Invocation):
