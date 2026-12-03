@@ -2,93 +2,174 @@ package postgres
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
 	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 	"github.com/jackc/pgx/v5"
 )
 
-// acceptFirstRevision writes a new Record's reservation, receipt, dispatch
-// intent, both journal facts, and queue observations in a single batch round
-// trip inside the caller's transaction. The routing and claim fences precede
-// canonical writes; the legacy journal fence follows them so organization_journals
-// FOR UPDATE is never held across canonical inserts or taken out of order.
-// If a concurrent writer raced and created the Record or Receipt first, created
-// is false and the caller rolls back this transaction before falling through.
-func acceptFirstRevision(ctx context.Context, tx pgx.Tx, org string, c content.Command, canonical []byte, requestDigest [32]byte, recordID, receiptID, slot, digest string, retainDetail bool) (bool, error) {
-	versionID := content.StableID("version", org, recordID, slot)
-	pending := eventInput{Organization: org, CorpusID: c.Source.CorpusID, Kind: "receipt.pending", Resource: "receipt", ResourceID: receiptID}
-	accepted := eventInput{Organization: org, CorpusID: c.Source.CorpusID, Kind: "record.accepted", Resource: "record", ResourceID: recordID, MutationID: receiptID}
-	pendingEventID := eventID(pending)
-	acceptedEventID := eventID(accepted)
+// firstRevision carries the same canonical values for single and batched writes.
+type firstRevision struct {
+	RecordID    string          `json:"record_id"`
+	ReceiptID   string          `json:"receipt_id"`
+	CorpusID    string          `json:"corpus_id"`
+	Namespace   string          `json:"namespace"`
+	RecordKey   string          `json:"record_key"`
+	Position    string          `json:"position"`
+	VersionID   string          `json:"version_id"`
+	Slot        string          `json:"slot"`
+	Digest      string          `json:"digest"`
+	Request     []byte          `json:"request"`
+	Title       string          `json:"title"`
+	MediaType   string          `json:"media_type"`
+	Key         string          `json:"request_key"`
+	Receipt     json.RawMessage `json:"receipt"`
+	RequestHash []byte          `json:"request_hash"`
+	Execution   json.RawMessage `json:"execution"`
+	ConnectorID string          `json:"connector_id"`
+	ACL         []string        `json:"acl"`
+}
+
+func makeFirstRevision(org string, c content.Command, canonical []byte, requestDigest [32]byte, recordID, receiptID, slot, digest string, retainDetail bool) firstRevision {
 	requestCopy, receiptCommand, execution := importRequestStorage(canonical, retainDetail)
+	return firstRevision{
+		RecordID: recordID, ReceiptID: receiptID, CorpusID: c.Source.CorpusID,
+		Namespace: c.Source.Namespace, RecordKey: c.Source.RecordKey, Position: c.Position,
+		VersionID: content.StableID("version", org, recordID, slot), Slot: slot, Digest: digest,
+		Request: requestCopy, Title: content.Title(c), MediaType: c.SourceMediaType, Key: c.Key,
+		Receipt: receiptCommand, RequestHash: requestDigest[:], Execution: execution,
+		ConnectorID: c.ConnectorInstanceID, ACL: c.ACL,
+	}
+}
+
+// AcceptFirstRevisions tries one transaction for independent first revisions.
+// A nil result requests the normal acceptance path for an existing identity,
+// replay or race. No speculative writes survive that fallback.
+func (s SubmissionStore) AcceptFirstRevisions(ctx context.Context, scope corpus.Scope, commands []content.Command) ([]content.Receipt, error) {
+	if len(commands) < 2 || len(commands) > content.MaxTrustedAcceptBatch {
+		return nil, nil
+	}
+	if _, enforced := visibility.Principals(ctx); enforced || database(ctx, s.Pool) != s.Pool {
+		return nil, nil
+	}
+	org := scope.Organization
+	revisions := make([]firstRevision, 0, len(commands))
+	receipts := make([]content.Receipt, 0, len(commands))
+	records, keys := make(map[string]bool, len(commands)), make(map[string]bool, len(commands))
+	for _, c := range commands {
+		recordID := content.StableID("record", org, c.Source.CorpusID, c.Source.Namespace, c.Source.RecordKey)
+		if !scope.Contains(c.Source.CorpusID) || records[recordID] || keys[c.Key] {
+			return nil, nil
+		}
+		records[recordID], keys[c.Key] = true, true
+		receiptID := content.StableID("receipt", org, "ingestion", c.Key)
+		canonical, err := json.Marshal(c)
+		if err != nil {
+			return nil, err
+		}
+		digest := content.Digest(c)
+		slot := "digest:" + digest
+		if c.Revision != "" {
+			slot = "revision:" + c.Revision
+		}
+		revisions = append(revisions, makeFirstRevision(org, c, canonical, sha256.Sum256(canonical), recordID, receiptID, slot, digest, s.RetainImportAuditDetail))
+		receipts = append(receipts, pendingReceipt(receiptID, recordID, c.Source, true))
+	}
+	var created bool
+	err := retryJournalWriteWithLimit(ctx, "AcceptFirstRevisions", acceptJournalRetryMaxAttempts, func(ctx context.Context) error {
+		tx, err := s.Pool.Begin(ctx)
+		if err != nil {
+			return err
+		}
+		defer rollbackTx(ctx, tx)
+		created, err = acceptFirstRevisions(ctx, tx, org, revisions)
+		if err != nil || !created {
+			return err
+		}
+		return tx.Commit(ctx)
+	})
+	if err != nil || !created {
+		return nil, err
+	}
+	return receipts, nil
+}
+
+// acceptFirstRevisions writes reservations, receipts, dispatch intents, journal
+// facts and queue observations together. The journal fence follows canonical
+// writes. The caller must roll back when any entry failed to create a receipt.
+func acceptFirstRevisions(ctx context.Context, tx pgx.Tx, org string, revisions []firstRevision) (bool, error) {
 	traceContext := telemetry.Encode(ctx)
 	batch := &pgx.Batch{}
 	batch.Queue(`WITH mode AS MATERIALIZED (SELECT pg_advisory_xact_lock_shared($2))
  SELECT pg_advisory_xact_lock_shared($1) FROM mode`, projectionRoutingLock, journalModeLock)
-	queueJournalClaim(batch, org, "ingestion", c.Key)
-	queueJournalClaim(batch, org, "record", recordID)
+	orgs, records, keys := make([]string, 0, len(revisions)), make([]string, 0, len(revisions)), make([]string, 0, len(revisions))
+	receiptIDs, eventIDs := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
+	corpora, kinds := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
+	resources, resourceIDs := make([]string, 0, 2*len(revisions)), make([]string, 0, 2*len(revisions))
+	for _, entry := range revisions {
+		orgs, records, keys = append(orgs, org), append(records, entry.RecordID), append(keys, entry.Key)
+		for _, event := range []eventInput{
+			{Organization: org, CorpusID: entry.CorpusID, Kind: "receipt.pending", Resource: "receipt", ResourceID: entry.ReceiptID},
+			{Organization: org, CorpusID: entry.CorpusID, Kind: "record.accepted", Resource: "record", ResourceID: entry.RecordID, MutationID: entry.ReceiptID},
+		} {
+			receiptIDs, eventIDs = append(receiptIDs, entry.ReceiptID), append(eventIDs, eventID(event))
+			corpora, kinds = append(corpora, event.CorpusID), append(kinds, event.Kind)
+			resources, resourceIDs = append(resources, event.Resource), append(resourceIDs, event.ResourceID)
+		}
+	}
+	queueFirstRevisionClaims(batch, org, "ingestion", keys)
+	queueFirstRevisionClaims(batch, org, "record", records)
 	cteIndex := batch.Len()
-	batch.Queue(`WITH record AS (
+	// pgx marshals the typed input as JSONB. Binary audit copies and digests
+	// round-trip via base64 while the receipt and execution stay JSON objects.
+	batch.Queue(`WITH inputs AS MATERIALIZED (
+ SELECT * FROM jsonb_to_recordset($2::jsonb) AS i(
+ record_id text,receipt_id text,corpus_id text,namespace text,record_key text,position text,version_id text,
+ slot text,digest text,request text,title text,media_type text,request_key text,receipt jsonb,request_hash text,
+ execution jsonb,connector_id text,acl text[])
+), record AS (
  INSERT INTO records(organization,id,corpus_id,namespace,record_key,acceptance_order,desired_order,desired_position,desired_version_id,record_acl)
- SELECT $1,$2,$4,$5,$6,1,1,$7,$8,$21::text[]
- WHERE EXISTS(SELECT 1 FROM corpora WHERE organization=$1 AND id=$4)
- AND NOT EXISTS(SELECT 1 FROM ingestion_receipts WHERE organization=$1 AND route_family='ingestion' AND request_key=$14)
+ SELECT $1,i.record_id,i.corpus_id,i.namespace,i.record_key,1,1,i.position,i.version_id,i.acl
+ FROM inputs i
+ WHERE EXISTS(SELECT FROM corpora WHERE organization=$1 AND id=i.corpus_id)
+ AND NOT EXISTS(SELECT FROM ingestion_receipts WHERE organization=$1 AND route_family='ingestion' AND request_key=i.request_key)
+ ORDER BY i.record_id COLLATE "C"
  ON CONFLICT DO NOTHING RETURNING id,organization,corpus_id,namespace,record_acl
 )`+recordVisibilityAdmissionSQL+`, revision AS (
  INSERT INTO accepted_revisions(organization,record_id,slot,digest,version_id,acceptance_order,source_position,command,accepted_at,title,source_media_type,connector_instance_id)
- SELECT $1,id,$9,$10,$8,1,$7,$19::jsonb,now(),nullif($12,''),coalesce(nullif($13,''),'text/plain'),coalesce(nullif($20,''),'unknown') FROM record
- RETURNING record_id
+ SELECT $1,r.id,i.slot,i.digest,i.version_id,1,i.position,i.execution,now(),nullif(i.title,''),coalesce(nullif(i.media_type,''),'text/plain'),coalesce(nullif(i.connector_id,''),'unknown')
+ FROM record r JOIN inputs i ON i.record_id=r.id RETURNING record_id
 ), receipt AS (
  INSERT INTO ingestion_receipts(organization,id,request_key,canonical_request,command,corpus_id,record_id,acceptance_order,slot,digest,work_queue,request_digest)
- SELECT $1,$3,$14,$11::bytea,$17::jsonb,$4,record_id,1,$9,$10,$16,$18::bytea FROM revision ON CONFLICT DO NOTHING RETURNING id
+ SELECT $1,i.receipt_id,i.request_key,decode(i.request,'base64'),i.receipt,i.corpus_id,r.record_id,1,i.slot,i.digest,$3,decode(i.request_hash,'base64')
+ FROM revision r JOIN inputs i ON i.record_id=r.record_id
+ ORDER BY i.request_key COLLATE "C" ON CONFLICT DO NOTHING RETURNING id
 ), outbox AS (
  INSERT INTO ingestion_outbox(organization,receipt_id,trace_context,work_queue)
- SELECT $1,id,$15,$16 FROM receipt WHERE $16<>'bulk' RETURNING receipt_id
+ SELECT $1,id,$4,$3 FROM receipt WHERE $3<>'bulk' RETURNING receipt_id
 ), bulk_outbox AS (
  INSERT INTO bulk_ingestion_outbox(organization,receipt_id,trace_context,work_queue)
- SELECT $1,id,$15,$16 FROM receipt WHERE $16='bulk' RETURNING receipt_id
-) SELECT EXISTS(SELECT 1 FROM receipt)`,
-		org, recordID, receiptID, c.Source.CorpusID, c.Source.Namespace, c.Source.RecordKey, c.Position, versionID,
-		slot, digest, requestCopy, content.Title(c), c.SourceMediaType, c.Key, traceContext, workqueue.Class(ctx),
-		receiptCommand, requestDigest[:], execution, c.ConnectorInstanceID, c.ACL,
-	)
-	// Acquire the journal fence and append events after canonical writes so
-	// organization_journals FOR UPDATE keeps its documented lock order and
-	// minimal critical section. Only append when this transaction created the
-	// receipt (its receipt.pending event does not exist yet).
+ SELECT $1,id,$4,$3 FROM receipt WHERE $3='bulk' RETURNING receipt_id
+) SELECT count(*) FROM receipt`, org, revisions, workqueue.Class(ctx), traceContext)
 	batch.Queue(`INSERT INTO organization_journals(organization) SELECT $1 WHERE NOT `+parallelJournalSQL+` ON CONFLICT DO NOTHING`, org)
 	batch.Queue(`SELECT last_sequence FROM organization_journals WHERE organization=$1 AND NOT `+parallelJournalSQL+` FOR UPDATE`, org)
-	batch.Queue(`WITH should_append AS MATERIALIZED (
- SELECT EXISTS(SELECT 1 FROM ingestion_receipts WHERE organization=$1 AND id=$2)
- AND NOT EXISTS(SELECT 1 FROM change_events WHERE event_id=$3) AS ok
-), mode AS MATERIALIZED (
- SELECT `+parallelJournalSQL+` AS parallel
-), writer AS MATERIALIZED (
- SELECT pg_current_xact_id() AS xid FROM mode WHERE parallel AND (SELECT ok FROM should_append)
-), legacy AS (
- UPDATE organization_journals SET last_sequence=last_sequence+2
- WHERE organization=$1 AND NOT (SELECT parallel FROM mode) AND (SELECT ok FROM should_append)
- RETURNING last_sequence-2 AS base
-), positions AS MATERIALIZED (
- SELECT base,NULL::xid8 AS xid,false AS parallel FROM legacy
- UNION ALL SELECT 0::bigint,xid,true FROM writer
-), inputs AS MATERIALIZED (
- SELECT * FROM unnest($5::text[],$6::text[],$7::text[],$8::text[])
- WITH ORDINALITY e(id,kind,resource,resource_id,n) ORDER BY e.n
-) INSERT INTO change_events(organization,sequence,event_id,corpus_id,event_type,resource_type,resource_id,record_version_id,trace_context,writer_xid)
- SELECT $1,CASE WHEN p.parallel THEN nextval('change_event_positions') ELSE p.base+e.n END,
- e.id,$4,e.kind,e.resource,e.resource_id,NULL::text,$9,p.xid
- FROM inputs e CROSS JOIN positions p ORDER BY e.n`,
-		org, receiptID, pendingEventID, c.Source.CorpusID,
-		[]string{pendingEventID, acceptedEventID},
-		[]string{pending.Kind, accepted.Kind},
-		[]string{pending.Resource, accepted.Resource},
-		[]string{pending.ResourceID, accepted.ResourceID},
-		traceContext,
-	)
-	queueRecordObservations(batch, []string{org}, []string{recordID})
+	batch.Queue(`WITH inputs AS MATERIALIZED (
+ SELECT e.*,row_number() OVER (ORDER BY e.n) AS ordinal
+ FROM unnest($2::text[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[])
+ WITH ORDINALITY e(receipt_id,id,corpus_id,kind,resource,resource_id,n)
+ WHERE EXISTS(SELECT FROM ingestion_receipts WHERE organization=$1 AND id=e.receipt_id)
+ AND NOT EXISTS(SELECT FROM change_events WHERE event_id=e.id)
+), `+batchPositionsSQL("(SELECT count(*) FROM inputs)")+`
+ INSERT INTO change_events(organization,sequence,event_id,corpus_id,event_type,resource_type,resource_id,record_version_id,trace_context,writer_xid)
+ SELECT $1,CASE WHEN p.parallel THEN nextval('change_event_positions') ELSE p.base+e.ordinal END,
+ e.id,e.corpus_id,e.kind,e.resource,e.resource_id,NULL::text,$8,p.xid
+ FROM inputs e CROSS JOIN positions p ORDER BY e.ordinal`, org, receiptIDs, eventIDs, corpora, kinds, resources, resourceIDs, traceContext)
+	queueRecordObservations(batch, orgs, records)
 	results := tx.SendBatch(ctx, batch)
 	defer results.Close()
 	for range cteIndex {
@@ -96,17 +177,18 @@ func acceptFirstRevision(ctx context.Context, tx pgx.Tx, org string, c content.C
 			return false, err
 		}
 	}
-	var created bool
+	var created int
 	if err := results.QueryRow().Scan(&created); err != nil {
 		return false, err
 	}
-	for range batch.Len() - cteIndex - 1 {
-		if _, err := results.Exec(); err != nil {
-			return false, err
-		}
-	}
-	if err := results.Close(); err != nil {
-		return false, err
-	}
-	return created, nil
+	return created == len(revisions), results.Close()
+}
+
+func queueFirstRevisionClaims(batch *pgx.Batch, org, family string, keys []string) {
+	batch.Queue(`INSERT INTO journal_request_claims(organization,family,request_key)
+ SELECT $1,$2,k FROM unnest($3::text[]) k WHERE `+parallelJournalSQL+`
+ ORDER BY k ON CONFLICT(organization,family,request_key) DO NOTHING`, org, family, keys)
+	batch.Queue(`SELECT request_key FROM journal_request_claims
+ WHERE organization=$1 AND family=$2 AND request_key=ANY($3::text[]) AND `+parallelJournalSQL+`
+ ORDER BY request_key FOR UPDATE`, org, family, keys)
 }
