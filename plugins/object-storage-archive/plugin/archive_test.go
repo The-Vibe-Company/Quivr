@@ -389,6 +389,13 @@ func TestParallelArchiveFailureCancelsSiblingRead(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal("sibling read was not canceled")
 	}
+
+	cancel()
+	pinned := json.RawMessage(`{"parallel_version":1,"after":"","archives":[{"archive":"inbox/a.tar.gz","etag":"immutable","object_size":1}]}`)
+	page, err = source.Fetch(ctx, fetchRequest(t, srv.URL, pinned, `,"archive_concurrency":2,"source_position_pattern":"-([0-9]+)"`))
+	if page != nil || !errors.As(err, &sourceErr) || sourceErr.Class != quivrplugin.ClassTransient {
+		t.Fatalf("canceled request returned page %+v and error %v, want a transient error", page, err)
+	}
 }
 
 func syntheticZip(t *testing.T, paths ...string) []byte {

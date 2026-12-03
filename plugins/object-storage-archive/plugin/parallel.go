@@ -86,7 +86,7 @@ func (a *ArchiveConnector) fetchParallel(ctx context.Context, req *quivrplugin.F
 	}
 	streams.Wait()
 	if err := context.Cause(readCtx); err != nil {
-		return nil, err
+		return nil, archiveError(err)
 	}
 
 	page := &quivrplugin.Page{More: len(state.Archives) > 0, AllowRepeatedRecordKeys: true}
