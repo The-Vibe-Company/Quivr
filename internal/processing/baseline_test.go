@@ -21,6 +21,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
@@ -39,83 +40,108 @@ func TestBaselineRetryPreservesFailureCause(t *testing.T) {
 		{"index", "dependency_error", errors.New("private submitted error marker")},
 	} {
 		t.Run(tc.step, func(t *testing.T) {
-			var logs bytes.Buffer
-			previous := slog.Default()
-			logger, err := logging.New(&logs, logging.Options{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			slog.SetDefault(logger)
-			t.Cleanup(func() { slog.SetDefault(previous) })
-			store := &baselineVersion{}
-			contents := content.Service{Materialization: store, Receipts: store, RecordStore: store, Versions: store, Blobs: store, Baseline: store}
-			owner := baselineOwner{}
-			router := generationRoute{generation: content.Generation{ID: "generation", SpaceID: "example.baseline.text@1"}}
-			index := baselineIndex{}
-			dependencyErr := fmt.Errorf("dependency: %w", tc.cause)
-			switch tc.step {
-			case "route":
-				router.err = dependencyErr
-			case "derive":
-				owner.err = dependencyErr
-			case "index":
-				index.err = dependencyErr
-			}
-			service := processing.Service{Content: contents, Routing: router, Retrieval: index, Plugin: &processing.PluginDeriver{Content: contents, Plugin: owner}}
-			err = service.Run(t.Context(), "org", "receipt")
-			if !errors.Is(err, tc.cause) || !strings.Contains(err.Error(), tc.step) {
-				t.Fatalf("baseline lost %s cause: got %v, want wrapped %v", tc.step, err, tc.cause)
-			}
-			if got := store.progress[len(store.progress)-1]; got != "retrying baseline_unavailable" {
-				t.Fatalf("baseline progress = %q; want retrying baseline_unavailable", got)
-			}
-			var outcome, diagnostic map[string]any
-			decoder := json.NewDecoder(&logs)
-			for {
-				var record map[string]any
-				if err := decoder.Decode(&record); err == io.EOF {
-					break
-				} else if err != nil {
-					t.Fatalf("invalid log record: %v", err)
+			synctest.Test(t, func(t *testing.T) {
+				var logs bytes.Buffer
+				previous := slog.Default()
+				logger, err := logging.New(&logs, logging.Options{})
+				if err != nil {
+					t.Fatal(err)
 				}
-				if strings.Contains(fmt.Sprint(record), "private submitted error marker") {
-					t.Fatalf("dependency message leaked into log: %v", record)
-				}
-				if record["msg"] == "baseline derive timing" {
-					if diagnostic != nil {
-						t.Fatal("duplicate derive timing")
+				slog.SetDefault(logger)
+				t.Cleanup(func() { slog.SetDefault(previous) })
+				store := &baselineVersion{}
+				contents := content.Service{Materialization: store, Receipts: store, RecordStore: store, Versions: store, Blobs: store, Baseline: store}
+				limiter := workqueue.NewBulkLimiter(workqueue.AIMDConfig{Initial: 12})
+				owner := baselineOwner{}
+				router := generationRoute{generation: content.Generation{ID: "generation", SpaceID: "example.baseline.text@1"}}
+				index := baselineIndex{}
+				dependencyErr := fmt.Errorf("dependency: %w", tc.cause)
+				switch tc.step {
+				case "route":
+					router.err = dependencyErr
+				case "derive":
+					owner.err = dependencyErr
+					owner.delay = 3 * time.Millisecond
+					owner.observe = func(ctx context.Context) {
+						limiter.RecordOutcome(context.DeadlineExceeded)
+						timing := telemetry.DeriveTimingFrom(ctx)
+						if timing == nil {
+							t.Error("derive provided no timing context to its dependency")
+							return
+						}
+						timing.Record(telemetry.DerivePoolAcquire, time.Millisecond)
+						timing.RecordSQL(telemetry.DeriveSQLRead, 2*time.Millisecond, 42)
 					}
-					diagnostic = record
+				case "index":
+					index.err = dependencyErr
 				}
-				if record["msg"] == "processing outcome" && record["code"] == "baseline_unavailable" {
-					if outcome != nil {
-						t.Fatal("duplicate baseline retry outcome")
+				service := processing.Service{Content: contents, Routing: router, Retrieval: index, Plugin: &processing.PluginDeriver{Content: contents, Plugin: owner}}
+				err = service.Run(workqueue.WithBulkLimiter(t.Context(), limiter), "org", "receipt")
+				if !errors.Is(err, tc.cause) || !strings.Contains(err.Error(), tc.step) {
+					t.Fatalf("baseline lost %s cause: got %v, want wrapped %v", tc.step, err, tc.cause)
+				}
+				if got := store.progress[len(store.progress)-1]; got != "retrying baseline_unavailable" {
+					t.Fatalf("baseline progress = %q; want retrying baseline_unavailable", got)
+				}
+				var outcome, diagnostic map[string]any
+				decoder := json.NewDecoder(&logs)
+				for {
+					var record map[string]any
+					if err := decoder.Decode(&record); err == io.EOF {
+						break
+					} else if err != nil {
+						t.Fatalf("invalid log record: %v", err)
 					}
-					outcome = record
+					if strings.Contains(fmt.Sprint(record), "private submitted error marker") {
+						t.Fatalf("dependency message leaked into log: %v", record)
+					}
+					if record["msg"] == "baseline derive timing" {
+						if diagnostic != nil {
+							t.Fatal("duplicate derive timing")
+						}
+						diagnostic = record
+					}
+					if record["msg"] == "processing outcome" && record["code"] == "baseline_unavailable" {
+						if outcome != nil {
+							t.Fatal("duplicate baseline retry outcome")
+						}
+						outcome = record
+					}
 				}
-			}
-			if tc.step == "derive" {
-				if diagnostic["failed"] != true || diagnostic["receipt_id"] != "receipt" || diagnostic["bulk_limit_at_start"] == nil {
-					t.Fatalf("missing derive measurement: %v", diagnostic)
+				if tc.step == "derive" {
+					if diagnostic["failed"] != true || diagnostic["receipt_id"] != "receipt" || diagnostic["bulk_limit_at_start"] != float64(12) || diagnostic["elapsed_ms"] != float64(3) {
+						t.Fatalf("missing derive measurement: %v", diagnostic)
+					}
+					substeps, _ := diagnostic["substeps"].(map[string]any)
+					for group, elapsed := range map[string]float64{"pool_acquire": 1, "sql_read": 2} {
+						stat, _ := substeps[group].(map[string]any)
+						if stat["count"] != float64(1) || stat["elapsed_ms"] != elapsed {
+							t.Errorf("%s = %v; want one observation totaling %g ms", group, stat, elapsed)
+						}
+					}
+					pids, _ := diagnostic["postgres_backend_pids"].(map[string]any)
+					if len(pids) != 1 || pids["pid_0"] != float64(42) || diagnostic["postgres_backend_pids_truncated"] != false {
+						t.Errorf("unexpected backend correlation: %v", diagnostic)
+					}
+				} else if diagnostic != nil {
+					t.Fatalf("unexpected derive measurement for %s failure: %v", tc.step, diagnostic)
 				}
-			} else if diagnostic != nil {
-				t.Fatalf("unexpected derive measurement for %s failure: %v", tc.step, diagnostic)
-			}
-			if outcome["code"] != "baseline_unavailable" || outcome["stage"] != "baseline" || outcome["outcome"] != "retrying" || outcome["failure_step"] != tc.step || outcome["failure_kind"] != tc.kind || outcome["receipt_id"] != "receipt" || outcome["version_id"] != "version" {
-				t.Fatalf("missing correlated failure diagnostic: %v", outcome)
-			}
-			if tc.kind == "database_error" && outcome["sqlstate"] != "08006" {
-				t.Fatalf("missing database connection failure: %v", outcome)
-			}
-			if tc.kind == "network_error" && outcome["network_timeout"] != true {
-				t.Fatalf("missing network timeout: %v", outcome)
-			}
-			if tc.kind == "plugin_error" {
-				var got *plugins.PluginError
-				if !errors.As(err, &got) || got != provider || outcome["plugin_code"] != "embedding_incomplete" || outcome["plugin_http_status"] != float64(503) || outcome["plugin_retryable"] != true {
-					t.Fatalf("missing plugin error diagnostic: err=%v log=%v", err, outcome)
+				if outcome["code"] != "baseline_unavailable" || outcome["stage"] != "baseline" || outcome["outcome"] != "retrying" || outcome["failure_step"] != tc.step || outcome["failure_kind"] != tc.kind || outcome["receipt_id"] != "receipt" || outcome["version_id"] != "version" {
+					t.Fatalf("missing correlated failure diagnostic: %v", outcome)
 				}
-			}
+				if tc.kind == "database_error" && outcome["sqlstate"] != "08006" {
+					t.Fatalf("missing database connection failure: %v", outcome)
+				}
+				if tc.kind == "network_error" && outcome["network_timeout"] != true {
+					t.Fatalf("missing network timeout: %v", outcome)
+				}
+				if tc.kind == "plugin_error" {
+					var got *plugins.PluginError
+					if !errors.As(err, &got) || got != provider || outcome["plugin_code"] != "embedding_incomplete" || outcome["plugin_http_status"] != float64(503) || outcome["plugin_retryable"] != true {
+						t.Fatalf("missing plugin error diagnostic: err=%v log=%v", err, outcome)
+					}
+				}
+			})
 		})
 	}
 }
@@ -143,17 +169,21 @@ func (*baselineVersion) SaveSegmentation(context.Context, string, content.Segmen
 }
 
 type baselineOwner struct {
-	err    error
-	delay  time.Duration
-	before func()
+	err     error
+	delay   time.Duration
+	before  func()
+	observe func(context.Context)
 }
 
 func (baselineOwner) Descriptor() processing.IngestionDescriptor {
 	return processing.IngestionDescriptor{Recipe: "plugin:example.baseline@1", SegmentsOnly: true, VectorSpaces: map[string]content.VectorSpace{"example.baseline.text@1": {ID: "example.baseline.text@1"}}}
 }
-func (p baselineOwner) SegmentAndEmbed(context.Context, string, string, content.Version, []string) ([]processing.PluginSegment, error) {
+func (p baselineOwner) SegmentAndEmbed(ctx context.Context, _ string, _ string, _ content.Version, _ []string) ([]processing.PluginSegment, error) {
 	if p.before != nil {
 		p.before()
+	}
+	if p.observe != nil {
+		p.observe(ctx)
 	}
 	time.Sleep(p.delay)
 	return []processing.PluginSegment{{SegmentInput: content.SegmentInput{PartKey: "body", End: 14}}}, p.err

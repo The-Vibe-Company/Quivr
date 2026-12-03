@@ -134,17 +134,17 @@ func (d *DeriveTiming) Log(ctx context.Context, receiptID string, bulkLimit int,
 			"count", stat.count, "elapsed_ms", float64(stat.elapsed)/float64(time.Millisecond)))
 	}
 	provider, truncated := d.provider, d.backendPIDsTruncated
-	var pids []uint32
-	for _, pid := range d.backendPIDs {
+	var pids []slog.Attr
+	for i, pid := range d.backendPIDs {
 		if pid == 0 {
 			break
 		}
-		pids = append(pids, pid)
+		pids = append(pids, slog.Uint64("pid_"+strconv.Itoa(i), uint64(pid)))
 	}
 	d.mu.Unlock()
 	slog.WarnContext(ctx, "baseline derive timing",
 		"receipt_id", receiptID, "bulk_limit_at_start", bulkLimit,
-		"failed", failed, "elapsed_ms", elapsed.Milliseconds(), "postgres_backend_pids", pids, "postgres_backend_pids_truncated", truncated,
+		"failed", failed, "elapsed_ms", elapsed.Milliseconds(), slog.Attr{Key: "postgres_backend_pids", Value: slog.GroupValue(pids...)}, "postgres_backend_pids_truncated", truncated,
 		slog.Attr{Key: "substeps", Value: slog.GroupValue(attrs...)},
 		slog.Group("embedding", "timed_responses", provider[0],
 			"admission_ms", float64(provider[1])/1000,
