@@ -66,28 +66,32 @@ func storageError(err error) error {
 	}
 	return quivrplugin.TransientError("storage_unavailable", "object storage did not complete the request")
 }
-func (s *storage) next(ctx context.Context, after string) (object, bool, error) {
+func (s *storage) archivesAfter(ctx context.Context, after string, limit int) ([]object, error) {
 	input := &s3.ListObjectsV2Input{Bucket: aws.String(s.cfg.Bucket), Prefix: aws.String(s.cfg.Prefix), MaxKeys: aws.Int32(1000)}
 	if after != "" {
 		input.StartAfter = aws.String(after)
 	}
 	pages := s3.NewListObjectsV2Paginator(s.client, input)
+	var archives []object
 	for pages.HasMorePages() {
 		p, err := pages.NextPage(ctx)
 		if err != nil {
-			return object{}, false, storageError(err)
+			return nil, storageError(err)
 		}
 		for _, entry := range p.Contents {
 			key := aws.ToString(entry.Key)
 			if s.cfg.acceptsArchive(key) {
 				if len(key) > 512 || len(aws.ToString(entry.ETag)) > 256 || aws.ToString(entry.ETag) == "" {
-					return object{}, false, quivrplugin.SourceError("unsupported_archive_identity", "archive key or ETag exceeds the reference bound")
+					return nil, quivrplugin.SourceError("unsupported_archive_identity", "archive key or ETag exceeds the reference bound")
 				}
-				return object{key, aws.ToString(entry.ETag), aws.ToInt64(entry.Size)}, true, nil
+				archives = append(archives, object{key, aws.ToString(entry.ETag), aws.ToInt64(entry.Size)})
+				if len(archives) == limit {
+					return archives, nil
+				}
 			}
 		}
 	}
-	return object{}, false, nil
+	return archives, nil
 }
 func (s *storage) head(ctx context.Context, key, etag string) (object, error) {
 	in := &s3.HeadObjectInput{Bucket: aws.String(s.cfg.Bucket), Key: aws.String(key)}

@@ -155,7 +155,10 @@ class MeasureArchiveCLITest(unittest.TestCase):
         if hosted:
             self.fake = _Fake()
             self.proxy = mock.Mock(server_port=43211)
-            hosted_embed = types.SimpleNamespace(build=mock.Mock(return_value=self.root / "multimodal-embed"))
+            hosted_embed = types.SimpleNamespace(
+                build=mock.Mock(return_value=self.root / "multimodal-embed"),
+                signing=lambda: contextlib.nullcontext("fixture-signing-ring"),
+            )
             plugin_environment = types.SimpleNamespace(inherited=mock.Mock(return_value={}))
             ports = types.SimpleNamespace(allocate=mock.Mock(return_value=43212))
             ingestion_plugin = types.SimpleNamespace(

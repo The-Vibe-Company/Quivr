@@ -30,6 +30,7 @@ import uuid
 from local import Stack
 from archive_source import seed
 from fake_api import Fake
+from perf_bench_metrics import percentile
 import multimodal_embed_plugin
 import ingestion_plugin
 import plugin_environment
@@ -579,6 +580,8 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
     path = "/v0/changes?" + urllib.parse.urlencode({"corpus_id": corpus, "limit": 100})
     cursor = api("GET", path)["next_cursor"]
     config = _connector_config(fixture, args.batch_size, args.concurrency)
+    if args.archive_concurrency != 1:
+        config["archive_concurrency"] = args.archive_concurrency
     before_rollups = _rollup_snapshot(api)
     run_started_wall = _now()
     started = time.monotonic()
@@ -606,6 +609,9 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
     seen_accepted_records = set()
     accepted_events = set()
     samples = []
+    search_latencies = []
+    search_errors = 0
+    search_term = "Synthetic" if args.fixture == "corrections" else "Harbourlight"
     expected = fixture["members_total"]
     expected_records = fixture["expected"]["unique_records"]
     expected_commands = fixture["expected"]["unique_commands"]
@@ -614,6 +620,15 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
     failure = None
     try:
         while time.monotonic() - started < args.timeout:
+            if args.search_probe and seen_searchable and accepted_at is None:
+                search_started = time.monotonic()
+                try:
+                    api("POST", "/v0/search", {"query": search_term, "corpus_ids": [corpus],
+                                               "mode": "lexical", "limit": 10})
+                except RuntimeError:
+                    search_errors += 1
+                else:
+                    search_latencies.append(round((time.monotonic() - search_started) * 1000, 3))
             health = api("GET", "/v0/connectors/" + connector)["health"]
             done = (health.get("diagnostics") or {}).get("members_done", 0)
             # Drain full pages so the observer does not cap measured throughput.
@@ -704,6 +719,7 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
         "unique_records": expected_records,
         "batch_size": args.batch_size,
         "concurrency": config.get("concurrency", 1),
+        "archive_concurrency": args.archive_concurrency,
         "requested_concurrency": args.concurrency,
         "timeout_seconds": args.timeout,
         "workload": {
@@ -768,6 +784,15 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
             "provider_latency_ms": args.provider_latency_ms,
             "batch_wait_ms": args.batch_wait_ms,
         }
+    if args.search_probe:
+        report["search_probe"] = {
+            "mode": "lexical",
+            "profile": "corpus default",
+            "scope": "measurement corpus from first searchable record until acceptance completes",
+            "samples_ms": search_latencies,
+            "p95_ms": percentile(search_latencies, 95),
+            "errors": search_errors,
+        }
     report["stage_evidence"] = _stage_evidence(report, worker, provider)
     if provider is not None:
         report["provider_log"] = provider
@@ -790,7 +815,7 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
     return report
 
 
-def _run_hosted_fake(args, stack: Stack, run: str) -> dict:
+def _run_hosted_fake(args, stack: Stack, run: str, signing_ring: str) -> dict:
     directory = stack.directory / "measure-hosted"
     directory.mkdir(parents=True, exist_ok=True)
     provider_log = directory / f"provider-calls-{run}.jsonl"
@@ -832,6 +857,7 @@ def _run_hosted_fake(args, stack: Stack, run: str) -> dict:
             "QUIVR_PLUGIN_HOST": "127.0.0.1",
             "QUIVR_PLUGIN_PORT": str(ports.allocate()),
             "QUIVR_PLUGIN_MANIFEST": str(manifest),
+            "QUIVR_PLUGIN_SIGNING_KEYS": signing_ring,
             "EMBED_API_KEY": "fake-key",
         }
         with plugin_log.open("w") as output:
@@ -914,9 +940,13 @@ def _arguments(argv=None):
     parser.add_argument("--batch-size", type=int, default=None)
     parser.add_argument("--concurrency", type=int, default=None,
                         help="Explicit 1..32 override; omitted uses the plugin default (32 with --hosted-fake)")
-    parser.add_argument("--fixture", choices=("simple", "corrections"), default="simple",
-                        help="simple: items plus three revisions; corrections: items total across 31 keys, including replay and older position")
+    parser.add_argument("--archive-concurrency", type=int, default=1,
+                        help="Parallel archive streams, 1..4; 1 uses the stock serial connector configuration")
+    parser.add_argument("--fixture", choices=("simple", "corrections", "parallel"), default="simple",
+                        help="simple: items plus three revisions; corrections: ordered revisions and replay; parallel: unique records across two balanced archives")
     parser.add_argument("--source-marker", help="Fixed payload seed for identical bytes on isolated before/after stacks")
+    parser.add_argument("--search-probe", action="store_true",
+                        help="Sample lexical search on the measurement corpus while acquisition is active")
     parser.add_argument("--timeout", type=int, default=None)
     parser.add_argument("--provider-latency-ms", type=int, default=500)
     parser.add_argument(
@@ -941,6 +971,9 @@ def _arguments(argv=None):
         or args.items < 1
         or not 1 <= args.batch_size <= 1000
         or (args.concurrency is not None and not 1 <= args.concurrency <= 32)
+        or not 1 <= args.archive_concurrency <= 4
+        or args.batch_size * args.archive_concurrency > 1000
+        or (args.fixture == "parallel" and args.items < 2)
         or (args.fixture == "corrections" and args.items < 4)
         or (args.source_marker is not None and not re.fullmatch(r"[a-zA-Z0-9-]{1,64}", args.source_marker))
         or args.timeout < 1
@@ -962,7 +995,8 @@ def main(argv=None):
         raise SystemExit("the named local stack must be running")
     run = uuid.uuid4().hex[:12]
     if args.hosted_fake:
-        return _run_hosted_fake(args, stack, run)
+        with multimodal_embed_plugin.signing() as signing_ring:
+            return _run_hosted_fake(args, stack, run, signing_ring)
     return _measure_archive(args, stack, run)
 
 

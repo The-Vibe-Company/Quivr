@@ -46,6 +46,12 @@ For ZIP archives containing XML files, set `archive_patterns` to `["**/*.zip"]`,
 
 If the same document appears in more than one archive, follow [Choose the member identity](/guides/connect-a-source#choose-the-member-identity) to give its revisions the same record key and the right order. [Check import progress](/guides/connect-a-source#read-progress-and-resume) before looking for the files in your collection.
 
+### Read multiple archives concurrently
+
+Set `archive_concurrency` to 2–4 when an instance has several immutable archives ready to import. This requires a `source_position_pattern` that extracts a numeric revision from each member path. The same record key and numeric revision rules apply across all archives. The default of 1 also supports the serial ordinal.
+
+Each stream fetches up to `batch_size` members per page. Keep `batch_size × archive_concurrency` at or below 1,000. Each combined page can use up to `concurrency` submission slots per active archive, capped at 32. Each archive has its own pinned ETag and offset, and the engine commits the combined checkpoint after it settles the whole page. The next group of archives starts when the current group finishes. A single archive uses one stream.
+
 ## Settings
 
 <PluginSettings plugin={plugin} />
