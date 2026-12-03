@@ -47,7 +47,7 @@ from .connector import (
 from .errors import PluginError, TerminalError
 from .ingestion import EMBED_QUERY_PATH, MAX_INGESTION_REQUEST_BYTES, SEGMENT_AND_EMBED_PATH, invoke_ingestion
 from .logs import configure_logging, invocation_context
-from .manifest import LoadedManifest, load_manifest
+from .manifest import LoadedManifest, load_manifest, negotiate_plugin_api
 from .models import Discovery, Health, NormalizerRequest, NormalizerResponse, PluginIdentity, SearchRequest, SearchResponse, SubscriptionRequest
 from .schema import normalizer_response_errors, protocol_errors
 from .subscription import SubscriptionInvocation, as_response, response_problems
@@ -634,9 +634,12 @@ class Plugin:
         try:
             response = result if isinstance(result, NormalizerResponse) else NormalizerResponse.from_dict(result)
             document = response.to_dict()
-            if ("part_media" in document or "derivatives" in document) and not manifest.strictly_speaks("normalizer_derivatives"):
-                return _error(500, "invalid_response",
-                              f"part_media and derivatives require Plugin API {FEATURE_SINCE['normalizer_derivatives']}")
+            if "part_media" in document or "derivatives" in document:
+                required_api = FEATURE_SINCE["normalizer_derivatives"]
+                negotiated_api = negotiate_plugin_api(manifest.model.compatibility.plugin_api)
+                if negotiated_api is None or tuple(map(int, negotiated_api.split("."))) < tuple(map(int, required_api.split("."))):
+                    return _error(500, "invalid_response",
+                                  f"part_media and derivatives require negotiated Plugin API {required_api}")
             payload = None
             if (limit_error := self._normalizer_response_limit_error) is not None:
                 payload = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()

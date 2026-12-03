@@ -138,8 +138,8 @@ class Routes(Base):
 
 
 class ErrorMapping(Base):
-    def test_normalizer_derivatives_require_a_compatible_api_range(self):
-        for api_range, expected in ((">=0.21.0 <0.23.0", 500), (">=0.22.0 <0.23.0", 200)):
+    def test_normalizer_derivatives_require_a_compatible_negotiated_api(self):
+        for api_range, expected in ((">=0.21.0 <0.22.0", 500), (">=0.21.0 <0.23.0", 200)):
             with self.subTest(api_range=api_range):
                 path = Path(self.tmp.name) / "quivr-plugin.yaml"
                 path.write_text(MANIFEST.read_text().replace(">=0.1.0 <0.2.0", api_range))
@@ -162,7 +162,7 @@ class ErrorMapping(Base):
                         reply = self.invoke()
                         if expected == 500:
                             self.assertEnvelope(reply, 500, "invalid_response", False)
-                            self.assertIn("require Plugin API 0.22.0", reply.body["message"])
+                            self.assertIn("require negotiated Plugin API 0.22.0", reply.body["message"])
                         else:
                             self.assertEqual(reply.status, 200, reply.body)
                             self.assertEqual(reply.body[field], value)
