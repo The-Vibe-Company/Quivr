@@ -277,9 +277,9 @@ class Plugin:
     ) -> None:
         """Load the manifest file (or directory), defaulting to QUIVR_PLUGIN_MANIFEST.
 
-        A normalizer that returns typed responses with valid Parts and serves
-        only to the engine may rely on its Part validation. Dict responses still
-        get full validation. Set a limit error for oversized serialized responses.
+        A normalizer that constructs valid Parts and serves only to the engine
+        may rely on its Part validation. Dict responses still undergo model
+        decoding. Set a limit error for oversized serialized responses.
         """
         if manifest is None:
             manifest = os.environ.get("QUIVR_PLUGIN_MANIFEST")
@@ -632,9 +632,11 @@ class Plugin:
             log.exception("normalizer raised an unexpected exception")
             return _error(500, "internal_error", "the normalizer raised an unexpected exception; see the plugin logs")
         try:
-            typed_response = isinstance(result, NormalizerResponse)
-            response = result if typed_response else NormalizerResponse.from_dict(result)
+            response = result if isinstance(result, NormalizerResponse) else NormalizerResponse.from_dict(result)
             document = response.to_dict()
+            if ("part_media" in document or "derivatives" in document) and not manifest.strictly_speaks("normalizer_derivatives"):
+                return _error(500, "invalid_response",
+                              f"part_media and derivatives require Plugin API {FEATURE_SINCE['normalizer_derivatives']}")
             payload = None
             if (limit_error := self._normalizer_response_limit_error) is not None:
                 payload = json.dumps(document, ensure_ascii=False, separators=(",", ":")).encode()
@@ -645,9 +647,8 @@ class Plugin:
         except (TypeError, ValueError) as exc:
             log.error("normalizer returned an invalid response: %s", exc)
             return _error(500, "invalid_response", f"the normalizer returned an invalid response: {exc}")
-        # CheckNormalizerOutput in Quivr enforces negotiated derivative support.
         problems = normalizer_response_errors(
-            document, engine_checks_parts=typed_response and self._engine_checks_normalizer_parts,
+            document, engine_checks_parts=self._engine_checks_normalizer_parts,
         )
         if problems:
             log.error("normalizer response violates the protocol schema", extra={"problems": problems})
