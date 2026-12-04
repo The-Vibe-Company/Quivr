@@ -3,12 +3,14 @@ package pluginhttp
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/connectors"
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/plugins/call"
+	"github.com/The-Vibe-Company/quivr/internal/uploads"
 )
 
 // ConnectorTimeoutCap bounds one connector invocation: the deadline is
@@ -82,6 +84,14 @@ func (c Connector) Descriptor() connectors.Descriptor {
 		Credentials: c}
 	if d.MaxAttachmentBytes > 0 {
 		d.Attachments = c
+		// This bounded read is an extension of the first-party archive pin.
+		// Other plugin kinds continue to receive only signed upload grants.
+		if c.Pin.Manifest.ID == "connector.object_storage_archive" && c.Name == "object_storage_archive" {
+			version, err := plugins.ParseVersion(c.Pin.Manifest.Version)
+			if err == nil && version.Compare(plugins.Version{Major: 1, Minor: 3}) >= 0 {
+				d.ReadSmallAttachment = c.readSmallAttachment
+			}
+		}
 	}
 	if plugins.KindPushes(&c.Pin.Manifest, c.Name) {
 		d.Receiver = c
@@ -183,6 +193,21 @@ func (c Connector) attachmentRequest(r connectors.AttachmentRequest, grant *plug
 		InvocationID: plugins.InvocationID(), OrganizationID: r.Organization, Configuration: c.configuration(), Connector: c.ref(r.InstanceID, r.Config), Credential: r.Credential, Now: r.Now.UTC().Format(time.RFC3339),
 		Item:       plugins.ConnectorAttachmentItem{RecordKey: r.RecordKey, Revision: r.Revision, Extensions: extensions},
 		Attachment: plugins.ConnectorAttachment{Key: at.Key, ParentKey: at.ParentKey, Role: at.Role, MediaType: at.MediaType, SizeBytes: at.SizeBytes, SHA256: at.SHA256, Extensions: at.Extensions, Ref: at.Ref}, Grant: grant})
+}
+
+func (c Connector) readSmallAttachment(ctx context.Context, r connectors.AttachmentRequest) ([]byte, error) {
+	request, err := c.attachmentRequest(r, nil)
+	if err != nil {
+		return nil, connectors.SourceError(CodePluginInvalidResponse)
+	}
+	result, err := call.Invoke(ctx, c.Pin, call.ReadSmallAttachment, call.Bytes(request), nil, plugins.CredentialSecrets(r.Credential))
+	if result != nil && result.Status == http.StatusNotFound && result.Error == nil {
+		return nil, uploads.ErrDirectUnavailable
+	}
+	if err != nil {
+		return nil, err
+	}
+	return result.Body, nil
 }
 
 // DescribeAttachment asks the plugin for the exact size and SHA-256 of one

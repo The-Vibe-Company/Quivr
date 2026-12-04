@@ -178,6 +178,68 @@ func TestAzuriteObjectStorage(t *testing.T) {
 			}
 		})
 	}
+	t.Run("direct attachment", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		data := []byte("<record/>")
+		digest := content.Hash(data)
+		checksum := md5.Sum(data)
+		var calls []string
+		loseChecksum := false
+		writer, err := newStore(Config{Endpoint: store.service.URL(), Container: store.name}, emulatorCredential{}, testRoundTripper(func(req *http.Request) (*http.Response, error) {
+			calls = append(calls, req.Method)
+			if req.Method == http.MethodPut && (req.Header.Get("If-None-Match") != "*" ||
+				headerValue(req.Header, "Content-MD5") != base64.StdEncoding.EncodeToString(checksum[:])) {
+				t.Error("direct attachment PUT must be create-only with transactional MD5")
+			}
+			response, err := client.Transport.RoundTrip(req)
+			if err == nil && req.Method == http.MethodPut && loseChecksum {
+				response.Header.Del("Content-Md5")
+			}
+			return response, err
+		}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			name      string
+			ambiguous bool
+			wantCalls string
+		}{
+			{name: "acknowledged", wantCalls: "PUT"},
+			{name: "no-checksum-acknowledgment", ambiguous: true, wantCalls: "PUT GET"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				calls = nil
+				loseChecksum = tc.ambiguous
+				b := content.VerifiedBlob{MediaType: "application/xml", Blob: content.Blob{
+					Key: "organization/attachments/" + tc.name, Size: int64(len(data)), SHA256: digest,
+				}}
+				if err := writer.PutVerifiedAttachment(ctx, b, data); err != nil {
+					t.Fatal(err)
+				}
+				if got := strings.Join(calls, " "); got != tc.wantCalls {
+					t.Fatalf("storage operations %q, want %q", got, tc.wantCalls)
+				}
+
+				// An existing immutable object still needs full verification,
+				// even if it has the expected size and media type.
+				original := b.Blob.SHA256
+				b.Blob.SHA256 = content.Hash([]byte("<alterx/>"))
+				if err := writer.PutVerifiedAttachment(ctx, b, data); !errors.Is(err, content.ErrArtifactCorrupt) {
+					t.Fatalf("existing object with a different SHA-256: %v", err)
+				}
+				b.Blob.SHA256 = original
+				signed, _, err := store.PresignGet(ctx, b.Blob.Key, time.Minute)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if status := blobtest.Request(t, ctx, client, http.MethodGet, signed, nil, nil, b.MediaType, data); status != http.StatusOK {
+					t.Fatalf("direct object returned HTTP %d", status)
+				}
+			})
+		}
+	})
 	t.Run("cleanup preserves a newer staging generation", func(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()

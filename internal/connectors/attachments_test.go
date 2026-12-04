@@ -708,3 +708,137 @@ func TestBoundedRunsContinueOnlyAfterCommittedProgress(t *testing.T) {
 		})
 	}
 }
+
+type directArchiveSource struct {
+	exchangingConnector
+	read func(context.Context, AttachmentRequest) ([]byte, error)
+}
+
+func (c directArchiveSource) Descriptor() Descriptor {
+	d := c.exchangingConnector.Descriptor()
+	d.ReadSmallAttachment = c.read
+	return d
+}
+
+type directArchiveStorage struct {
+	objects map[string][]byte
+	blobs   map[string]content.VerifiedBlob
+	fail    error
+}
+
+func (s *directArchiveStorage) Blob(_ context.Context, org, id string) (uploads.Meta, error) {
+	b, ok := s.blobs[org+"/"+id]
+	if !ok {
+		return uploads.Meta{}, uploads.ErrNotFound
+	}
+	return uploads.Meta{BlobID: id, SizeBytes: b.Blob.Size}, nil
+}
+
+func (s *directArchiveStorage) RegisterVerified(_ context.Context, org string, b content.VerifiedBlob) error {
+	s.blobs[org+"/"+b.ID] = b
+	return nil
+}
+
+func (s *directArchiveStorage) PutVerifiedAttachment(_ context.Context, b content.VerifiedBlob, data []byte) error {
+	if s.fail != nil {
+		return s.fail
+	}
+	s.objects[b.Blob.Key] = data
+	return nil
+}
+
+// The acquisition boundary owns replay, changed-source fallback and the
+// requirement that a failed direct write leaves the checkpoint in place.
+func TestSmallArchiveMembersReachAcceptanceOnlyAfterVerification(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		read   func(string) ([]byte, error)
+		putErr error
+		replay bool
+		staged bool
+	}{
+		{name: "direct and correction"},
+		{name: "accepted receipt", replay: true},
+		{name: "wrong digest", read: func(b string) ([]byte, error) { return []byte(strings.Repeat("x", len(b))), nil }, staged: true},
+		{name: "wrong length", read: func(b string) ([]byte, error) { return []byte(b + "x"), nil }, staged: true},
+		{name: "old plugin", read: func(string) ([]byte, error) { return nil, uploads.ErrDirectUnavailable }, staged: true},
+		{name: "missing write", putErr: content.ErrArtifactMissing},
+		{name: "corrupt write", putErr: content.ErrArtifactCorrupt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := "<article>First edition</article>"
+			item := func(revision, position string) Item {
+				size := int64(len(payload))
+				return Item{RecordKey: "article.xml", Position: position, Revision: revision, Manifest: &content.Manifest{Kind: "manifest"},
+					Attachments: []Attachment{{Key: "source", Role: "source", Ref: "member", MediaType: "application/xml", SizeBytes: &size, SHA256: content.Hash([]byte(payload))}}}
+			}
+			page := []Item{item("first", "1")}
+			a, runs, ingest, source := exchangingAcquirer(t, func() []Item { return page })
+			source.bytes["member"] = payload
+			store := &directArchiveStorage{objects: map[string][]byte{}, blobs: map[string]content.VerifiedBlob{}, fail: tc.putErr}
+			a.DirectBlobs = &uploads.VerifiedWriter{Store: store, Objects: store}
+			reads := 0
+			archive := directArchiveSource{
+				exchangingConnector: exchangingConnector{items: func() []Item { return page }, src: source},
+				read: func(context.Context, AttachmentRequest) ([]byte, error) {
+					reads++
+					if tc.read != nil {
+						return tc.read(payload)
+					}
+					return []byte(payload), nil
+				},
+			}
+			var err error
+			a.Registry, err = NewRegistry(archive)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := t.Context()
+			receipt := KeyPrefix + content.StableID("item", "connector_1", "article.xml", "first")
+			if tc.replay {
+				a.Receipts = fakeReceipts{keys: map[string]bool{receipt: true}}
+			}
+			if err := a.Run(ctx, "org_a", "connector_1", 3); err != nil {
+				t.Fatal(err)
+			}
+			switch {
+			case tc.replay:
+				if reads != 0 || source.uploads != 0 || len(ingest.accepted) != 0 || len(runs.checkpoints) != 1 {
+					t.Fatalf("replay performed work: reads=%d uploads=%d accepted=%d checkpoints=%d", reads, source.uploads, len(ingest.accepted), len(runs.checkpoints))
+				}
+			case tc.putErr != nil:
+				want := "upload_unavailable"
+				if tc.putErr == content.ErrArtifactCorrupt {
+					want = "attachment_unverified"
+				}
+				if len(ingest.accepted) != 0 || len(runs.checkpoints) != 0 || len(store.blobs) != 0 || runs.finished[0] == nil || runs.finished[0].Code != want {
+					t.Fatalf("failed write: accepted=%d checkpoints=%d blobs=%d outcome=%+v", len(ingest.accepted), len(runs.checkpoints), len(store.blobs), runs.finished[0])
+				}
+			case tc.staged:
+				if source.uploads != 1 || len(store.objects) != 0 || len(ingest.accepted) != 1 || len(runs.checkpoints) != 1 {
+					t.Fatalf("fallback: uploads=%d direct objects=%d accepted=%d checkpoints=%d", source.uploads, len(store.objects), len(ingest.accepted), len(runs.checkpoints))
+				}
+			default:
+				if reads != 1 || source.uploads != 0 || len(source.storage.sessions) != 0 || len(ingest.accepted) != 1 || len(runs.checkpoints) != 1 {
+					t.Fatalf("direct: reads=%d uploads=%d grants=%d accepted=%d checkpoints=%d", reads, source.uploads, len(source.storage.sessions), len(ingest.accepted), len(runs.checkpoints))
+				}
+				first := ingest.accepted[0]
+				payload = "<article>Corrected edition</article>"
+				page = []Item{item("second", "2")}
+				a.Receipts = fakeReceipts{keys: map[string]bool{receipt: true}}
+				if err := a.Run(ctx, "org_a", "connector_1", 3); err != nil {
+					t.Fatal(err)
+				}
+				if len(ingest.accepted) != 2 || len(runs.checkpoints) != 2 || reads != 2 || source.uploads != 0 {
+					t.Fatalf("correction: accepted=%d checkpoints=%d reads=%d uploads=%d", len(ingest.accepted), len(runs.checkpoints), reads, source.uploads)
+				}
+				second := ingest.accepted[1]
+				b := store.blobs["org_a/"+second.Content.BlobID]
+				if first.Source != second.Source || first.Content.BlobID == second.Content.BlobID || second.Position != "2" || second.Revision != "second" ||
+					b.MediaType != "application/xml" || string(store.objects[b.Blob.Key]) != payload {
+					t.Fatalf("correction lost source or Blob identity: first=%+v second=%+v blob=%+v", first, second, b)
+				}
+			}
+		})
+	}
+}

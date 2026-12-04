@@ -27,6 +27,12 @@ type AttachmentSource interface {
 	OpenAttachment(ctx context.Context, req *AttachmentRequest) (io.ReadCloser, error)
 }
 
+// SmallAttachmentSource opts a connector into the bounded raw-byte read
+// used by Quivr's first-party archive connector.
+type SmallAttachmentSource interface {
+	OpenSmallAttachment(context.Context, *AttachmentRequest) (io.ReadCloser, error)
+}
+
 // AttachmentSkipper is optionally implemented beside AttachmentSource. When
 // the SDK leaves an attachment out (its bytes exceed attachments.max_bytes,
 // or it is empty), it asks for the item's replacement extensions, for
@@ -286,6 +292,43 @@ func (p *Plugin) serveDescribeAttachment(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	writeJSON(w, 200, out)
+}
+
+func (p *Plugin) serveReadSmallAttachment(w http.ResponseWriter, r *http.Request) {
+	req, impl, redact, ctx, cancel := p.attachmentHandler(w, r, "plugins/v0/connector-describe-attachment-request.schema.json")
+	if req == nil {
+		return
+	}
+	defer cancel()
+	defer p.recoverPanic(w, req.logger)
+	source, ok := impl.(SmallAttachmentSource)
+	if !ok {
+		http.NotFound(w, r)
+		return
+	}
+	const maxBytes = 256 << 10
+	if req.Attachment.SizeBytes == nil || *req.Attachment.SizeBytes < 1 ||
+		*req.Attachment.SizeBytes > min(maxBytes, p.m.Connector.Attachments.MaxBytes) || req.Attachment.SHA256 == "" {
+		p.fail(w, req.logger, SourceError("invalid_request", "a bounded attachment size and checksum are required"), redact)
+		return
+	}
+	body, err := source.OpenSmallAttachment(ctx, req)
+	if err != nil {
+		p.fail(w, req.logger, err, redact)
+		return
+	}
+	defer body.Close()
+	data, err := io.ReadAll(io.LimitReader(body, *req.Attachment.SizeBytes+1))
+	if err != nil {
+		p.fail(w, req.logger, TransientError("source_unavailable", "reading the attachment failed"), redact)
+		return
+	}
+	if int64(len(data)) != *req.Attachment.SizeBytes {
+		p.fail(w, req.logger, SourceError(CodeAttachmentChanged, "the attachment size changed"), redact)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	_, _ = w.Write(data)
 }
 
 // Retain a full 32-way connector burst between pages. The default transport

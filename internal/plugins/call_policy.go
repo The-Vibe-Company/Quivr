@@ -28,7 +28,7 @@ func InvocationTimeout(pin *Pin, operation string) time.Duration {
 		cap, declared = ConnectorTimeoutCap, m.Connector.TimeoutMS
 	case "connector_receive":
 		cap, declared = ReceiveTimeoutCap, m.Connector.TimeoutMS
-	case "describe_attachment", "upload_attachment":
+	case "describe_attachment", "upload_attachment", "read_small_attachment":
 		return time.Duration(AttachmentTimeoutMS(&pin.Manifest)) * time.Millisecond
 	case "search_round":
 		bound := (RetrievalProfile{}).Deadline()

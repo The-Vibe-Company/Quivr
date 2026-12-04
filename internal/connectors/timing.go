@@ -16,6 +16,7 @@ const (
 	stageAccept
 	stageReceipt
 	stageDescribe
+	stageDirectWrite
 	stageCount
 )
 
@@ -40,15 +41,16 @@ func milliseconds(d time.Duration) float64 { return float64(d) / float64(time.Mi
 func (t *pageTimings) diagnostic(now, runStarted time.Time, more bool, reason string, interval time.Duration) map[string]any {
 	return map[string]any{
 		"items": t.items, "fetch_ms": milliseconds(t.fetch),
-		"grant_ms":    milliseconds(time.Duration(t.stages[stageGrant].Load())),
-		"upload_ms":   milliseconds(time.Duration(t.stages[stageUpload].Load())),
-		"verify_ms":   milliseconds(time.Duration(t.stages[stageVerify].Load())),
-		"accept_ms":   milliseconds(time.Duration(t.stages[stageAccept].Load())),
-		"receipt_ms":  milliseconds(time.Duration(t.stages[stageReceipt].Load())),
-		"describe_ms": milliseconds(time.Duration(t.stages[stageDescribe].Load())),
-		"page_ms":     milliseconds(max(time.Duration(0), now.Sub(t.started))),
-		"run_ms":      milliseconds(max(time.Duration(0), now.Sub(runStarted))),
-		"more":        more, "stop_reason": reason, "interval_ms": milliseconds(interval),
+		"grant_ms":        milliseconds(time.Duration(t.stages[stageGrant].Load())),
+		"upload_ms":       milliseconds(time.Duration(t.stages[stageUpload].Load())),
+		"verify_ms":       milliseconds(time.Duration(t.stages[stageVerify].Load())),
+		"accept_ms":       milliseconds(time.Duration(t.stages[stageAccept].Load())),
+		"receipt_ms":      milliseconds(time.Duration(t.stages[stageReceipt].Load())),
+		"describe_ms":     milliseconds(time.Duration(t.stages[stageDescribe].Load())),
+		"direct_write_ms": milliseconds(time.Duration(t.stages[stageDirectWrite].Load())),
+		"page_ms":         milliseconds(max(time.Duration(0), now.Sub(t.started))),
+		"run_ms":          milliseconds(max(time.Duration(0), now.Sub(runStarted))),
+		"more":            more, "stop_reason": reason, "interval_ms": milliseconds(interval),
 		"continuation": false, "continuation_reason": reason,
 	}
 }

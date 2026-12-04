@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
+	"github.com/The-Vibe-Company/quivr/internal/uploads"
 )
 
 // Connector Contribution routes (Plugin API 0.3).
@@ -385,4 +386,10 @@ func fixturePathMatches(pattern, path string) bool {
 		}
 	}
 	return true
+}
+
+// InvokeReadSmallAttachment returns bounded raw archive bytes from the
+// first-party extension. The caller verifies their length and SHA-256.
+func InvokeReadSmallAttachment(ctx context.Context, baseURL string, request []byte) (*Result, error) {
+	return invoke(ctx, baseURL, "/v0/contributions/connector/read_small_attachment", request, uploads.SmallAttachmentLimit, func([]byte) []plugins.Issue { return nil })
 }

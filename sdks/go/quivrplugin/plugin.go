@@ -328,6 +328,12 @@ func (p *Plugin) Handler() (http.Handler, error) {
 	if p.m.Connector.Attachments != nil {
 		mux.HandleFunc("POST /v0/contributions/connector/describe_attachment", p.serveDescribeAttachment)
 		mux.HandleFunc("POST /v0/contributions/connector/upload_attachment", p.serveUploadAttachment)
+		for _, kind := range p.kinds {
+			if _, ok := kind.impl.(SmallAttachmentSource); ok {
+				mux.HandleFunc("POST /v0/contributions/connector/read_small_attachment", p.serveReadSmallAttachment)
+				break
+			}
+		}
 	}
 	return p.protocolHandler(mux), nil
 }
