@@ -8011,6 +8011,10 @@ Example `connector`:
     "last_error": {
       "code": "unauthorized",
       "at": "2026-09-28T10:05:00Z"
+    },
+    "unresolved_error": {
+      "code": "unauthorized",
+      "at": "2026-09-28T10:05:00Z"
     }
   }
 }

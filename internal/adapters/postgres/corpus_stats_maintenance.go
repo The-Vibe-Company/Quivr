@@ -2,8 +2,11 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 type CorpusStatsConfig struct {
@@ -19,9 +22,21 @@ func (c CorpusStatsConfig) RunBootstrap(ctx context.Context, stats CorpusStatsSt
 		attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
 		progress, err := stats.Bootstrap(attempt, 1000)
 		cancel()
-		delay := time.Second
+		// Idle replicas still discover new corpora, with fewer empty passes.
+		delay := 5 * time.Second
 		if err != nil && ctx.Err() == nil {
-			slog.Warn("corpus totals initialization unavailable")
+			// Keep connection strings and server error details out of logs.
+			reason := "database"
+			var databaseError *pgconn.PgError
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				reason = "deadline_exceeded"
+			case errors.As(err, &databaseError):
+				reason = databaseError.SQLState()
+			case pgconn.SafeToRetry(err):
+				reason = "retryable_connection"
+			}
+			slog.WarnContext(ctx, "corpus totals initialization unavailable", "reason", reason)
 		} else if progress {
 			delay = 100 * time.Millisecond
 		}

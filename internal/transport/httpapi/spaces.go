@@ -24,7 +24,11 @@ func (read spaceReader) VectorSpaces(ctx context.Context, org, corpusID string) 
 
 // WithVectorSpaces serves GET /v0/corpora/{corpus_id}/vector-spaces.
 func WithVectorSpaces(read func(context.Context, string, string) (content.Generation, []content.SpaceCoverage, int64, error)) Option {
-	return func(a *API) { a.Spaces = spaceReader(read) }
+	var registry SpaceRegistry
+	if read != nil {
+		registry = spaceReader(read)
+	}
+	return func(a *API) { a.Spaces = registry }
 }
 
 func (a *API) listVectorSpaces(w http.ResponseWriter, r *http.Request, scope corpus.Scope, id string) {

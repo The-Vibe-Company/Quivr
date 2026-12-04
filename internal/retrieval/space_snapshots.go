@@ -30,7 +30,7 @@ type SpaceSnapshots struct {
 	parent   context.Context
 	ttl      time.Duration
 	mu       sync.Mutex
-	busy     bool
+	pending  chan struct{}
 	// entries index recent, most recently used first; a full cache evicts
 	// the least recently used snapshot rather than every observation.
 	entries map[string]*list.Element
@@ -48,7 +48,6 @@ type spaceSnapshot struct {
 	total          int64
 	observed, next time.Time
 	failures       int
-	pending        chan struct{}
 }
 
 func NewSpaceSnapshots(parent context.Context, registry SpaceDescriptions, ttl time.Duration) *SpaceSnapshots {
@@ -74,17 +73,23 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 	}
 	key := snapshotKey(org, corpusID, g)
 	now := time.Now()
+	deadline := now.Add(coldCoverageWait)
 	c.mu.Lock()
 	e := c.entry(key)
-	if !c.busy && !now.Before(e.next) && c.parent.Err() == nil {
-		c.busy = true
-		e.pending = make(chan struct{})
-		go c.refresh(org, corpusID, key, e)
-	}
-	if waitOnCold && e.spaces == nil && e.pending != nil {
-		pending := e.pending
+	for {
+		if c.pending == nil && !now.Before(e.next) && c.parent.Err() == nil {
+			c.pending = make(chan struct{})
+			go c.refresh(org, corpusID, key, e)
+		}
+		if !waitOnCold || e.spaces != nil || c.pending == nil || now.Before(e.next) ||
+			!now.Before(deadline) || ctx.Err() != nil || c.parent.Err() != nil {
+			break
+		}
+		// One deadline includes waiting for a different corpus's count to
+		// release the slot and waiting for this corpus's count.
+		pending := c.pending
 		c.mu.Unlock()
-		timer := time.NewTimer(coldCoverageWait)
+		timer := time.NewTimer(time.Until(deadline))
 		select {
 		case <-pending:
 		case <-ctx.Done():
@@ -93,6 +98,7 @@ func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string,
 		}
 		timer.Stop()
 		c.mu.Lock()
+		e = c.entry(key)
 		now = time.Now()
 	}
 	for i := range spaces {
@@ -120,10 +126,11 @@ func (c *SpaceSnapshots) refresh(org, corpusID, key string, entry *spaceSnapshot
 		slog.WarnContext(ctx, "vector space coverage refresh failed", "corpus", corpusID, "error", err)
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.busy = false
-	close(entry.pending)
-	entry.pending = nil
+	defer func() {
+		close(c.pending)
+		c.pending = nil
+		c.mu.Unlock()
+	}()
 	if err != nil {
 		entry.failures++
 		entry.next = time.Now().Add(coverageFailureBackoff(c.ttl, entry.failures))

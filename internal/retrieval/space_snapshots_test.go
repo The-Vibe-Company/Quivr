@@ -73,6 +73,23 @@ func TestSpaceSnapshotsFirstStatusRead(t *testing.T) {
 		if err != nil || len(spaces) != 1 || spaces[0].CoverageUnknown || total != 10 || registry.reads != 2 {
 			t.Fatalf("timed-out status lost the running refresh: %+v total=%d counts=%d, err=%v", spaces, total, registry.reads, err)
 		}
+
+		release := make(chan struct{})
+		registry.complete = release
+		contended := NewSpaceSnapshots(ctx, registry, 10*time.Second)
+		if _, _, _, err := contended.VectorSpaces(ctx, "org", "other-corpus"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		timer := time.AfterFunc(25*time.Millisecond, func() { close(release) })
+		defer timer.Stop()
+		start = time.Now()
+		_, spaces, total, err = contended.StatusVectorSpaces(ctx, "org", "corpus")
+		elapsed = time.Since(start)
+		t.Logf("contended first read: total=%d after %s", total, elapsed)
+		if err != nil || len(spaces) != 1 || spaces[0].CoverageUnknown || total != 10 || registry.reads != 4 || elapsed > 250*time.Millisecond {
+			t.Fatalf("cold count did not get the refresh slot within budget: %+v total=%d counts=%d after %s, err=%v", spaces, total, registry.reads, elapsed, err)
+		}
 	})
 }
 
