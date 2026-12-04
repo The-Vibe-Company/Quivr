@@ -1067,6 +1067,7 @@ func Run(command string, args ...string) error {
 	loadMetrics := telemetry.NewLoadMetrics()
 	loadMetrics.RegisterRoutes("/healthz", "/readyz", "/metrics")
 	poolMetrics := postgres.NewPoolMetrics(pool)
+	tableMaintenanceMetrics := postgres.NewTableMaintenanceMetrics(pool)
 	probes := http.NewServeMux()
 	probes.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) })
 	probes.Handle("GET /readyz", readinessProbe(loops, ready, indexes))
@@ -1094,7 +1095,7 @@ func Run(command string, args ...string) error {
 			evaluationMetrics.Write(w)
 			recorder.WriteMetrics(w)
 		}
-		probes.Handle("GET /metrics", processMetrics(queueMetrics(buildMetrics(deliveryMetrics.Handler(deliveryStore.DeliveryBacklog)), queueSnapshots), loadMetrics, poolMetrics, dependencyMetrics))
+		probes.Handle("GET /metrics", processMetrics(queueMetrics(buildMetrics(deliveryMetrics.Handler(deliveryStore.DeliveryBacklog)), queueSnapshots), loadMetrics, poolMetrics, tableMaintenanceMetrics, dependencyMetrics))
 		slog.Info("plugins pinned", "plan", planID, "plugins", resolved.Describe(), "evaluators", len(evaluators.Load().Served))
 	} else {
 		// Accepted durable commands and the ingestion backlog: what the API committed
@@ -1103,7 +1104,7 @@ func Run(command string, args ...string) error {
 			recorder.WriteMetrics(w)
 			hydrationBlobCache.WriteMetrics(w)
 			search.QueryVectors.WriteMetrics(w)
-		})), queueSnapshots), loadMetrics, poolMetrics, dependencyMetrics))
+		})), queueSnapshots), loadMetrics, poolMetrics, tableMaintenanceMetrics, dependencyMetrics))
 	}
 	servers = []*http.Server{{Addr: cfg.ProbeListen, Handler: httpapi.AccessLog(probes, loadMetrics), ReadHeaderTimeout: 5 * time.Second}}
 	if command == "api" {
