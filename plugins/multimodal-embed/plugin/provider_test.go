@@ -26,11 +26,15 @@ type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
-type deadlineReader struct{ ctx context.Context }
+type canceledBody struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
 
-func (r deadlineReader) Read([]byte) (int, error) {
+func (r canceledBody) Read([]byte) (int, error) {
+	r.cancel()
 	<-r.ctx.Done()
-	return 0, r.ctx.Err()
+	return 0, fakeNetTimeoutErr{}
 }
 
 // Owns transient transport retries inside provider.send() and the lifted
@@ -163,28 +167,41 @@ func TestProviderRetriesTransientTransportErrorsAndConfigCaps(t *testing.T) {
 		})
 	})
 
-	t.Run("caller deadline during response body preserves provider admission", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cancelReader bool
+		wantLimit    int
+	}{
+		{"dependency body-read timeout backs off", false, 4},
+		{"timeout after caller canceled during body read preserves admission", true, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			c := testConfig("openai", "http://fake.local")
 			c.MaxConcurrentRequests = 8
+			c.MaxRetries = 0
 			ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			ing.provider.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var body io.Reader = errReader{err: fakeNetTimeoutErr{}}
+				if tc.cancelReader {
+					body = canceledBody{ctx: req.Context(), cancel: cancel}
+				}
 				return &http.Response{
 					StatusCode: http.StatusOK,
 					Header:     make(http.Header),
-					Body:       io.NopCloser(deadlineReader{ctx: req.Context()}),
+					Body:       io.NopCloser(body),
 				}, nil
 			})}
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-			defer cancel()
-			if _, err := ing.EmbedQuery(ctx, queryRequest(c, "body stalls")); err == nil || ctx.Err() != context.DeadlineExceeded {
-				t.Fatalf("body stalled past caller deadline: response error=%v context=%v", err, ctx.Err())
+			_, err := ing.EmbedQuery(ctx, queryRequest(c, "body stalls"))
+			if err == nil || errors.Is(ctx.Err(), context.Canceled) != tc.cancelReader {
+				t.Fatalf("response error=%v caller context=%v", err, ctx.Err())
 			}
-			if got := ing.provider.gate.limit; got != c.MaxConcurrentRequests {
-				t.Fatalf("caller budget reduced provider admission to %d, want %d", got, c.MaxConcurrentRequests)
+			if got := ing.provider.gate.limit; got != tc.wantLimit {
+				t.Fatalf("provider admission = %d, want %d", got, tc.wantLimit)
 			}
 		})
-	})
+	}
 
 	t.Run("does not retry permanent DNS errors", func(t *testing.T) {
 		var attempts atomic.Int32

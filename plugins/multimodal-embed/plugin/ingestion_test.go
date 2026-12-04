@@ -550,11 +550,11 @@ func TestConfiguredOwnersHaveIndependentManifestAndSpaceNamespaces(t *testing.T)
 
 func TestRetryResumeAndRefusal(t *testing.T) {
 	for _, tc := range []struct {
-		status int
-		code   string
+		statuses []int
+		code     string
 	}{
-		{http.StatusServiceUnavailable, "provider_throttled"},
-		{http.StatusInternalServerError, "provider_outage"},
+		{[]int{http.StatusTooManyRequests, http.StatusServiceUnavailable}, "provider_throttled"},
+		{[]int{http.StatusInternalServerError, http.StatusBadGateway}, "provider_outage"},
 	} {
 		t.Run(tc.code, func(t *testing.T) {
 			fake := embedding.New()
@@ -566,10 +566,13 @@ func TestRetryResumeAndRefusal(t *testing.T) {
 			c.MaxRetries = 1
 			i := newIngester(c, "fake-key", slog.Default())
 			req := ingestRequest(c, "aaaaaaaaaabbbbbbbbbbcccccccccc", true)
-			fake.Enqueue(200, 429, tc.status)
+			fake.Enqueue(append([]int{http.StatusOK}, tc.statuses...)...)
 			_, err := i.SegmentAndEmbed(context.Background(), req)
 			if e, ok := err.(*quivrplugin.IngestError); !ok || !e.Retryable || e.Code != tc.code {
 				t.Fatalf("want resumable %s error, got %v", tc.code, err)
+			}
+			if calls := len(fake.Calls()); calls != 3 {
+				t.Fatalf("provider calls before retry = %d, want one success and two failures", calls)
 			}
 			got, err := i.SegmentAndEmbed(context.Background(), req)
 			if err != nil || len(got) != 3 {
