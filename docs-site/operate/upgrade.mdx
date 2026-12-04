@@ -81,6 +81,22 @@ Historical document totals initialize by default. If any API or worker that pred
 
 After an upgrade that changes queue totals, keep a current API or worker running while it initializes those totals in resumable pages. During a mixed-version rollout, counts can lag behind previous writers until reconciliation catches up. The queue endpoint returns HTTP 503 for missing or stale counts. Wait for observations to recover before using them to [scale workers](/operate/deploy#scale-workers-on-backlog).
 
+### Enable repair by changed key
+
+Keep periodic full reconciliation during the rolling upgrade. After all previous API and worker processes have drained and exited and queue initialization has finished, use the role that runs migrations or a role with SELECT and UPDATE privileges on both queue bootstrap tables to enable changed-key repair and request one final full pass.
+
+```sql
+BEGIN;
+UPDATE queue_backlog_bootstrap
+   SET dirty_repair = true, organization = '', record_id = '', next_run = '-infinity'
+ WHERE singleton;
+UPDATE queue_metric_bootstrap
+   SET organization = '', work_id = '', sequence = 0, next_run = '-infinity';
+COMMIT;
+```
+
+Maintenance resumes the full pass in pages. It has finished when all four cursors have a finite `next_run`. Afterward, audits start 24 hours after the last pass and advance at most one page per stream every five minutes. Rerun the transaction to request an immediate full repair, for example after correcting queue data. Before starting an older writer for rollback, run the same transaction with `dirty_repair = false` to restore the previous cadence and restart repair from the beginning.
+
 ## Enable parallel imports
 
 For an upgrade from before the parallel journal was introduced, first run a version that supports both modes on all replicas. Drain and retire every writer that only supports legacy mode. Check `quivr journal status`, then run `quivr journal activate --previous-writers-retired` and confirm it reports `parallel: true`. Every binary in the rollback window must understand parallel mode. Once parallel mode is active, rolling back to a binary from before it was introduced is unsafe.

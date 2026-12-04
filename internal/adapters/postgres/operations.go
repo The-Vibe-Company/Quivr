@@ -20,14 +20,16 @@ import (
 func operationEvent(ctx context.Context, tx pgx.Tx, org, corpusID, id, state string) error {
 	mutation := content.StableID("operation-state", id, state)
 	var emitted bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM change_events WHERE organization=$1 AND event_id=$2)`, org, content.StableID("event", org, "operation.updated", "operation", mutation)).Scan(&emitted); err != nil || emitted {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM change_events WHERE organization=$1 AND event_id=$2)`, org, content.StableID("event", org, "operation.updated", "operation", mutation)).Scan(&emitted); err != nil {
 		return err
 	}
-	if err := appendEvent(ctx, tx, eventInput{Organization: org, CorpusID: corpusID, Kind: "operation.updated", Resource: "operation", ResourceID: id, MutationID: mutation}); err != nil {
-		return err
+	if !emitted {
+		if err := appendEvent(ctx, tx, eventInput{Organization: org, CorpusID: corpusID, Kind: "operation.updated", Resource: "operation", ResourceID: id, MutationID: mutation}); err != nil {
+			return err
+		}
 	}
-	// A scope-wide state change records a bounded invalidation. Maintenance
-	// observes its items in keyset pages before publishing another snapshot.
+	// Pause and resume can repeat the same event identities. Each transition
+	// still invalidates the queue scope so it is observed before publication.
 	_, err := tx.Exec(ctx, `INSERT INTO queue_scope_reconciliation(kind,organization,resource_id)
  SELECT 'quarantine',organization,id FROM operations
  WHERE organization=$1 AND id=$2 AND kind='quarantine_reprocess'

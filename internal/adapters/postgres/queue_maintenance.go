@@ -11,8 +11,20 @@ import (
 const queueMaintenanceLock int64 = 642005 // Armada reservation, THE-1407.
 const queueMaintenancePage = 1000
 
-// Reconciliation repairs writes from previous binaries after a bounded pass.
-const queueReconciliationInterval = 5 * time.Minute
+// A scheduled audit visits one page per source per interval. Bootstrap and
+// an explicit repair use next_run='-infinity' and resume without this delay.
+const queueAuditPageInterval = 5 * time.Minute
+const queueAuditInterval = 24 * time.Hour
+
+func queueRepairDelay(complete, fast, dirtyRepair bool) time.Duration {
+	if complete && dirtyRepair {
+		return queueAuditInterval
+	}
+	if !complete && fast {
+		return 0
+	}
+	return queueAuditPageInterval
+}
 
 // Maintain advances bounded pages of queue initialization, scheduled
 // eligibility, scope discovery and attempt cleanup. More means another turn can
@@ -126,8 +138,15 @@ func advanceQueueBacklogBootstrap(ctx context.Context, tx pgx.Tx, limit int) (bo
 		return false, err
 	}
 	var org, record string
-	var initialized, due bool
-	if err := tx.QueryRow(ctx, `SELECT organization,record_id,initialized,next_run<=statement_timestamp() FROM queue_backlog_bootstrap WHERE singleton FOR UPDATE`).Scan(&org, &record, &initialized, &due); err != nil || !due {
+	var initialized, fast, dirtyRepair bool
+	err := tx.QueryRow(ctx, `SELECT organization,record_id,initialized,
+ NOT dirty_repair OR NOT initialized OR next_run='-infinity',dirty_repair
+ FROM queue_backlog_bootstrap WHERE singleton AND (NOT initialized OR next_run<=statement_timestamp())
+ FOR UPDATE`).Scan(&org, &record, &initialized, &fast, &dirtyRepair)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
 		return false, err
 	}
 	// Both candidate streams are bounded before union/deduplication. Fences also
@@ -158,6 +177,7 @@ func advanceQueueBacklogBootstrap(ctx context.Context, tx pgx.Tx, limit int) (bo
 		initialized = true
 	}
 	_, err = tx.Exec(ctx, `UPDATE queue_backlog_bootstrap SET organization=$1,record_id=$2,initialized=$3,
- next_run=CASE WHEN $4 THEN statement_timestamp()+make_interval(secs=>$5::double precision) ELSE '-infinity' END WHERE singleton`, org, record, initialized, complete, queueReconciliationInterval.Seconds())
-	return !complete, err
+ next_run=CASE WHEN $4=0 THEN '-infinity'::timestamptz ELSE statement_timestamp()+make_interval(secs=>$4) END
+ WHERE singleton`, org, record, initialized, queueRepairDelay(complete, fast, dirtyRepair).Seconds())
+	return fast && !complete, err
 }

@@ -484,8 +484,13 @@ func (s ProjectionStore) quarantineAttempt(ctx context.Context, org, id, state, 
 func quarantinedEvent(ctx context.Context, tx pgx.Tx, org, corpusID, recordID, versionID, code string) error {
 	event := eventInput{Organization: org, CorpusID: corpusID, Kind: "record.quarantined", Resource: "record", ResourceID: recordID, MutationID: content.StableID("quarantine", versionID, code)}
 	var emitted bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM change_events WHERE organization=$1 AND event_id=$2)`, org, eventID(event)).Scan(&emitted); err != nil || emitted {
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM change_events WHERE organization=$1 AND event_id=$2)`, org, eventID(event)).Scan(&emitted); err != nil {
 		return err
+	}
+	if emitted {
+		// Reprocessing can repeat the same event identity after changing the
+		// Version again. Queue observation follows the mutation, not the event.
+		return observeQueueRecords(ctx, tx, []string{org}, []string{recordID})
 	}
 	return appendEvent(ctx, tx, event)
 }
