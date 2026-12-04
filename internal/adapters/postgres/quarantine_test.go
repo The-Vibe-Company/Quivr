@@ -57,7 +57,27 @@ func (b *baselineFake) Run(ctx context.Context, org, receiptID string) error {
 		return err
 	}
 	if reason, ok := b.refuse[r.VersionID]; ok {
-		return b.w.store.QuarantineVersion(ctx, org, r.VersionID, reason)
+		// Inspect the committed transition before the reprocess settles its
+		// item. A later scope repair would hide a missed queue observation.
+		assertIngestion := func(want bool) error {
+			var pending bool
+			err := b.w.pool.QueryRow(ctx, `SELECT EXISTS(SELECT FROM queue_backlog_documents
+ WHERE organization=$1 AND document_id=$2 AND ingestion)`, org, r.VersionID).Scan(&pending)
+			if err != nil {
+				return err
+			}
+			if pending != want {
+				return fmt.Errorf("version %s ingestion pending=%t, want %t", r.VersionID, pending, want)
+			}
+			return nil
+		}
+		if err := assertIngestion(true); err != nil {
+			return err
+		}
+		if err := b.w.store.QuarantineVersion(ctx, org, r.VersionID, reason); err != nil {
+			return err
+		}
+		return assertIngestion(false)
 	}
 	_, err = b.w.pool.Exec(ctx, `UPDATE record_versions SET baseline_ready=true,processing='idle' WHERE organization=$1 AND id=$2 AND NOT quarantined`, org, r.VersionID)
 	return err
