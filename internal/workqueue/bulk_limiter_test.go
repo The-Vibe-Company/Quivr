@@ -63,6 +63,7 @@ func TestBulkLimiterAIMDRampUpAndBackoff(t *testing.T) {
 	// Non-saturation errors and caller cancellations neither ramp up nor back off.
 	for _, neutral := range []error{
 		context.Canceled,
+		Congestion("unrecognized"),
 		fmt.Errorf("receipt: %w", context.DeadlineExceeded),
 		errors.Join(ErrDeriveBudgetExpired, DependencyTimeout, context.DeadlineExceeded),
 		errors.New("HTTP 429 overload"),

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 )
 
 const (
@@ -174,12 +175,14 @@ const (
 	DependencyUnavailable Congestion = "dependency_unavailable"
 )
 
+var congestionCauses = [...]Congestion{ProviderThrottled, PoolSaturated, QueueSaturated, DependencyTimeout, DependencyUnavailable}
+
 // ErrDeriveBudgetExpired identifies expiry of the receipt's local derive budget.
 var ErrDeriveBudgetExpired = errors.New("local derive budget expired")
 
 // IsSaturationError reports whether err carries a dependency congestion signal.
 func IsSaturationError(err error) bool {
-	return congestionOf(err) != ""
+	return slices.Contains(congestionCauses[:], congestionOf(err))
 }
 
 func congestionOf(err error) Congestion {

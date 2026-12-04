@@ -14,6 +14,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
 type fakeNetTimeoutErr struct{}
@@ -171,9 +173,10 @@ func TestProviderRetriesTransientTransportErrorsAndConfigCaps(t *testing.T) {
 		name         string
 		cancelReader bool
 		wantLimit    int
+		wantCode     string
 	}{
-		{"dependency body-read timeout backs off", false, 4},
-		{"timeout after caller canceled during body read preserves admission", true, 8},
+		{"dependency body-read timeout backs off", false, 4, "provider_timeout"},
+		{"timeout after caller canceled during body read preserves admission", true, 8, "invalid_provider_response"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := testConfig("openai", "http://fake.local")
@@ -194,8 +197,10 @@ func TestProviderRetriesTransientTransportErrorsAndConfigCaps(t *testing.T) {
 				}, nil
 			})}
 			_, err := ing.EmbedQuery(ctx, queryRequest(c, "body stalls"))
-			if err == nil || errors.Is(ctx.Err(), context.Canceled) != tc.cancelReader {
-				t.Fatalf("response error=%v caller context=%v", err, ctx.Err())
+			var refusal *quivrplugin.IngestError
+			if !errors.As(err, &refusal) || !refusal.Retryable || refusal.Code != tc.wantCode ||
+				errors.Is(ctx.Err(), context.Canceled) != tc.cancelReader {
+				t.Fatalf("response error=%v caller context=%v, want retryable %s", err, ctx.Err(), tc.wantCode)
 			}
 			if got := ing.provider.gate.limit; got != tc.wantLimit {
 				t.Fatalf("provider admission = %d, want %d", got, tc.wantLimit)

@@ -303,8 +303,9 @@ func TestGRPCLostResponseVerifiesInBoundedParallel(t *testing.T) {
 		// One corrupt stored vector still fails the reconciliation.
 		raw, _ := json.Marshal(storedObject{Properties: objects[60].Properties, Vectors: map[string][]float32{legacyVector: {9, 9, 9, 9}}})
 		rest.objects[objects[60].ID] = raw
-		if err := s.insertBatch(context.Background(), objects); err == nil || err.Error() != "embedding projection verification failed" {
-			t.Fatalf("corrupt lost-response object: err=%v", err)
+		if err := s.insertBatch(context.Background(), objects); !errors.Is(err, workqueue.DependencyUnavailable) ||
+			!strings.Contains(err.Error(), "embedding projection verification failed") {
+			t.Fatalf("corrupt lost-response object: want verification failure with dependency unavailability, got %v", err)
 		}
 	})
 }

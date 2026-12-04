@@ -56,13 +56,14 @@ type BulkLimiter struct {
 
 // NewBulkLimiter constructs an AIMD BulkLimiter with normalized bounds.
 func NewBulkLimiter(cfg AIMDConfig) *BulkLimiter {
+	backoffs := make(map[Congestion]uint64, len(congestionCauses))
+	for _, cause := range congestionCauses {
+		backoffs[cause] = 0
+	}
 	return &BulkLimiter{
 		aimd:           newAIMDController(cfg),
 		liveYieldGrace: defaultLiveYieldGrace,
-		backoffs: map[Congestion]uint64{
-			ProviderThrottled: 0, PoolSaturated: 0, QueueSaturated: 0,
-			DependencyTimeout: 0, DependencyUnavailable: 0,
-		},
+		backoffs:       backoffs,
 	}
 }
 
@@ -240,7 +241,7 @@ func (l *BulkLimiter) recordOutcomeLocked(admittedEpoch uint64, err error) {
 		return
 	}
 	cause := congestionOf(err)
-	if cause == "" || admittedEpoch != l.aimd.epoch {
+	if _, known := l.backoffs[cause]; !known || admittedEpoch != l.aimd.epoch {
 		return
 	}
 	if isPluginUnavailable(err) && l.unavailableTimer == nil {
@@ -253,9 +254,7 @@ func (l *BulkLimiter) recordOutcomeLocked(admittedEpoch uint64, err error) {
 			l.wakeLocked()
 		})
 	}
-	if _, known := l.backoffs[cause]; known {
-		l.backoffs[cause]++
-	}
+	l.backoffs[cause]++
 	l.aimd.onBackoff(admittedEpoch)
 }
 

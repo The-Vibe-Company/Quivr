@@ -130,8 +130,9 @@ func (s *Store) grpcInsertBatch(ctx context.Context, objects []projectionObject)
 		rejected, err := s.grpcSendBatch(ctx, packed)
 		if errors.Is(err, errBatchUnacknowledged) {
 			verified := s.verifyBatch(ctx, objects)
-			if verified != nil && errors.Is(err, workqueue.DependencyTimeout) {
-				return errors.Join(verified, workqueue.DependencyTimeout)
+			var cause workqueue.Congestion
+			if verified != nil && errors.As(err, &cause) {
+				return errors.Join(verified, cause)
 			}
 			return verified
 		}
@@ -244,7 +245,12 @@ func (s *Store) grpcSendBatch(ctx context.Context, objects []*pb.BatchObject) ([
 				return nil, failure
 			}
 			return nil, errors.Join(failure, workqueue.QueueSaturated)
-		case codes.Unavailable, codes.Canceled, codes.Unknown, codes.Internal:
+		case codes.Unavailable:
+			if ctx.Err() == nil {
+				return nil, errors.Join(errBatchUnacknowledged, workqueue.DependencyUnavailable)
+			}
+			return nil, errBatchUnacknowledged
+		case codes.Canceled, codes.Unknown, codes.Internal:
 			return nil, errBatchUnacknowledged
 		default:
 			return nil, fmt.Errorf("projection batch request failed (gRPC %s)", status.Code(err))

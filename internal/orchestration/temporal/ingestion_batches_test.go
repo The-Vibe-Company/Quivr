@@ -823,6 +823,9 @@ func TestBulkIngestionDeriveBudgetExpiry(t *testing.T) {
 			if _, retry := attempts.LoadOrStore(id, true); !retry {
 				<-ctx.Done()
 				stalls.Add(1)
+				if id == "0" {
+					return nil
+				}
 				return fmt.Errorf("derive stalled: %w", ctx.Err())
 			}
 			if got := lim.Limit(); got != receipts {
