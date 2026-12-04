@@ -1,8 +1,11 @@
 # Object-storage archive connector
 
 `connector.object_storage_archive` provides the `object_storage_archive` pull
-kind. It streams `.tar.gz` and `.zip` members under an S3-compatible prefix,
-then transfers their exact bytes through the engine's Upload Session grants.
+kind. It streams `.tar.gz` and `.zip` members under an S3-compatible prefix.
+With a compatible engine and the 1.3.0 archive pin, the engine reads members
+up to 256 KiB, checks their length and SHA-256, and writes them directly to
+immutable Blob storage. Larger members, older pins, and engines using the
+legacy route transfer bytes through Upload Session grants.
 The [archive plugin page](https://docs.quivr.thevibecompany.co/plugins/object-storage-archive)
 covers setup. The [import guide](https://docs.quivr.thevibecompany.co/guides/connect-a-source#import-archives)
 covers revision identity, progress and restarts.

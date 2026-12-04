@@ -16,6 +16,7 @@ type objectStore interface {
 	content.Blobs
 	content.ObjectStreamer
 	uploads.Transfer
+	uploads.ImmutableWriter
 	normalization.Signer
 	retrieval.ThumbnailReader
 	PutVectorFile(context.Context, string, []byte) (content.Blob, error)

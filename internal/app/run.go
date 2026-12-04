@@ -751,7 +751,7 @@ func Run(command string, args ...string) error {
 		return nil
 	}
 	connectorStore := postgres.ConnectorStore{Pool: pool}
-	acquisition := &orchestration.Connectors{Scheduler: connectorStore, Acquirer: connectors.Acquirer{PublicURL: cfg.PublicURL, Store: connectorStore, Registry: registry, Sealer: sealer, Ingest: contents, Blobs: uploadService, Receipts: receipts}}
+	acquisition := &orchestration.Connectors{Scheduler: connectorStore, Acquirer: connectors.Acquirer{PublicURL: cfg.PublicURL, Store: connectorStore, Registry: registry, Sealer: sealer, Ingest: contents, Blobs: uploadService, DirectBlobs: &uploads.VerifiedWriter{Store: uploadStore, Objects: blobs}, Receipts: receipts}}
 	var runtime atomic.Pointer[orchestration.Runtime]
 	sidecars := &sidecarReadiness{live: live, configured: pins}
 	schemaReady := func(ctx context.Context) error { return postgres.SchemaReady(ctx, pool) }

@@ -172,6 +172,7 @@ type Acquirer struct {
 	// Blobs grants and verifies attachment uploads; Receipts (optional)
 	// skips revisions already accepted before their attachments are read.
 	Blobs            BlobGrants
+	DirectBlobs      *uploads.VerifiedWriter
 	Receipts         ReceiptChecker
 	MaxPages         int
 	AttachmentBudget int64
@@ -675,7 +676,7 @@ func (a Acquirer) prepareSubmission(ctx context.Context, org string, rc runConte
 		for _, at := range item.Attachments {
 			req := AttachmentRequest{Organization: org, InstanceID: inst.ID, Config: inst.Config, Credential: rc.credential, Now: a.now(),
 				RecordKey: item.RecordKey, Revision: revision, Extensions: item.Extensions, Attachment: at}
-			blobID, size, skip, err := a.transfer(ctx, exchanger, rc.descriptor.MaxAttachmentBytes, rc.target.RunSequence, key, req, rc.timing)
+			blobID, size, skip, err := a.transfer(ctx, rc.descriptor, rc.target.RunSequence, key, req, rc.timing)
 			if err != nil {
 				return 0, content.Command{}, err
 			}
@@ -718,12 +719,13 @@ var errAttachmentInvalid = fmt.Errorf("%w: attachment cannot be stored", content
 // storage holds. Bytes that changed between describe and upload are
 // described again once. It returns the Blob and its size, or the skip the
 // source asked for.
-func (a Acquirer) transfer(ctx context.Context, ex AttachmentExchanger, maxBytes int64, run int64, itemKey string, req AttachmentRequest, timing *pageTimings) (string, int64, *AttachmentDescription, error) {
+func (a Acquirer) transfer(ctx context.Context, descriptor Descriptor, run int64, itemKey string, req AttachmentRequest, timing *pageTimings) (string, int64, *AttachmentDescription, error) {
 	at := req.Attachment
 	limit := MaxAttachmentBytes
-	if own := maxBytes; own > 0 && own < limit {
+	if own := descriptor.MaxAttachmentBytes; own > 0 && own < limit {
 		limit = own
 	}
+	ex := descriptor.Attachments
 	for attempt := 0; attempt < 2; attempt++ {
 		var d AttachmentDescription
 		if attempt == 0 && at.SHA256 != "" && at.SizeBytes != nil {
@@ -752,10 +754,28 @@ func (a Acquirer) transfer(ctx context.Context, ex AttachmentExchanger, maxBytes
 		if d.SizeBytes < 1 || d.SizeBytes > limit {
 			return "", 0, nil, errAttachmentInvalid
 		}
-		done := a.measure(timing, stageGrant)
-		session, err := a.Blobs.Grant(ctx, req.Organization, uploads.Request{
+		expectation := uploads.Request{
 			Key:       KeyPrefix + content.StableID("attachment", itemKey, at.Key, d.SHA256, strconv.FormatInt(run, 10), strconv.Itoa(attempt)),
-			SizeBytes: d.SizeBytes, SHA256: d.SHA256, MediaType: at.MediaType})
+			SizeBytes: d.SizeBytes, SHA256: d.SHA256, MediaType: at.MediaType,
+		}
+		if attempt == 0 && at.SizeBytes != nil && at.SHA256 != "" && d.SizeBytes <= uploads.SmallAttachmentLimit &&
+			a.DirectBlobs != nil && descriptor.ReadSmallAttachment != nil {
+			blobID, err := a.writeSmallAttachment(ctx, run, req, expectation, descriptor.ReadSmallAttachment, timing)
+			switch {
+			case err == nil:
+				return blobID, d.SizeBytes, nil, nil
+			case errors.Is(err, uploads.ErrInvalid):
+				return "", 0, nil, errAttachmentInvalid
+			case errors.Is(err, uploads.ErrAttachmentChanged):
+				continue
+			case errors.Is(err, uploads.ErrDirectUnavailable):
+				// A pin without the bounded read route can still use a grant.
+			default:
+				return "", 0, nil, err
+			}
+		}
+		done := a.measure(timing, stageGrant)
+		session, err := a.Blobs.Grant(ctx, req.Organization, expectation)
 		done()
 		if errors.Is(err, uploads.ErrInvalid) {
 			return "", 0, nil, errAttachmentInvalid
@@ -817,4 +837,38 @@ func (a Acquirer) transfer(ctx context.Context, ex AttachmentExchanger, maxBytes
 		}
 	}
 	return "", 0, nil, errAttachmentInvalid
+}
+
+// Keep source I/O and the immutable write fenced by the active corpus/run,
+// just as for the upload callback. A dedup hit acquires no poll lock.
+func (a Acquirer) writeSmallAttachment(ctx context.Context, run int64, req AttachmentRequest, expectation uploads.Request, read func(context.Context, AttachmentRequest) ([]byte, error), timing *pageTimings) (string, error) {
+	done := a.measure(timing, stageDirectWrite)
+	defer done()
+	blobID, err := a.DirectBlobs.WriteSmall(ctx, req.Organization, expectation, func(ctx context.Context, write func([]byte) error) error {
+		release, active, err := a.beginPoll(ctx, req.Organization, req.InstanceID, run)
+		if err != nil {
+			return err
+		}
+		if !active {
+			return corpus.ErrArchived
+		}
+		defer release()
+		data, err := read(ctx, req)
+		if err != nil {
+			var classified *Error
+			if errors.As(err, &classified) && classified.Class == ClassSource && classified.Code == CodeAttachmentChanged {
+				return uploads.ErrAttachmentChanged
+			}
+			return err
+		}
+		return write(data)
+	})
+	switch {
+	case errors.Is(err, content.ErrArtifactCorrupt):
+		return "", SourceError("attachment_unverified")
+	case errors.Is(err, uploads.ErrDirectWrite):
+		return "", TransientError("upload_unavailable")
+	default:
+		return blobID, err
+	}
 }

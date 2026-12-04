@@ -424,6 +424,12 @@ func (a *ArchiveConnector) CheckCredential(ctx context.Context, req *quivrplugin
 	}
 	return &quivrplugin.CredentialStatus{}, nil
 }
+
+// OpenSmallAttachment lets the engine read the same member it would upload.
+func (a *ArchiveConnector) OpenSmallAttachment(ctx context.Context, req *quivrplugin.AttachmentRequest) (io.ReadCloser, error) {
+	return a.OpenAttachment(ctx, req)
+}
+
 func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.AttachmentRequest) (io.ReadCloser, error) {
 	c, err := decodeConfig(req.Connector.Config)
 	if err != nil {

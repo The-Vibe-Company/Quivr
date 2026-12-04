@@ -6651,7 +6651,7 @@ required:
 | --- | --- | --- | --- |
 | `plugin_id` | string | yes | Minimum length `1`. |
 | `plugin_version` | string | yes | Minimum length `1`. |
-| `operation` | string | yes | One of `normalize`, `segment_and_embed`, `embed_query`, `search_round`, `connector_fetch`, `connector_receive`, `check_credential`, `describe_attachment`, `upload_attachment`, `evaluate_subscription`. |
+| `operation` | string | yes | One of `normalize`, `segment_and_embed`, `embed_query`, `search_round`, `connector_fetch`, `connector_receive`, `check_credential`, `describe_attachment`, `upload_attachment`, `read_small_attachment`, `evaluate_subscription`. |
 | `summary` | [`StatsSummary`](#statssummary) | yes |  |
 | `points` | array of [`StatsPoint`](#statspoint) | yes | Non-empty buckets, oldest first. |
 
@@ -6680,6 +6680,7 @@ properties:
       - check_credential
       - describe_attachment
       - upload_attachment
+      - read_small_attachment
       - evaluate_subscription
   summary:
     $ref: '#/components/schemas/StatsSummary'

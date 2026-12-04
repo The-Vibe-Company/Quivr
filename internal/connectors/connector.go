@@ -219,20 +219,21 @@ type CredentialChecker interface {
 // Treat its schemas and routes as read-only. A nil CredentialSchema means the
 // kind accepts no credential; MaxAttachmentBytes is capped again by the engine.
 type Descriptor struct {
-	Kind               string
-	Description        string
-	ConfigSchema       []byte
-	CredentialSchema   []byte
-	CredentialRequired bool
-	DefaultInterval    time.Duration
-	Provider           string
-	ExtensionOwner     string
-	MaxAttachmentBytes int64
-	APIRoutes          []APIRoute
-	Config             ConfigChecker
-	Credentials        CredentialChecker
-	Attachments        AttachmentExchanger
-	Receiver           Receiver
+	Kind                string
+	Description         string
+	ConfigSchema        []byte
+	CredentialSchema    []byte
+	CredentialRequired  bool
+	DefaultInterval     time.Duration
+	Provider            string
+	ExtensionOwner      string
+	MaxAttachmentBytes  int64
+	APIRoutes           []APIRoute
+	Config              ConfigChecker
+	Credentials         CredentialChecker
+	Attachments         AttachmentExchanger
+	ReadSmallAttachment func(context.Context, AttachmentRequest) ([]byte, error)
+	Receiver            Receiver
 }
 
 func (d Descriptor) provider() string {

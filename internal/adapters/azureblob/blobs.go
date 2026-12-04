@@ -139,28 +139,39 @@ func (s *Store) put(ctx context.Context, org string, data []byte, limit int64) (
 	}
 	digest := content.Hash(data)
 	b := content.Blob{Key: content.Hash([]byte(org)) + "/sha256/" + digest, SHA256: digest, Size: int64(len(data))}
+	if err := s.putImmutable(ctx, b, data, "application/octet-stream", ""); err != nil {
+		return content.Blob{}, err
+	}
+	return b, nil
+}
+
+func (s *Store) PutVerifiedAttachment(ctx context.Context, b content.VerifiedBlob, data []byte) error {
+	return s.putImmutable(ctx, b.Blob, data, b.MediaType, b.MediaType)
+}
+
+func (s *Store) putImmutable(ctx context.Context, b content.Blob, data []byte, mediaType, verifyType string) error {
 	// Azure validates Content-MD5 on Put Blob. SHA-256 remains the engine's
 	// identity and is checked on reads and any ambiguous write outcome.
 	checksum := md5.Sum(data)
 	putCtx, cancel := context.WithTimeout(ctx, transferTimeout(b.Size))
 	s.recordCall(telemetry.OpPutObject)
 	result, err := s.container.NewBlockBlobClient(b.Key).Upload(putCtx, streaming.NopCloser(bytes.NewReader(data)), &blockblob.UploadOptions{
-		HTTPHeaders:             &blob.HTTPHeaders{BlobContentType: ptr("application/octet-stream")},
-		Metadata:                map[string]*string{"sha256": &digest},
+		HTTPHeaders:             &blob.HTTPHeaders{BlobContentType: &mediaType},
+		Metadata:                map[string]*string{"sha256": &b.SHA256},
 		TransactionalValidation: blob.TransferValidationTypeMD5(checksum[:]),
 		AccessConditions:        createOnly(),
 	})
 	cancel()
 	if err == nil && bytes.Equal(result.ContentMD5, checksum[:]) {
-		return b, nil
+		return nil
 	}
-	if err := s.verifyStored(ctx, b, ""); err != nil {
+	if err := s.verifyStored(ctx, b, verifyType); err != nil {
 		if errors.Is(err, content.ErrArtifactCorrupt) {
-			return content.Blob{}, fmt.Errorf("immutable Azure Blob differs from its identity: %w", err)
+			return fmt.Errorf("immutable Azure Blob differs from its identity: %w", err)
 		}
-		return content.Blob{}, errors.New("immutable Azure Blob could not be verified")
+		return errors.New("immutable Azure Blob could not be verified")
 	}
-	return b, nil
+	return nil
 }
 
 func (s *Store) Read(ctx context.Context, b content.Blob) ([]byte, error) {

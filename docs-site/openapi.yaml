@@ -7881,6 +7881,7 @@ components:
           - check_credential
           - describe_attachment
           - upload_attachment
+          - read_small_attachment
           - evaluate_subscription
         summary:
           $ref: '#/components/schemas/StatsSummary'

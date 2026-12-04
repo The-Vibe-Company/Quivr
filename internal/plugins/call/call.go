@@ -31,6 +31,7 @@ const (
 	ConnectorReceive     = "connector_receive"
 	DescribeAttachment   = "describe_attachment"
 	UploadAttachment     = "upload_attachment"
+	ReadSmallAttachment  = "read_small_attachment"
 )
 
 // Build creates a request after discovery, using the API the peer actually
@@ -164,6 +165,8 @@ func Invoke(ctx context.Context, pin *plugins.Pin, operation string, build Build
 		result, err = devhost.InvokeDescribeAttachment(invoke, pin.Endpoint, body, validate)
 	case UploadAttachment:
 		result, err = devhost.InvokeUploadAttachment(invoke, pin.Endpoint, body)
+	case ReadSmallAttachment:
+		result, err = devhost.InvokeReadSmallAttachment(invoke, pin.Endpoint, body)
 	default:
 		return nil, fmt.Errorf("unknown plugin operation %q", operation)
 	}
@@ -191,7 +194,7 @@ func invocationFailure(parent, invoke context.Context, operation string, err err
 
 func connectorOperation(operation string) bool {
 	switch operation {
-	case ConnectorFetch, CheckCredential, ConnectorReceive, DescribeAttachment, UploadAttachment:
+	case ConnectorFetch, CheckCredential, ConnectorReceive, DescribeAttachment, UploadAttachment, ReadSmallAttachment:
 		return true
 	}
 	return false
@@ -217,7 +220,10 @@ func judge(pin *plugins.Pin, operation string, result *devhost.Result, secrets [
 		return unavailable(operation, plugins.ErrUnavailable)
 	}
 	if connectorOperation(operation) {
-		if plugins.ContainsSecret(result.Body, secrets) {
+		// The archive read returns source bytes on success, not a plugin
+		// control message. Error envelopes still go through secret scanning.
+		rawArchiveMember := operation == ReadSmallAttachment && result.Status == http.StatusOK
+		if !rawArchiveMember && plugins.ContainsSecret(result.Body, secrets) {
 			return connectors.SourceError("credential_leak")
 		}
 		if e := result.Error; e != nil {

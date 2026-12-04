@@ -115,11 +115,22 @@ func (s *Store) put(ctx context.Context, org string, data []byte, limit int64) (
 	}
 	digest := content.Hash(data)
 	b := content.Blob{Key: content.Hash([]byte(org)) + "/sha256/" + digest, SHA256: digest, Size: int64(len(data))}
-	sum, _ := hex.DecodeString(digest)
+	if err := s.putImmutable(ctx, b, data, "application/octet-stream", ""); err != nil {
+		return content.Blob{}, err
+	}
+	return b, nil
+}
+
+func (s *Store) PutVerifiedAttachment(ctx context.Context, b content.VerifiedBlob, data []byte) error {
+	return s.putImmutable(ctx, b.Blob, data, b.MediaType, b.MediaType)
+}
+
+func (s *Store) putImmutable(ctx context.Context, b content.Blob, data []byte, mediaType, verifyType string) error {
+	sum, _ := hex.DecodeString(b.SHA256)
 	checksum := base64.StdEncoding.EncodeToString(sum)
 	s.recordCall(telemetry.OpPutObject)
 	putCtx, cancel := context.WithTimeout(ctx, transferTimeout(b.Size))
-	written, err := s.blobClient.PutObject(putCtx, &awss3.PutObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(b.Key), Body: bytes.NewReader(data), ContentLength: aws.Int64(b.Size), ContentType: aws.String("application/octet-stream"), ChecksumSHA256: aws.String(checksum), IfNoneMatch: aws.String("*"), Metadata: map[string]string{"sha256": digest}})
+	written, err := s.blobClient.PutObject(putCtx, &awss3.PutObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(b.Key), Body: bytes.NewReader(data), ContentLength: aws.Int64(b.Size), ContentType: aws.String(mediaType), ChecksumSHA256: aws.String(checksum), IfNoneMatch: aws.String("*"), Metadata: map[string]string{"sha256": b.SHA256}})
 	cancel()
 	// S3 refuses a body that does not match the supplied SHA-256 and echoes the
 	// checksum it validated. A created object acknowledged with that checksum
@@ -127,15 +138,15 @@ func (s *Store) put(ctx context.Context, org string, data []byte, limit int64) (
 	// a 5xx, 412 for an existing key, a store that ignores checksums — must
 	// prove the immutable bytes by reading them back.
 	if err == nil && acknowledgedChecksum(written, checksum) {
-		return b, nil
+		return nil
 	}
-	if _, err = s.read(ctx, b, limit); err != nil {
+	if _, err = s.readObject(ctx, b, verifyType); err != nil {
 		if errors.Is(err, content.ErrArtifactCorrupt) {
-			return content.Blob{}, fmt.Errorf("immutable S3 object could not be verified: %w", err)
+			return fmt.Errorf("immutable S3 object could not be verified: %w", err)
 		}
-		return content.Blob{}, errors.New("immutable S3 object could not be verified")
+		return errors.New("immutable S3 object could not be verified")
 	}
-	return b, nil
+	return nil
 }
 
 func acknowledgedChecksum(out *awss3.PutObjectOutput, checksum string) bool {
@@ -152,10 +163,14 @@ func (s *Store) ReadVectorFile(ctx context.Context, b content.Blob) ([]byte, err
 }
 
 func (s *Store) read(ctx context.Context, b content.Blob, limit int64) ([]byte, error) {
-	defer telemetry.MeasureDerive(ctx, telemetry.DeriveBlobRead)()
 	if b.Size < 0 || b.Size > limit {
 		return nil, errors.New("unsupported canonical object size")
 	}
+	return s.readObject(ctx, b, "")
+}
+
+func (s *Store) readObject(ctx context.Context, b content.Blob, mediaType string) ([]byte, error) {
+	defer telemetry.MeasureDerive(ctx, telemetry.DeriveBlobRead)()
 	ctx, cancel := context.WithTimeout(ctx, transferTimeout(b.Size))
 	defer cancel()
 	s.recordCall(telemetry.OpGetObject)
@@ -168,6 +183,9 @@ func (s *Store) read(ctx context.Context, b content.Blob, limit int64) ([]byte, 
 		return nil, errors.New("canonical S3 object unavailable")
 	}
 	defer object.Body.Close()
+	if mediaType != "" && aws.ToString(object.ContentType) != mediaType {
+		return nil, content.ErrArtifactCorrupt
+	}
 	data, err := readBounded(object.Body, b.Size, aws.ToInt64(object.ContentLength) == b.Size)
 	if errors.Is(err, errOversized) {
 		return nil, fmt.Errorf("canonical S3 checksum mismatch: %w", content.ErrArtifactCorrupt)

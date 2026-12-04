@@ -80,6 +80,31 @@ func TestUploadSessionsReconcileAndScope(t *testing.T) {
 		t.Fatal("duplicate upload replaced the published object", existing, err)
 	}
 
+	t.Run("direct publication converges with signed uploads", func(t *testing.T) {
+		direct := content.VerifiedBlob{ID: "blob_1", MediaType: "text/plain",
+			Blob: content.Blob{Key: "adapter-uploads/direct", SHA256: digest, Size: 12}}
+		if key, err := store.UploadStore.RegisterVerified(ctx, org, direct); err != nil || key != blob.ObjectKey {
+			t.Fatalf("returned winning object key %q: %v", key, err)
+		}
+		if existing, err := store.VerifiedBlob(ctx, org, direct.ID); err != nil || existing.Blob.Key != blob.ObjectKey {
+			t.Fatalf("direct publication replaced the signed object: %+v %v", existing, err)
+		}
+		direct.Blob.Size++
+		if _, err := store.UploadStore.RegisterVerified(ctx, org, direct); !errors.Is(err, uploads.ErrConflict) {
+			t.Fatalf("conflicting direct publication: %v", err)
+		}
+		direct.ID = "blob_direct"
+		if key, err := store.UploadStore.RegisterVerified(ctx, org, direct); err != nil || key != direct.Blob.Key {
+			t.Fatalf("returned published object key %q: %v", key, err)
+		}
+		if existing, err := store.VerifiedBlob(ctx, org, direct.ID); err != nil || existing != direct {
+			t.Fatalf("direct object was not resolvable: %+v %v", existing, err)
+		}
+		if _, err := store.VerifiedBlob(ctx, "other-org", direct.ID); !errors.Is(err, content.ErrUnverifiedBlob) {
+			t.Fatalf("direct object crossed Organization: %v", err)
+		}
+	})
+
 	req.Key = "conflicting-identity"
 	req.SizeBytes++
 	conflict, _, err := store.Create(ctx, org, "upload_3", req, "adapter-uploads/conflict", time.Now().Add(time.Minute))
