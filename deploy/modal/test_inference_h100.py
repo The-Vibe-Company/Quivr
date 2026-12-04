@@ -58,6 +58,15 @@ def embed_entries(count, tokens):
     return [('text', f'text-{index}', tokens) for index in range(count)]
 
 
+def finish_score(steps):
+    """Drain a scoring iterator for numerical parity tests."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
 def load_entrypoint(env=None, *, supports_routing=True):
     """Import inference_h100.py with an in-memory Modal recorder; never launches compute."""
     recorded = {'cls': [], 'function': [], 'concurrent': [], 'method': []}
@@ -188,6 +197,7 @@ class DeployEnvTest(unittest.TestCase):
         'INFERENCE_PRIORITIZE_SEARCH': '1',
         'INFERENCE_SLICE_TARGET_MS': '35',
         'INFERENCE_BULK_TEXT_MAX_ITEMS': '128',
+        'INFERENCE_BULK_RPC_LIMIT': '12',
     }
 
     def test_core_overrides_reach_both_images(self):
@@ -196,6 +206,7 @@ class DeployEnvTest(unittest.TestCase):
         (gateway,) = recorded['function']
         self.assertEqual(module.SCHEDULER_CONFIG.slice_target_ms, 35)
         self.assertEqual(module.SCHEDULER_CONFIG.bulk_text_max_units, 128)
+        self.assertEqual(module.SCHEDULER_CONFIG.bulk_rpc_limit, 12)
         for key, value in self.CORE_OVERRIDES.items():
             with self.subTest(key=key):
                 self.assertEqual(module.DEPLOY_ENV[key], value)
@@ -227,6 +238,7 @@ class DeployEnvTest(unittest.TestCase):
             'INFERENCE_PRIORITIZE_SEARCH': 'yes',
             'INFERENCE_SLICE_TARGET_MS': 'nan',
             'INFERENCE_BULK_TEXT_MAX_ITEMS': '129',
+            'INFERENCE_BULK_RPC_LIMIT': '0',
         }.items():
             with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                 load_entrypoint({key: value})
@@ -236,6 +248,7 @@ class DeployEnvTest(unittest.TestCase):
             module, _ = load_entrypoint()
         self.assertEqual(module.DEPLOY_ENV['MM_IMAGE_MAX_EDGE'], '512')
         self.assertEqual(module.DEPLOY_ENV['INFERENCE_PRIORITIZE_SEARCH'], '0')
+        self.assertEqual(module.SCHEDULER_CONFIG.bulk_rpc_limit, 8)
         self.assertFalse((self.CORE_OVERRIDES.keys() - {'MM_IMAGE_MAX_EDGE', 'INFERENCE_PRIORITIZE_SEARCH'})
                          & module.DEPLOY_ENV.keys())
 
@@ -513,6 +526,53 @@ class SchedulerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([len(v) for v in vectors], [1, 6, 6])
         self.assertEqual(vectors[1], [[float(i)] for i in range(6)])
 
+    async def test_encode_overtakes_suspended_rerank_and_cancellation_drops_remaining_forwards(self):
+        order = []
+        first_forward = asyncio.Event()
+        release = asyncio.Event()
+
+        def score():
+            order.append('first forward')
+            yield
+            order.append('second forward')
+            return [0.0]
+
+        continuation = core.ScoreContinuation(score())
+
+        async def execute(piece):
+            (payload,) = piece.payloads
+            if piece.kind == 'embed':
+                order.append(payload)
+                if payload == 'query':
+                    rerank.cancel()
+                return [payload]
+            try:
+                next(continuation.steps)
+            except StopIteration as done:
+                return [done.value]
+            first_forward.set()
+            await release.wait()
+            return [continuation]
+
+        scheduler = core.PriorityScheduler(execute)
+        rerank = scheduler.submit_score(Lane.L0, ['rerank'])
+        worker = asyncio.create_task(scheduler.run())
+        try:
+            await asyncio.wait_for(first_forward.wait(), 2)
+            query = scheduler.submit_embed(Lane.L0, [('text', 'query', 1)])
+            release.set()
+            self.assertEqual(await asyncio.wait_for(query, 2), ['query'])
+            self.assertEqual(order[:2], ['first forward', 'query'])
+            self.assertTrue(rerank.cancelled())
+            bulk = scheduler.submit_embed(Lane.L2, [('text', 'bulk', 1)])
+            self.assertEqual(await asyncio.wait_for(bulk, 2), ['bulk'])
+            self.assertEqual(order, ['first forward', 'query', 'bulk'])
+            self.assertEqual(scheduler.queue_depth(Lane.L0), 0)
+        finally:
+            release.set()
+            scheduler.close()
+            await worker
+
     async def test_aged_l1_and_l2_heads_are_promoted_once_ahead_of_an_l0_burst(self):
         scheduler = self.make()
         scheduler.submit_embed(Lane.L2, embed_entries(1, 100))
@@ -681,7 +741,13 @@ class AppTestCase(unittest.IsolatedAsyncioTestCase):
         messages = []
         payload = json.dumps(body).encode() if raw is None else raw
 
+        body_received = False
+
         async def receive():
+            nonlocal body_received
+            if body_received:
+                await asyncio.Future()  # connected until the response
+            body_received = True
             return {'type': 'http.request', 'body': payload, 'more_body': False}
 
         async def send(message):
@@ -1180,7 +1246,16 @@ class GatewayTest(AppTestCase):
             async def aio(*args):
                 calls.append((name, args))
                 return result
-            return types.SimpleNamespace(remote=types.SimpleNamespace(aio=aio))
+            async def spawn(*args):
+                calls.append((name, args))
+
+                async def get():
+                    return result
+
+                return types.SimpleNamespace(get=types.SimpleNamespace(aio=get))
+
+            return types.SimpleNamespace(remote=types.SimpleNamespace(aio=aio),
+                                         spawn=types.SimpleNamespace(aio=spawn))
 
         inference = types.SimpleNamespace(
             embed=remote('embed', [unit_vector(0)] * 32), rerank=remote('rerank', {'overloaded': 3}),
@@ -1196,6 +1271,122 @@ class GatewayTest(AppTestCase):
             await backend.classify(object())
         self.assertEqual(invalid.exception.param, 'article')
         self.assertEqual(await backend.metrics(), 'text')
+
+    async def test_disconnect_cancels_gpu_input_and_releases_bulk_capacity(self):
+        started = asyncio.Event()
+        disconnected = asyncio.Event()
+        cancelled = asyncio.Event()
+        calls = []
+
+        async def submit(items, lane):
+            calls.append(lane)
+
+            async def get():
+                if len(calls) == 1:
+                    started.set()
+                    await asyncio.Future()
+                return [unit_vector(0)]
+
+            async def cancel():
+                cancelled.set()
+
+            return types.SimpleNamespace(get=types.SimpleNamespace(aio=get),
+                                         cancel=types.SimpleNamespace(aio=cancel))
+
+        embed = types.SimpleNamespace(spawn=types.SimpleNamespace(aio=submit))
+        backend = core.ModalBackend(types.SimpleNamespace(embed=embed), bulk_rpc_limit=1)
+        app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev')
+        body = {'model': emb.MODEL, 'input': ['sample']}
+        messages = []
+        payload = iter([{'type': 'http.request', 'body': json.dumps(body).encode()}])
+
+        async def receive():
+            message = next(payload, None)
+            if message is not None:
+                return message
+            await disconnected.wait()
+            return {'type': 'http.disconnect'}
+
+        async def send(message):
+            messages.append(message)
+
+        bulk = [(core.PRIORITY_HEADER, b'bulk')]
+        scope = {'type': 'http', 'method': 'POST', 'path': '/v1/embeddings',
+                 'headers': [(b'authorization', f'Bearer {TOKEN}'.encode()), *bulk]}
+        request = asyncio.create_task(app(scope, receive, send))
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            status, error, headers, _ = await self.json_call(
+                scope['path'], body, backend=backend, headers=bulk)
+            self.assertEqual((status, error['error']['code'], headers[b'retry-after']),
+                             (429, 'rate_limited', b'1'))
+            self.assertEqual(calls, [Lane.L2])
+            self.assertEqual((await self.call(scope['path'], body, backend=backend))[0], 200)
+            disconnected.set()
+            await asyncio.wait_for(request, 2)
+            self.assertTrue(cancelled.is_set())
+            self.assertEqual(messages, [])
+            self.assertEqual((await self.call(scope['path'], body, backend=backend, headers=bulk))[0], 200)
+            self.assertEqual(calls, [Lane.L2, Lane.L0, Lane.L2])
+        finally:
+            if not request.done():
+                request.cancel()
+                await asyncio.gather(request, return_exceptions=True)
+
+    async def test_cancelling_a_stalled_submission_releases_bulk_capacity(self):
+        import gc
+
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def spawn(*args):
+            if not started.is_set():
+                started.set()
+                try:
+                    await asyncio.Future()  # the submission never returns a handle
+                except asyncio.CancelledError:
+                    raise RuntimeError('late transport failure') from None
+                finally:
+                    stopped.set()
+
+            async def get():
+                return ['next request']
+
+            return types.SimpleNamespace(get=types.SimpleNamespace(aio=get))
+
+        embed = types.SimpleNamespace(spawn=types.SimpleNamespace(aio=spawn))
+        backend = core.ModalBackend(types.SimpleNamespace(embed=embed), bulk_rpc_limit=1)
+        task = asyncio.create_task(backend.embed([], Lane.L2))
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        offset = 0
+        advanced = asyncio.Event()
+
+        def advance_past_cleanup_window():
+            nonlocal offset
+            offset = 2.01
+            advanced.set()
+
+        with (patch.object(loop, 'time', lambda: real_time() + offset),
+              patch.object(loop, 'slow_callback_duration', 3),
+              patch.object(loop, 'call_exception_handler') as report_error):
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                task.cancel()
+                loop.call_soon(advance_past_cleanup_window)
+                await advanced.wait()
+                done, _ = await asyncio.wait((task,), timeout=0.25)
+                self.assertIn(task, done, 'cancellation held the bulk slot past the cleanup window')
+                self.assertTrue(task.cancelled())
+                await asyncio.wait_for(stopped.wait(), 2)
+                self.assertEqual(await backend.embed([], Lane.L2), ['next request'])
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+            del task, done
+            gc.collect()
+            report_error.assert_not_called()
 
     async def test_to_wire_converts_only_expected_failures(self):
         async def overloaded():
@@ -1837,7 +2028,11 @@ class PrefixCacheTest(unittest.TestCase):
             inference.reranker.calls.clear()
 
             # Cached scoring of req1: computes static prefix (len S), extends by query delta, then 2 sub-batches.
-            got1 = inference._score(req1)
+            payload = req1
+            for expected in range(1, 5):
+                (payload,) = inference._run_slice('score', None, [payload])
+                self.assertEqual(len(inference.reranker.calls), expected)
+            got1 = payload
             for a, b in zip(got1, ref1):
                 self.assertAlmostEqual(a, b, places=9)
             self.assertEqual(len(inference._static_prefix_caches), 1)
@@ -1857,7 +2052,7 @@ class PrefixCacheTest(unittest.TestCase):
             ref2 = [rr.logit_margin(row) for row in
                     inference._score_standard(inference._prepare(req2)).float().tolist()]
             inference.reranker.calls.clear()
-            got2 = inference._score(req2)
+            got2 = finish_score(inference._score(req2))
             for a, b in zip(got2, ref2):
                 self.assertAlmostEqual(a, b, places=9)
             self.assertTrue(all(has_past for _, _, has_past, _ in inference.reranker.calls))
@@ -1869,19 +2064,19 @@ class PrefixCacheTest(unittest.TestCase):
             ref_single = [rr.logit_margin(row) for row in
                           inference._score_standard(inference._prepare(req_single)).float().tolist()]
             inference.reranker.calls.clear()
-            got_single = inference._score(req_single)
+            got_single = finish_score(inference._score(req_single))
             self.assertAlmostEqual(got_single[0], ref_single[0], places=9)
             self.assertEqual(len(inference.reranker.calls), 1)
             self.assertTrue(inference.reranker.calls[0][2])
 
             # LRU cap: > STATIC_PREFIX_CACHE_MAX instructions stay bounded.
             for idx in range(module.STATIC_PREFIX_CACHE_MAX + 3):
-                inference._score(core.ScoreRequest((('q', 'd1'), ('q', 'd2')), f'instr-{idx}', False, 'right'))
+                finish_score(inference._score(core.ScoreRequest((('q', 'd1'), ('q', 'd2')), f'instr-{idx}', False, 'right')))
             self.assertEqual(len(inference._static_prefix_caches), module.STATIC_PREFIX_CACHE_MAX)
 
             # Failure during prefix suffix scoring falls back cleanly to standard uncached forward.
             inference.reranker.fail_on_prefix_use = True
-            fallback = inference._score(req1)
+            fallback = finish_score(inference._score(req1))
             for a, b in zip(fallback, ref1):
                 self.assertAlmostEqual(a, b, places=9)
 
@@ -2106,14 +2301,14 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {'torch': fake_torch}):
             # Reference: Wave-1 SDPA padded path.
             ref_model = _CausalVarlenAttentionModel()
-            ref_scores = make_worker(mod_sdpa, ref_model)._score(req)
+            ref_scores = finish_score(make_worker(mod_sdpa, ref_model)._score(req))
             self.assertTrue(all(call[0] == 'padded' for call in ref_model.calls))
 
             # Packed FA2 (both sliced logits_to_keep and full-seq logits return shapes).
             for full_logits in (False, True):
                 with self.subTest(full_logits=full_logits):
                     packed_model = _CausalVarlenAttentionModel(return_full_packed_logits=full_logits)
-                    got_scores = make_worker(mod_fa2, packed_model)._score(req)
+                    got_scores = finish_score(make_worker(mod_fa2, packed_model)._score(req))
                     self.assertTrue(packed_model.calls and all(c[0] == 'packed' for c in packed_model.calls))
                     for a, b in zip(got_scores, ref_scores):
                         self.assertLessEqual(abs(a - b), 1e-3)
@@ -2122,7 +2317,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             # Zero cross-sequence leakage: mutating doc 0 never changes doc 1..4 margins.
             docs_mut = ['COMPLETELY DIFFERENT FIRST DOCUMENT TEXT'] + docs[1:]
             req_mut = core.ScoreRequest(tuple(('mars climate', doc) for doc in docs_mut), 'judge', False, 'right')
-            mut_scores = make_worker(mod_fa2, _CausalVarlenAttentionModel())._score(req_mut)
+            mut_scores = finish_score(make_worker(mod_fa2, _CausalVarlenAttentionModel())._score(req_mut))
             self.assertNotAlmostEqual(mut_scores[0], ref_scores[0], places=5)
             for a, b in zip(mut_scores[1:], ref_scores[1:]):
                 self.assertAlmostEqual(a, b, places=10)
@@ -2133,8 +2328,8 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                 tuple((long_article, f'alert {i}') for i in range(6)),
                 core.CLASSIFY_INSTRUCTION, True, 'right', elastic='query')
             cls_model = _CausalVarlenAttentionModel()
-            cls_scores = make_worker(mod_fa2, cls_model)._score(cls_req)
-            cls_ref = make_worker(mod_sdpa, _CausalVarlenAttentionModel())._score(cls_req)
+            cls_scores = finish_score(make_worker(mod_fa2, cls_model)._score(cls_req))
+            cls_ref = finish_score(make_worker(mod_sdpa, _CausalVarlenAttentionModel())._score(cls_req))
             self.assertTrue(all(call[0] == 'padded' for call in cls_model.calls))
             self.assertTrue(any(call[3] for call in cls_model.calls))  # past_key_values used
             for a, b in zip(cls_scores, cls_ref):
@@ -2142,7 +2337,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
 
             # Runtime packed failure falls back transparently to standard padded scoring.
             fallback_model = _CausalVarlenAttentionModel(fail_packed=True)
-            fallback_scores = make_worker(mod_fa2, fallback_model)._score(req)
+            fallback_scores = finish_score(make_worker(mod_fa2, fallback_model)._score(req))
             self.assertEqual([c[0] for c in fallback_model.calls], ['packed', 'padded'])
             for a, b in zip(fallback_scores, ref_scores):
                 self.assertAlmostEqual(a, b, places=10)
@@ -2337,7 +2532,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
                 'passage gamma ' + ('chlorophyll leaf light ' * 4),
             ]
             small_req = core.ScoreRequest(tuple(('q', d) for d in small_docs), 'judge', False, 'right')
-            small_margins = worker._score(small_req)
+            small_margins = finish_score(worker._score(small_req))
             self.assertEqual(len(small_margins), 3)
             self.assertEqual(len(stage1_model.calls), 0)
             self.assertEqual(len(stage2_model.calls), 1)
@@ -2349,7 +2544,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             stage2_model.calls.clear()
             docs = [f'document-{i} ' + ('detailed neutral passage text ' * (i % 4 + 4)) for i in range(10)]
             big_req = core.ScoreRequest(tuple(('query topic', d) for d in docs), 'judge', False, 'right')
-            merged = worker._score(big_req)
+            merged = finish_score(worker._score(big_req))
             self.assertEqual(len(merged), 10)
             # Stage-1 scored all 10 docs; Stage-2 scored strictly fewer than 10 (between 4 and 6).
             stage1_seq_count = sum(len(c[2]) - 1 for c in stage1_model.calls if c[0] == 'packed')
@@ -2362,7 +2557,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             ref_w1.tokenizer, ref_w1.prefix, ref_w1.suffix, ref_w1.label_ids = (
                 worker.tokenizer, worker.prefix, worker.suffix, worker.label_ids)
             ref_w1.reranker = _CausalVarlenAttentionModel(bias_scale=0.8)
-            ref_stage1 = ref_w1._score(big_req)
+            ref_stage1 = finish_score(ref_w1._score(big_req))
             kept, dropped = funnel.select_funnel_candidates(ref_stage1, 4, 2)
             self.assertEqual(len(kept), stage2_seq_count)
             self.assertIn(0, kept)
@@ -2372,8 +2567,8 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             ref_w2.tokenizer, ref_w2.prefix, ref_w2.suffix, ref_w2.label_ids = (
                 worker.tokenizer, worker.prefix, worker.suffix, worker.label_ids)
             ref_w2.reranker = _CausalVarlenAttentionModel(bias_scale=1.5)
-            ref_kept_4b = ref_w2._score(
-                core.ScoreRequest(tuple(('query topic', docs[i]) for i in kept), 'judge', False, 'right'))
+            ref_kept_4b = finish_score(ref_w2._score(
+                core.ScoreRequest(tuple(('query topic', docs[i]) for i in kept), 'judge', False, 'right')))
             for idx, expected_m in zip(kept, ref_kept_4b):
                 self.assertAlmostEqual(merged[idx], expected_m, places=10)
             min_kept = min(ref_kept_4b)
@@ -2389,13 +2584,13 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             cls_req = core.ScoreRequest(
                 tuple(('article body', f'alert-{i}') for i in range(10)),
                 core.CLASSIFY_INSTRUCTION, True, 'right', elastic='query')
-            cls_margins = worker._score(cls_req)
+            cls_margins = finish_score(worker._score(cls_req))
             self.assertEqual(len(cls_margins), 10)
             self.assertEqual(len(stage1_model.calls), 0)
 
             # 4. Overlong dropped doc with truncate=False returns None (HTTP 400 input_too_long).
             with patch.object(mod, 'RERANKER_MAX_TOKENS', 25):
-                self.assertIsNone(worker._score(big_req))
+                self.assertIsNone(finish_score(worker._score(big_req)))
 
             # 5. /metrics exports valid Prometheus counters for kept & dropped docs.
             metrics_text = await worker.metrics()
@@ -2606,14 +2801,14 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         with patch.dict(sys.modules, {'torch': fake_torch}):
             # 1. Warm the static prefix cache.
             req1 = core.MultimodalScoreRequest('storm surge', 'judge photos', (('cap 1', Img(2.0)), ('cap 2', Img(5.0))))
-            inference._mm_score(req1)
+            finish_score(inference._mm_score(req1))
             self.assertEqual(len(inference._mm_static_prefix_caches), 1)
 
             # 2. Trigger fallback to _mm_score_standard (batch_size=3): rope_deltas MUST be cleared afterward!
             inference.mm_reranker.fail_on_past = True
             req2 = core.MultimodalScoreRequest(
                 'coastal fog', 'judge photos', (('c1', Img(1.0)), ('c2', Img(3.0)), ('c3', None)))
-            inference._mm_score(req2)
+            finish_score(inference._mm_score(req2))
             self.assertIsNone(inference.mm_reranker.model.rope_deltas)
 
             # 3. Compute exact uncached use_cache=False reference for req3.
@@ -2632,8 +2827,8 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             #    AND passes 4D (4, 1, delta_len) position_ids when extending seed_cache!
             inference.mm_reranker.model.rope_deltas = [[-240], [-240], [-240]]
             inference.mm_reranker.calls.clear()
-            got3 = inference._mm_score(core.MultimodalScoreRequest(
-                'harbour sunset', 'judge photos', (('lighthouse photo', Img(4.25)), ('longer dock caption', Img(8.5)))))
+            got3 = finish_score(inference._mm_score(core.MultimodalScoreRequest(
+                'harbour sunset', 'judge photos', (('lighthouse photo', Img(4.25)), ('longer dock caption', Img(8.5))))))
             self.assertEqual(len(inference.mm_reranker.calls), 2)  # query delta + suffix batch (static hit!)
             delta_call = inference.mm_reranker.calls[0]
             self.assertTrue(delta_call['has_past'])
@@ -2699,14 +2894,14 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
 
         with patch.dict(sys.modules, {'torch': fake_torch}):
             mm_req = core.MultimodalScoreRequest('harbour', 'judge', (('doc a', None), ('doc b', None)))
-            mm_margins = worker._mm_score(mm_req)
+            mm_margins = finish_score(worker._mm_score(mm_req))
             self.assertEqual(mm_margins, [2.0, 2.0])
             self.assertEqual(mm_calls, [(False, False)])
             self.assertIsNone(worker.mm_reranker.model.rope_deltas)
 
             # Text-4B prefix cache remains ENABLED by default!
             txt_req = core.ScoreRequest((('harbour', 'doc a'), ('harbour', 'doc b longer')), 'judge', False, 'right')
-            worker._score(txt_req)
+            finish_score(worker._score(txt_req))
             self.assertTrue(any(call[3] for call in worker.reranker.calls))
 
 
