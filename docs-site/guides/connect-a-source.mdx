@@ -80,12 +80,12 @@ Export the returned `connector_id` as `CONNECTOR_ID`.
 
 <span id="watch-its-health" />
 
-The first run is due immediately. Read the instance and check `last_success_at`. If the run fails, `last_error` names the cause.
+The first run is due immediately. Read the instance and check `last_success_at`. If the run fails, `unresolved_error` names the cause until a successful poll. `last_error` retains the most recent error for history.
 
 ```bash
 curl -fsS "$QUIVR_API_URL/v0/connectors/$CONNECTOR_ID" \
   -H "Authorization: Bearer $QUIVR_API_KEY" \
-  | jq '.health | {state, last_success_at, last_item_at, last_error}'
+  | jq '.health | {state, last_success_at, last_item_at, unresolved_error, last_error}'
 ```
 
 Once the run succeeds and processing finishes, look for collected titles using [Search](/guides/search), with `"filter": {"source_namespaces": ["city-news"]}`.

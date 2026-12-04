@@ -34,7 +34,7 @@ Required fields can come from a secret binding where listed above. Existing inli
 | --- | --- | --- |
 | `worker` | no | Queues and processing slots per worker process. See [Worker queues](#worker-queues). |
 | `queue_observation` | no | Shared backlog refresh pacing. `queue_observation.refresh_interval` is a Go duration from `1s` to `60s`, default `15s`. Use the same value in every API and worker process. |
-| `corpus_stats` | no | `bootstrap_enabled` (`corpus_stats.bootstrap_enabled`) is a boolean, default `false`. Enable resumable initialization of historical document totals only after every previous API and worker has stopped; see [Initialize document totals](/operate/upgrade#initialize-document-totals). |
+| `corpus_stats` | no | `bootstrap_enabled` (`corpus_stats.bootstrap_enabled`) is a boolean, default `true`. Set it to `false` while any API or worker that predates document totals can still write; see [Initialize document totals](/operate/upgrade#initialize-document-totals). |
 | `database_url` | yes | PostgreSQL connection URL, such as `postgres://quivr:…@db:5432/quivr?sslmode=verify-full` |
 | `postgres` | no | Connection pool sizing and transaction lifetime per process. See [PostgreSQL connections](#postgresql-connections). |
 | `cursor_key` | yes | A secret of at least 32 bytes that signs change-feed cursors. Keep it stable. |
@@ -393,7 +393,7 @@ The search protocol carries at most 16 enabled vector spaces, counting served an
 
 ## Search profiles
 
-`retrieval.coverage_refresh` is a positive Go duration, default `10s`, between background coverage refresh attempts after the previous count finishes. Shorter intervals update informational counts sooner and perform more database work. At most one count runs per process, with a one-minute bound. See [Search profiles](/operate/search-profiles) for unknown and stale coverage.
+`retrieval.coverage_refresh` is a positive Go duration, default `10s`, between background coverage refresh attempts after the previous count finishes. Shorter intervals update informational counts sooner and perform more database work. At most one count runs per process, with a one-minute bound. A first vector-space status read waits up to 250 ms for its count. See [Search profiles](/operate/search-profiles) for unknown and stale coverage.
 
 `retrieval.hydration_blob_cache_bytes` bounds the API's in-memory content-addressed LRU cache for immutable canonical text blobs during hydration, in bytes. Omitting it selects the `64 MiB` (`67108864`) default; `0` disables caching; values above `1 GiB` (`1073741824`) or negative values refuse startup. `QUIVR_HYDRATION_BLOB_CACHE_BYTES` overrides this setting from the environment. Cached bytes never bypass PostgreSQL authorization, current-version, quarantine, or Tombstone checks.
 

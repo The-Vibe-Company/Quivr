@@ -331,6 +331,8 @@ func TestConnectorHealthRendersUsageAndDiagnostics(t *testing.T) {
 	in := store.items[id]
 	in.Health.Usage = &connectors.Usage{Day: time.Date(2026, 9, 28, 0, 0, 0, 0, time.UTC), ItemsRead: 412, PreviousDayItemsRead: 1830}
 	in.Health.Diagnostics = json.RawMessage(`{"recheck_window_seconds":86400,"recheck_tracked_posts":3}`)
+	failedAt := time.Date(2026, 9, 28, 12, 0, 0, 0, time.UTC)
+	in.Health.LastError = &connectors.RunError{Code: "source_unavailable", At: failedAt}
 	store.items[id] = in
 	status, read := readJSON(t, handler, "/v0/connectors/"+id, readerKey)
 	if status != 200 {
@@ -343,6 +345,30 @@ func TestConnectorHealthRendersUsageAndDiagnostics(t *testing.T) {
 	}
 	if d := h["diagnostics"].(map[string]any); d["recheck_window_seconds"].(float64) != 86400 {
 		t.Fatalf("diagnostics %v", h)
+	}
+	last, ok := h["last_error"].(map[string]any)
+	if !ok || last["code"] != "source_unavailable" || last["at"] != failedAt.Format(time.RFC3339) {
+		t.Fatalf("missing historical failure: %v", h)
+	}
+	current, ok := h["unresolved_error"].(map[string]any)
+	t.Logf("following failure: historical=%t unresolved=%t", last != nil, ok)
+	if !ok || current["code"] != last["code"] || current["at"] != last["at"] {
+		t.Fatalf("missing unresolved failure: %v", h)
+	}
+	succeededAt := failedAt.Add(time.Second)
+	in.Health.LastSuccessAt = &succeededAt
+	store.items[id] = in
+	status, read = readJSON(t, handler, "/v0/connectors/"+id, readerKey)
+	if status != 200 {
+		t.Fatalf("read after success: %d %v", status, read)
+	}
+	conforms(t, "Connector", read)
+	h = read["health"].(map[string]any)
+	_, unresolved := h["unresolved_error"]
+	history, ok := h["last_error"].(map[string]any)
+	t.Logf("following success: historical=%t unresolved=%t", ok, unresolved)
+	if unresolved || !ok || history["code"] != last["code"] || history["at"] != last["at"] {
+		t.Fatalf("success did not clear only the unresolved error: %v", h)
 	}
 }
 

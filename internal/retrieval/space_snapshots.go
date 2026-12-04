@@ -18,9 +18,9 @@ type SpaceDescriptions interface {
 	DescribeVectorSpaces(context.Context, string, string) (content.Generation, []content.SpaceCoverage, error)
 }
 
-// SpaceSnapshots serves coverage asynchronously. One refresh per process may
-// count at a time; requests use the previous snapshot, with its age, or explicit
-// unknown counts until the first refresh completes. Metadata and owner presence
+// SpaceSnapshots serves coverage from one refresh at a time per process. Search
+// reads are asynchronous; status reads can briefly wait for a cold count. Warm
+// reads use the previous snapshot with its age. Metadata and owner presence
 // are always read from the current generation. TTL controls refresh attempts
 // after a healthy refresh, not how long a snapshot remains useful during a slow
 // refresh or outage; repeated refresh failures back off exponentially up to
@@ -37,7 +37,10 @@ type SpaceSnapshots struct {
 	recent  list.List
 }
 
-const maxCoverageFailureBackoff = 15 * time.Minute
+const (
+	coldCoverageWait          = 250 * time.Millisecond
+	maxCoverageFailureBackoff = 15 * time.Minute
+)
 
 type spaceSnapshot struct {
 	key            string
@@ -45,6 +48,7 @@ type spaceSnapshot struct {
 	total          int64
 	observed, next time.Time
 	failures       int
+	pending        chan struct{}
 }
 
 func NewSpaceSnapshots(parent context.Context, registry SpaceDescriptions, ttl time.Duration) *SpaceSnapshots {
@@ -52,6 +56,15 @@ func NewSpaceSnapshots(parent context.Context, registry SpaceDescriptions, ttl t
 }
 
 func (c *SpaceSnapshots) VectorSpaces(ctx context.Context, org, corpusID string) (content.Generation, []content.SpaceCoverage, int64, error) {
+	return c.vectorSpaces(ctx, org, corpusID, false)
+}
+
+// StatusVectorSpaces gives a cold count a short head start on the status endpoint.
+func (c *SpaceSnapshots) StatusVectorSpaces(ctx context.Context, org, corpusID string) (content.Generation, []content.SpaceCoverage, int64, error) {
+	return c.vectorSpaces(ctx, org, corpusID, true)
+}
+
+func (c *SpaceSnapshots) vectorSpaces(ctx context.Context, org, corpusID string, waitOnCold bool) (content.Generation, []content.SpaceCoverage, int64, error) {
 	g, spaces, err := c.registry.DescribeVectorSpaces(ctx, org, corpusID)
 	if err != nil {
 		return g, nil, 0, err
@@ -65,8 +78,22 @@ func (c *SpaceSnapshots) VectorSpaces(ctx context.Context, org, corpusID string)
 	e := c.entry(key)
 	if !c.busy && !now.Before(e.next) && c.parent.Err() == nil {
 		c.busy = true
-		e.next = now.Add(c.ttl)
+		e.pending = make(chan struct{})
 		go c.refresh(org, corpusID, key, e)
+	}
+	if waitOnCold && e.spaces == nil && e.pending != nil {
+		pending := e.pending
+		c.mu.Unlock()
+		timer := time.NewTimer(coldCoverageWait)
+		select {
+		case <-pending:
+		case <-ctx.Done():
+		case <-c.parent.Done():
+		case <-timer.C:
+		}
+		timer.Stop()
+		c.mu.Lock()
+		now = time.Now()
 	}
 	for i := range spaces {
 		sp := &spaces[i]
@@ -95,6 +122,8 @@ func (c *SpaceSnapshots) refresh(org, corpusID, key string, entry *spaceSnapshot
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.busy = false
+	close(entry.pending)
+	entry.pending = nil
 	if err != nil {
 		entry.failures++
 		entry.next = time.Now().Add(coverageFailureBackoff(c.ttl, entry.failures))

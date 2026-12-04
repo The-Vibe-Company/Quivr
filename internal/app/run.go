@@ -57,11 +57,9 @@ type Config struct {
 	Postgres         PostgresConfig              `json:"postgres"`
 	Worker           workqueue.Config            `json:"worker"`
 	QueueObservation workqueue.ObservationConfig `json:"queue_observation"`
-	CorpusStats      struct {
-		BootstrapEnabled bool `json:"bootstrap_enabled"`
-	} `json:"corpus_stats"`
-	TLS       TLSConfig        `json:"tls"`
-	Telemetry telemetry.Config `json:"telemetry"`
+	CorpusStats      postgres.CorpusStatsConfig  `json:"corpus_stats"`
+	TLS              TLSConfig                   `json:"tls"`
+	Telemetry        telemetry.Config            `json:"telemetry"`
 	// TEIURL encodes queries for generations built before the core.ingest
 	// plugin (THE-777), which serve the legacy E5 space until rebuilt.
 	TEIURL                  string                  `json:"tei_url"`
@@ -810,29 +808,9 @@ func Run(command string, args ...string) error {
 		return fmt.Errorf("journal bridge: %w", err)
 	}
 	loops.Go(publication.Run)
-	if cfg.CorpusStats.BootstrapEnabled {
-		loops.Go(func(ctx context.Context) {
-			stats := postgres.CorpusStatsStore{Pool: pool}
-			for {
-				attempt, cancel := context.WithTimeout(ctx, 5*time.Second)
-				progress, err := stats.Bootstrap(attempt, 1000)
-				cancel()
-				delay := time.Second
-				if err != nil && ctx.Err() == nil {
-					slog.Warn("corpus totals initialization unavailable")
-				} else if progress {
-					delay = 100 * time.Millisecond
-				}
-				timer := time.NewTimer(delay)
-				select {
-				case <-ctx.Done():
-					timer.Stop()
-					return
-				case <-timer.C:
-				}
-			}
-		})
-	}
+	loops.Go(func(ctx context.Context) {
+		cfg.CorpusStats.RunBootstrap(ctx, postgres.CorpusStatsStore{Pool: pool})
+	})
 	queueSnapshots := postgres.QueueSnapshots{Pool: pool, RefreshInterval: queueRefreshInterval}
 	acquisition.Acquirer.Queues = queueSnapshots
 	loops.Go(func(ctx context.Context) {
@@ -1124,7 +1102,7 @@ func Run(command string, args ...string) error {
 			httpapi.WithConnectors(connectors.Service{Store: connectorStore, Tokens: connectorStore, Registry: registry, Sealer: sealer, MinInterval: minInterval, PublicURL: cfg.PublicURL}),
 			httpapi.WithCommands(commands),
 			httpapi.WithLoadMetrics(loadMetrics),
-			httpapi.WithVectorSpaces(spaceSnapshots),
+			httpapi.WithVectorSpaces(spaceSnapshots.StatusVectorSpaces),
 			// Operators register, check and activate plugins (plugins:admin).
 			httpapi.WithPlugins(pluginRegistry),
 			// Operators backfill past Versions and promote vector spaces (plugins:admin).

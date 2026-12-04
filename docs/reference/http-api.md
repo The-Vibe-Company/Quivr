@@ -7810,7 +7810,7 @@ description: Per-UTC-day source read counters, present only for kinds that repor
 
 ### `ConnectorHealth`
 
-Last committed Connector Health, evaluated at each acquisition run, credential replacement and disable; evaluated_at shows its age. Precedence disabled, access_error, credential_expiring, silent, active. access_error means the source refused access (distinct from silent, which means no new item within the threshold), including a push channel refused access while polling carries the collection. Other failures appear only as last_error.
+Last committed Connector Health, evaluated at each acquisition run, credential replacement and disable; evaluated_at shows its age. Precedence disabled, access_error, credential_expiring, silent, active. access_error means the source refused access (distinct from silent, which means no new item within the threshold), including a push channel refused access while polling carries the collection. Acquisition failures are reported separately from the health state.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -7818,7 +7818,8 @@ Last committed Connector Health, evaluated at each acquisition run, credential r
 | `evaluated_at` | string (date-time) | yes |  |
 | `last_success_at` | string (date-time) |  |  |
 | `last_item_at` | string (date-time) |  |  |
-| `last_error` | [`ConnectorError`](#connectorerror) |  |  |
+| `last_error` | [`ConnectorError`](#connectorerror) |  | The most recent acquisition error, retained after a successful poll. |
+| `unresolved_error` | [`ConnectorError`](#connectorerror) |  | The most recent acquisition error when it is newer than the last successful poll, or no poll has succeeded yet. |
 | `usage` | [`ConnectorUsage`](#connectorusage) |  |  |
 | `diagnostics` | object |  | Kind-defined diagnostics from the latest acquisition page, documented on the kind's operator guide page (for x_list, the deletion recheck coverage). Informational; never holds a secret or source content. |
 | `push` | [`ConnectorPush`](#connectorpush) |  |  |
@@ -7849,6 +7850,10 @@ properties:
     format: date-time
   last_error:
     $ref: '#/components/schemas/ConnectorError'
+    description: The most recent acquisition error, retained after a successful poll.
+  unresolved_error:
+    $ref: '#/components/schemas/ConnectorError'
+    description: The most recent acquisition error when it is newer than the last successful poll, or no poll has succeeded yet.
   usage:
     $ref: '#/components/schemas/ConnectorUsage'
   diagnostics:
@@ -7859,7 +7864,7 @@ properties:
 required:
   - state
   - evaluated_at
-description: Last committed Connector Health, evaluated at each acquisition run, credential replacement and disable; evaluated_at shows its age. Precedence disabled, access_error, credential_expiring, silent, active. access_error means the source refused access (distinct from silent, which means no new item within the threshold), including a push channel refused access while polling carries the collection. Other failures appear only as last_error.
+description: Last committed Connector Health, evaluated at each acquisition run, credential replacement and disable; evaluated_at shows its age. Precedence disabled, access_error, credential_expiring, silent, active. access_error means the source refused access (distinct from silent, which means no new item within the threshold), including a push channel refused access while polling carries the collection. Acquisition failures are reported separately from the health state.
 ```
 
 </details>
