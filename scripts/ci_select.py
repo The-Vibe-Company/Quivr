@@ -174,7 +174,7 @@ def main():
         needs = json.loads(os.environ['CI_NEEDS'])
         outputs = needs.get('paths-filter', {}).get('outputs', {})
         if args.aggregate == 'verify' and any(outputs.get(key) not in {'true', 'false'} for key in
-                                             ['has-parts', 'has-images', 'site', 'migration-compatibility', 'vulnerabilities', 'full']):
+                                             ['has-parts', 'has-images', 'has-release-inputs', 'site', 'migration-compatibility', 'vulnerabilities', 'full']):
             print('Missing or invalid selector outputs', file=sys.stderr)
             return 1
         selected = {'check-group': True} if args.aggregate == 'check' else {
@@ -183,6 +183,7 @@ def main():
             'migration-compatibility': outputs.get('migration-compatibility') == 'true',
             'vulnerabilities': outputs.get('vulnerabilities') == 'true',
             'image-inventory': outputs.get('has-images') == 'true',
+            'release-inputs': outputs.get('has-release-inputs') == 'true',
             'image-vulnerabilities': outputs.get('has-images') == 'true',
             'single-machine': outputs.get('full') == 'true',
         }
@@ -202,7 +203,8 @@ def main():
               # Nonempty placeholders avoid matrix expansion errors on intentionally skipped jobs.
               'parts': json.dumps({'part': selection['parts'] or ['unused']}),
               'images': json.dumps({'include': selection['images'] or [{'plugin': 'unused', 'file': '', 'target': ''}]}),
-              'has-parts': str(bool(selection['parts'])).lower(), 'has-images': str(bool(selection['images'])).lower()}
+              'has-parts': str(bool(selection['parts'])).lower(), 'has-images': str(bool(selection['images'])).lower(),
+              'has-release-inputs': str(any(image['cached_inputs'] for image in selection['images'])).lower()}
     values.update({key: str(selection[key]).lower() for key in ['site', 'migration-compatibility', 'vulnerabilities', 'full']})
     print(json.dumps(selection, indent=2))
     if os.environ.get('GITHUB_OUTPUT'):

@@ -11,6 +11,9 @@ name: Single machine installation
       version:
         type: string
         default: ''
+      release-inputs-id:
+        type: string
+        default: ''
 permissions:
   contents: read
 jobs:
@@ -39,6 +42,10 @@ jobs:
           merge-multiple: true
           path: .scratch/compose-images
           digest-mismatch: error
+      - uses: ./.github/actions/release-inputs-restore
+        if: inputs.mode == 'candidate'
+        with:
+          artifact-id: ${{ inputs.release-inputs-id }}
       - name: Reserve disk for the six image builds
         if: inputs.mode == 'candidate'
         run: sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/julia*
@@ -46,7 +53,7 @@ jobs:
         if: inputs.mode == 'candidate'
         run: |
           python3 - <<'PY'
-          import pathlib, subprocess, sys
+          import os, pathlib, subprocess, sys
           sys.path.insert(0, 'scripts')
           import release_images
           version = pathlib.Path('version.txt').read_text().strip()
@@ -58,8 +65,12 @@ jobs:
               if not component:
                   continue
               image = 'localhost:5000/quivr-' + component
+              inputs = []
+              if entry['cached_inputs']:
+                  cache = pathlib.Path(os.environ['RUNNER_TEMP']) / 'release-inputs'
+                  inputs = ['--build-context', f'release-inputs={cache}', '--build-arg', 'QUIVR_INPUTS=offline']
               subprocess.run(['docker','build','--file',entry['file'],'--tag',image + ':candidate',
-                  '--build-arg','VERSION=' + version,'--build-arg','REVISION=' + revision,
+                  *inputs, '--build-arg','VERSION=' + version,'--build-arg','REVISION=' + revision,
                   '--label','org.opencontainers.image.version=' + version,
                   '--label','org.opencontainers.image.revision=' + revision,'.'],check=True)
               subprocess.run(['docker','push',image + ':candidate'],check=True)

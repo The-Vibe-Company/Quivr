@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1
 # Select the runtime role built by the default final stage:
 #   core   (default) — combined image for single-machine Compose and multi-role use
 #   api              — slim API image (only API Go/Python plugins + optional query encoder)
@@ -5,7 +6,15 @@
 # Builders may also select --target api, --target worker, or --target core directly.
 ARG QUIVR_IMAGE_ROLE=core
 
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS build
+ARG QUIVR_INPUTS=online
+
+FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS go-online
+
+FROM go-online AS go-offline
+COPY --from=release-inputs /go /release-go
+ENV GOPROXY=file:///release-go GOSUMDB=off GOTOOLCHAIN=local
+
+FROM go-${QUIVR_INPUTS} AS build
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
@@ -23,7 +32,7 @@ RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X github.com/The-Vibe-Comp
 # plugin module builds only on the Go SDK (make plugin-boundary), which it
 # replaces with ../../sdks/go; make image-context builds both the individual
 # plugin modules and the multi-call targets from exactly these COPY sources.
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS connectors
+FROM go-${QUIVR_INPUTS} AS connectors
 WORKDIR /src
 COPY sdks/go/go.mod sdks/go/go.sum ./sdks/go/
 COPY deploy/plugins/go.mod deploy/plugins/go.sum ./deploy/plugins/
@@ -73,17 +82,22 @@ RUN mkdir -p /out/bin \
     done
 
 # The pinned tokenizer the core.ingest plugin runs (core-entrypoint.py CONNECTORS).
-FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS tokenizer
+FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS tokenizer-online
 WORKDIR /app
+
+FROM tokenizer-online AS tokenizer-offline
+COPY --from=release-inputs /tokenizers/ .scratch/tokenizer/
+
+FROM tokenizer-${QUIVR_INPUTS} AS tokenizer
 COPY third_party/tokenizer/requirements-linux-x86_64.txt ./third_party/tokenizer/requirements-linux-x86_64.txt
 COPY plugins/core-ingest/profile.json ./plugins/core-ingest/profile.json
-COPY scripts/prepare_tokenizer.py ./scripts/
-RUN python scripts/prepare_tokenizer.py \
- && python scripts/prepare_tokenizer.py --hosted \
-      --repository google/embeddinggemma-2 \
-      --revision 914f7f89142e33e77833254d9c9b90c3cef7303b \
-      --sha256 4d777ef5bdc1aa36227abdfb77c3e49e7b9c892d16e1b6bda41c393504828be4 \
-      --output .scratch/tokenizer/embeddinggemma-2.json
+COPY scripts/prepare_tokenizer.py scripts/ci_fetch.py ./scripts/
+ARG QUIVR_INPUTS
+COPY third_party/query-encoder/model-lock.json ./third_party/query-encoder/model-lock.json
+RUN set -eu; \
+    offline=''; if [ "$QUIVR_INPUTS" = offline ]; then offline=--offline; fi; \
+    python scripts/prepare_tokenizer.py $offline \
+ && python scripts/prepare_tokenizer.py --gemma $offline
 COPY third_party/tokenizer/LICENSE.tokenizers third_party/tokenizer/NOTICE.md ./third_party/tokenizer/
 
 # Optional offline text runtime (API only). The default image contains neither

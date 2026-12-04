@@ -200,11 +200,11 @@ class Aggregation(unittest.TestCase):
                 results = {'paths-filter': 'success', 'part': 'skipped', 'site': 'success', job: result}
                 self.assertFalse(ci_select.complete(selection, results))
         self.assertFalse(ci_select.complete(selection, {'paths-filter': 'success', 'part': 'skipped'}))
-        flags = ['has-parts', 'has-images', 'site', 'migration-compatibility', 'vulnerabilities', 'full']
+        flags = ['has-parts', 'has-images', 'has-release-inputs', 'site', 'migration-compatibility', 'vulnerabilities', 'full']
         needs = {'paths-filter': {'result': 'success', 'outputs': {key: 'false' for key in flags}},
                  'check': {'result': 'success'}, 'adapter-postgres': {'result': 'success'},
                  **{key: {'result': 'skipped'} for key in ['part', 'site', 'migration-compatibility',
-                                                         'vulnerabilities', 'image-inventory', 'image-vulnerabilities', 'single-machine']}}
+                                                         'vulnerabilities', 'image-inventory', 'image-vulnerabilities', 'release-inputs', 'single-machine']}}
         for value, expected in [('false', 0), ('true', 1), ('invalid', 1), (None, 1)]:
             with self.subTest(output=value):
                 needs['paths-filter']['outputs']['has-images'] = value

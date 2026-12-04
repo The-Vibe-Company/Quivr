@@ -3,16 +3,63 @@
 Use this around downloads/installations, never a build or test command. Integrity,
 resolution, compilation and test failures do not qualify for another attempt.
 """
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import errno
+import http.client
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
+import urllib.request
 
-NETWORK = re.compile(r'ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|connection (?:reset|timed out|refused)|temporary failure in name resolution|TLS handshake timeout|(?:Get|Post|Head) "?https?://[^\n]+unexpected EOF|HTTP(?:Error:|/\S*\s+| error\s+)(?:502|503|504)|(?:502|503|504) (?:Bad Gateway|Service Unavailable|Gateway Timeout)', re.I)
-NON_NETWORK = re.compile(r'(?:^|\n)(?:#\s+\S+|[^\s:]+\.(?:go|c|h)(?::\d+){1,2}:)|EINTEGRITY|hash(?:es)? (?:do not match|mismatch)|Failed building wheel|Could not find a version that satisfies|No matching distribution found', re.I)
+NETWORK = re.compile(r'ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|connection (?:reset|timed out|refused)|temporary failure in name resolution|TLS handshake timeout|(?:Get|Post|Head) "?https?://[^\n]+(?:unexpected EOF|i/o timeout)|HTTP(?:Error:|/\S*\s+| error\s+)(?:408|429|500|502|503|504)|(?:408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)', re.I)
+NON_NETWORK = re.compile(r'(?:^|\n)(?:#\s+\S+|[^\s:]+\.(?:go|c|h)(?::\d+){1,2}:)|EINTEGRITY|(?:hash(?:es)?|checksum) (?:do not match|mismatch)|SECURITY ERROR|Failed building wheel|Could not find a version that satisfies|No matching distribution found', re.I)
+HTTP_TRANSIENT = {408, 429, 500, 502, 503, 504}
+TRANSIENT_ERRNOS = {errno.ECONNRESET, errno.ETIMEDOUT, errno.ECONNREFUSED, errno.ENETUNREACH, socket.EAI_AGAIN}
+MAX_RETRY_DELAY = 60
 PREFIXES = [('npm', 'ci'), ('npm', 'install'), ('pip', 'install'), ('python3', '-m', 'pip', 'install'), ('python', '-m', 'pip', 'install'),
             ('go', 'mod', 'download'), ('go', 'install'), ('docker', 'pull'), ('playwright', 'install', 'chromium')]
+
+
+def retry_delay(retry_after):
+    if retry_after:
+        try:
+            if re.fullmatch(r'[0-9]+', retry_after.strip()):
+                return int(retry_after)
+            date = parsedate_to_datetime(retry_after)
+            return max(0, (date - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return 1
+
+
+def fetch_url(url, limit):
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(url, timeout=60) as response:
+                return response.read(limit + 1)
+        except (HTTPError, URLError, OSError, http.client.HTTPException) as error:
+            if isinstance(error, HTTPError):
+                status = f'HTTP {error.code}'
+                transient = error.code in HTTP_TRANSIENT
+                delay = retry_delay(error.headers.get('Retry-After'))
+                error.close()
+            else:
+                reason = error.reason if isinstance(error, URLError) else error
+                status = type(reason).__name__
+                transient = (isinstance(reason, (TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected))
+                             or getattr(reason, 'errno', None) in TRANSIENT_ERRNOS)
+                delay = retry_delay(None)
+            if attempt or not transient or delay > MAX_RETRY_DELAY:
+                raise
+            print(f'{urlsplit(url).hostname}: {status}; retrying once in {delay:.3g}s', file=sys.stderr)
+            time.sleep(delay)
 
 
 def main(argv=None):
@@ -36,7 +83,13 @@ def main(argv=None):
         print(result.stdout, end='', flush=True)
         if result.returncode == 0 or attempt == 1 or NON_NETWORK.search(result.stdout) or not NETWORK.search(result.stdout):
             return result.returncode
-        print('Network download failure: making the one bounded second attempt', flush=True)
+        header = re.search(r'^Retry-After:\s*([^\r\n]+)', result.stdout, re.I | re.M)
+        delay = retry_delay(header.group(1)) if header else 0
+        if delay > MAX_RETRY_DELAY:
+            return result.returncode
+        print(f'Network download failure: retrying once in {delay:.3g}s', flush=True)
+        if delay:
+            time.sleep(delay)
     return 1
 
 

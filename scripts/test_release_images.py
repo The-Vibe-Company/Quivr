@@ -38,7 +38,7 @@ class ReleaseImagesTests(unittest.TestCase):
             result = release_images.inventory(root, 'example/quivr')
             self.assertEqual(json.loads(json.dumps(result))['include'][1], {
                 'plugin': 'feed', 'plugin_id': 'example.feed', 'image': 'ghcr.io/example/quivr-plugin-example.feed',
-                'file': 'deploy/images/plugin.Dockerfile', 'target': 'go-plugin',
+                'file': 'deploy/images/plugin.Dockerfile', 'target': 'go-plugin', 'cached_inputs': True,
             })
             (plugin / 'go.mod').unlink()
             (plugin / 'pyproject.toml').write_text('[project]\nname="feed"\n')
