@@ -612,6 +612,26 @@ func TestMalformedProviderAnswers(t *testing.T) {
 	}
 }
 
+func TestSegmentAndEmbedReturnsIncompleteWithoutBackoff(t *testing.T) {
+	fake := embedding.New()
+	fake.Fault = "dimensions"
+	server := httptest.NewServer(fake)
+	t.Cleanup(server.Close)
+	c := testConfig("openai", server.URL)
+	c.MaxConcurrentRequests = 8
+	c.BatchWaitMS = 0
+	ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+
+	_, err := ing.SegmentAndEmbed(t.Context(), ingestRequest(c, "document", true))
+	var refusal *quivrplugin.IngestError
+	if !errors.As(err, &refusal) || !refusal.Retryable || refusal.Code != "embedding_incomplete" {
+		t.Fatalf("malformed provider vector: want retryable embedding_incomplete, got %v", err)
+	}
+	if got := ing.provider.gate.limit; got != c.MaxConcurrentRequests {
+		t.Fatalf("malformed provider vector changed admission to %d, want %d", got, c.MaxConcurrentRequests)
+	}
+}
+
 func testConfig(format, url string) configuration {
 	c, err := parseConfiguration([]byte(`{"format":"` + format + `","base_url":"` + url + `","auth":"bearer","model":"test-model","dimensions":8}`))
 	if err != nil {
