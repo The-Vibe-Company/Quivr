@@ -736,10 +736,10 @@ func (s *directArchiveStorage) Blob(_ context.Context, org, id string) (uploads.
 }
 
 func (s *directArchiveStorage) RegisterVerified(_ context.Context, org string, b content.VerifiedBlob) (string, error) {
-	s.blobs[org+"/"+b.ID] = b
 	if s.stagedKey != "" {
-		return s.stagedKey, nil
+		b.Blob.Key = s.stagedKey
 	}
+	s.blobs[org+"/"+b.ID] = b
 	return b.Blob.Key, nil
 }
 
@@ -789,6 +789,7 @@ func TestSmallArchiveMembersReachAcceptanceOnlyAfterVerification(t *testing.T) {
 			store := &directArchiveStorage{objects: map[string][]byte{}, blobs: map[string]content.VerifiedBlob{}, fail: tc.putErr}
 			if tc.concurrentStaged {
 				store.stagedKey = "verified/staged"
+				store.objects[store.stagedKey] = []byte(payload)
 			}
 			a.DirectBlobs = &uploads.VerifiedWriter{Store: store, Objects: store}
 			reads := 0
@@ -829,8 +830,12 @@ func TestSmallArchiveMembersReachAcceptanceOnlyAfterVerification(t *testing.T) {
 					t.Fatalf("failed write: accepted=%d checkpoints=%d blobs=%d outcome=%+v", len(ingest.accepted), len(runs.checkpoints), len(store.blobs), runs.finished[0])
 				}
 			case tc.concurrentStaged:
-				if reads != 1 || source.uploads != 0 || len(store.objects) != 0 || len(ingest.accepted) != 1 || len(runs.checkpoints) != 1 {
-					t.Fatalf("concurrent publication: reads=%d uploads=%d direct objects=%d accepted=%d checkpoints=%d", reads, source.uploads, len(store.objects), len(ingest.accepted), len(runs.checkpoints))
+				if reads != 1 || source.uploads != 0 || len(store.objects) != 1 || len(ingest.accepted) != 1 || len(runs.checkpoints) != 1 {
+					t.Fatalf("concurrent publication: reads=%d uploads=%d surviving objects=%d accepted=%d checkpoints=%d", reads, source.uploads, len(store.objects), len(ingest.accepted), len(runs.checkpoints))
+				}
+				b := store.blobs["org_a/"+ingest.accepted[0].Content.BlobID]
+				if b.Blob.Key != store.stagedKey || string(store.objects[b.Blob.Key]) != payload {
+					t.Fatalf("direct cleanup lost the referenced staged object: %+v", b)
 				}
 			case tc.staged:
 				if source.uploads != 1 || len(store.objects) != 0 || len(ingest.accepted) != 1 || len(runs.checkpoints) != 1 {
