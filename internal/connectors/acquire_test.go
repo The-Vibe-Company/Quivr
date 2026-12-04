@@ -963,8 +963,7 @@ func TestReadAheadRestartsFromLastCommittedPage(t *testing.T) {
 		return nil
 	}
 	a, runs := stubAcquirer(t, source, 5)
-	runs.target.WorkQueue = workqueue.Bulk
-	a.Queues = &acquisitionQueue{}
+	runs.target.WorkQueue = workqueue.Live
 	ingest := a.Ingest.(*fakeIngest)
 	a.Ingest = interruptedPageIngest{fakeIngest: ingest, waitForReadAhead: reading}
 

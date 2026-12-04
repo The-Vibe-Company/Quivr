@@ -588,8 +588,8 @@ answers `more: true`) and `reads_today`. The response carries:
   Every revision is validated. Submission and checkpointing stay in page
   order. Failed pages drain before replay with stable per-revision keys;
 - optional `prefetch_next` (since Plugin API 0.28). With `true`, the engine may
-  fetch one successor on the bulk queue using this page's advancing
-  checkpoint while these items settle. A fetch can be cancelled or its result
+  fetch one successor using this page's advancing checkpoint while these
+  items settle. Bulk ingestion backpressure also gates read-ahead. A fetch can be cancelled or its result
   discarded. The source must support that replay and keep the current page's
   attachment refs usable during and after the successor fetch. Successor
   submission still waits for this page's checkpoint commit. Omit the field

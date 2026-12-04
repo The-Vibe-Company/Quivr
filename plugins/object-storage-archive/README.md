@@ -15,12 +15,12 @@ must sort after the completed key; create a separate Connector Instance to
 import an earlier range.
 
 A live gzip stream and at most 64 MiB of matching member bytes are cached
-in single-stream mode. On the bulk queue, a single stream with `concurrency`
-above 1 can fetch one page ahead while the current page's attachments upload,
+in single-stream mode. A single stream with `concurrency` above 1 can fetch
+one page ahead while the current page's attachments upload,
 verify and settle. The two pages share the same byte allowance and read-ahead
 requires room for one maximum-size member. The successor's items wait for
-the current checkpoint to commit and for ingestion backpressure to allow
-more work. The per-stream limit is the larger of 25 MiB and
+the current checkpoint to commit. Bulk ingestion backpressure gates both
+read-ahead and successor submission. The per-stream limit is the larger of 25 MiB and
 64 MiB divided by `archive_concurrency`. With two, three or four streams the
 combined page can cache up to 64 MiB, 75 MiB or 100 MiB, respectively.
 A pending member can add at most 25 MiB per stream. Eight stream slots bound the

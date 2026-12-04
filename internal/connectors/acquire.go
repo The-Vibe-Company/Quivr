@@ -371,7 +371,7 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 			}
 			release()
 		}
-		if page.PrefetchNext && page.More && page.Notice == "" && target.WorkQueue == workqueue.Bulk &&
+		if page.PrefetchNext && page.More && page.Notice == "" &&
 			i+1 < pages && a.now().Sub(started) < soft && checkpointChanged(checkpoint, page.Checkpoint) &&
 			a.bulkDeferral(ctx, target.WorkQueue) == "" {
 			// Fetch only one page ahead. All submission and checkpoint work

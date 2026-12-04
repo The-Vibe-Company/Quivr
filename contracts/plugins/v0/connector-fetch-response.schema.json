@@ -51,7 +51,7 @@
     "prefetch_next": {
       "type": "boolean",
       "default": false,
-      "description": "Since Plugin API 0.28.0. On a bulk page with more and an advancing checkpoint, permits one early fetch from that checkpoint while current items settle. Current attachment refs must remain usable during the fetch. The next page may be discarded."
+      "description": "Since Plugin API 0.28.0. On a page with more and an advancing checkpoint, permits one early fetch from that checkpoint while current items settle. Current attachment refs must remain usable during the fetch. The next page may be discarded."
     },
     "submission_concurrency": {
       "type": "integer",
