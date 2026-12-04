@@ -75,7 +75,7 @@ If the release calls for `quivr migrate --contract`, review every deferred chang
 
 ## Initialize document totals
 
-Keep `corpus_stats.bootstrap_enabled` at its default `false` until every previous API and worker has drained and stopped. If the release calls for initializing totals, set it to `true` and restart the current processes. Keep an enabled process running until the [document totals](/guides/follow-changes#read-document-totals) report `complete: true`. Once initialization starts, only writers that maintain these totals can safely run.
+Historical document totals initialize by default. If any API or worker that predates document totals can still write during the rollout, set `corpus_stats.bootstrap_enabled` to `false` on the new processes until those older writers have drained and stopped. Then remove the override and restart the new processes. Keep an enabled process running until the [document totals](/guides/follow-changes#read-document-totals) report `complete: true`. Once initialization starts, only writers that maintain these totals can safely run.
 
 ## Initialize queue observations
 

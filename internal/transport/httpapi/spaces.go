@@ -16,8 +16,18 @@ type SpaceRegistry interface {
 	VectorSpaces(ctx context.Context, org, corpusID string) (content.Generation, []content.SpaceCoverage, int64, error)
 }
 
+type spaceReader func(context.Context, string, string) (content.Generation, []content.SpaceCoverage, int64, error)
+
+func (read spaceReader) VectorSpaces(ctx context.Context, org, corpusID string) (content.Generation, []content.SpaceCoverage, int64, error) {
+	return read(ctx, org, corpusID)
+}
+
 // WithVectorSpaces serves GET /v0/corpora/{corpus_id}/vector-spaces.
-func WithVectorSpaces(registry SpaceRegistry) Option {
+func WithVectorSpaces(read func(context.Context, string, string) (content.Generation, []content.SpaceCoverage, int64, error)) Option {
+	var registry SpaceRegistry
+	if read != nil {
+		registry = spaceReader(read)
+	}
 	return func(a *API) { a.Spaces = registry }
 }
 

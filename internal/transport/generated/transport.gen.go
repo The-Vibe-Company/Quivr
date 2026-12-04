@@ -1810,7 +1810,7 @@ type Connector struct {
 	DisabledAt *time.Time          `json:"disabled_at,omitempty"`
 	Enabled    bool                `json:"enabled"`
 
-	// Health Last committed Connector Health, evaluated at each acquisition run, credential replacement and disable; evaluated_at shows its age. Precedence disabled, access_error, credential_expiring, silent, active. access_error means the source refused access (distinct from silent, which means no new item within the threshold), including a push channel refused access while polling carries the collection. Other failures appear only as last_error.
+	// Health Last committed Connector Health, evaluated at each acquisition run, credential replacement and disable; evaluated_at shows its age. Precedence disabled, access_error, credential_expiring, silent, active. access_error means the source refused access (distinct from silent, which means no new item within the threshold), including a push channel refused access while polling carries the collection. Acquisition failures are reported separately from the health state.
 	Health       ConnectorHealth `json:"health"`
 	HealthPolicy struct {
 		CredentialWarningSeconds int `json:"credential_warning_seconds"`
@@ -1870,18 +1870,23 @@ type ConnectorError struct {
 	Code string    `json:"code"`
 }
 
-// ConnectorHealth Last committed Connector Health, evaluated at each acquisition run, credential replacement and disable; evaluated_at shows its age. Precedence disabled, access_error, credential_expiring, silent, active. access_error means the source refused access (distinct from silent, which means no new item within the threshold), including a push channel refused access while polling carries the collection. Other failures appear only as last_error.
+// ConnectorHealth Last committed Connector Health, evaluated at each acquisition run, credential replacement and disable; evaluated_at shows its age. Precedence disabled, access_error, credential_expiring, silent, active. access_error means the source refused access (distinct from silent, which means no new item within the threshold), including a push channel refused access while polling carries the collection. Acquisition failures are reported separately from the health state.
 type ConnectorHealth struct {
 	// Diagnostics Kind-defined diagnostics from the latest acquisition page, documented on the kind's operator guide page (for x_list, the deletion recheck coverage). Informational; never holds a secret or source content.
-	Diagnostics   *map[string]interface{} `json:"diagnostics,omitempty"`
-	EvaluatedAt   time.Time               `json:"evaluated_at"`
-	LastError     *ConnectorError         `json:"last_error,omitempty"`
-	LastItemAt    *time.Time              `json:"last_item_at,omitempty"`
-	LastSuccessAt *time.Time              `json:"last_success_at,omitempty"`
+	Diagnostics *map[string]interface{} `json:"diagnostics,omitempty"`
+	EvaluatedAt time.Time               `json:"evaluated_at"`
+
+	// LastError The most recent acquisition error, retained after a successful poll.
+	LastError     *ConnectorError `json:"last_error,omitempty"`
+	LastItemAt    *time.Time      `json:"last_item_at,omitempty"`
+	LastSuccessAt *time.Time      `json:"last_success_at,omitempty"`
 
 	// Push Push delivery health, present once a kind that declares the push mode reports its push channel.
 	Push  *ConnectorPush       `json:"push,omitempty"`
 	State ConnectorHealthState `json:"state"`
+
+	// UnresolvedError The most recent acquisition error when it is newer than the last successful poll, or no poll has succeeded yet.
+	UnresolvedError *ConnectorError `json:"unresolved_error,omitempty"`
 
 	// Usage Per-UTC-day source read counters, present only for kinds that report reads.
 	Usage *ConnectorUsage `json:"usage,omitempty"`

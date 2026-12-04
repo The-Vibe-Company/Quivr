@@ -6900,6 +6900,11 @@ components:
           format: date-time
         last_error:
           $ref: '#/components/schemas/ConnectorError'
+          description: The most recent acquisition error, retained after a successful poll.
+        unresolved_error:
+          $ref: '#/components/schemas/ConnectorError'
+          description: The most recent acquisition error when it is newer than the last successful poll,
+            or no poll has succeeded yet.
         usage:
           $ref: '#/components/schemas/ConnectorUsage'
         diagnostics:
@@ -6916,7 +6921,7 @@ components:
         and disable; evaluated_at shows its age. Precedence disabled, access_error, credential_expiring,
         silent, active. access_error means the source refused access (distinct from silent, which means
         no new item within the threshold), including a push channel refused access while polling carries
-        the collection. Other failures appear only as last_error.
+        the collection. Acquisition failures are reported separately from the health state.
     ConnectorPush:
       type: object
       additionalProperties: false

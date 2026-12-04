@@ -69,6 +69,9 @@ func (a *API) connectorToTransport(in connectors.Instance) transport.Connector {
 	}
 	if h.LastError != nil {
 		out.Health.LastError = &transport.ConnectorError{Code: h.LastError.Code, At: h.LastError.At.UTC()}
+		if h.LastSuccessAt == nil || h.LastError.At.After(*h.LastSuccessAt) {
+			out.Health.UnresolvedError = out.Health.LastError
+		}
 	}
 	if u := h.Usage; u != nil {
 		out.Health.Usage = &transport.ConnectorUsage{Day: u.Day.Format(time.DateOnly), ItemsRead: int(u.ItemsRead), PreviousDayItemsRead: int(u.PreviousDayItemsRead)}

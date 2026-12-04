@@ -41,6 +41,58 @@ func (r *snapshotRegistry) VectorSpaces(ctx context.Context, org, id string) (co
 	return g, spaces, 10, nil
 }
 
+// A fresh replica can report coverage on its first status read.
+func TestSpaceSnapshotsFirstStatusRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		registry := &snapshotRegistry{generation: "a", complete: make(chan struct{})}
+		close(registry.complete)
+		cache := NewSpaceSnapshots(ctx, registry, 10*time.Second)
+		_, spaces, total, err := cache.StatusVectorSpaces(ctx, "org", "corpus")
+		if err != nil || len(spaces) != 1 {
+			t.Fatalf("spaces %+v, error %v", spaces, err)
+		}
+		t.Logf("first status read: unknown=%t segments=%d total=%d", spaces[0].CoverageUnknown, spaces[0].Segments, total)
+		if spaces[0].CoverageUnknown || spaces[0].Segments != 7 || total != 10 || spaces[0].CoverageAgeMS == nil {
+			t.Fatalf("cold status did not include coverage: %+v, total %d", spaces[0], total)
+		}
+
+		registry.complete = make(chan struct{})
+		restarted := NewSpaceSnapshots(ctx, registry, 10*time.Second)
+		start := time.Now()
+		_, spaces, total, err = restarted.StatusVectorSpaces(ctx, "org", "corpus")
+		elapsed := time.Since(start)
+		t.Logf("blocked count: status waited %s", elapsed)
+		if err != nil || len(spaces) != 1 || !spaces[0].CoverageUnknown || total != 0 || elapsed > 250*time.Millisecond {
+			t.Fatalf("slow count should leave clean placeholders after at most 250ms: %+v total=%d after %s, err=%v", spaces, total, elapsed, err)
+		}
+		close(registry.complete)
+		synctest.Wait()
+		_, spaces, total, err = restarted.StatusVectorSpaces(ctx, "org", "corpus")
+		if err != nil || len(spaces) != 1 || spaces[0].CoverageUnknown || total != 10 || registry.reads != 2 {
+			t.Fatalf("timed-out status lost the running refresh: %+v total=%d counts=%d, err=%v", spaces, total, registry.reads, err)
+		}
+
+		release := make(chan struct{})
+		registry.complete = release
+		contended := NewSpaceSnapshots(ctx, registry, 10*time.Second)
+		if _, _, _, err := contended.VectorSpaces(ctx, "org", "other-corpus"); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		timer := time.AfterFunc(25*time.Millisecond, func() { close(release) })
+		defer timer.Stop()
+		start = time.Now()
+		_, spaces, total, err = contended.StatusVectorSpaces(ctx, "org", "corpus")
+		elapsed = time.Since(start)
+		t.Logf("contended first read: total=%d after %s", total, elapsed)
+		if err != nil || len(spaces) != 1 || spaces[0].CoverageUnknown || total != 10 || registry.reads != 4 || elapsed > 250*time.Millisecond {
+			t.Fatalf("cold count did not get the refresh slot within budget: %+v total=%d counts=%d after %s, err=%v", spaces, total, registry.reads, elapsed, err)
+		}
+	})
+}
+
 // No wall-clock waits: virtual time verifies cold, stale and failed refreshes
 // while the real counting dependency is deliberately blocked (THE-1231).
 func TestSpaceSnapshotsNeverWaitForCoverage(t *testing.T) {

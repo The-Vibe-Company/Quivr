@@ -2,9 +2,10 @@
 // demo itself, and the corpora QUIVR_DEMO_CORPORA names, found through the
 // engine by name or id. Nothing here outlives a reset of the engine's
 // databases: a demo corpus that is gone is forgotten and created again, and
-// the names are looked up again on each read of the corpus list.
+// the names are revalidated when the corpus list is requested or the cache expires.
 const NAME = "Espace démo";
 const MAX_PAGES = 50;
+const CONFIGURED_TTL_MS = 60_000;
 // How long a check that the demo corpus exists holds: the reads of one page
 // load share it.
 const CHECK_MS = 2000;
@@ -18,6 +19,7 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
   let checked;
   // The configured corpora found, and the lookup that refreshes them.
   let found = [];
+  let expiresAt;
   let lookup;
 
   /** Every corpus the key can read whose id or name is an entry, and the entries that match none. */
@@ -29,7 +31,7 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
       if (cursor) query.set("page_cursor", cursor);
       const response = await upstream(`/v0/corpora?${query}`);
       if (response.status !== 200) throw failure(503, `HTTP ${response.status}`);
-      listed.push(...response.data.items);
+      listed.push(...response.data.items.filter((corpus) => !corpus.archived));
       cursor = response.data.next_page_cursor;
       if (!cursor) break;
     }
@@ -39,29 +41,33 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
       missing: entries.filter((entry) => !matches(entry).length),
     };
   }
-  // A failed lookup keeps the corpora found before and is tried again on the next read.
+  function replace(ids) {
+    const dropped = found.filter((id) => !ids.includes(id));
+    found = ids;
+    if (dropped.length) onDropped(dropped);
+  }
+
   function refresh() {
-    const current = (lookup = resolve().then(
-      ({ ids }) => {
-        // A newer lookup decides: one that answers late is not applied.
-        if (lookup !== current) return ids;
-        const dropped = found.filter((id) => !ids.includes(id));
-        found = ids;
-        if (dropped.length) onDropped(dropped);
-        return ids;
-      },
-      (error) => {
+    if (lookup) return lookup;
+    const current = resolve()
+      .then((result) => {
+        // A reset invalidates any lookup started against the old corpus list.
+        if (lookup !== current) return refresh();
+        expiresAt = Date.now() + CONFIGURED_TTL_MS;
+        replace(result.ids);
+        return result;
+      })
+      .finally(() => {
         if (lookup === current) lookup = undefined;
-        if (found.length) return found;
-        throw error;
-      },
-    ));
+      });
+    lookup = current;
     return current;
   }
   function forget(id) {
     if (demo !== id) return;
     demo = undefined;
     // The configured corpora may be gone too: they are looked up again.
+    if (expiresAt !== undefined) expiresAt = 0;
     lookup = undefined;
     onDropped([id]);
   }
@@ -85,8 +91,16 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
     async readable({ fresh = false } = {}) {
       const id = await this.ready();
       if (!entries.length) return [id];
-      const ids = await (fresh || !lookup ? refresh() : lookup);
-      return [id, ...ids.filter((other) => other !== id)];
+      if (fresh || expiresAt === undefined || Date.now() >= expiresAt) {
+        try {
+          await refresh();
+        } catch (error) {
+          if (expiresAt === undefined) throw error;
+          if (Date.now() >= expiresAt) replace([]);
+        }
+      }
+      if (demo !== id) return this.readable();
+      return [id, ...found.filter((other) => other !== id)];
     },
     /**
      * Whether the demo corpus is still there; a corpus the engine no longer
@@ -113,12 +127,7 @@ export function demoCorpora({ upstream, configured = "", onDropped = () => {} })
     async check() {
       if (!entries.length) return "";
       try {
-        const { ids, missing } = await resolve();
-        // The first requests read what this check found.
-        if (!lookup) {
-          found = ids;
-          lookup = Promise.resolve(ids);
-        }
+        const { missing } = await refresh();
         if (!missing.length) return "";
         const named = missing.map((entry) => JSON.stringify(entry)).join(", ");
         return `QUIVR_DEMO_CORPORA: no corpus readable with QUIVR_API_KEY is named or identified ${named}; the demo leaves them out.`;
