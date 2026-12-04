@@ -729,6 +729,7 @@ const (
 	EmbedQuery           PluginCallStatsOperation = "embed_query"
 	EvaluateSubscription PluginCallStatsOperation = "evaluate_subscription"
 	Normalize            PluginCallStatsOperation = "normalize"
+	ReadSmallAttachment  PluginCallStatsOperation = "read_small_attachment"
 	SearchRound          PluginCallStatsOperation = "search_round"
 	SegmentAndEmbed      PluginCallStatsOperation = "segment_and_embed"
 	UploadAttachment     PluginCallStatsOperation = "upload_attachment"
@@ -750,6 +751,8 @@ func (e PluginCallStatsOperation) Valid() bool {
 	case EvaluateSubscription:
 		return true
 	case Normalize:
+		return true
+	case ReadSmallAttachment:
 		return true
 	case SearchRound:
 		return true

@@ -97,19 +97,19 @@ func (s UploadStore) SaveVerified(ctx context.Context, org, id, blobID string) (
 }
 
 // RegisterVerified publishes a direct write without creating an upload session.
-func (s UploadStore) RegisterVerified(ctx context.Context, org string, b content.VerifiedBlob) error {
-	var id string
+func (s UploadStore) RegisterVerified(ctx context.Context, org string, b content.VerifiedBlob) (string, error) {
+	var objectKey string
 	err := s.Pool.QueryRow(ctx, `
 		INSERT INTO verified_blobs(organization,blob_id,object_key,sha256,byte_length,media_type)
 		VALUES($1,$2,$3,$4,$5,$6)
 		ON CONFLICT (organization,blob_id) DO UPDATE SET blob_id=EXCLUDED.blob_id
 		WHERE (verified_blobs.sha256,verified_blobs.byte_length,verified_blobs.media_type) =
 		      (EXCLUDED.sha256,EXCLUDED.byte_length,EXCLUDED.media_type)
-		RETURNING blob_id`, org, b.ID, b.Blob.Key, b.Blob.SHA256, b.Blob.Size, b.MediaType).Scan(&id)
+		RETURNING object_key`, org, b.ID, b.Blob.Key, b.Blob.SHA256, b.Blob.Size, b.MediaType).Scan(&objectKey)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return uploads.ErrConflict
+		return "", uploads.ErrConflict
 	}
-	return err
+	return objectKey, err
 }
 
 func (s UploadStore) Blob(ctx context.Context, org, id string) (uploads.Meta, error) {

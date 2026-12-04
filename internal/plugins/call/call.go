@@ -220,7 +220,10 @@ func judge(pin *plugins.Pin, operation string, result *devhost.Result, secrets [
 		return unavailable(operation, plugins.ErrUnavailable)
 	}
 	if connectorOperation(operation) {
-		if plugins.ContainsSecret(result.Body, secrets) {
+		// The archive read returns source bytes on success, not a plugin
+		// control message. Error envelopes still go through secret scanning.
+		rawArchiveMember := operation == ReadSmallAttachment && result.Status == http.StatusOK
+		if !rawArchiveMember && plugins.ContainsSecret(result.Body, secrets) {
 			return connectors.SourceError("credential_leak")
 		}
 		if e := result.Error; e != nil {

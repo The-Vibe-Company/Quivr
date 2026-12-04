@@ -721,9 +721,10 @@ func (c directArchiveSource) Descriptor() Descriptor {
 }
 
 type directArchiveStorage struct {
-	objects map[string][]byte
-	blobs   map[string]content.VerifiedBlob
-	fail    error
+	objects   map[string][]byte
+	blobs     map[string]content.VerifiedBlob
+	fail      error
+	stagedKey string
 }
 
 func (s *directArchiveStorage) Blob(_ context.Context, org, id string) (uploads.Meta, error) {
@@ -734,8 +735,16 @@ func (s *directArchiveStorage) Blob(_ context.Context, org, id string) (uploads.
 	return uploads.Meta{BlobID: id, SizeBytes: b.Blob.Size}, nil
 }
 
-func (s *directArchiveStorage) RegisterVerified(_ context.Context, org string, b content.VerifiedBlob) error {
+func (s *directArchiveStorage) RegisterVerified(_ context.Context, org string, b content.VerifiedBlob) (string, error) {
 	s.blobs[org+"/"+b.ID] = b
+	if s.stagedKey != "" {
+		return s.stagedKey, nil
+	}
+	return b.Blob.Key, nil
+}
+
+func (s *directArchiveStorage) Delete(_ context.Context, key string) error {
+	delete(s.objects, key)
 	return nil
 }
 
@@ -751,14 +760,16 @@ func (s *directArchiveStorage) PutVerifiedAttachment(_ context.Context, b conten
 // requirement that a failed direct write leaves the checkpoint in place.
 func TestSmallArchiveMembersReachAcceptanceOnlyAfterVerification(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		read   func(string) ([]byte, error)
-		putErr error
-		replay bool
-		staged bool
+		name             string
+		read             func(string) ([]byte, error)
+		putErr           error
+		replay           bool
+		staged           bool
+		concurrentStaged bool
 	}{
 		{name: "direct and correction"},
 		{name: "accepted receipt", replay: true},
+		{name: "concurrent staged publication", concurrentStaged: true},
 		{name: "wrong digest", read: func(b string) ([]byte, error) { return []byte(strings.Repeat("x", len(b))), nil }, staged: true},
 		{name: "wrong length", read: func(b string) ([]byte, error) { return []byte(b + "x"), nil }, staged: true},
 		{name: "old plugin", read: func(string) ([]byte, error) { return nil, uploads.ErrDirectUnavailable }, staged: true},
@@ -776,6 +787,9 @@ func TestSmallArchiveMembersReachAcceptanceOnlyAfterVerification(t *testing.T) {
 			a, runs, ingest, source := exchangingAcquirer(t, func() []Item { return page })
 			source.bytes["member"] = payload
 			store := &directArchiveStorage{objects: map[string][]byte{}, blobs: map[string]content.VerifiedBlob{}, fail: tc.putErr}
+			if tc.concurrentStaged {
+				store.stagedKey = "verified/staged"
+			}
 			a.DirectBlobs = &uploads.VerifiedWriter{Store: store, Objects: store}
 			reads := 0
 			archive := directArchiveSource{
@@ -813,6 +827,10 @@ func TestSmallArchiveMembersReachAcceptanceOnlyAfterVerification(t *testing.T) {
 				}
 				if len(ingest.accepted) != 0 || len(runs.checkpoints) != 0 || len(store.blobs) != 0 || runs.finished[0] == nil || runs.finished[0].Code != want {
 					t.Fatalf("failed write: accepted=%d checkpoints=%d blobs=%d outcome=%+v", len(ingest.accepted), len(runs.checkpoints), len(store.blobs), runs.finished[0])
+				}
+			case tc.concurrentStaged:
+				if reads != 1 || source.uploads != 0 || len(store.objects) != 0 || len(ingest.accepted) != 1 || len(runs.checkpoints) != 1 {
+					t.Fatalf("concurrent publication: reads=%d uploads=%d direct objects=%d accepted=%d checkpoints=%d", reads, source.uploads, len(store.objects), len(ingest.accepted), len(runs.checkpoints))
 				}
 			case tc.staged:
 				if source.uploads != 1 || len(store.objects) != 0 || len(ingest.accepted) != 1 || len(runs.checkpoints) != 1 {

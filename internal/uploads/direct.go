@@ -3,6 +3,7 @@ package uploads
 import (
 	"context"
 	"errors"
+	"log/slog"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
@@ -20,13 +21,14 @@ var (
 // any upload that already published the same Blob identity.
 type VerifiedStore interface {
 	Blob(context.Context, string, string) (Meta, error)
-	RegisterVerified(context.Context, string, content.VerifiedBlob) error
+	RegisterVerified(context.Context, string, content.VerifiedBlob) (string, error)
 }
 
 // ImmutableWriter must acknowledge a checksum-validated create or fully
 // verify the stored bytes when the outcome is ambiguous.
 type ImmutableWriter interface {
 	PutVerifiedAttachment(context.Context, content.VerifiedBlob, []byte) error
+	Delete(context.Context, string) error
 }
 
 type VerifiedWriter struct {
@@ -69,8 +71,17 @@ func (w VerifiedWriter) WriteSmall(ctx context.Context, org string, req Request,
 	// as confirmation does for a staged upload.
 	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
 	defer cancel()
-	if err := w.Store.RegisterVerified(settle, org, verified); err != nil {
+	objectKey, err := w.Store.RegisterVerified(settle, org, verified)
+	if err != nil {
 		return "", err
+	}
+	// A staged upload can publish while the direct PUT is in flight. Once
+	// publication returns the winning key, every later registration retains
+	// that key. The unused direct key is safe to remove.
+	if objectKey != verified.Blob.Key {
+		if err := w.Objects.Delete(settle, verified.Blob.Key); err != nil {
+			slog.WarnContext(settle, "could not delete an unused direct attachment", "event", "quivr.uploads.direct_cleanup_failed")
+		}
 	}
 	return id, nil
 }

@@ -200,7 +200,9 @@ func (c Connector) readSmallAttachment(ctx context.Context, r connectors.Attachm
 	if err != nil {
 		return nil, connectors.SourceError(CodePluginInvalidResponse)
 	}
+	started := time.Now()
 	result, err := call.Invoke(ctx, c.Pin, call.ReadSmallAttachment, call.Bytes(request), nil, plugins.CredentialSecrets(r.Credential))
+	observe(c.Pin, r.Organization, call.ReadSmallAttachment, started, result, err)
 	if result != nil && result.Status == http.StatusNotFound && result.Error == nil {
 		return nil, uploads.ErrDirectUnavailable
 	}
