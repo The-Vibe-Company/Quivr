@@ -26,6 +26,13 @@ type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
 
+type deadlineReader struct{ ctx context.Context }
+
+func (r deadlineReader) Read([]byte) (int, error) {
+	<-r.ctx.Done()
+	return 0, r.ctx.Err()
+}
+
 // Owns transient transport retries inside provider.send() and the lifted
 // batch_size / max_concurrent_requests / request_timeout_ms validation bounds.
 func TestProviderRetriesTransientTransportErrorsAndConfigCaps(t *testing.T) {
@@ -152,6 +159,29 @@ func TestProviderRetriesTransientTransportErrorsAndConfigCaps(t *testing.T) {
 			}
 			if got := attempts.Load(); got != 2 {
 				t.Fatalf("attempts = %d, want 2", got)
+			}
+		})
+	})
+
+	t.Run("caller deadline during response body preserves provider admission", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c := testConfig("openai", "http://fake.local")
+			c.MaxConcurrentRequests = 8
+			ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+			ing.provider.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(deadlineReader{ctx: req.Context()}),
+				}, nil
+			})}
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			if _, err := ing.EmbedQuery(ctx, queryRequest(c, "body stalls")); err == nil || ctx.Err() != context.DeadlineExceeded {
+				t.Fatalf("body stalled past caller deadline: response error=%v context=%v", err, ctx.Err())
+			}
+			if got := ing.provider.gate.limit; got != c.MaxConcurrentRequests {
+				t.Fatalf("caller budget reduced provider admission to %d, want %d", got, c.MaxConcurrentRequests)
 			}
 		})
 	})

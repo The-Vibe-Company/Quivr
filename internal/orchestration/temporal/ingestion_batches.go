@@ -289,9 +289,15 @@ func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Di
 		err = steps.Run(attempt, in.Organization, in.ReceiptID)
 		cause := context.Cause(attempt)
 		cancel()
-		if err != nil && cause == workqueue.ErrDeriveBudgetExpired && !errors.Is(err, content.ErrNormalizationPending) {
-			slog.WarnContext(ctx, "receipt derive budget expired", "receipt_id", in.ReceiptID, "work_queue", workqueue.Class(ctx))
-			return errors.Join(err, cause)
+		if err != nil && cause == workqueue.ErrDeriveBudgetExpired {
+			queue := workqueue.Class(ctx)
+			slog.WarnContext(ctx, "receipt derive budget expired", "receipt_id", in.ReceiptID, "work_queue", queue)
+			if queue == workqueue.Bulk {
+				workqueue.BulkLimiterFrom(ctx).RecordDeriveBudgetExpiry()
+			}
+			if !errors.Is(err, content.ErrNormalizationPending) {
+				return errors.Join(err, cause)
+			}
 		}
 		if !errors.Is(err, content.ErrNormalizationPending) {
 			break

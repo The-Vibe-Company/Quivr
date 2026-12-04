@@ -845,7 +845,11 @@ func TestBulkIngestionDeriveBudgetExpiry(t *testing.T) {
 		if stalls.Load() != receipts || recovered.Load() != receipts {
 			t.Fatalf("stalls=%d retries completed=%d, want %d of each", stalls.Load(), recovered.Load(), receipts)
 		}
-		t.Logf("stalls=%d retries completed=%d final limit=%d elapsed=%s", stalls.Load(), recovered.Load(), lim.Limit(), time.Since(started))
+		stats := lim.Stats()
+		if stats.DeriveBudgetExpiries != receipts {
+			t.Errorf("recorded %d local expiries, want %d", stats.DeriveBudgetExpiries, receipts)
+		}
+		t.Logf("stalls=%d retries completed=%d final limit=%d elapsed=%s", stalls.Load(), recovered.Load(), stats.Limit, time.Since(started))
 	})
 }
 

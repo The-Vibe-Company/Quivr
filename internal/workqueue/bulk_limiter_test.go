@@ -150,9 +150,6 @@ func TestBulkLimiterAIMDRampUpAndBackoff(t *testing.T) {
 	if st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
 		t.Fatalf("leaked accounting after releases: %+v", st)
 	}
-	if st.DeriveBudgetExpiries != 1 {
-		t.Fatalf("derive budget expiries = %d, want 1", st.DeriveBudgetExpiries)
-	}
 	if st.Backoffs[ProviderThrottled] != 2 || st.Backoffs[DependencyUnavailable] != 1 ||
 		st.Backoffs[DependencyTimeout] != 2 || st.Backoffs[QueueSaturated] != 1 || st.Backoffs[PoolSaturated] != 1 {
 		t.Fatalf("backoff counters after idempotent releases: %+v", st.Backoffs)

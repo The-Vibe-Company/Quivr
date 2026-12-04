@@ -2,7 +2,6 @@ package workqueue
 
 import (
 	"context"
-	"errors"
 	"maps"
 	"sync"
 	"time"
@@ -236,10 +235,6 @@ func (l *BulkLimiter) releaseBulkLocked() {
 }
 
 func (l *BulkLimiter) recordOutcomeLocked(admittedEpoch uint64, err error) {
-	if errors.Is(err, ErrDeriveBudgetExpired) {
-		l.deriveBudgetExpiries++
-		return
-	}
 	if err == nil {
 		l.aimd.onSuccess(admittedEpoch)
 		return
@@ -278,6 +273,14 @@ func (l *BulkLimiter) Limit() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.aimd.limit
+}
+
+// RecordDeriveBudgetExpiry counts an expired derive attempt independently of
+// its receipt outcome, even when the receipt can proceed to normalization.
+func (l *BulkLimiter) RecordDeriveBudgetExpiry() {
+	l.mu.Lock()
+	l.deriveBudgetExpiries++
+	l.mu.Unlock()
 }
 
 // Stats returns a point-in-time snapshot of limiter state.

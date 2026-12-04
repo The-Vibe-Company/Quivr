@@ -549,36 +549,46 @@ func TestConfiguredOwnersHaveIndependentManifestAndSpaceNamespaces(t *testing.T)
 }
 
 func TestRetryResumeAndRefusal(t *testing.T) {
-	fake := embedding.New()
-	server := httptest.NewServer(fake)
-	defer server.Close()
-	c := testConfig("openai", server.URL)
-	c.BatchSize = 1
-	c.MaxTokens = 18
-	c.MaxRetries = 1
-	i := newIngester(c, "fake-key", slog.Default())
-	req := ingestRequest(c, "aaaaaaaaaabbbbbbbbbbcccccccccc", true)
-	fake.Enqueue(200, 429, 503)
-	_, err := i.SegmentAndEmbed(context.Background(), req)
-	if e, ok := err.(*quivrplugin.IngestError); !ok || !e.Retryable || e.Code != "provider_throttled" {
-		t.Fatalf("want resumable throttling error, got %v", err)
-	}
-	got, err := i.SegmentAndEmbed(context.Background(), req)
-	if err != nil || len(got) != 3 {
-		t.Fatalf("resume: %v %v", got, err)
-	}
-	calls := fake.Calls()
-	if len(calls) != 5 || calls[3].Texts[0] != "bbbbbbbbbb" {
-		t.Fatalf("re-embedded completed batch: %+v", calls)
-	}
-	fake.Enqueue(401)
-	_, err = i.EmbedQuery(context.Background(), queryRequest(c, "denied"))
-	if e, ok := err.(*quivrplugin.IngestError); !ok || e.Retryable {
-		t.Fatalf("auth refusal must be terminal: %v", err)
-	}
-	fake.Enqueue(429, 200)
-	if _, err = i.EmbedQuery(context.Background(), queryRequest(c, "recover")); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		status int
+		code   string
+	}{
+		{http.StatusServiceUnavailable, "provider_throttled"},
+		{http.StatusInternalServerError, "provider_outage"},
+	} {
+		t.Run(tc.code, func(t *testing.T) {
+			fake := embedding.New()
+			server := httptest.NewServer(fake)
+			defer server.Close()
+			c := testConfig("openai", server.URL)
+			c.BatchSize = 1
+			c.MaxTokens = 18
+			c.MaxRetries = 1
+			i := newIngester(c, "fake-key", slog.Default())
+			req := ingestRequest(c, "aaaaaaaaaabbbbbbbbbbcccccccccc", true)
+			fake.Enqueue(200, 429, tc.status)
+			_, err := i.SegmentAndEmbed(context.Background(), req)
+			if e, ok := err.(*quivrplugin.IngestError); !ok || !e.Retryable || e.Code != tc.code {
+				t.Fatalf("want resumable %s error, got %v", tc.code, err)
+			}
+			got, err := i.SegmentAndEmbed(context.Background(), req)
+			if err != nil || len(got) != 3 {
+				t.Fatalf("resume: %v %v", got, err)
+			}
+			calls := fake.Calls()
+			if len(calls) != 5 || calls[3].Texts[0] != "bbbbbbbbbb" {
+				t.Fatalf("re-embedded completed batch: %+v", calls)
+			}
+			fake.Enqueue(401)
+			_, err = i.EmbedQuery(context.Background(), queryRequest(c, "denied"))
+			if e, ok := err.(*quivrplugin.IngestError); !ok || e.Retryable {
+				t.Fatalf("auth refusal must be terminal: %v", err)
+			}
+			fake.Enqueue(429, 200)
+			if _, err = i.EmbedQuery(context.Background(), queryRequest(c, "recover")); err != nil {
+				t.Fatal(err)
+			}
+		})
 	}
 }
 
