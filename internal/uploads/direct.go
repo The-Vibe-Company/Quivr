@@ -65,5 +65,12 @@ func (w VerifiedWriter) WriteSmall(ctx context.Context, org string, req Request,
 	}); err != nil {
 		return "", err
 	}
-	return id, w.Store.RegisterVerified(ctx, org, verified)
+	// Complete publication after a verified write even if the caller stopped,
+	// as confirmation does for a staged upload.
+	settle, cancel := context.WithTimeout(context.WithoutCancel(ctx), settleTimeout)
+	defer cancel()
+	if err := w.Store.RegisterVerified(settle, org, verified); err != nil {
+		return "", err
+	}
+	return id, nil
 }
