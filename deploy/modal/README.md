@@ -108,6 +108,43 @@ and image requests on `/v1/embeddings`. Both options default off. Older gateways
 ignore the marker. To restore the previous routing, redeploy the gateway with
 `INFERENCE_PRIORITIZE_SEARCH=0`.
 
+## Scheduled H100 warm window
+
+Set `INFERENCE_WARM_WINDOW_UTC` at deploy time to enable a daily window in
+`HH:MM-HH:MM` UTC. The end is exclusive. A window such as `20:00-05:00` spans
+midnight. Set `INFERENCE_PREWARM_MINUTES` to a positive integer shorter than the
+time between windows. The default is 10 minutes.
+
+```sh
+INFERENCE_WARM_WINDOW_UTC=09:00-17:00 INFERENCE_PREWARM_MINUTES=10 \
+  modal deploy deploy/modal/inference_h100.py
+```
+
+With this configuration, a CPU-only job reconciles the GPU floor every minute.
+It requests one container from 08:50 until 17:00 UTC and zero otherwise. Raising
+the floor starts the normal model load on the same GPU pool that serves requests.
+The deployment starts with a floor of zero until the first successful tick.
+Modal scheduling and capacity can delay readiness. The cap stays at one H100,
+and off-hours requests can still start it. Idle scale-down uses the existing
+300-second window. The schedule takes precedence over `INFERENCE_MIN_CONTAINERS`.
+
+An unset or empty window disables the job. To roll back, unset
+`INFERENCE_WARM_WINDOW_UTC` and redeploy with `INFERENCE_MIN_CONTAINERS=1`.
+
+An off-hours request to a scaled-to-zero pool waits for GPU provisioning and
+the class's model initialization, including any enabled load-time warmup.
+Before enabling on a serving deployment, run the [latency probes below](#regional-placement-and-latency-probes)
+on an isolated deployment. Compare repeated cold first requests, warm
+follow-ups and first requests after scheduled pre-warm. Confirm the container
+state in Modal and record latency and timeouts before choosing a lead time.
+
+The example removes 15 h 50 min per day from the configured floor. At
+[$4.2912 per H100-hour](https://modal.com/pricing), that represents up to about
+$2,038 in GPU charges over 30 days with no off-hours traffic. Actual savings
+depend on billed GPU time, including billable startup, requests and idle
+scale-down. The estimate excludes CPU, memory, the CPU jobs, regional
+pricing and credits.
+
 ## Regional placement and latency probes
 
 Set `INFERENCE_REGION` to a [Modal compute region](https://modal.com/docs/guide/region-selection)
