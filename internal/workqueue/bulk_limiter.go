@@ -2,6 +2,8 @@ package workqueue
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"sync"
 	"time"
 )
@@ -17,12 +19,14 @@ type bulkWaiter struct {
 
 // BulkLimiterStats snapshots the state of a BulkLimiter.
 type BulkLimiterStats struct {
-	Limit       int
-	Min         int
-	Max         int
-	BulkInUse   int
-	BulkWaiting int
-	LiveActive  int
+	Limit                int
+	Min                  int
+	Max                  int
+	BulkInUse            int
+	BulkWaiting          int
+	LiveActive           int
+	Backoffs             map[Congestion]uint64
+	DeriveBudgetExpiries uint64
 }
 
 // BulkLimiter is a process-wide AIMD concurrency controller for bulk workloads
@@ -37,16 +41,18 @@ type BulkLimiterStats struct {
 // Already running bulk work finishes cleanly without deadlock, and waiting bulk
 // callers honor ctx.Done() without leaking slots or goroutines.
 type BulkLimiter struct {
-	mu               sync.Mutex
-	aimd             aimdController
-	bulkInUse        int
-	liveActive       int
-	liveGen          uint64
-	floorActive      bool
-	floorTimer       *time.Timer
-	unavailableTimer *time.Timer
-	liveYieldGrace   time.Duration
-	waiters          []*bulkWaiter
+	mu                   sync.Mutex
+	aimd                 aimdController
+	bulkInUse            int
+	liveActive           int
+	liveGen              uint64
+	floorActive          bool
+	floorTimer           *time.Timer
+	unavailableTimer     *time.Timer
+	liveYieldGrace       time.Duration
+	waiters              []*bulkWaiter
+	backoffs             map[Congestion]uint64
+	deriveBudgetExpiries uint64
 }
 
 // NewBulkLimiter constructs an AIMD BulkLimiter with normalized bounds.
@@ -54,6 +60,10 @@ func NewBulkLimiter(cfg AIMDConfig) *BulkLimiter {
 	return &BulkLimiter{
 		aimd:           newAIMDController(cfg),
 		liveYieldGrace: defaultLiveYieldGrace,
+		backoffs: map[Congestion]uint64{
+			ProviderThrottled: 0, PoolSaturated: 0, QueueSaturated: 0,
+			DependencyTimeout: 0, DependencyUnavailable: 0,
+		},
 	}
 }
 
@@ -61,7 +71,7 @@ var defaultBulkLimiter = NewBulkLimiter(AIMDConfig{})
 
 // DefaultBulkLimiter returns the process-wide BulkLimiter shared across bulk
 // ingestion and backfill workers. Its bounds are the AIMDConfig defaults
-// (Min 1, Initial 8, Max 32).
+// (Min 4, Initial 8, Max 32).
 func DefaultBulkLimiter() *BulkLimiter {
 	return defaultBulkLimiter
 }
@@ -226,22 +236,32 @@ func (l *BulkLimiter) releaseBulkLocked() {
 }
 
 func (l *BulkLimiter) recordOutcomeLocked(admittedEpoch uint64, err error) {
-	switch {
-	case err == nil:
-		l.aimd.onSuccess(admittedEpoch)
-	case IsSaturationError(err):
-		if admittedEpoch == l.aimd.epoch && isPluginUnavailable(err) && l.unavailableTimer == nil {
-			// Even at the AIMD floor, fast failures need a pause before
-			// releasing another wave of bulk work into the same outage.
-			l.unavailableTimer = time.AfterFunc(pluginUnavailableCooldown, func() {
-				l.mu.Lock()
-				defer l.mu.Unlock()
-				l.unavailableTimer = nil
-				l.wakeLocked()
-			})
-		}
-		l.aimd.onBackoff(admittedEpoch)
+	if errors.Is(err, ErrDeriveBudgetExpired) {
+		l.deriveBudgetExpiries++
+		return
 	}
+	if err == nil {
+		l.aimd.onSuccess(admittedEpoch)
+		return
+	}
+	cause := congestionOf(err)
+	if cause == "" || admittedEpoch != l.aimd.epoch {
+		return
+	}
+	if cause == DependencyUnavailable && isPluginUnavailable(err) && l.unavailableTimer == nil {
+		// Even at the AIMD floor, fast failures need a pause before
+		// releasing another wave of bulk work into the same outage.
+		l.unavailableTimer = time.AfterFunc(pluginUnavailableCooldown, func() {
+			l.mu.Lock()
+			defer l.mu.Unlock()
+			l.unavailableTimer = nil
+			l.wakeLocked()
+		})
+	}
+	if _, known := l.backoffs[cause]; known {
+		l.backoffs[cause]++
+	}
+	l.aimd.onBackoff(admittedEpoch)
 }
 
 // RecordOutcome feeds an explicit bulk completion outcome into the AIMD
@@ -265,12 +285,14 @@ func (l *BulkLimiter) Stats() BulkLimiterStats {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return BulkLimiterStats{
-		Limit:       l.aimd.limit,
-		Min:         l.aimd.min,
-		Max:         l.aimd.max,
-		BulkInUse:   l.bulkInUse,
-		BulkWaiting: len(l.waiters),
-		LiveActive:  l.liveActive,
+		Limit:                l.aimd.limit,
+		Min:                  l.aimd.min,
+		Max:                  l.aimd.max,
+		BulkInUse:            l.bulkInUse,
+		BulkWaiting:          len(l.waiters),
+		LiveActive:           l.liveActive,
+		Backoffs:             maps.Clone(l.backoffs),
+		DeriveBudgetExpiries: l.deriveBudgetExpiries,
 	}
 }
 

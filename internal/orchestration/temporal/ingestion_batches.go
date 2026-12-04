@@ -3,13 +3,14 @@ package temporal
 import (
 	"context"
 	"errors"
-	"github.com/The-Vibe-Company/quivr/internal/telemetry"
-	"github.com/The-Vibe-Company/quivr/internal/workqueue"
-	"go.opentelemetry.io/otel/trace"
+	"log/slog"
 	"sync"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
+	"go.opentelemetry.io/otel/trace"
 	"go.temporal.io/sdk/activity"
 	"go.temporal.io/sdk/temporal"
 	"go.temporal.io/sdk/worker"
@@ -284,9 +285,14 @@ func processReceipt(ctx context.Context, steps Steps, pins Pinner, in content.Di
 		if err = ctx.Err(); err != nil {
 			return err
 		}
-		attempt, cancel := context.WithTimeout(pinned, 30*time.Second)
+		attempt, cancel := context.WithTimeoutCause(pinned, 30*time.Second, workqueue.ErrDeriveBudgetExpired)
 		err = steps.Run(attempt, in.Organization, in.ReceiptID)
+		cause := context.Cause(attempt)
 		cancel()
+		if err != nil && cause == workqueue.ErrDeriveBudgetExpired {
+			slog.WarnContext(ctx, "receipt derive budget expired", "receipt_id", in.ReceiptID, "work_queue", workqueue.Class(ctx))
+			return errors.Join(err, cause)
+		}
 		if !errors.Is(err, content.ErrNormalizationPending) {
 			break
 		}

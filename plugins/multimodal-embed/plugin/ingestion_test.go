@@ -560,8 +560,8 @@ func TestRetryResumeAndRefusal(t *testing.T) {
 	req := ingestRequest(c, "aaaaaaaaaabbbbbbbbbbcccccccccc", true)
 	fake.Enqueue(200, 429, 503)
 	_, err := i.SegmentAndEmbed(context.Background(), req)
-	if e, ok := err.(*quivrplugin.IngestError); !ok || !e.Retryable || e.Code != "embedding_incomplete" {
-		t.Fatalf("want resumable error, got %v", err)
+	if e, ok := err.(*quivrplugin.IngestError); !ok || !e.Retryable || e.Code != "provider_throttled" {
+		t.Fatalf("want resumable throttling error, got %v", err)
 	}
 	got, err := i.SegmentAndEmbed(context.Background(), req)
 	if err != nil || len(got) != 3 {

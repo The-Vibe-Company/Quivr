@@ -63,7 +63,7 @@ func TestBaselineRetryPreservesFailureCause(t *testing.T) {
 					owner.err = dependencyErr
 					owner.delay = 3 * time.Millisecond
 					owner.observe = func(ctx context.Context) {
-						limiter.RecordOutcome(context.DeadlineExceeded)
+						limiter.RecordOutcome(workqueue.DependencyTimeout)
 						timing := telemetry.DeriveTimingFrom(ctx)
 						if timing == nil {
 							t.Error("derive provided no timing context to its dependency")
@@ -340,7 +340,7 @@ func TestBaselineDeriveLogsOnlySlowSuccess(t *testing.T) {
 			store := &baselineVersion{}
 			contents := content.Service{Materialization: store, Receipts: store, RecordStore: store, Versions: store, Blobs: store, Baseline: store}
 			limiter := workqueue.NewBulkLimiter(workqueue.AIMDConfig{Initial: 12})
-			owner := baselineOwner{delay: delay, before: func() { limiter.RecordOutcome(context.DeadlineExceeded) }}
+			owner := baselineOwner{delay: delay, before: func() { limiter.RecordOutcome(workqueue.DependencyTimeout) }}
 			router := generationRoute{generation: content.Generation{ID: "generation", SpaceID: "example.baseline.text@1"}}
 			s := processing.Service{Content: contents, Routing: router, Retrieval: baselineIndex{}, Plugin: &processing.PluginDeriver{Content: contents, Plugin: owner}}
 			if err := s.Run(workqueue.WithBulkLimiter(t.Context(), limiter), "org", "receipt"); err != nil {

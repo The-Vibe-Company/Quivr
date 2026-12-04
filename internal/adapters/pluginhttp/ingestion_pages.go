@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"github.com/The-Vibe-Company/quivr/internal/plugins/devhost"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/plugins/call"
 	"github.com/The-Vibe-Company/quivr/internal/processing"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 // A bounded page skips the legacy per-item deadline budget, but still spends
@@ -113,7 +113,7 @@ func (i Ingestor) SegmentAndEmbedPage(ctx context.Context, org, corpusID string,
 			if errors.Is(err, plugins.ErrCallDeadline) {
 				// An interrupted bounded page retries without consuming the legacy
 				// per-item deadline budget. Completed pages remain committed.
-				return processing.PluginPage{}, fmt.Errorf("%w: %w", plugins.ErrUnavailable, errPageInterrupted)
+				return processing.PluginPage{}, errors.Join(plugins.ErrUnavailable, errPageInterrupted, workqueue.DependencyTimeout)
 			}
 			return processing.PluginPage{}, err
 		}

@@ -1087,7 +1087,7 @@ func Run(command string, args ...string) error {
 		deliveryMetrics.Extra = func(w io.Writer) {
 			processingMetrics.Write(w)
 			if workerSettings.Serves(workqueue.Bulk) {
-				telemetry.Gauge(w, "quivr_worker_bulk_limit", "Current AIMD bulk concurrency limit for this worker.", float64(bulkLimiter.Limit()))
+				bulkLimiterMetrics(w, bulkLimiter.Stats())
 			}
 			pruneMetrics.Write(w)
 			purgeMetrics.Write(w)

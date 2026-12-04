@@ -129,7 +129,11 @@ func (s *Store) grpcInsertBatch(ctx context.Context, objects []projectionObject)
 	for attempt := 1; ; attempt++ {
 		rejected, err := s.grpcSendBatch(ctx, packed)
 		if errors.Is(err, errBatchUnacknowledged) {
-			return s.verifyBatch(ctx, objects)
+			verified := s.verifyBatch(ctx, objects)
+			if verified != nil && errors.Is(err, workqueue.DependencyTimeout) {
+				return errors.Join(verified, workqueue.DependencyTimeout)
+			}
+			return verified
 		}
 		if err != nil {
 			return err
@@ -229,7 +233,18 @@ func (s *Store) grpcSendBatch(ctx context.Context, objects []*pb.BatchObject) ([
 	reply, err := s.grpc.BatchObjects(rpcCtx, request)
 	if err != nil {
 		switch status.Code(err) {
-		case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Unknown, codes.Internal:
+		case codes.DeadlineExceeded:
+			if ctx.Err() == nil {
+				return nil, errors.Join(errBatchUnacknowledged, workqueue.DependencyTimeout)
+			}
+			return nil, errBatchUnacknowledged
+		case codes.ResourceExhausted:
+			message := status.Convert(err).Message()
+			if !strings.Contains(message, "message larger than max") {
+				return nil, workqueue.QueueSaturated
+			}
+			return nil, fmt.Errorf("projection batch request failed (gRPC %s)", codes.ResourceExhausted)
+		case codes.Unavailable, codes.Canceled, codes.Unknown, codes.Internal:
 			return nil, errBatchUnacknowledged
 		default:
 			return nil, fmt.Errorf("projection batch request failed (gRPC %s)", status.Code(err))

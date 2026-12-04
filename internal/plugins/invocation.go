@@ -5,9 +5,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 // ErrUnavailable means the pinned plugin could not serve an invocation.
@@ -26,10 +28,31 @@ type PluginError struct {
 	Status        int
 	Code, Message string
 	Retryable     bool
+	HasRetryAfter bool
 }
 
 func (e *PluginError) Error() string {
 	return fmt.Sprintf("plugin error %s (HTTP %d, retryable=%t): %s", e.Code, e.Status, e.Retryable, e.Message)
+}
+
+// CongestionCause uses checked status and envelope fields. The SDK sends
+// generic retryable errors as HTTP 503, so a 503 envelope alone is ambiguous.
+func (e *PluginError) CongestionCause() workqueue.Congestion {
+	if !e.Retryable {
+		return ""
+	}
+	switch {
+	case e.Status == http.StatusTooManyRequests || e.Status == http.StatusServiceUnavailable && e.HasRetryAfter:
+		return workqueue.ProviderThrottled
+	case e.Status == http.StatusServiceUnavailable && e.Code == "provider_throttled":
+		return workqueue.ProviderThrottled
+	case e.Status == http.StatusServiceUnavailable && e.Code == "provider_timeout":
+		return workqueue.DependencyTimeout
+	case e.Status == http.StatusServiceUnavailable && e.Code == "provider_unavailable":
+		return workqueue.DependencyUnavailable
+	default:
+		return ""
+	}
 }
 
 // InvalidOutput is an answer the engine refuses under the plugin contract.

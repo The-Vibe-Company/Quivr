@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins/devhost"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 const (
@@ -183,8 +185,14 @@ func Invoke(ctx context.Context, pin *plugins.Pin, operation string, build Build
 // Every phase shares the same deadline accounting. Parent cancellation belongs
 // to the activity/search envelope; only our inner expiry consumes plugin budget.
 func invocationFailure(parent, invoke context.Context, operation string, err error) error {
-	if parent.Err() == nil && errors.Is(invoke.Err(), context.DeadlineExceeded) {
-		err = errors.Join(plugins.ErrCallDeadline, err)
+	if parent.Err() == nil {
+		var timeout net.Error
+		switch {
+		case errors.Is(invoke.Err(), context.DeadlineExceeded):
+			err = errors.Join(plugins.ErrCallDeadline, workqueue.DependencyTimeout, err)
+		case errors.As(err, &timeout) && timeout.Timeout():
+			err = errors.Join(workqueue.DependencyTimeout, err)
+		}
 	}
 	return unavailable(operation, err)
 }
@@ -238,7 +246,8 @@ func judge(pin *plugins.Pin, operation string, result *devhost.Result, secrets [
 		return nil
 	}
 	if e := result.Error; e != nil {
-		declared := &plugins.PluginError{Status: result.Status, Code: plugins.BoundedDiagnostic(e.Code, 256), Message: plugins.BoundedDiagnostic(e.Message, 1000), Retryable: e.Retryable}
+		_, hasRetryAfter := monitoring.ParseRetryAfter(result.RetryAfter, time.Now())
+		declared := &plugins.PluginError{Status: result.Status, Code: plugins.BoundedDiagnostic(e.Code, 256), Message: plugins.BoundedDiagnostic(e.Message, 1000), Retryable: e.Retryable, HasRetryAfter: hasRetryAfter}
 		switch operation {
 		case EvaluateSubscription:
 			if e.Retryable {
@@ -268,7 +277,14 @@ func judge(pin *plugins.Pin, operation string, result *devhost.Result, secrets [
 			return fmt.Errorf("%w: %s", retrieval.ErrPluginInvalid, plugins.DescribeIssues(result.Issues))
 		}
 		if result.Status != 200 || result.Issues[0].Code == devhost.CodeInvalidErrorEnvelope || operation == SearchRound {
-			return unavailable(operation, fmt.Errorf("%s", plugins.DescribeIssues(result.Issues)))
+			err := unavailable(operation, errors.New(plugins.DescribeIssues(result.Issues)))
+			if result.Status == http.StatusTooManyRequests {
+				return errors.Join(err, workqueue.ProviderThrottled)
+			}
+			if _, ok := monitoring.ParseRetryAfter(result.RetryAfter, time.Now()); result.Status == http.StatusServiceUnavailable && ok {
+				return errors.Join(err, workqueue.ProviderThrottled)
+			}
+			return err
 		}
 		switch operation {
 		case SegmentAndEmbed, EmbedQuery:

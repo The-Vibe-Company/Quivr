@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"regexp"
 	"slices"
@@ -33,6 +34,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"github.com/The-Vibe-Company/quivr/internal/visibility"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 var className = regexp.MustCompile(`^[A-Z][A-Za-z0-9_]*$`)
@@ -458,7 +460,12 @@ func (s *Store) send(ctx context.Context, client *http.Client, method, path stri
 	req.Header.Set("Content-Type", "application/json")
 	res, err := client.Do(req)
 	if err != nil {
-		return 0, errors.New("projection connection unavailable")
+		failure := errors.New("projection connection unavailable")
+		var timeout net.Error
+		if ctx.Err() == nil && errors.As(err, &timeout) && timeout.Timeout() {
+			return 0, errors.Join(failure, workqueue.DependencyTimeout)
+		}
+		return 0, failure
 	}
 	defer res.Body.Close()
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
@@ -1062,7 +1069,14 @@ func (s *Store) insertBatch(ctx context.Context, objects []projectionObject) err
 	status, err := s.writeCall(ctx, "POST", "/v1/batch/objects", map[string]any{"objects": objects, "fields": []string{"id"}}, &result)
 	if err != nil {
 		if status == 0 {
-			return s.verifyBatch(ctx, objects)
+			verified := s.verifyBatch(ctx, objects)
+			if verified != nil && errors.Is(err, workqueue.DependencyTimeout) {
+				return errors.Join(verified, workqueue.DependencyTimeout)
+			}
+			return verified
+		}
+		if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
+			err = errors.Join(err, workqueue.QueueSaturated)
 		}
 		if status >= 400 {
 			return fmt.Errorf("projection batch request failed (HTTP %d): %w", status, err)

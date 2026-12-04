@@ -2,7 +2,9 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/lifecycle"
 	"github.com/The-Vibe-Company/quivr/internal/observability"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 // buildMetrics adds process identity to either process's metrics, including
@@ -134,4 +137,17 @@ func apiMetrics(commands telemetry.Commands, backlog func(context.Context) (int6
 		telemetry.Gauge(w, gauges[0].Name, gauges[0].Help, float64(pending))
 		telemetry.Gauge(w, gauges[1].Name, gauges[1].Help, age.Seconds())
 	})
+}
+
+// bulkLimiterMetrics reports one snapshot so waiters and limit refer to the
+// same admission state.
+func bulkLimiterMetrics(w io.Writer, stats workqueue.BulkLimiterStats) {
+	telemetry.Gauge(w, "quivr_worker_bulk_limit", "Current AIMD bulk concurrency limit for this worker.", float64(stats.Limit))
+	telemetry.Gauge(w, "quivr_worker_bulk_waiters", "Bulk receipts and backfills waiting for admission.", float64(stats.BulkWaiting))
+	fmt.Fprint(w, "# HELP quivr_worker_bulk_backoffs_total AIMD congestion epochs by cause, including at the floor.\n# TYPE quivr_worker_bulk_backoffs_total counter\n")
+	for _, cause := range slices.Sorted(maps.Keys(stats.Backoffs)) {
+		fmt.Fprintf(w, "quivr_worker_bulk_backoffs_total{cause=%q} %d\n", cause, stats.Backoffs[cause])
+	}
+	fmt.Fprint(w, "# HELP quivr_worker_bulk_derive_budget_expiries_total Bulk receipts that expired their local derive budget.\n# TYPE quivr_worker_bulk_derive_budget_expiries_total counter\n")
+	fmt.Fprintf(w, "quivr_worker_bulk_derive_budget_expiries_total %d\n", stats.DeriveBudgetExpiries)
 }

@@ -673,7 +673,7 @@ func (i *ingester) embedImageSpecs(ctx context.Context, req *quivrplugin.IngestR
 		}
 		var e *quivrplugin.IngestError
 		if errors.As(err, &e) && e.Retryable {
-			return nil, quivrplugin.RetryableIngestError("embedding_incomplete", "image embedding is incomplete; completed batches are kept for retry")
+			return nil, incompleteEmbedding(e, "image embedding is incomplete; completed batches are kept for retry")
 		}
 		return nil, err
 	}

@@ -18,6 +18,7 @@ import (
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/logging"
+	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 	"go.temporal.io/sdk/activity"
@@ -805,6 +806,49 @@ func allBlocked(goroutines []string) bool {
 	return true
 }
 
+// A stalled derive wave must retry without shrinking admission for the next
+// wave. Fake time lets the actual receipt deadline expire in the activity.
+func TestBulkIngestionDeriveBudgetExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const receipts = 8
+		lim := workqueue.NewBulkLimiter(workqueue.AIMDConfig{Min: 1, Initial: receipts, Max: receipts})
+		var suite testsuite.WorkflowTestSuite
+		suite.SetLogger(sdklog.NewStructuredLogger(slog.New(slog.DiscardHandler)))
+		env := suite.NewTestWorkflowEnvironment()
+		env.SetTestTimeout(2 * time.Minute)
+		env.SetWorkerOptions(worker.Options{BackgroundActivityContext: workqueue.WithBulkLimiter(t.Context(), lim)})
+		var attempts sync.Map
+		var stalls, recovered atomic.Int32
+		steps := &bulkLimiterSteps{run: func(ctx context.Context, _, id string) error {
+			if _, retry := attempts.LoadOrStore(id, true); !retry {
+				<-ctx.Done()
+				stalls.Add(1)
+				return fmt.Errorf("derive stalled: %w", ctx.Err())
+			}
+			if got := lim.Limit(); got != receipts {
+				t.Errorf("retry of receipt %s saw AIMD limit %d, want %d", id, got, receipts)
+			}
+			<-time.After(time.Second) // one second of healthy derive work on the fake clock
+			recovered.Add(1)
+			return nil
+		}}
+		registerIngestionBatches(env, steps, unpinned{})
+		in := content.DispatchBatch{ID: "derive-stalls", WorkQueue: workqueue.Bulk}
+		for i := range receipts {
+			in.Receipts = append(in.Receipts, content.Dispatch{Organization: "org_a", ReceiptID: fmt.Sprint(i)})
+		}
+		started := time.Now()
+		env.ExecuteWorkflow(ingestionBatchWorkflow, in)
+		if err := env.GetWorkflowError(); err != nil {
+			t.Fatal(err)
+		}
+		if stalls.Load() != receipts || recovered.Load() != receipts {
+			t.Fatalf("stalls=%d retries completed=%d, want %d of each", stalls.Load(), recovered.Load(), receipts)
+		}
+		t.Logf("stalls=%d retries completed=%d final limit=%d elapsed=%s", stalls.Load(), recovered.Load(), lim.Limit(), time.Since(started))
+	})
+}
+
 // Owns dynamic AIMD BulkLimiter fan-out control and strict live-over-bulk
 // priority in ingestion batches: bulk batches stay bounded by the dynamic AIMD
 // limit (instead of static 32-goroutine burst), halve on retryable saturation,
@@ -824,7 +868,7 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 		env.SetWorkerOptions(worker.Options{BackgroundActivityContext: workqueue.WithBulkLimiter(context.Background(), lim)})
 
 		started := make(chan string, 16)
-		// Receipt 0 is released alone so its 503 lands before any other
+		// Receipt 0 is released alone so its 429 lands before any other
 		// receipt completes: only admissions after the backoff feed recovery,
 		// so letting the scheduler order the 503 made the outcome a race.
 		releaseFirst := make(chan struct{})
@@ -848,7 +892,7 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 				started <- id
 				if id == "0" && failOnce.CompareAndSwap(false, true) {
 					<-releaseFirst
-					return errors.New("plugin error provider_unavailable (HTTP 503, retryable=true): overloaded")
+					return &plugins.PluginError{Status: http.StatusTooManyRequests, Code: "rate_limited", Retryable: true}
 				}
 				<-release
 				return nil
@@ -881,7 +925,7 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 		default:
 		}
 
-		// Receipt 0 fails with a retryable 503 while receipt 1 still holds its
+		// Receipt 0 fails with a retryable 429 while receipt 1 still holds its
 		// slot: the limit halves (2 -> 1) and opens a new congestion epoch.
 		close(releaseFirst)
 		deadline := time.Now().Add(5 * time.Second)
@@ -890,7 +934,7 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 				got := lim.Limit()
 				releaseAll()
 				<-done
-				t.Fatalf("expected 503 to halve AIMD limit 2 -> 1, got limit=%d", got)
+				t.Fatalf("expected 429 to halve AIMD limit 2 -> 1, got limit=%d", got)
 			}
 			runtime.Gosched()
 		}
@@ -909,6 +953,9 @@ func TestIngestionBatchBulkLimiterAIMDAndLivePriority(t *testing.T) {
 		}
 		if got := peak.Load(); got > 4 {
 			t.Fatalf("peak bulk concurrency = %d, exceeded Max=4", got)
+		}
+		if got := lim.Stats().Backoffs[workqueue.ProviderThrottled]; got != 1 {
+			t.Fatalf("provider throttling epochs=%d, want 1", got)
 		}
 		if got := lim.Limit(); got != 3 {
 			t.Fatalf("expected AIMD to recover 1 -> 3 after 10 healthy post-backoff completions, got limit=%d", got)
