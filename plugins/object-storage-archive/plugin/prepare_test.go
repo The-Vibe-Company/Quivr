@@ -135,7 +135,7 @@ func TestColdTarResumeAcrossReplicas(t *testing.T) {
 	page, err := replicas[0].Fetch(call, next)
 	cancel()
 	var transient *quivrplugin.Error
-	if page != nil || !errors.As(err, &transient) || transient.Code != "archive_warming" || transient.RetryAfter != time.Second {
+	if page != nil || !errors.As(err, &transient) || transient.Code != "archive_warming" || transient.Class != quivrplugin.ClassTransient || transient.RetryAfter != time.Second {
 		t.Fatalf("interrupted warm page returned %+v, %v, want archive_warming with a one-second retry", page, err)
 	}
 	close(tail)
