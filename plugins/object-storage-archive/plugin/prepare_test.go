@@ -29,6 +29,9 @@ func TestColdTarResumeAcrossReplicas(t *testing.T) {
 	var cuts []int
 	for i := range offset + 2 {
 		name := fmt.Sprintf("%03d.xml", i)
+		if i < 2 {
+			name = fmt.Sprintf("%03d.txt", i)
+		}
 		if err := tw.WriteHeader(&tar.Header{Name: name, Mode: 0600, Size: int64(len(body))}); err != nil {
 			t.Fatal(err)
 		}
@@ -82,7 +85,7 @@ func TestColdTarResumeAcrossReplicas(t *testing.T) {
 	t.Cleanup(server.Close)
 	cp := checkpoint{Archive: "inbox/2026.tar.gz", ETag: `"immutable"`, ObjectSize: int64(archive.Len()),
 		MemberOffset: offset, MembersDone: offset - 2, ArchiveMembersDone: offset - 2}
-	req := fetchRequest(t, server.URL, cp, `,"batch_size":1`)
+	req := fetchRequest(t, server.URL, cp, `,"batch_size":1,"member_pattern":"*.xml"`)
 	replicas := [3]*ArchiveConnector{NewArchiveConnector(), NewArchiveConnector(), NewArchiveConnector()}
 	for _, source := range replicas {
 		t.Cleanup(source.Close)
@@ -109,12 +112,13 @@ func TestColdTarResumeAcrossReplicas(t *testing.T) {
 				continue
 			}
 			wantKey := fmt.Sprintf("%03d.xml", wantOffset)
-			if err != nil || len(page.Items) != 1 || page.Items[0].RecordKey != wantKey || page.Items[0].SourcePosition != wantPosition {
+			if err != nil || page == nil || len(page.Items) != 1 || page.Items[0].RecordKey != wantKey || page.Items[0].SourcePosition != wantPosition {
 				t.Fatalf("resume at offset %d: page %+v, err %v, want %s at position %s", wantOffset, page, err, wantKey, wantPosition)
 			}
 			var ref memberRef
+			next, ok := page.Checkpoint.(checkpoint)
 			if err := json.Unmarshal([]byte(page.Items[0].Attachments[0].Ref), &ref); err != nil || ref.Offset != int64(wantOffset) ||
-				page.Checkpoint.(checkpoint).MemberOffset != int64(wantOffset+1) {
+				!ok || next.MemberOffset != int64(wantOffset+1) {
 				t.Fatalf("resume advanced the wrong offset: ref %+v, checkpoint %+v, err %v", ref, page.Checkpoint, err)
 			}
 			return page
@@ -123,15 +127,16 @@ func TestColdTarResumeAcrossReplicas(t *testing.T) {
 	var next *quivrplugin.FetchRequest
 	for _, source := range replicas {
 		page := fetch(t, source, req, offset, "63")
-		next = fetchRequest(t, server.URL, page.Checkpoint, `,"batch_size":1`)
+		next = fetchRequest(t, server.URL, page.Checkpoint, `,"batch_size":1,"member_pattern":"*.xml"`)
 	}
 	// No complete item is available on the wire for this call. Canceling
 	// while waiting for it must leave the decoder usable by the next fetch.
-	call, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	call, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	page, err := replicas[0].Fetch(call, next)
 	cancel()
-	if page != nil || err == nil {
-		t.Fatalf("interrupted page returned %+v, %v", page, err)
+	var transient *quivrplugin.Error
+	if page != nil || !errors.As(err, &transient) || transient.Code != "archive_warming" || transient.RetryAfter != time.Second {
+		t.Fatalf("interrupted warm page returned %+v, %v, want archive_warming with a one-second retry", page, err)
 	}
 	close(tail)
 	fetch(t, replicas[0], next, offset+1, "64")

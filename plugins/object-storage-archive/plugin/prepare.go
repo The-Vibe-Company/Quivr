@@ -46,9 +46,9 @@ func (s *archiveSession) preparePage(ctx context.Context, store *storage, obj ob
 
 func (job *archivePreparation) run(owner context.Context, store *storage, obj object, r *archiveReader, offset int64) {
 	work, cancel := context.WithTimeout(owner, streamIdleTTL)
-	defer cancel()
 	result := preparedArchive{offset: offset}
 	defer func() {
+		cancel()
 		// The job owns the decoder until the session receives it. Reset,
 		// eviction and shutdown can cancel an unclaimed result.
 		close(job.ready)
@@ -78,29 +78,18 @@ func (job *archivePreparation) run(owner context.Context, store *storage, obj ob
 			return
 		}
 	}
-	if result.err == nil {
-		result.member, result.offset, result.err = r.nextMatching(work, store.cfg, offset)
-	}
+	result.member, result.offset, result.err = r.nextMatching(work, store.cfg, offset)
 	if !stop() {
 		result.err = work.Err()
 	}
-	cancel()
 	if result.err == nil || result.err == io.EOF {
 		result.reader = r
 	}
 }
 
 func (job *archivePreparation) await(ctx context.Context) (preparedArchive, error) {
-	if !job.cold {
-		select {
-		case result := <-job.result:
-			return result, nil
-		case <-ctx.Done():
-			return preparedArchive{}, archiveError(ctx.Err())
-		}
-	}
-	// Give cheap seeks a chance to finish in this call. Reserve at least
-	// half the remaining budget to return the typed warming response.
+	// Give cheap preparations a chance to finish in this call. Reserve at
+	// least half the remaining budget to return the typed warming response.
 	wait := 100 * time.Millisecond
 	if deadline, ok := ctx.Deadline(); ok {
 		wait = min(wait, time.Until(deadline)/2)
@@ -113,7 +102,7 @@ func (job *archivePreparation) await(ctx context.Context) (preparedArchive, erro
 	case <-ctx.Done():
 		return preparedArchive{}, archiveError(ctx.Err())
 	case <-timer.C:
-		return preparedArchive{}, quivrplugin.TransientError("archive_warming", "the archive stream is seeking to its checkpoint").WithRetryAfter(time.Second)
+		return preparedArchive{}, quivrplugin.TransientError("archive_warming", "the archive stream is preparing its next member").WithRetryAfter(time.Second)
 	}
 }
 
