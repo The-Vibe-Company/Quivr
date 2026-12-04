@@ -212,12 +212,17 @@ class Aggregation(unittest.TestCase):
                                         env={**os.environ, 'CI_NEEDS': json.dumps(needs)}, capture_output=True)
                 self.assertEqual(result.returncode, expected)
         needs['paths-filter']['outputs']['has-images'] = 'false'
-        needs['paths-filter']['outputs']['full'] = 'true'
-        for state, expected in [('skipped', 1), ('failure', 1), ('success', 0)]:
-            needs['single-machine']['result'] = state
-            result = subprocess.run(['python3', str(ci_select.ROOT / 'scripts/ci_select.py'), '--aggregate', 'verify'],
-                                    env={**os.environ, 'CI_NEEDS': json.dumps(needs)}, capture_output=True)
-            self.assertEqual(result.returncode, expected)
+        for flag, job in [('full', 'single-machine'), ('has-release-inputs', 'release-inputs')]:
+            needs['paths-filter']['outputs'][flag] = 'true'
+            for state, expected in [('skipped', 1), ('failure', 1), ('success', 0)]:
+                with self.subTest(selected=job, state=state):
+                    needs[job]['result'] = state
+                    result = subprocess.run(['python3', str(ci_select.ROOT / 'scripts/ci_select.py'),
+                                             '--aggregate', 'verify'],
+                                            env={**os.environ, 'CI_NEEDS': json.dumps(needs)}, capture_output=True)
+                    self.assertEqual(result.returncode, expected)
+            needs['paths-filter']['outputs'][flag] = 'false'
+            needs[job]['result'] = 'skipped'
 
 
 class Workflow(unittest.TestCase):

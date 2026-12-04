@@ -43,7 +43,7 @@ jobs:
           path: .scratch/compose-images
           digest-mismatch: error
       - uses: ./.github/actions/release-inputs-restore
-        if: inputs.mode == 'candidate'
+        if: inputs.mode == 'candidate' && inputs.release-inputs-id != ''
         with:
           artifact-id: ${{ inputs.release-inputs-id }}
       - name: Reserve disk for the six image builds
@@ -51,6 +51,8 @@ jobs:
         run: sudo rm -rf /usr/share/dotnet /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL /usr/local/share/powershell /usr/local/julia*
       - name: Build immutable release candidates into the isolated registry
         if: inputs.mode == 'candidate'
+        env:
+          RELEASE_INPUTS_ID: ${{ inputs.release-inputs-id }}
         run: |
           python3 - <<'PY'
           import os, pathlib, subprocess, sys
@@ -66,7 +68,7 @@ jobs:
                   continue
               image = 'localhost:5000/quivr-' + component
               inputs = []
-              if entry['cached_inputs']:
+              if entry['cached_inputs'] and os.environ['RELEASE_INPUTS_ID']:
                   cache = pathlib.Path(os.environ['RUNNER_TEMP']) / 'release-inputs'
                   inputs = ['--build-context', f'release-inputs={cache}', '--build-arg', 'QUIVR_INPUTS=offline']
               subprocess.run(['docker','build','--file',entry['file'],'--tag',image + ':candidate',
