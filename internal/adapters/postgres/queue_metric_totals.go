@@ -2,7 +2,6 @@ package postgres
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -22,12 +21,13 @@ func queueMetricBacklog(ctx context.Context, pool *pgxpool.Pool, source string) 
 }
 
 type queueMetricBootstrapState struct {
-	source   string
-	org      string
-	id       string
-	sequence int64
-	fast     bool
-	keys     []queueMetricKey
+	source      string
+	org         string
+	id          string
+	sequence    int64
+	fast        bool
+	dirtyRepair bool
+	keys        []queueMetricKey
 }
 
 // queueMetricBootstrapPageSQL keeps the source and stored-item streams
@@ -121,34 +121,37 @@ func advanceQueueMetricBootstrap(ctx context.Context, tx pgx.Tx, limit int) (mor
 		return false, err
 	}
 
-	var dirtyRepair bool
-	if err = tx.QueryRow(ctx, `SELECT `+queueDirtyRepairSQL).Scan(&dirtyRepair); err != nil {
+	// Take all due cursor locks before acquiring any metric stripes. Read
+	// the rollout switch in the same snapshot as the due cursors.
+	rows, err := tx.Query(ctx, `WITH policy AS (
+ SELECT COALESCE((SELECT dirty_repair FROM queue_backlog_bootstrap WHERE singleton),false) AS dirty_repair
+ )
+ SELECT b.source,b.organization,b.work_id,b.sequence,
+ NOT policy.dirty_repair OR NOT b.initialized OR b.next_run='-infinity',policy.dirty_repair
+ FROM queue_metric_bootstrap b CROSS JOIN policy
+ WHERE b.source=ANY($1::text[]) AND (NOT b.initialized OR b.next_run<=statement_timestamp())
+ ORDER BY b.source FOR UPDATE OF b`, queueMetricSources)
+	if err != nil {
 		return false, err
 	}
-	states := make([]queueMetricBootstrapState, 0, len(queueMetricSources))
+	states, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (queueMetricBootstrapState, error) {
+		var state queueMetricBootstrapState
+		err := row.Scan(&state.source, &state.org, &state.id, &state.sequence, &state.fast, &state.dirtyRepair)
+		return state, err
+	})
+	if err != nil {
+		return false, err
+	}
 	var observed []queueMetricKey
-	for _, source := range queueMetricSources {
-		state := queueMetricBootstrapState{source: source}
-		err = tx.QueryRow(ctx, `SELECT organization,work_id,sequence,NOT $2 OR NOT initialized OR next_run='-infinity'
- FROM queue_metric_bootstrap WHERE source=$1 AND (NOT initialized OR next_run<=statement_timestamp())
- FOR UPDATE`, source, dirtyRepair).Scan(&state.org, &state.id, &state.sequence, &state.fast)
-		if errors.Is(err, pgx.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return false, err
-		}
-		state.keys, err = collectQueueMetricBootstrapPage(ctx, tx, source, state.org, state.id, state.sequence, limit)
+	for i := range states {
+		state := &states[i]
+		state.keys, err = collectQueueMetricBootstrapPage(ctx, tx, state.source, state.org, state.id, state.sequence, limit)
 		if err != nil {
 			return false, err
 		}
 		observed = append(observed, state.keys...)
-		states = append(states, state)
 	}
 
-	// All bootstrap rows are selected before this call acquires any metric
-	// stripe. Thus the transaction never holds a stripe while reaching for the
-	// next source's bootstrap lock.
 	if len(observed) > 0 {
 		if err = observeQueueMetricKeysForced(ctx, tx, observed); err != nil {
 			return false, err
@@ -165,7 +168,7 @@ func advanceQueueMetricBootstrap(ctx context.Context, tx pgx.Tx, limit int) (mor
 		if _, err = tx.Exec(ctx, `UPDATE queue_metric_bootstrap
  SET organization=$2,work_id=$3,sequence=$4,initialized=initialized OR $5,
      next_run=CASE WHEN $6=0 THEN '-infinity'::timestamptz ELSE statement_timestamp()+make_interval(secs=>$6) END
- WHERE source=$1`, state.source, org, id, sequence, complete, queueRepairDelay(complete, state.fast, dirtyRepair).Seconds()); err != nil {
+ WHERE source=$1`, state.source, org, id, sequence, complete, queueRepairDelay(complete, state.fast, state.dirtyRepair).Seconds()); err != nil {
 			return false, err
 		}
 		more = more || (state.fast && !complete)

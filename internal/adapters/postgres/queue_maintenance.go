@@ -16,10 +16,6 @@ const queueMaintenancePage = 1000
 const queueAuditPageInterval = 5 * time.Minute
 const queueAuditInterval = 24 * time.Hour
 
-// The rollout switch stays false until all writers use transactional queue
-// observations. Until then the pre-upgrade sweep cadence remains active.
-const queueDirtyRepairSQL = `COALESCE((SELECT dirty_repair FROM queue_backlog_bootstrap WHERE singleton),false)`
-
 func queueRepairDelay(complete, fast, dirtyRepair bool) time.Duration {
 	if complete && dirtyRepair {
 		return queueAuditInterval
