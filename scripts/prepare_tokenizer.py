@@ -26,7 +26,7 @@ def prepare_runtime(hosted=False):
         options = {'stdout': sys.stderr} if hosted else {}
         command = [str(python), '-m', 'pip', 'install', '--only-binary=:all:',
                    '--no-deps', '--require-hashes', '-r', str(pinned)]
-        # Docker copies this script alone; use the repository fetch boundary only in CI checkouts.
+        # CI checkouts use the bounded fetch wrapper for pip.
         if os.environ.get('GITHUB_ACTIONS') == 'true':
             command = [sys.executable, str(ROOT/'scripts/ci_fetch.py'), '--', *command]
         subprocess.run(command, check=True, **options)

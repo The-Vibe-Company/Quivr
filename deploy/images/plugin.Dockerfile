@@ -62,10 +62,17 @@ RUN --mount=type=cache,target=/root/.cache/pip \
  && mkdir -p /out && cp -p "plugins/${PLUGIN}/quivr-plugin.yaml" /out/quivr-plugin.yaml \
  && /opt/venv/bin/pip uninstall -y pip setuptools wheel
 
-FROM python:3.12.16-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS tokenizer-online
+FROM python:3.12.16-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS tokenizer-wheel-online
+
+FROM tokenizer-wheel-online AS tokenizer-online
 WORKDIR /app
 
-FROM tokenizer-online AS tokenizer-offline
+FROM tokenizer-wheel-online AS tokenizer-wheel-offline
+COPY --from=release-inputs /tokenizers/wheels/ /tmp/tokenizer-wheels/
+ENV PIP_NO_INDEX=1 PIP_FIND_LINKS=/tmp/tokenizer-wheels
+
+FROM tokenizer-wheel-offline AS tokenizer-offline
+WORKDIR /app
 COPY --from=release-inputs /tokenizers/tokenizer.json .scratch/tokenizer/tokenizer.json
 
 FROM tokenizer-${QUIVR_INPUTS} AS tokenizer
@@ -80,7 +87,7 @@ RUN --mount=type=cache,target=/root/.cache/pip \
  && .scratch/tokenizer/venv/bin/pip uninstall -y pip setuptools wheel
 
 # Hosted models supply their own tokenizer.json through a read-only mount.
-FROM python:3.12.16-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb064f8ee1fd42d02ebcd9d337 AS hosted-tokenizer
+FROM tokenizer-wheel-${QUIVR_INPUTS} AS hosted-tokenizer
 COPY third_party/tokenizer/requirements-linux-x86_64.txt /tmp/tokenizer-requirements.txt
 RUN --mount=type=cache,target=/root/.cache/pip \
     python -m venv /opt/tokenizer \

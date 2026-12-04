@@ -86,7 +86,9 @@ FROM python:3.12-slim-bookworm@sha256:e697c81897302a4c4333bade000d98038fbb21eb06
 WORKDIR /app
 
 FROM tokenizer-online AS tokenizer-offline
-COPY --from=release-inputs /tokenizers/ .scratch/tokenizer/
+COPY --from=release-inputs /tokenizers/tokenizer.json /tokenizers/embeddinggemma-2.json .scratch/tokenizer/
+COPY --from=release-inputs /tokenizers/wheels/ /tmp/tokenizer-wheels/
+ENV PIP_NO_INDEX=1 PIP_FIND_LINKS=/tmp/tokenizer-wheels
 
 FROM tokenizer-${QUIVR_INPUTS} AS tokenizer
 COPY third_party/tokenizer/requirements-linux-x86_64.txt ./third_party/tokenizer/requirements-linux-x86_64.txt

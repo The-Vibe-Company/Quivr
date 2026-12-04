@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import time
@@ -38,6 +39,7 @@ HTTP_TRANSIENT = {408, 429, 500, 502, 503, 504}
 TRANSIENT_ERRNOS = {errno.ECONNRESET, errno.ETIMEDOUT, errno.ECONNREFUSED, errno.ENETUNREACH, socket.EAI_AGAIN}
 MAX_RETRY_DELAY = 60
 PREFIXES = [('npm', 'ci'), ('npm', 'install'), ('pip', 'install'), ('python3', '-m', 'pip', 'install'), ('python', '-m', 'pip', 'install'),
+            ('python3', '-m', 'pip', 'download'),
             ('go', 'mod', 'download'), ('go', 'install'), ('docker', 'pull'), ('playwright', 'install', 'chromium')]
 
 
@@ -67,7 +69,8 @@ def fetch_url(url, limit):
             else:
                 reason = error.reason if isinstance(error, URLError) else error
                 status = type(reason).__name__
-                transient = (isinstance(reason, (TimeoutError, http.client.IncompleteRead, http.client.RemoteDisconnected))
+                transient = (isinstance(reason, (TimeoutError, ssl.SSLEOFError, http.client.IncompleteRead,
+                                                 http.client.RemoteDisconnected))
                              or getattr(reason, 'errno', None) in TRANSIENT_ERRNOS)
                 delay = retry_delay(None)
             if attempt or not transient or delay > MAX_RETRY_DELAY:

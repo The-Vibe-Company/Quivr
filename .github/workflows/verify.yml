@@ -437,7 +437,7 @@ jobs:
       id: tokenizer-cache
       with:
         path: ${{ runner.temp }}/release-inputs/tokenizers
-        key: release-tokenizers-v1-${{ hashFiles('plugins/core-ingest/profile.json', 'third_party/query-encoder/model-lock.json') }}
+        key: release-tokenizers-v2-${{ hashFiles('plugins/core-ingest/profile.json', 'third_party/query-encoder/model-lock.json', 'third_party/tokenizer/requirements-linux-x86_64.txt') }}
     - name: Prepare and verify pinned inputs
       env:
         GO_CACHE_HIT: ${{ steps.go-cache.outputs.cache-hit }}
@@ -449,7 +449,17 @@ jobs:
           export GOPROXY=off GOSUMDB=off
         fi
         time bash scripts/prepare_release_go.sh
-        time python3 scripts/prepare_tokenizer.py --prefetch "$RUNNER_TEMP/release-inputs/tokenizers"
+        tokenizers="$RUNNER_TEMP/release-inputs/tokenizers"
+        offline=()
+        wheel_source=()
+        if [ "$TOKENIZER_CACHE_HIT" = true ]; then
+          offline=(--offline)
+          wheel_source=(--no-index --find-links "$tokenizers/wheels")
+        fi
+        time python3 scripts/prepare_tokenizer.py --prefetch "$tokenizers" "${offline[@]}"
+        time python3 scripts/ci_fetch.py -- python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
+          --platform manylinux2014_x86_64 --implementation cp --python-version 3.12 --abi abi3 \
+          -r third_party/tokenizer/requirements-linux-x86_64.txt --dest "$tokenizers/wheels" "${wheel_source[@]}"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       continue-on-error: true
       if: steps.go-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
