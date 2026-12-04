@@ -190,7 +190,7 @@ func (i *ingester) SegmentAndEmbed(ctx context.Context, req *quivrplugin.IngestR
 			var e *quivrplugin.IngestError
 			if errors.As(err, &e) {
 				if e.Retryable {
-					return nil, quivrplugin.RetryableIngestError("embedding_incomplete", "document embedding is incomplete; completed batches are kept for retry")
+					return nil, incompleteEmbedding(e, "document embedding is incomplete; completed batches are kept for retry")
 				}
 				return nil, e
 			}

@@ -14,6 +14,8 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
 )
 
 type fakeNetTimeoutErr struct{}
@@ -25,6 +27,17 @@ func (fakeNetTimeoutErr) Temporary() bool { return true }
 type errReader struct{ err error }
 
 func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+type canceledBody struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (r canceledBody) Read([]byte) (int, error) {
+	r.cancel()
+	<-r.ctx.Done()
+	return 0, fakeNetTimeoutErr{}
+}
 
 // Owns transient transport retries inside provider.send() and the lifted
 // batch_size / max_concurrent_requests / request_timeout_ms validation bounds.
@@ -155,6 +168,45 @@ func TestProviderRetriesTransientTransportErrorsAndConfigCaps(t *testing.T) {
 			}
 		})
 	})
+
+	for _, tc := range []struct {
+		name         string
+		cancelReader bool
+		wantLimit    int
+		wantCode     string
+	}{
+		{"dependency body-read timeout backs off", false, 4, "provider_timeout"},
+		{"timeout after caller canceled during body read preserves admission", true, 8, "invalid_provider_response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testConfig("openai", "http://fake.local")
+			c.MaxConcurrentRequests = 8
+			c.MaxRetries = 0
+			ing := newIngester(c, "fake-key", slog.New(slog.DiscardHandler))
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ing.provider.client = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				var body io.Reader = errReader{err: fakeNetTimeoutErr{}}
+				if tc.cancelReader {
+					body = canceledBody{ctx: req.Context(), cancel: cancel}
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(body),
+				}, nil
+			})}
+			_, err := ing.EmbedQuery(ctx, queryRequest(c, "body stalls"))
+			var refusal *quivrplugin.IngestError
+			if !errors.As(err, &refusal) || !refusal.Retryable || refusal.Code != tc.wantCode ||
+				errors.Is(ctx.Err(), context.Canceled) != tc.cancelReader {
+				t.Fatalf("response error=%v caller context=%v, want retryable %s", err, ctx.Err(), tc.wantCode)
+			}
+			if got := ing.provider.gate.limit; got != tc.wantLimit {
+				t.Fatalf("provider admission = %d, want %d", got, tc.wantLimit)
+			}
+		})
+	}
 
 	t.Run("does not retry permanent DNS errors", func(t *testing.T) {
 		var attempts atomic.Int32

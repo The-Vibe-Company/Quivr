@@ -418,9 +418,11 @@ segmentation is published only after the final page; a new Version waits for its
 vectors before keyword readiness. Its keyword representation retains the full text.
 
 Completed document batches stay in a per-organization, per-process LRU cache
-(up to 4096 vectors or 32 MiB of vector data). A retryable failure returns
-`embedding_incomplete`; retrying on that process reuses its completed batches.
-A process restart, another replica or eviction re-embeds missing inputs.
+(up to 4096 vectors or 32 MiB of vector data). Retryable failures that carry a
+provider congestion signal return `provider_throttled`, `provider_timeout`, or
+`provider_outage`. Other retryable whole-item failures return
+`embedding_incomplete`. A retry on the same process reuses its completed
+batches. A process restart, another replica or eviction re-embeds missing inputs.
 
 ## Usage and certification
 

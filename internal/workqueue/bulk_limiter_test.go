@@ -63,6 +63,10 @@ func TestBulkLimiterAIMDRampUpAndBackoff(t *testing.T) {
 	// Non-saturation errors and caller cancellations neither ramp up nor back off.
 	for _, neutral := range []error{
 		context.Canceled,
+		Congestion("unrecognized"),
+		fmt.Errorf("receipt: %w", context.DeadlineExceeded),
+		errors.Join(ErrDeriveBudgetExpired, DependencyTimeout, context.DeadlineExceeded),
+		errors.New("HTTP 429 overload"),
 		errors.New("validation failed"),
 		s3HTTPStatusCodeErr{code: 404, msg: "not found"},
 		errors.New("plugin error bad_input (HTTP 400, retryable=false): malformed"),
@@ -123,8 +127,9 @@ func TestBulkLimiterAIMDRampUpAndBackoff(t *testing.T) {
 		{httpStatusErr{code: 429, msg: "rate limited"}, 3},
 		{s3HTTPStatusCodeErr{code: 503, msg: "slow down"}, 1},
 		{s3HTTPStatusCodeErr{code: 429, msg: "throttled"}, 1},
-		{errors.New("plugin error provider_unavailable (HTTP 503, retryable=true): overloaded"), 1},
-		{context.DeadlineExceeded, 1},
+		{QueueSaturated, 1},
+		{PoolSaturated, 1},
+		{fmt.Errorf("dependency: %w: %w", DependencyTimeout, context.DeadlineExceeded), 1},
 		{timeoutErr{}, 1},
 	}
 	for _, tc := range saturationCases {
@@ -142,8 +147,13 @@ func TestBulkLimiterAIMDRampUpAndBackoff(t *testing.T) {
 			t.Fatalf("after saturation %v: limit = %d, want %d", tc.err, got, tc.wantLimit)
 		}
 	}
-	if st := lim.Stats(); st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
+	st := lim.Stats()
+	if st.BulkInUse != 0 || st.BulkWaiting != 0 || st.LiveActive != 0 {
 		t.Fatalf("leaked accounting after releases: %+v", st)
+	}
+	if st.Backoffs[ProviderThrottled] != 2 || st.Backoffs[DependencyUnavailable] != 1 ||
+		st.Backoffs[DependencyTimeout] != 2 || st.Backoffs[QueueSaturated] != 1 || st.Backoffs[PoolSaturated] != 1 {
+		t.Fatalf("backoff counters after idempotent releases: %+v", st.Backoffs)
 	}
 }
 
@@ -600,8 +610,13 @@ func TestBulkLimiterHighCeilingKeepsLivePriority(t *testing.T) {
 	if BulkLimiterFor(AIMDConfig{}) != DefaultBulkLimiter() {
 		t.Fatal("empty bounds must keep the shared default limiter")
 	}
-	if s := DefaultBulkLimiter().Stats(); s.Min != 1 || s.Limit != 8 || s.Max != 32 {
+	if s := DefaultBulkLimiter().Stats(); s.Min != 4 || s.Limit != 8 || s.Max != 32 {
 		t.Fatalf("default bounds changed: %+v", s)
+	}
+	for _, cfg := range []AIMDConfig{{Initial: 2}, {Max: 2}} {
+		if s := NewBulkLimiter(cfg).Stats(); s.Min != 2 || s.Limit != 2 {
+			t.Fatalf("default floor raised explicit bounds %+v: %+v", cfg, s)
+		}
 	}
 	bulkCtx := WithClass(context.Background(), Bulk)
 	for round := 0; lim.Limit() < 128; round++ {

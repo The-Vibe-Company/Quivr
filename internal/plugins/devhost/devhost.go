@@ -520,8 +520,9 @@ type Envelope struct {
 
 // Result is one normalizer invocation as the engine would judge it.
 type Result struct {
-	Status int
-	Body   []byte
+	Status     int
+	Body       []byte
+	RetryAfter string
 	// Error is the plugin's error envelope for a non-2xx answer.
 	Error *Envelope
 	// Issues are contract violations: an invalid response (schema or the
@@ -690,7 +691,7 @@ func invokeWithHeader(ctx context.Context, baseURL, route string, request []byte
 	if timing := telemetry.DeriveTimingFrom(ctx); timing != nil {
 		timing.RecordEmbeddingTiming(resp.Trailer.Get(telemetry.EmbeddingTimingTrailer))
 	}
-	result := &Result{Status: resp.StatusCode, Body: body}
+	result := &Result{Status: resp.StatusCode, Body: body, RetryAfter: resp.Header.Get("Retry-After")}
 	if len(body) > maxResponseBytes {
 		result.Body = nil
 		result.Issues = []plugins.Issue{{Code: CodeResponseTooLarge,

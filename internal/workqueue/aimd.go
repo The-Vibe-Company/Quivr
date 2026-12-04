@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
+	"net/http"
+	"slices"
 )
 
 const (
-	defaultAIMDMin            = 1
+	defaultAIMDMin            = 4
 	defaultAIMDInitial        = 8
 	defaultAIMDMax            = 32
 	defaultAIMDRecoveryWindow = 16
@@ -25,7 +26,7 @@ const (
 // Zero fields select their defaults. The JSON keys are the deployment
 // contract of worker.bulk_limiter.
 type AIMDConfig struct {
-	// Min is the concurrency floor (>= 1; default 1). It is also the bulk
+	// Min is the concurrency floor (>= 1; default 4). It is also the bulk
 	// concurrency kept under sustained live traffic.
 	Min int `json:"min"`
 	// Initial is the starting concurrency (default 8, clamped to [Min, Max]).
@@ -68,6 +69,13 @@ func (c AIMDConfig) Validate() error {
 func (c AIMDConfig) Resolve() AIMDConfig {
 	if c.Min < 1 {
 		c.Min = defaultAIMDMin
+		// A default floor must not raise a caller's explicit initial or ceiling.
+		if c.Initial > 0 {
+			c.Min = min(c.Min, c.Initial)
+		}
+		if c.Max > 0 {
+			c.Min = min(c.Min, c.Max)
+		}
 	}
 	if c.Max <= 0 {
 		c.Max = defaultAIMDMax
@@ -153,70 +161,82 @@ func (a *aimdController) onBackoff(admittedEpoch uint64) (int, bool) {
 	return a.limit, decreased
 }
 
-// IsSaturationError reports whether err represents a retryable downstream
-// saturation signal (HTTP 429, HTTP 503, provider_unavailable, overload,
-// rate limit, plugin unavailability, or deadline exceeded) that triggers AIMD
-// multiplicative backoff. Caller cancellation (context.Canceled) and
-// non-retryable errors return false.
+// Congestion is a retryable pressure signal from a dependency boundary.
+// Wrap it alongside the original error to preserve the caller's retry policy.
+type Congestion string
+
+func (c Congestion) Error() string { return string(c) }
+
+const (
+	ProviderThrottled     Congestion = "provider_throttled"
+	PoolSaturated         Congestion = "pool_saturated"
+	QueueSaturated        Congestion = "queue_saturated"
+	DependencyTimeout     Congestion = "dependency_timeout"
+	DependencyUnavailable Congestion = "dependency_unavailable"
+)
+
+var congestionCauses = [...]Congestion{ProviderThrottled, PoolSaturated, QueueSaturated, DependencyTimeout, DependencyUnavailable}
+
+// ErrDeriveBudgetExpired identifies expiry of the receipt's local derive budget.
+var ErrDeriveBudgetExpired = errors.New("local derive budget expired")
+
+// IsSaturationError reports whether err carries a dependency congestion signal.
 func IsSaturationError(err error) bool {
-	if err == nil {
-		return false
+	return slices.Contains(congestionCauses[:], congestionOf(err))
+}
+
+func congestionOf(err error) Congestion {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, ErrDeriveBudgetExpired) {
+		return ""
 	}
-	if errors.Is(err, context.Canceled) {
-		return false
+	var cause Congestion
+	if errors.As(err, &cause) {
+		return cause
 	}
-	if errors.Is(err, context.DeadlineExceeded) || isPluginUnavailable(err) {
-		return true
+	var declared interface{ CongestionCause() Congestion }
+	if errors.As(err, &declared) {
+		return declared.CongestionCause()
+	}
+	// context.DeadlineExceeded also implements Timeout. Only dependency
+	// boundaries that can distinguish their deadline may mark it as pressure.
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ""
+	}
+	if isPluginUnavailable(err) {
+		return DependencyUnavailable
 	}
 	var timeoutErr interface{ Timeout() bool }
 	if errors.As(err, &timeoutErr) && timeoutErr.Timeout() {
-		return true
+		return DependencyTimeout
+	}
+	var databaseErr interface{ SQLState() string }
+	if errors.As(err, &databaseErr) {
+		// too_many_connections and configuration_limit_exceeded.
+		switch databaseErr.SQLState() {
+		case "53300", "53400":
+			return PoolSaturated
+		}
 	}
 	var statusErr interface{ HTTPStatus() int }
-	if errors.As(err, &statusErr) {
-		if code := statusErr.HTTPStatus(); code == 429 || code == 503 {
-			return true
-		}
-	}
 	var httpStatusCodeErr interface{ HTTPStatusCode() int }
-	if errors.As(err, &httpStatusCodeErr) {
-		if code := httpStatusCodeErr.HTTPStatusCode(); code == 429 || code == 503 {
-			return true
-		}
-	}
 	var statusCodeErr interface{ StatusCode() int }
-	if errors.As(err, &statusCodeErr) {
-		if code := statusCodeErr.StatusCode(); code == 429 || code == 503 {
-			return true
-		}
+	var code int
+	switch {
+	case errors.As(err, &statusErr):
+		code = statusErr.HTTPStatus()
+	case errors.As(err, &httpStatusCodeErr):
+		code = httpStatusCodeErr.HTTPStatusCode()
+	case errors.As(err, &statusCodeErr):
+		code = statusCodeErr.StatusCode()
 	}
-	msg := strings.ToLower(err.Error())
-	if strings.Contains(msg, "retryable=false") {
-		return false
+	switch code {
+	case http.StatusTooManyRequests:
+		return ProviderThrottled
+	case http.StatusServiceUnavailable:
+		return DependencyUnavailable
+	default:
+		return ""
 	}
-	for _, token := range []string{
-		"http 429",
-		"status 429",
-		"429 too many requests",
-		"too many requests",
-		"http 503",
-		"status 503",
-		"503 service unavailable",
-		"service unavailable",
-		"provider_unavailable",
-		"plugin_deadline",
-		"deadline exceeded",
-		"overload",
-		"rate_limit",
-		"rate limit",
-		"resource exhausted",
-		"resourceexhausted",
-	} {
-		if strings.Contains(msg, token) {
-			return true
-		}
-	}
-	return false
 }
 
 // The marker lets the queue recognize a plugin outage without depending on

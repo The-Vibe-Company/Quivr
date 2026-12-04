@@ -629,7 +629,7 @@ func TestStepBatchesPrefetchPublishAndCoverWithErrorIsolation(t *testing.T) {
 	t.Run("bulk publish saturation triggers BulkLimiter AIMD backoff", func(t *testing.T) {
 		lim := workqueue.NewBulkLimiter(workqueue.AIMDConfig{Min: 1, Initial: 8, Max: 16, RecoveryWindow: 4})
 		ctx := workqueue.WithClass(workqueue.WithBulkLimiter(context.Background(), lim), workqueue.Bulk)
-		satErr := errors.New("HTTP 503 service unavailable: projection overloaded")
+		satErr := fmt.Errorf("projection overloaded: %w", workqueue.QueueSaturated)
 		candidates := []backfill.Candidate{
 			{RecordID: "r_v1", VersionID: "v1", Recipe: "plugin:p@1"},
 			{RecordID: "r_v2", VersionID: "v2", Recipe: "plugin:p@1"},

@@ -3,6 +3,7 @@ package weaviate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 // writeGRPC fakes the Weaviate gRPC write and read surface. The adapter owns
@@ -173,6 +175,40 @@ func insertUntilAccepted(s *Store, objects []projectionObject) error {
 	return s.insertBatch(context.Background(), objects)
 }
 
+// Publication carries pressure through the read-back path when the write
+// outcome is unknown. Caller expiry and oversize inputs are local failures.
+func TestGRPCWriteReportsDependencyCongestion(t *testing.T) {
+	for _, tc := range []struct {
+		name, message string
+		code          codes.Code
+		callerExpired bool
+		cause         workqueue.Congestion
+	}{
+		{"server timeout", "write deadline", codes.DeadlineExceeded, false, workqueue.DependencyTimeout},
+		{"caller expired", "write deadline", codes.DeadlineExceeded, true, ""},
+		{"full queue", "write queue is full", codes.ResourceExhausted, false, workqueue.QueueSaturated},
+		{"oversize batch", "received message larger than max", codes.ResourceExhausted, false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			if tc.callerExpired {
+				expired, cancel := context.WithTimeout(ctx, 0)
+				defer cancel()
+				ctx = expired
+			}
+			client := &writeGRPC{callErr: func(int) error { return status.Error(tc.code, tc.message) }}
+			s := writeStore(&objectREST{}, client)
+			err := s.insertBatch(ctx, writeObjects(1, 4))
+			if err == nil {
+				t.Fatal("failed write reported success")
+			}
+			if tc.cause == "" && workqueue.IsSaturationError(err) || tc.cause != "" && !errors.Is(err, tc.cause) {
+				t.Fatalf("write error %v, want congestion cause %q", err, tc.cause)
+			}
+		})
+	}
+}
+
 // A provider that rejects a few objects in an otherwise accepted batch must
 // cost a re-send of those objects only, never of the whole batch.
 func TestGRPCBatchResendsOnlyRejectedObjects(t *testing.T) {
@@ -267,8 +303,9 @@ func TestGRPCLostResponseVerifiesInBoundedParallel(t *testing.T) {
 		// One corrupt stored vector still fails the reconciliation.
 		raw, _ := json.Marshal(storedObject{Properties: objects[60].Properties, Vectors: map[string][]float32{legacyVector: {9, 9, 9, 9}}})
 		rest.objects[objects[60].ID] = raw
-		if err := s.insertBatch(context.Background(), objects); err == nil || err.Error() != "embedding projection verification failed" {
-			t.Fatalf("corrupt lost-response object: err=%v", err)
+		if err := s.insertBatch(context.Background(), objects); !errors.Is(err, workqueue.DependencyUnavailable) ||
+			!strings.Contains(err.Error(), "embedding projection verification failed") {
+			t.Fatalf("corrupt lost-response object: want verification failure with dependency unavailability, got %v", err)
 		}
 	})
 }
