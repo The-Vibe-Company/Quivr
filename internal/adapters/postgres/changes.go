@@ -302,20 +302,50 @@ func startID() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b), nil
 }
 
+// The journal primary key and start expiry index both begin with organization.
+// Seek past each organization instead of deduplicating all of its rows.
+const pruneOrganizationsSQL = `WITH RECURSIVE event_orgs(organization) AS (
+  (SELECT organization FROM change_events ORDER BY organization LIMIT 1)
+  UNION ALL
+  SELECT next.organization FROM event_orgs e
+  CROSS JOIN LATERAL (
+    SELECT organization FROM change_events WHERE organization>e.organization ORDER BY organization LIMIT 1
+  ) next
+), start_orgs(organization) AS (
+  (SELECT organization FROM change_feed_starts ORDER BY organization LIMIT 1)
+  UNION ALL
+  SELECT next.organization FROM start_orgs s
+  CROSS JOIN LATERAL (
+    SELECT organization FROM change_feed_starts WHERE organization>s.organization ORDER BY organization LIMIT 1
+  ) next
+)
+SELECT organization FROM organization_journals
+UNION SELECT organization FROM start_orgs
+UNION SELECT organization FROM event_orgs
+ORDER BY organization`
+
+const namedPruneOrganizationsSQL = `SELECT DISTINCT o.organization
+FROM unnest($1::text[]) AS o(organization)
+WHERE COALESCE(
+  (SELECT true FROM organization_journals j WHERE j.organization=o.organization),
+  (SELECT true FROM change_feed_starts s WHERE s.organization=o.organization LIMIT 1),
+  (SELECT true FROM change_events e WHERE e.organization=o.organization LIMIT 1),
+  false
+)
+ORDER BY o.organization`
+
 // PruneChanges physically deletes aged journal events of the named
 // Organizations (all when organizations is empty). Each batch is its own
 // transaction over a prefix of at most batch events; at most
 // batches run per Organization. It returns the number of deleted events.
 func (s ChangeStore) PruneChanges(ctx context.Context, retention time.Duration, organizations []string, batch, batches int) (int, error) {
-	// pgx sends a nil slice as NULL: coalesce keeps "no list" meaning every Organization.
-	rows, err := s.Pool.Query(ctx, `WITH organizations AS (
-  SELECT organization FROM organization_journals
-  UNION SELECT organization FROM change_feed_starts
-  UNION SELECT organization FROM change_events
-)
-SELECT organization FROM organizations
-WHERE coalesce(cardinality($1::text[]),0)=0 OR organization=ANY($1)
-ORDER BY organization`, organizations)
+	var rows pgx.Rows
+	var err error
+	if len(organizations) == 0 {
+		rows, err = s.Pool.Query(ctx, pruneOrganizationsSQL)
+	} else {
+		rows, err = s.Pool.Query(ctx, namedPruneOrganizationsSQL, organizations)
+	}
 	if err != nil {
 		return 0, err
 	}

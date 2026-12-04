@@ -30,12 +30,13 @@ func buildMetrics(next http.Handler) http.Handler {
 // Dependency counters are rendered after next.ServeHTTP so PostgreSQL queries
 // performed by the scrape itself are included in the current snapshot instead
 // of leaking into the next delta.
-func processMetrics(next http.Handler, load *telemetry.LoadMetrics, pool *postgres.PoolMetrics, deps *telemetry.DependencyMetrics) http.Handler {
+func processMetrics(next http.Handler, load *telemetry.LoadMetrics, pool *postgres.PoolMetrics, tables *postgres.TableMaintenanceMetrics, deps *telemetry.DependencyMetrics) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		load.Write(w)
 		pool.Write(w)
 		next.ServeHTTP(w, r)
+		tables.Write(r.Context(), w)
 		deps.Write(w)
 	})
 }
