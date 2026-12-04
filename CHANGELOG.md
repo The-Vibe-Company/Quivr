@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.20.0](https://github.com/The-Vibe-Company/quivr/compare/v2.19.3...v2.20.0) (2026-12-04)
+
+
+### Features
+
+* **ingestion:** explain slow derive attempts ([#4286](https://github.com/The-Vibe-Company/quivr/issues/4286)) ([139562a](https://github.com/The-Vibe-Company/quivr/commit/139562a5932b894a47e0788763dbb31f01321bb0))
+
+
+### Bug Fixes
+
+* **connectors:** resume large tar.gz archives within the connector call cap ([#4288](https://github.com/The-Vibe-Company/quivr/issues/4288)) ([648136c](https://github.com/The-Vibe-Company/quivr/commit/648136c60159412da893fd98ec5526f8bb622894))
+
 ## [2.19.3](https://github.com/The-Vibe-Company/quivr/compare/v2.19.2...v2.19.3) (2026-12-03)
 
 
