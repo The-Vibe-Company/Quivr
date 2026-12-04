@@ -133,7 +133,7 @@ func fetchRequest(t *testing.T, endpoint string, cp any, extra string) *quivrplu
 func TestReadAheadKeepsPreviousPageAttachments(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	srv := objectServer(t, syntheticTar(t, "a.xml", "b.xml", "c.xml", "d.xml"))
+	srv := objectServer(t, syntheticTar(t, "a.xml", "b.xml", "c.xml", "d.xml", "e.xml"))
 	reading, resume := make(chan struct{}), make(chan struct{})
 	var gated atomic.Bool
 	var reads atomic.Int64
@@ -157,7 +157,8 @@ func TestReadAheadKeepsPreviousPageAttachments(t *testing.T) {
 		cancel()
 		source.Close()
 	}()
-	req := fetchRequest(t, srv.URL, nil, `,"concurrency":8`)
+	const config = `,"concurrency":8,"record_key_pattern":"^([a-d])\\.xml$"`
+	req := fetchRequest(t, srv.URL, nil, config)
 	first, err := source.Fetch(ctx, req)
 	if err != nil {
 		t.Fatal(err)
@@ -165,40 +166,52 @@ func TestReadAheadKeepsPreviousPageAttachments(t *testing.T) {
 	if !first.PrefetchNext || len(first.Items) != 2 {
 		t.Fatalf("first page items=%d prefetch_next=%v", len(first.Items), first.PrefetchNext)
 	}
-	readPrevious := func() {
+	readAttachment := func(page *quivrplugin.Page, want string) {
 		t.Helper()
-		at := first.Items[1].Attachments[0]
+		at := page.Items[1].Attachments[0]
 		body, err := source.OpenAttachment(ctx, &quivrplugin.AttachmentRequest{OrganizationID: req.OrganizationID, Connector: req.Connector, Credential: req.Credential, Attachment: at})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer body.Close()
 		got, err := io.ReadAll(body)
-		if err != nil || string(got) != "<item>b.xml</item>" {
+		if err != nil || string(got) != want {
 			t.Fatalf("previous page attachment %q: %v", got, err)
 		}
 	}
 	gated.Store(true)
-	nextReq := fetchRequest(t, srv.URL, first.Checkpoint, `,"concurrency":8`)
-	done := make(chan error, 1)
+	nextReq := fetchRequest(t, srv.URL, first.Checkpoint, config)
+	type fetchResult struct {
+		page *quivrplugin.Page
+		err  error
+	}
+	done := make(chan fetchResult, 1)
 	go func() {
 		next, err := source.Fetch(ctx, nextReq)
-		if err == nil && (len(next.Items) != 2 || next.Items[0].RecordKey != "c.xml") {
-			err = fmt.Errorf("unexpected successor items: %+v", next.Items)
-		}
-		done <- err
+		done <- fetchResult{page: next, err: err}
 	}()
 	select {
 	case <-reading:
 	case <-ctx.Done():
 		t.Fatal("successor did not reach storage")
 	}
-	readPrevious()
+	readAttachment(first, "<item>b.xml</item>")
 	close(resume)
-	if err := <-done; err != nil {
-		t.Fatal(err)
+	next := <-done
+	if next.err != nil {
+		t.Fatal(next.err)
 	}
-	readPrevious()
+	if len(next.page.Items) != 2 || next.page.Items[0].RecordKey != "c" {
+		t.Fatalf("unexpected successor items: %+v", next.page.Items)
+	}
+	readAttachment(first, "<item>b.xml</item>")
+
+	// An invalid successor can reset its reader while the current page
+	// still needs its cached bytes to settle.
+	if _, err := source.Fetch(ctx, fetchRequest(t, srv.URL, next.page.Checkpoint, config)); err == nil || !strings.Contains(err.Error(), "member_identity_mismatch") {
+		t.Fatalf("invalid successor returned %v", err)
+	}
+	readAttachment(next.page, "<item>d.xml</item>")
 	if got := reads.Load(); got != 1 {
 		t.Fatalf("two pages and previous attachment lookups read archive %d times, want 1", got)
 	}

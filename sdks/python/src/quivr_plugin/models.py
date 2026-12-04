@@ -741,9 +741,9 @@ class ConnectorFetchResponse(Model):
     notice: str | None = None
     not_due: bool | None = None
     push: PushStatus | None = None
+    prefetch_next: bool | None = None
     submission_concurrency: int | None = None
     allow_repeated_record_keys: bool | None = None
-    prefetch_next: bool | None = None
 
 
 @dataclass(kw_only=True)

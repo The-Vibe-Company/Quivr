@@ -251,8 +251,23 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 	if obj.Size != cp.ObjectSize {
 		return nil, quivrplugin.SourceError("archive_changed", "archive size changed")
 	}
-	if cold {
+	var previous *attachmentPages
+	pageLimit := c.pageBytes()
+	if pages := s.cache.Load(); pages != nil && pages.page != nil && pages.page.PrefetchNext && pages.page.end == cp {
+		previous = &attachmentPages{page: pages.page, current: pages.current}
+		pageLimit -= pages.page.bytes
+	}
+	resetStream := func() {
 		s.reset()
+		if previous != nil {
+			// An unsuccessful read-ahead still leaves the preceding
+			// uploads able to finish with their cached bytes.
+			s.cache.Store(previous)
+			s.retain()
+		}
+	}
+	if cold {
+		resetStream()
 		s.cursor = cp
 		if cp.MemberOffset > 0 && strings.HasSuffix(obj.Key, ".tar.gz") {
 			s.preparePage(ctx, store, obj, true)
@@ -268,7 +283,7 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 				err = ctx.Err()
 			}
 			if err != nil {
-				s.reset()
+				resetStream()
 				return nil, archiveError(err)
 			}
 		}
@@ -289,23 +304,17 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 		s.prepare = nil
 		s.reader, s.pending, offset, firstErr = result.reader, result.member, result.offset, result.err
 		if firstErr != nil && firstErr != io.EOF {
-			s.reset()
+			resetStream()
 			return nil, archiveError(firstErr)
 		}
 	}
 	r := s.reader
 	batchStart := cp.MemberOffset
-	pageLimit := c.pageBytes()
-	var previous map[string][]byte
-	if pages := s.cache.Load(); s.page != nil && s.page.PrefetchNext && pages != nil && pages.page == s.page {
-		previous = pages.current
-		pageLimit -= s.page.bytes
-	}
 	cache := make(map[string][]byte)
 	page := &quivrplugin.Page{SubmissionConcurrency: c.Concurrency, AllowRepeatedRecordKeys: true}
 	cut := "batch_size"
 	var cached int64
-	fail := func(err error) (*archivePage, error) { s.reset(); return nil, archiveError(err) }
+	fail := func(err error) (*archivePage, error) { resetStream(); return nil, archiveError(err) }
 	cp.MemberOffset = offset
 	// Only a read after the first item needs to interrupt the stream on
 	// cancellation. Before that, preparation can be consumed by a retry.
@@ -325,7 +334,7 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 			return fail(err)
 		}
 		if len(page.Items) == 0 {
-			s.cache.Store(&attachmentPages{previous: previous})
+			s.cache.Store(previous)
 			s.page = nil
 		}
 		pending := s.pending
@@ -412,7 +421,11 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 	s.cursor = cp
 	s.input = input
 	s.page = &archivePage{Page: page, end: cp, bytes: cached}
-	s.cache.Store(&attachmentPages{page: s.page, current: cache, previous: previous})
+	pages := &attachmentPages{page: s.page, current: cache}
+	if previous != nil {
+		pages.previous = previous.current
+	}
+	s.cache.Store(pages)
 	s.retain()
 	return s.page, nil
 }
