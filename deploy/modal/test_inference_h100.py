@@ -2,6 +2,7 @@
 import ast
 import asyncio
 import base64
+from datetime import datetime
 import importlib.util
 import json
 import math
@@ -98,6 +99,7 @@ def load_entrypoint(env=None, *, supports_routing=True):
 
     fake_modal = types.ModuleType('modal')
     fake_modal.App = FakeApp if supports_routing else LegacyApp
+    fake_modal.Cron = lambda expression: expression
     fake_modal.Image = types.SimpleNamespace(debian_slim=lambda **kwargs: FakeImage())
     fake_modal.Secret = types.SimpleNamespace(from_name=lambda name, **kwargs: (name, kwargs))
     fake_modal.enter = lambda **kwargs: (lambda fn: fn)
@@ -151,6 +153,44 @@ class OneGpuGuardTest(unittest.TestCase):
 
 
 class DeployEnvTest(unittest.TestCase):
+    def test_warm_window_reconciles_the_gateway_gpu_pool(self):
+        env = {'INFERENCE_WARM_WINDOW_UTC': '00:05-08:00', 'INFERENCE_PREWARM_MINUTES': '10'}
+        module, recorded = load_entrypoint(env)
+        (gpu_cls,) = recorded['cls']
+        self.assertEqual((gpu_cls['min_containers'], gpu_cls['max_containers']), (0, 1))
+        _, controller = recorded['function']
+        self.assertEqual(controller['schedule'], '* * * * *')
+        self.assertIsNone(controller.get('gpu'))
+        for key, value in env.items():
+            self.assertEqual(controller['image'].env_vars[key], value)
+
+        with patch.object(module, 'Inference') as inference, patch.object(module, 'datetime') as clock:
+            for timestamp, expected in (
+                ('2026-12-03T23:54:59+00:00', 0),
+                ('2026-12-03T23:55:00+00:00', 1),
+                ('2026-12-04T00:05:00+00:00', 1),
+                ('2026-12-04T07:59:59+00:00', 1),
+                ('2026-12-04T08:00:00+00:00', 0),
+            ):
+                with self.subTest(timestamp=timestamp):
+                    inference.reset_mock()
+                    clock.now.return_value = datetime.fromisoformat(timestamp)
+                    module.reconcile_warm_window()
+                    inference.assert_called_once_with()
+                    inference.return_value.update_autoscaler.assert_called_once_with(
+                        min_containers=expected, max_containers=1)
+
+    def test_warm_window_rejects_invalid_or_always_warm_configuration(self):
+        for window, lead, key in (
+            ('24:00-08:00', '10', 'INFERENCE_WARM_WINDOW_UTC'),
+            ('08:00-08:00', '10', 'INFERENCE_WARM_WINDOW_UTC'),
+            ('08:00-20:00', '0', 'INFERENCE_PREWARM_MINUTES'),
+            ('08:00-20:00', 'ten', 'INFERENCE_PREWARM_MINUTES'),
+            ('00:05-23:55', '10', 'INFERENCE_PREWARM_MINUTES'),
+        ):
+            with self.subTest(window=window, lead=lead), self.assertRaisesRegex(ValueError, key):
+                load_entrypoint({'INFERENCE_WARM_WINDOW_UTC': window, 'INFERENCE_PREWARM_MINUTES': lead})
+
     def test_placement_is_independent_and_opt_in_for_gateway_and_gpu(self):
         cases = (
             ({}, {}),

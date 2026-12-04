@@ -4,10 +4,10 @@ Importing this file never launches compute. Local SDK: modal==1.6.1. Deploy from
 root with `modal deploy deploy/modal/inference_h100.py`. The legacy `embeddinggemma.py` and
 `reranker.py` apps are untouched and keep working.
 
-Hard ceiling: ONE H100 in total. `@app.cls` pins `gpu="H100"`, `min_containers=1` and
-`max_containers=1`; `INFERENCE_MAX_CONTAINERS` above 1 (or any GPU other than one H100) raises at
-import so a deploy can never burst past it. The embedder is always BF16 (there is no precision
-knob); only the reranker may opt into FP8.
+Hard ceiling: ONE H100 in total. `@app.cls` pins `gpu="H100"` and `max_containers=1`.
+The GPU floor defaults to 1. Set `INFERENCE_WARM_WINDOW_UTC` to schedule the floor, including
+pre-warm. The embedder is always BF16 (there is no precision knob); only the reranker may opt
+into FP8.
 
 Routes (all need `Authorization: Bearer $INFERENCE_API_KEY`, held only by the CPU gateway):
   POST /v1/embeddings  OpenAI-style, text and images; `encoding_format` "float" (default) or
@@ -74,9 +74,11 @@ Create secret `quivr-inference` with `INFERENCE_API_KEY`, as for the legacy apps
 """
 import collections
 import dataclasses
+from datetime import datetime, timezone
 import inspect
 import os
 import pathlib
+import re
 import sys
 
 import modal
@@ -87,6 +89,31 @@ if str(ROOT) not in sys.path:
 
 import inference_h100_core as core  # noqa: E402 - needs ROOT on sys.path
 import rerank_funnel as funnel  # noqa: E402 - needs ROOT on sys.path
+
+
+MINUTES_PER_DAY = 24 * 60
+
+
+def _warm_window_from_env(window, lead):
+    if not window:
+        return None
+    match = re.fullmatch(r'([01][0-9]|2[0-3]):([0-5][0-9])-([01][0-9]|2[0-3]):([0-5][0-9])', window)
+    if not match:
+        raise ValueError('INFERENCE_WARM_WINDOW_UTC must be HH:MM-HH:MM in UTC')
+    start_hour, start_minute, end_hour, end_minute = map(int, match.groups())
+    start = start_hour * 60 + start_minute
+    end = end_hour * 60 + end_minute
+    duration = (end - start) % MINUTES_PER_DAY
+    if duration == 0:
+        raise ValueError('INFERENCE_WARM_WINDOW_UTC start and end must differ')
+    try:
+        prewarm = int(lead)
+    except ValueError:
+        raise ValueError('INFERENCE_PREWARM_MINUTES must be an integer') from None
+    if not 0 < prewarm < MINUTES_PER_DAY - duration:
+        raise ValueError('INFERENCE_PREWARM_MINUTES must be positive and shorter than the off-hours')
+    return (start - prewarm) % MINUTES_PER_DAY, duration + prewarm
+
 
 GPU = 'H100'
 EMBEDDER = ('google/embeddinggemma-2', '914f7f89142e33e77833254d9c9b90c3cef7303b', 'apache-2.0')
@@ -144,6 +171,9 @@ if PRIORITIZE_SEARCH not in ('0', '1'):
 MIN_CONTAINERS, MAX_CONTAINERS = core.validate_container_limits(
     int(os.environ.get('INFERENCE_MIN_CONTAINERS', '1')),
     int(os.environ.get('INFERENCE_MAX_CONTAINERS', '1')))
+WARM_WINDOW_UTC = os.environ.get('INFERENCE_WARM_WINDOW_UTC', '').strip()
+PREWARM_MINUTES = os.environ.get('INFERENCE_PREWARM_MINUTES', '10')
+WARM_WINDOW = _warm_window_from_env(WARM_WINDOW_UTC, PREWARM_MINUTES)
 PLACEMENT = {}
 if region := os.environ.get('INFERENCE_REGION', '').strip():
     PLACEMENT['region'] = region
@@ -612,7 +642,8 @@ def _warmup_reranker(model, *, attn_mode='sdpa', max_tokens=RERANKER_MAX_TOKENS,
 
 # One container, one CUDA context, many concurrent requests: a single scheduler thread owns the GPU.
 @app.cls(image=gpu_image, gpu=GPU, cpu=8, memory=32768, timeout=90,
-         min_containers=MIN_CONTAINERS, max_containers=MAX_CONTAINERS, scaledown_window=300,
+         min_containers=0 if WARM_WINDOW else MIN_CONTAINERS, max_containers=MAX_CONTAINERS,
+         scaledown_window=300,
          **PLACEMENT)
 @modal.concurrent(max_inputs=256)
 class Inference:
@@ -1566,3 +1597,21 @@ def web():
                            paired_embeddings=PAIRED_IMAGE_EMBEDDINGS == '1',
                            prioritize_search=PRIORITIZE_SEARCH == '1',
                            bulk_text_max_items=SCHEDULER_CONFIG.bulk_text_max_units)
+
+
+if WARM_WINDOW:
+    @app.function(
+        image=web_image.env({
+            'INFERENCE_WARM_WINDOW_UTC': WARM_WINDOW_UTC,
+            'INFERENCE_PREWARM_MINUTES': PREWARM_MINUTES,
+        }),
+        schedule=modal.Cron('* * * * *'), max_containers=1, scaledown_window=5, timeout=30,
+    )
+    def reconcile_warm_window():
+        start, duration = WARM_WINDOW
+        now = datetime.now(timezone.utc)
+        minute = now.hour * 60 + now.minute
+        minimum = int((minute - start) % MINUTES_PER_DAY < duration)
+        # The same unparameterized class instance serves requests. Raising its floor
+        # starts the existing load hook without a synthetic request or a second pool.
+        Inference().update_autoscaler(min_containers=minimum, max_containers=MAX_CONTAINERS)
