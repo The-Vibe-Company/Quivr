@@ -42,9 +42,13 @@ type archivePage struct {
 	end   checkpoint
 	bytes int64
 }
+
+const streamIdleTTL = 15 * time.Minute
+
 type archiveSession struct {
 	mu      sync.Mutex
 	reader  *archiveReader
+	prepare *archivePreparation
 	cursor  checkpoint
 	pending *bufferedMember
 	cache   map[string][]byte
@@ -77,7 +81,7 @@ func (a *ArchiveConnector) session(key string) (*archiveSession, error) {
 	}
 	for k, s := range a.sessions {
 		if s.mu.TryLock() {
-			if !s.expires.After(time.Now()) || len(a.sessions) >= maxStreams {
+			if !s.expires.After(time.Now()) || len(a.sessions) >= maxStreams && !s.preparing() {
 				s.reset()
 				delete(a.sessions, k)
 			}
@@ -93,6 +97,10 @@ func (a *ArchiveConnector) session(key string) (*archiveSession, error) {
 	return s, nil
 }
 func (s *archiveSession) reset() {
+	if s.prepare != nil {
+		s.prepare.cancel()
+		s.prepare = nil
+	}
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
@@ -107,11 +115,11 @@ func (s *archiveSession) reset() {
 	s.input = ""
 }
 func (s *archiveSession) retain() {
-	s.expires = time.Now().Add(15 * time.Minute)
+	s.expires = time.Now().Add(streamIdleTTL)
 	if s.timer != nil {
 		s.timer.Stop()
 	}
-	s.timer = time.AfterFunc(15*time.Minute, func() {
+	s.timer = time.AfterFunc(streamIdleTTL, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if !s.expires.After(time.Now()) {
@@ -213,56 +221,97 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 		obj := archives[0]
 		cp = checkpoint{Archive: obj.Key, ETag: obj.ETag, ObjectSize: obj.Size, MembersDone: cp.MembersDone}
 	}
-	if s.reader == nil || cpJSON(s.cursor) != cpJSON(cp) {
+	if err := ctx.Err(); err != nil {
+		return nil, archiveError(err)
+	}
+	cold := (s.reader == nil && s.prepare == nil) || s.cursor != cp
+	obj, err := store.head(ctx, cp.Archive, cp.ETag)
+	if err != nil {
+		return nil, err
+	}
+	if obj.Size != cp.ObjectSize {
+		return nil, quivrplugin.SourceError("archive_changed", "archive size changed")
+	}
+	if cold {
 		s.reset()
-		obj, err := store.head(ctx, cp.Archive, cp.ETag)
-		if err != nil {
-			return nil, err
-		}
-		if obj.Size != cp.ObjectSize {
-			return nil, quivrplugin.SourceError("archive_changed", "archive size changed")
-		}
-		r, err := openArchive(ctx, store, obj)
-		if err != nil {
-			return nil, err
-		}
-		s.reader = r
 		s.cursor = cp
-		stop := context.AfterFunc(ctx, r.cancel)
-		for i := int64(0); i < cp.MemberOffset; i++ {
-			m, err := r.next()
-			if err == nil {
-				_, err = io.Copy(io.Discard, m.body)
-				_ = m.close()
+		if cp.MemberOffset > 0 && strings.HasSuffix(obj.Key, ".tar.gz") {
+			s.preparePage(ctx, store, obj, true)
+		} else {
+			r, err := openArchive(ctx, store, obj)
+			if err != nil {
+				return nil, err
+			}
+			s.reader = r
+			stop := context.AfterFunc(ctx, r.cancel)
+			err = seekArchive(ctx, r, cp.MemberOffset)
+			if !stop() {
+				err = ctx.Err()
 			}
 			if err != nil {
-				stop()
 				s.reset()
 				return nil, archiveError(err)
 			}
 		}
-		stop()
-	} else if _, err := store.head(ctx, cp.Archive, cp.ETag); err != nil {
-		return nil, err
 	}
-	s.cache = map[string][]byte{}
-	s.page = nil
+	// A TAR decoder cannot safely resume after a read was interrupted. Give
+	// the first matching member to the session until it reaches a boundary.
+	if s.reader != nil && s.reader.tar != nil && s.pending == nil {
+		s.preparePage(ctx, store, obj, false)
+	}
+	offset := cp.MemberOffset
+	var firstErr error
+	if s.prepare != nil {
+		result, err := s.prepare.await(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s.prepare.cancel()
+		s.prepare = nil
+		s.reader, s.pending, offset, firstErr = result.reader, result.member, result.offset, result.err
+		if firstErr != nil && firstErr != io.EOF {
+			s.reset()
+			return nil, archiveError(firstErr)
+		}
+	}
 	r := s.reader
-	stop := context.AfterFunc(ctx, r.cancel)
-	defer stop()
 	batchStart := cp.MemberOffset
 	page := &quivrplugin.Page{SubmissionConcurrency: c.Concurrency, AllowRepeatedRecordKeys: true}
 	cut := "batch_size"
 	var cached int64
 	fail := func(err error) (*archivePage, error) { s.reset(); return nil, archiveError(err) }
+	cp.MemberOffset = offset
+	// Only a read after the first item needs to interrupt the stream on
+	// cancellation. Before that, preparation can be consumed by a retry.
+	var stop func() bool
+	defer func() {
+		if stop != nil && !stop() && s.reader == r {
+			_ = r.close()
+			s.reader = nil
+		}
+	}()
 	for len(page.Items) < c.BatchSize {
-		if err := ctx.Err(); err != nil {
-			return fail(quivrplugin.TransientError("archive_cancelled", "archive read was interrupted"))
+		if err := ctx.Err(); err != nil && firstErr != io.EOF {
+			if len(page.Items) == 0 {
+				s.retain()
+				return nil, archiveError(err)
+			}
+			return fail(err)
+		}
+		if len(page.Items) == 0 {
+			s.cache = map[string][]byte{}
+			s.page = nil
 		}
 		pending := s.pending
 		s.pending = nil
 		if pending == nil {
-			m, err := r.next()
+			err := firstErr
+			if err == nil {
+				if stop == nil {
+					stop = context.AfterFunc(ctx, r.cancel)
+				}
+				pending, cp.MemberOffset, err = r.nextMatching(ctx, c, cp.MemberOffset)
+			}
 			if err == io.EOF {
 				cp.Complete = true
 				cut = "archive_end"
@@ -273,34 +322,8 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 			if err != nil {
 				return fail(err)
 			}
-			offset := cp.MemberOffset
-			if !m.regular || !c.members.MatchString(m.name) {
-				_, err = io.Copy(io.Discard, m.body)
-				_ = m.close()
-				if err != nil {
-					return fail(err)
-				}
-				cp.MemberOffset++
-				continue
-			}
-			if m.size == 0 {
-				_ = m.close()
-				return fail(quivrplugin.SourceError("empty_member", "matched member is empty; exclude it with member_pattern"))
-			}
-			if m.size < 0 || m.size > maxMemberBytes {
-				_ = m.close()
-				return fail(quivrplugin.SourceError("member_too_large", "matched members must contain 1 to 25 MiB"))
-			}
-			data, err := io.ReadAll(io.LimitReader(m.body, maxMemberBytes+1))
-			_ = m.close()
-			if err != nil {
-				return fail(err)
-			}
-			if int64(len(data)) != m.size {
-				return fail(quivrplugin.SourceError("member_size_mismatch", "member bytes do not match the archive header"))
-			}
-			pending = &bufferedMember{member: m, offset: offset, data: data}
 		}
+		cp.MemberOffset = pending.offset
 		key, pos, err := c.identity(pending.name, cp.MembersDone+1)
 		if err != nil {
 			return fail(err)
