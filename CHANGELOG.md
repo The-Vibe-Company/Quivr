@@ -1,5 +1,20 @@
 # Changelog
 
+## [2.20.1](https://github.com/The-Vibe-Company/quivr/compare/v2.20.0...v2.20.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* make corpus stats, coverage, connector errors and demo corpora converge ([#4292](https://github.com/The-Vibe-Company/quivr/issues/4292)) ([5ee3861](https://github.com/The-Vibe-Company/quivr/commit/5ee3861ddc43b8b2babe0f6f540eff3636bb0e17))
+* **workqueue:** back off only on real congestion ([#4291](https://github.com/The-Vibe-Company/quivr/issues/4291)) ([34ad3b1](https://github.com/The-Vibe-Company/quivr/commit/34ad3b1d86b80b0ec8fa1a77ac738a55961fd694))
+
+
+### Performance Improvements
+
+* **modal:** keep search ahead of ingestion on the shared GPU ([#4296](https://github.com/The-Vibe-Company/quivr/issues/4296)) ([3357e40](https://github.com/The-Vibe-Company/quivr/commit/3357e4038777d31ed6c89f0df85e1d8b6ac28ed3))
+* **postgres:** keep hot tables vacuumed and prune the journal with index seeks ([#4290](https://github.com/The-Vibe-Company/quivr/issues/4290)) ([cea0d36](https://github.com/The-Vibe-Company/quivr/commit/cea0d36072cff437c6884756258a752497c8597a))
+* **postgres:** repair only what changed ([#4298](https://github.com/The-Vibe-Company/quivr/issues/4298)) ([df8e874](https://github.com/The-Vibe-Company/quivr/commit/df8e874e894bb645d1198e2c2207063ead89f2fc))
+
 ## [2.20.0](https://github.com/The-Vibe-Company/quivr/compare/v2.19.3...v2.20.0) (2026-12-04)
 
 
