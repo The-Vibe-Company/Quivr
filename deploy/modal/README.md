@@ -92,11 +92,14 @@ For shared search and ingestion traffic, deploy the gateway with
 `INFERENCE_PRIORITIZE_SEARCH=1` to send paired embeddings and marked ingestion
 from the live lane to the existing bulk lane. Search reranking and unmarked live
 query embeddings stay in the interactive lane. Bulk work keeps its existing
-queue cap and starvation promotion. `INFERENCE_BULK_RPC_LIMIT` caps outstanding bulk GPU calls per
-gateway (default 8, range 1–32). Excess calls receive HTTP 429 with `Retry-After`.
-Scoring yields between forwards to let waiting search encodes run. Client disconnects cancel
-queued work after any in-flight forward. Optional aspect verification returns first-pass margins
-when its budget expires. Compare revisions locally with `python3 deploy/modal/measure_scheduler.py`
+queue cap and starvation promotion. `INFERENCE_BULK_RPC_LIMIT` caps bulk calls each gateway
+waits on (default 8, range 1–32). Excess calls receive HTTP 429 with `Retry-After`.
+Scoring yields between forwards to let waiting search encodes run. On the default input plane,
+client disconnects cancel queued work after any in-flight forward. Regional input planes use
+`remote.aio()`, which gives the gateway no cancellation handle. A disconnect frees the gateway
+slot, and any GPU work already submitted may continue until it finishes or times out.
+Optional aspect verification returns first-pass margins when its budget expires.
+Compare revisions locally with `python3 deploy/modal/measure_scheduler.py`
 and `--repo /path/to/checkout`.
 
 To serve paired vectors, also set `PAIRED_IMAGE_EMBEDDINGS=1` on the gateway
