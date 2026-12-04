@@ -22,10 +22,16 @@ class Fetch(unittest.TestCase):
                 self.assertEqual(ci_fetch.fetch_url(url, 32), b'tokenizer')
                 self.assertEqual(request.call_count, 2)
                 delay.assert_called_once()
-        with mock.patch('urllib.request.urlopen', side_effect=ssl.SSLCertVerificationError(1, 'invalid certificate')) as request:
-            with self.assertRaises(ssl.SSLCertVerificationError):
-                ci_fetch.fetch_url(url, 32)
-            request.assert_called_once()
+        certificate_error = ssl.SSLCertVerificationError(1, 'invalid certificate')
+        for error in (certificate_error, URLError(certificate_error)):
+            with self.subTest(error=type(error)), \
+                    mock.patch('urllib.request.urlopen', side_effect=error) as request, \
+                    mock.patch('time.sleep') as delay:
+                with self.assertRaises(type(error)) as raised:
+                    ci_fetch.fetch_url(url, 32)
+                self.assertIs(raised.exception, error)
+                request.assert_called_once()
+                delay.assert_not_called()
 
     def test_cli_retries_network_failures_once_and_refuses_tests(self):
         script = Path(__file__).with_name('ci_fetch.py')
