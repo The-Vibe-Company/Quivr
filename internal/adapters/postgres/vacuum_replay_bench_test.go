@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-// BenchmarkVacuumReplay uses a fresh adapter database per run. It measures
+// BenchmarkVacuumReplay requires a fresh adapter database for each run. It measures
 // storage acceptance, dispatch and canonical publication without external
 // payload transfers or inference. Run with -benchtime 1x.
 func BenchmarkVacuumReplay(b *testing.B) {
@@ -35,6 +35,20 @@ func BenchmarkVacuumReplay(b *testing.B) {
 		b.Fatal(err)
 	}
 	b.Cleanup(pool.Close)
+	tables := []string{"records", "record_versions", "ingestion_receipts", "corpus_record_observations",
+		"ingestion_outbox", "bulk_ingestion_outbox", "change_events"}
+	var used bool
+	err = pool.QueryRow(ctx, `SELECT EXISTS (SELECT FROM corpora) OR EXISTS (
+ SELECT FROM pg_stat_user_tables
+ WHERE schemaname='public' AND relname=ANY($1::text[])
+ AND (n_live_tup>0 OR n_dead_tup>0 OR n_tup_ins>0 OR n_tup_upd>0 OR n_tup_del>0 OR autovacuum_count>0)
+)`, tables).Scan(&used)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if used {
+		b.Fatal("point QUIVR_ADAPTER_CONFIG at a fresh database for each vacuum replay")
+	}
 	scope := corpus.Scope{Organization: org, Corpora: []string{"*"}}
 	c, _, err := (postgres.Store{Pool: pool}).Create(ctx, org, corpus.CreateInput{Key: "replay", Name: "Replay"})
 	if err != nil {
@@ -45,11 +59,9 @@ func BenchmarkVacuumReplay(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	tables := []string{"records", "record_versions", "ingestion_receipts", "corpus_record_observations",
-		"ingestion_outbox", "bulk_ingestion_outbox", "change_events"}
 	peaks := make(map[string]float64, len(tables))
 	ratios := make(map[string]float64, len(tables))
-	durations := make([]time.Duration, 0, waves)
+	durations := make([]time.Duration, 0, waves-warmupWaves)
 	start := time.Now()
 	for wave := range waves {
 		lane := workqueue.Live
@@ -67,7 +79,9 @@ func BenchmarkVacuumReplay(b *testing.B) {
 		}
 		before := time.Now()
 		receipts, err := (postgres.SubmissionStore{Pool: pool}).AcceptFirstRevisions(write, scope, commands)
-		durations = append(durations, time.Since(before))
+		if wave >= warmupWaves {
+			durations = append(durations, time.Since(before))
+		}
 		if err != nil || len(receipts) != pageSize {
 			b.Fatalf("accept wave %d: %d receipts, err=%v", wave, len(receipts), err)
 		}
