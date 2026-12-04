@@ -324,12 +324,14 @@ UNION SELECT organization FROM start_orgs
 UNION SELECT organization FROM event_orgs
 ORDER BY organization`
 
+// Use each index's next key as the tie-breaker so LIMIT 1 can stop after
+// an ordered probe, including for organizations absent from the journal.
 const namedPruneOrganizationsSQL = `SELECT DISTINCT o.organization
 FROM unnest($1::text[]) AS o(organization)
 WHERE COALESCE(
   (SELECT true FROM organization_journals j WHERE j.organization=o.organization),
-  (SELECT true FROM change_feed_starts s WHERE s.organization=o.organization LIMIT 1),
-  (SELECT true FROM change_events e WHERE e.organization=o.organization LIMIT 1),
+  (SELECT true FROM change_feed_starts s WHERE s.organization=o.organization ORDER BY s.expires_at,s.id LIMIT 1),
+  (SELECT true FROM change_events e WHERE e.organization=o.organization ORDER BY e.sequence LIMIT 1),
   false
 )
 ORDER BY o.organization`

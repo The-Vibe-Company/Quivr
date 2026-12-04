@@ -32,34 +32,42 @@ ANALYZE change_feed_starts;`); err != nil {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		query string
-		args  []any
-		want  []string
+		name, query, indexCondition string
+		args                        []any
+		want                        []string
 	}{
-		{pruneOrganizationsSQL, nil, []string{"events-a", "events-b", "head-only", "start-only"}},
-		{namedPruneOrganizationsSQL, []any{[]string{"start-only", "missing", "events-b", "head-only", "events-b"}},
-			[]string{"events-b", "head-only", "start-only"}},
+		{
+			name: "all", query: pruneOrganizationsSQL, indexCondition: "Index Cond: (organization >",
+			want: []string{"events-a", "events-b", "head-only", "start-only"},
+		},
+		{
+			name: "named", query: namedPruneOrganizationsSQL, indexCondition: "Index Cond: (organization =",
+			args: []any{[]string{"start-only", "missing", "events-b", "head-only", "events-b"}},
+			want: []string{"events-b", "head-only", "start-only"},
+		},
 	} {
-		rows, err := pool.Query(ctx, tc.query, tc.args...)
-		if err != nil {
-			t.Fatal(err)
-		}
-		orgs, err := pgx.CollectRows(rows, pgx.RowTo[string])
-		if err != nil || !slices.Equal(orgs, tc.want) {
-			t.Fatalf("discovery returned %v, want %v (err=%v)", orgs, tc.want, err)
-		}
-	}
-	rows, err := pool.Query(ctx, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) "+pruneOrganizationsSQL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
-	if err != nil {
-		t.Fatal(err)
-	}
-	plan := strings.Join(lines, "\n")
-	if strings.Count(plan, "Index Cond: (organization >") != 2 ||
-		strings.Contains(plan, "Seq Scan on change_events") || strings.Contains(plan, "Seq Scan on change_feed_starts") {
-		t.Fatalf("expected an organization index seek for both events and starts:\n%s", plan)
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := pool.Query(ctx, tc.query, tc.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			orgs, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil || !slices.Equal(orgs, tc.want) {
+				t.Fatalf("discovery returned %v, want %v (err=%v)", orgs, tc.want, err)
+			}
+			rows, err = pool.Query(ctx, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) "+tc.query, tc.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			lines, err := pgx.CollectRows(rows, pgx.RowTo[string])
+			if err != nil {
+				t.Fatal(err)
+			}
+			plan := strings.Join(lines, "\n")
+			if strings.Count(plan, tc.indexCondition) < 2 ||
+				strings.Contains(plan, "Seq Scan on change_events") || strings.Contains(plan, "Seq Scan on change_feed_starts") {
+				t.Fatalf("expected an organization index seek for both events and starts:\n%s", plan)
+			}
+		})
 	}
 }

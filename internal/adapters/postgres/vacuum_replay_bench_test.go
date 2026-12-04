@@ -11,6 +11,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/content"
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/workqueue"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 // BenchmarkVacuumReplay uses a fresh adapter database per run. It measures
@@ -24,7 +25,16 @@ func BenchmarkVacuumReplay(b *testing.B) {
 	const sampleEvery, warmupWaves = 20, 200
 	const org = "vacuum-replay"
 	ctx := b.Context()
-	pool := adapterPool(b, ctx)
+	// Flush statistics on the same backend that performs every replay write.
+	cfg := adapterPool(b, ctx).Config()
+	cfg.MaxConns = 1
+	cfg.MinConns = 0
+	cfg.MinIdleConns = 0
+	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(pool.Close)
 	scope := corpus.Scope{Organization: org, Corpora: []string{"*"}}
 	c, _, err := (postgres.Store{Pool: pool}).Create(ctx, org, corpus.CreateInput{Key: "replay", Name: "Replay"})
 	if err != nil {
