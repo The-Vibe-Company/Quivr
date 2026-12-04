@@ -1776,6 +1776,10 @@ def from_wire(value):
 
 async def _call_gpu(method, *args):
     """Submit one GPU input, retaining its handle so a lost client can cancel the remote work."""
+    def consume_submission_error(done):
+        if not done.cancelled():
+            done.exception()
+
     submission = asyncio.create_task(method.spawn.aio(*args))
     try:
         call = await asyncio.shield(submission)
@@ -1790,6 +1794,8 @@ async def _call_gpu(method, *args):
                     call = await asyncio.shield(submission)
                     await call.cancel.aio()
         finally:
+            # A late transport failure must be retrieved even after the cleanup window closes.
+            submission.add_done_callback(consume_submission_error)
             submission.cancel()
         raise
 
