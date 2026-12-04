@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
@@ -21,13 +22,12 @@ func queueMetricBacklog(ctx context.Context, pool *pgxpool.Pool, source string) 
 }
 
 type queueMetricBootstrapState struct {
-	source      string
-	org         string
-	id          string
-	sequence    int64
-	initialized bool
-	active      bool
-	keys        []queueMetricKey
+	source   string
+	org      string
+	id       string
+	sequence int64
+	fast     bool
+	keys     []queueMetricKey
 }
 
 // queueMetricBootstrapPageSQL keeps the source and stored-item streams
@@ -110,10 +110,9 @@ func ensureQueueMetricState(ctx context.Context, tx pgx.Tx) error {
 }
 
 // advanceQueueMetricBootstrap initializes each source in resumable keyset
-// pages. Once initialized, the same page mechanism runs again every five
-// minutes so writers predating application observation cannot leave stale
-// membership behind. Stored metric keys are paged along with canonical rows,
-// which also removes memberships whose source row was deleted.
+// pages. The same cursor supports explicit full repair and throttled audits.
+// Stored metric keys are paged with canonical rows so a missing source row can
+// still be removed. Normal writes are captured independently of these walks.
 func advanceQueueMetricBootstrap(ctx context.Context, tx pgx.Tx, limit int) (more bool, err error) {
 	if limit <= 0 {
 		return false, nil
@@ -122,23 +121,23 @@ func advanceQueueMetricBootstrap(ctx context.Context, tx pgx.Tx, limit int) (mor
 		return false, err
 	}
 
+	var dirtyRepair bool
+	if err = tx.QueryRow(ctx, `SELECT `+queueDirtyRepairSQL).Scan(&dirtyRepair); err != nil {
+		return false, err
+	}
 	states := make([]queueMetricBootstrapState, 0, len(queueMetricSources))
 	var observed []queueMetricKey
 	for _, source := range queueMetricSources {
 		state := queueMetricBootstrapState{source: source}
-		var due bool
-		if err = tx.QueryRow(ctx, `SELECT organization,work_id,sequence,initialized,
- (next_run<=statement_timestamp()) AS due
- FROM queue_metric_bootstrap WHERE source=$1 FOR UPDATE`, source).
-			Scan(&state.org, &state.id, &state.sequence, &state.initialized, &due); err != nil {
-			return false, err
-		}
-		if state.initialized && !due {
-			states = append(states, state)
+		err = tx.QueryRow(ctx, `SELECT organization,work_id,sequence,NOT $2 OR NOT initialized OR next_run='-infinity'
+ FROM queue_metric_bootstrap WHERE source=$1 AND (NOT initialized OR next_run<=statement_timestamp())
+ FOR UPDATE`, source, dirtyRepair).Scan(&state.org, &state.id, &state.sequence, &state.fast)
+		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
-
-		state.active = true
+		if err != nil {
+			return false, err
+		}
 		state.keys, err = collectQueueMetricBootstrapPage(ctx, tx, source, state.org, state.id, state.sequence, limit)
 		if err != nil {
 			return false, err
@@ -157,25 +156,19 @@ func advanceQueueMetricBootstrap(ctx context.Context, tx pgx.Tx, limit int) (mor
 	}
 
 	for _, state := range states {
-		if !state.active {
-			continue
+		complete := len(state.keys) < limit
+		org, id, sequence := "", "", int64(0)
+		if !complete {
+			last := state.keys[len(state.keys)-1]
+			org, id, sequence = last.org, last.id, last.sequence
 		}
-		if len(state.keys) < limit {
-			if _, err = tx.Exec(ctx, `UPDATE queue_metric_bootstrap
- SET organization='',work_id='',sequence=0,initialized=true,
-     next_run=statement_timestamp()+interval '5 minutes'
- WHERE source=$1`, state.source); err != nil {
-				return false, err
-			}
-			continue
-		}
-		last := state.keys[len(state.keys)-1]
 		if _, err = tx.Exec(ctx, `UPDATE queue_metric_bootstrap
- SET organization=$2,work_id=$3,sequence=$4
- WHERE source=$1`, state.source, last.org, last.id, last.sequence); err != nil {
+ SET organization=$2,work_id=$3,sequence=$4,initialized=initialized OR $5,
+     next_run=CASE WHEN $6=0 THEN '-infinity'::timestamptz ELSE statement_timestamp()+make_interval(secs=>$6) END
+ WHERE source=$1`, state.source, org, id, sequence, complete, queueRepairDelay(complete, state.fast, dirtyRepair).Seconds()); err != nil {
 			return false, err
 		}
-		more = true
+		more = more || (state.fast && !complete)
 	}
 	return more, nil
 }

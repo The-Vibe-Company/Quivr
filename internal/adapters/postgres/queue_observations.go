@@ -220,12 +220,12 @@ func advanceQueueObservations(ctx context.Context, tx pgx.Tx, limit int) error {
 		return err
 	}
 	var organization, record string
-	var initialized bool
-	if err := tx.QueryRow(ctx, `SELECT organization,record_id,initialized FROM queue_enrichment_bootstrap WHERE singleton FOR UPDATE`).Scan(&organization, &record, &initialized); err != nil {
-		return err
-	}
-	if initialized {
+	err := tx.QueryRow(ctx, `SELECT organization,record_id FROM queue_enrichment_bootstrap WHERE singleton AND NOT initialized FOR UPDATE`).Scan(&organization, &record)
+	if err == pgx.ErrNoRows {
 		return nil
+	}
+	if err != nil {
+		return err
 	}
 	rows, err := tx.Query(ctx, `SELECT organization,id FROM records WHERE (organization,id)>($1,$2) ORDER BY organization,id LIMIT $3`, organization, record, limit)
 	if err != nil {
@@ -247,8 +247,8 @@ func advanceQueueObservations(ctx context.Context, tx pgx.Tx, limit int) error {
 	if err = observeQueueStateRecords(ctx, tx, organizations, records); err != nil {
 		return err
 	}
-	if len(records) < limit {
-		initialized = true
+	initialized := len(records) < limit
+	if initialized {
 		organization = ""
 		record = ""
 	}
