@@ -40,7 +40,9 @@ INSERT INTO records(organization,id,corpus_id,namespace,record_key)
 	if err := json.Unmarshal([]byte(`{"corpus_stats":{"bootstrap_enabled":false}}`), &disabled); err != nil {
 		t.Fatal(err)
 	}
-	disabled.CorpusStats.RunBootstrap(ctx, store)
+	if task := disabled.CorpusStats.BootstrapTask(store); task != nil {
+		t.Fatal("explicit opt-out scheduled the corpus totals initializer")
+	}
 	before := read()
 	t.Logf("explicit opt-out: complete=%t catalog=%d", before.Complete, before.CatalogTotal)
 	if before.Complete || before.CatalogTotal != 0 {
@@ -51,11 +53,15 @@ INSERT INTO records(organization,id,corpus_id,namespace,record_key)
 	if err := json.Unmarshal([]byte(`{}`), &upgraded); err != nil {
 		t.Fatal(err)
 	}
+	bootstrap := upgraded.CorpusStats.BootstrapTask(store)
+	if bootstrap == nil {
+		t.Fatalf("omitted key disabled bootstrap: complete=%t catalog=%d", before.Complete, before.CatalogTotal)
+	}
 	running, stop := context.WithCancel(ctx)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		upgraded.CorpusStats.RunBootstrap(running, store)
+		bootstrap(running)
 	}()
 	defer func() {
 		stop()

@@ -808,9 +808,11 @@ func Run(command string, args ...string) error {
 		return fmt.Errorf("journal bridge: %w", err)
 	}
 	loops.Go(publication.Run)
-	loops.Go(func(ctx context.Context) {
-		cfg.CorpusStats.RunBootstrap(ctx, postgres.CorpusStatsStore{Pool: pool})
-	})
+	// Only enabled processes schedule bootstrap. An idle task checks for new
+	// corpora every 30 seconds after its initial scan.
+	if bootstrap := cfg.CorpusStats.BootstrapTask(postgres.CorpusStatsStore{Pool: pool}); bootstrap != nil {
+		loops.Go(bootstrap)
+	}
 	queueSnapshots := postgres.QueueSnapshots{Pool: pool, RefreshInterval: queueRefreshInterval}
 	acquisition.Acquirer.Queues = queueSnapshots
 	loops.Go(func(ctx context.Context) {
