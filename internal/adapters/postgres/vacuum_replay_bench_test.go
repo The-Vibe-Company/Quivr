@@ -21,6 +21,7 @@ func BenchmarkVacuumReplay(b *testing.B) {
 		b.Fatal("use -benchtime 1x")
 	}
 	const waves, pageSize = 600, 25
+	const sampleEvery, warmupWaves = 20, 200
 	const org = "vacuum-replay"
 	ctx := b.Context()
 	pool := adapterPool(b, ctx)
@@ -37,6 +38,7 @@ func BenchmarkVacuumReplay(b *testing.B) {
 	tables := []string{"records", "record_versions", "ingestion_receipts", "corpus_record_observations",
 		"ingestion_outbox", "bulk_ingestion_outbox", "change_events"}
 	peaks := make(map[string]float64, len(tables))
+	ratios := make(map[string]float64, len(tables))
 	durations := make([]time.Duration, 0, waves)
 	start := time.Now()
 	for wave := range waves {
@@ -89,7 +91,7 @@ func BenchmarkVacuumReplay(b *testing.B) {
 		if err := commitPrepared(ctx, store, publications); err != nil {
 			b.Fatalf("publish wave %d: %v", wave, err)
 		}
-		if (wave+1)%20 != 0 {
+		if wave+1 <= warmupWaves || (wave+1)%sampleEvery != 0 {
 			continue
 		}
 		if _, err := pool.Exec(ctx, "SELECT pg_stat_force_next_flush()"); err != nil {
@@ -109,9 +111,10 @@ FROM pg_stat_user_tables WHERE schemaname='public' AND relname=ANY($1::text[]) O
 			}
 			ratio := float64(dead) / float64(max(1, live))
 			peaks[table] = max(peaks[table], ratio)
+			ratios[table] += ratio
 			if wave+1 == waves {
-				b.Logf("%s inserts=%d updates=%d deletes=%d live=%d dead=%d ratio=%.4f peak_ratio=%.4f autovacuums=%d",
-					table, inserts, updates, deletes, live, dead, ratio, peaks[table], vacuums)
+				b.Logf("%s inserts=%d updates=%d deletes=%d live=%d dead=%d ratio=%.4f mean_ratio=%.4f peak_ratio=%.4f autovacuums=%d",
+					table, inserts, updates, deletes, live, dead, ratio, ratios[table]/((waves-warmupWaves)/sampleEvery), peaks[table], vacuums)
 			}
 		}
 		if err := rows.Err(); err != nil {
