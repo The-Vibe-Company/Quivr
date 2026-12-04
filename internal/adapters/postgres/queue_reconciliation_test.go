@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/operations"
 )
 
@@ -163,6 +165,35 @@ func TestQueueReconciliationRepairsPreviousWriterChanges(t *testing.T) {
 	pending, _, err = (MaterializationStore{Pool: pool}).IngestionBacklog(ctx)
 	if err != nil || pending != 2 {
 		t.Fatalf("explicit repair metric pending=%d want=2 error=%v", pending, err)
+	}
+
+	// With both walks deferred, a real parallel writer still reaches the
+	// maintenance loop through its dirty Record and updates both totals.
+	exec(`UPDATE queue_backlog_bootstrap SET next_run='infinity';
+ UPDATE queue_metric_bootstrap SET next_run='infinity'`)
+	journal := JournalStore{Pool: pool}
+	if err = journal.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err = journal.SetParallel(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	_, err = (SubmissionStore{Pool: pool}).Accept(ctx, corpus.Scope{Organization: "example", Corpora: []string{"corpus"}}, content.Command{
+		Key:     "dirty-receipt",
+		Source:  content.Source{CorpusID: "corpus", Namespace: "queue", RecordKey: "dirty"},
+		Content: content.Text{Kind: "text", Text: "pending"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	total(1)
+	if _, err = snapshots.Maintain(ctx); err != nil {
+		t.Fatal(err)
+	}
+	total(2)
+	pending, _, err = (MaterializationStore{Pool: pool}).IngestionBacklog(ctx)
+	if err != nil || pending != 3 {
+		t.Fatalf("dirty receipt metric pending=%d want=3 error=%v", pending, err)
 	}
 }
 
