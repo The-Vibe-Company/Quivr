@@ -20,6 +20,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins/call"
 	"github.com/The-Vibe-Company/quivr/internal/plugins/devhost"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/workqueue"
 )
 
 // A different running manifest must never receive work intended for the pin.
@@ -168,7 +169,8 @@ func TestInvocationOwnsDeadlineInsideOuterEnvelope(t *testing.T) {
 						return nil
 					}, nil)
 					deadline := phase != "parent cancellation" && phase != "outer deadline"
-					if !errors.Is(err, plugins.ErrUnavailable) || errors.Is(err, plugins.ErrCallDeadline) != deadline {
+					if !errors.Is(err, plugins.ErrUnavailable) || errors.Is(err, plugins.ErrCallDeadline) != deadline ||
+						workqueue.IsSaturationError(err) != deadline {
 						t.Fatalf("%s: %v; want unavailable with inner deadline=%t", phase, err, deadline)
 					}
 				})
@@ -212,9 +214,12 @@ func TestInvocationClassifiesWireOutcomes(t *testing.T) {
 		class           connectors.ErrorClass
 		code            string
 		secrets         []string
+		retryAfter      string
 	}{
 		{name: "success", operation: call.EmbedQuery, status: 200, body: `{"vector":[1,0]}`},
 		{name: "retryable", operation: call.Normalize, status: 503, body: `{"code":"busy","message":"later","retryable":true}`, declared: true},
+		{name: "throttled with envelope", operation: call.SegmentAndEmbed, status: 429, retryAfter: "2", body: `{"code":"busy","message":"later","retryable":true}`, declared: true},
+		{name: "throttled without envelope", operation: call.SegmentAndEmbed, status: 503, retryAfter: "2", body: `edge overloaded`, want: workqueue.ProviderThrottled},
 		{name: "terminal", operation: call.SegmentAndEmbed, status: 422, body: `{"code":"bad_input","message":"refused","retryable":false}`, want: content.ErrIngestionRefused, declared: true},
 		{name: "query limit", operation: call.EmbedQuery, status: 422, body: `{"code":"query_too_long","message":"128 tokens","retryable":false}`, want: retrieval.ErrQueryTooLong},
 		{name: "query refused", operation: call.EmbedQuery, status: 422, body: `{"code":"unsupported","message":"refused","retryable":false}`, want: content.ErrInvalid},
@@ -235,6 +240,9 @@ func TestInvocationClassifiesWireOutcomes(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			pin := policyPin()
 			server := peer(t, pin, func(w http.ResponseWriter, r *http.Request) {
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
 				w.WriteHeader(tc.status)
 				_, _ = w.Write([]byte(tc.body))
 			})
@@ -253,6 +261,12 @@ func TestInvocationClassifiesWireOutcomes(t *testing.T) {
 			result, err := call.Invoke(context.Background(), pin, tc.operation, call.Bytes([]byte(`{}`)), check, secrets)
 			if result == nil {
 				t.Fatalf("expected a wire result: %v", err)
+			}
+			if tc.retryAfter != "" && (result.RetryAfter != tc.retryAfter || !workqueue.IsSaturationError(err)) {
+				t.Fatalf("Retry-After %q produced no congestion signal: %v", result.RetryAfter, err)
+			}
+			if tc.name == "retryable" && workqueue.IsSaturationError(err) {
+				t.Fatalf("generic SDK 503 triggered a backoff: %v", err)
 			}
 			if tc.want != nil && !errors.Is(err, tc.want) {
 				t.Fatalf("got %v; want %v", err, tc.want)

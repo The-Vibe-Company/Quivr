@@ -1075,8 +1075,11 @@ func (s *Store) insertBatch(ctx context.Context, objects []projectionObject) err
 			}
 			return verified
 		}
-		if status == http.StatusTooManyRequests || status == http.StatusServiceUnavailable {
-			err = errors.Join(err, workqueue.QueueSaturated)
+		switch status {
+		case http.StatusTooManyRequests:
+			err = errors.Join(err, workqueue.ProviderThrottled)
+		case http.StatusServiceUnavailable:
+			err = errors.Join(err, workqueue.DependencyUnavailable)
 		}
 		if status >= 400 {
 			return fmt.Errorf("projection batch request failed (HTTP %d): %w", status, err)

@@ -48,7 +48,7 @@ func (e *PluginError) CongestionCause() workqueue.Congestion {
 		return workqueue.ProviderThrottled
 	case e.Status == http.StatusServiceUnavailable && e.Code == "provider_timeout":
 		return workqueue.DependencyTimeout
-	case e.Status == http.StatusServiceUnavailable && e.Code == "provider_unavailable":
+	case e.Status == http.StatusServiceUnavailable && e.Code == "provider_outage":
 		return workqueue.DependencyUnavailable
 	default:
 		return ""

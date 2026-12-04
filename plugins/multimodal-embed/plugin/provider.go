@@ -276,13 +276,14 @@ func imageRequestBody(c configuration, images []imageInput) map[string]any {
 const (
 	providerThrottledCode = "provider_throttled"
 	providerTimeoutCode   = "provider_timeout"
+	providerOutageCode    = "provider_outage"
 )
 
 // incompleteEmbedding keeps the provider's congestion classification when
 // completed inputs can already be reused by the next attempt.
 func incompleteEmbedding(e *quivrplugin.IngestError, message string) *quivrplugin.IngestError {
 	switch e.Code {
-	case providerThrottledCode, providerTimeoutCode:
+	case providerThrottledCode, providerTimeoutCode, providerOutageCode:
 		return e
 	default:
 		return quivrplugin.RetryableIngestError("embedding_incomplete", message)
@@ -387,7 +388,8 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 		if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable {
 			p.gate.throttle(delay)
 		}
-		if res.StatusCode == http.StatusTooManyRequests || (res.StatusCode >= 500 && res.StatusCode <= 599) || (res.StatusCode == 200 && readErr != nil && isTimeoutError(readErr)) {
+		readTimedOut := res.StatusCode == http.StatusOK && ctx.Err() == nil && isTimeoutError(readErr)
+		if res.StatusCode == http.StatusTooManyRequests || (res.StatusCode >= 500 && res.StatusCode <= 599) || readTimedOut {
 			p.gate.onBackoff()
 		}
 		p.gate.release()
@@ -417,7 +419,7 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 					}
 				}
 			}
-			if ctx.Err() == nil && isTimeoutError(readErr) {
+			if readTimedOut {
 				return nil, quivrplugin.RetryableIngestError(providerTimeoutCode, "provider response timed out")
 			}
 			return nil, quivrplugin.RetryableIngestError("invalid_provider_response", "provider response is unreadable or too large")
@@ -440,7 +442,7 @@ func (p provider) send(ctx context.Context, body map[string]any, path string, co
 			if res.StatusCode == http.StatusTooManyRequests || res.StatusCode == http.StatusServiceUnavailable && hasRetryAfter {
 				return nil, quivrplugin.RetryableIngestError(providerThrottledCode, "provider throttling exhausted bounded retries")
 			}
-			return nil, quivrplugin.RetryableIngestError("provider_unavailable", "provider exhausted bounded retries")
+			return nil, quivrplugin.RetryableIngestError(providerOutageCode, "provider exhausted bounded retries")
 		}
 		timer := time.NewTimer(delay)
 		select {

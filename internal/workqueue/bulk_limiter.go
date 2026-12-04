@@ -248,7 +248,7 @@ func (l *BulkLimiter) recordOutcomeLocked(admittedEpoch uint64, err error) {
 	if cause == "" || admittedEpoch != l.aimd.epoch {
 		return
 	}
-	if cause == DependencyUnavailable && isPluginUnavailable(err) && l.unavailableTimer == nil {
+	if isPluginUnavailable(err) && l.unavailableTimer == nil {
 		// Even at the AIMD floor, fast failures need a pause before
 		// releasing another wave of bulk work into the same outage.
 		l.unavailableTimer = time.AfterFunc(pluginUnavailableCooldown, func() {

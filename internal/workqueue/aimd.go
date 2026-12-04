@@ -190,14 +190,14 @@ func congestionOf(err error) Congestion {
 	if errors.As(err, &cause) {
 		return cause
 	}
+	var declared interface{ CongestionCause() Congestion }
+	if errors.As(err, &declared) {
+		return declared.CongestionCause()
+	}
 	// context.DeadlineExceeded also implements Timeout. Only dependency
 	// boundaries that can distinguish their deadline may mark it as pressure.
 	if errors.Is(err, context.DeadlineExceeded) {
 		return ""
-	}
-	var declared interface{ CongestionCause() Congestion }
-	if errors.As(err, &declared) {
-		return declared.CongestionCause()
 	}
 	if isPluginUnavailable(err) {
 		return DependencyUnavailable

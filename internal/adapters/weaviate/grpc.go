@@ -239,11 +239,11 @@ func (s *Store) grpcSendBatch(ctx context.Context, objects []*pb.BatchObject) ([
 			}
 			return nil, errBatchUnacknowledged
 		case codes.ResourceExhausted:
-			message := status.Convert(err).Message()
-			if !strings.Contains(message, "message larger than max") {
-				return nil, workqueue.QueueSaturated
+			failure := fmt.Errorf("projection batch request failed (gRPC %s)", codes.ResourceExhausted)
+			if strings.Contains(status.Convert(err).Message(), "message larger than max") {
+				return nil, failure
 			}
-			return nil, fmt.Errorf("projection batch request failed (gRPC %s)", codes.ResourceExhausted)
+			return nil, errors.Join(failure, workqueue.QueueSaturated)
 		case codes.Unavailable, codes.Canceled, codes.Unknown, codes.Internal:
 			return nil, errBatchUnacknowledged
 		default:
