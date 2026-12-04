@@ -1,0 +1,51 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { demoCorpora } from "../corpora.mjs";
+
+test("ordinary reads revalidate configured corpora after 60 seconds", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_700_000_000_000 });
+  let listCalls = 0;
+  let listStatus = 200;
+  let items = [
+    { corpus_id: "archive-old", name: "Archive" },
+    { corpus_id: "archive-retired", name: "Retired" },
+  ];
+  const evicted = [];
+  const corpora = demoCorpora({
+    configured: "Archive,archive-retired",
+    onDropped: (ids) => evicted.push(...ids),
+    upstream: async (path, method) => {
+      if (path === "/v0/corpora" && method === "POST")
+        return { status: 201, data: { corpus_id: "demo" } };
+      assert.match(path, /^\/v0\/corpora\?/);
+      listCalls++;
+      return { status: listStatus, data: { items } };
+    },
+  });
+
+  assert.equal(await corpora.check(), "");
+  assert.deepEqual(await corpora.readable(), ["demo", "archive-old", "archive-retired"]);
+  items = [
+    { corpus_id: "archive-new", name: "Archive" },
+    { corpus_id: "archive-retired", name: "Retired", archived: true },
+  ];
+  t.mock.timers.tick(59_999);
+  assert.deepEqual(await corpora.readable(), ["demo", "archive-old", "archive-retired"]);
+  assert.equal(listCalls, 1);
+
+  t.mock.timers.tick(1);
+  const reads = await Promise.all([corpora.readable(), corpora.readable()]);
+  t.diagnostic(`at 60000 ms: lists=${listCalls}, allowed=${reads[0].length}, evicted=${evicted.length}`);
+  assert.deepEqual(reads, [["demo", "archive-new"], ["demo", "archive-new"]]);
+  assert.deepEqual(evicted, ["archive-old", "archive-retired"]);
+  assert.equal(listCalls, 2, "concurrent reads should share a refresh");
+
+  listStatus = 503;
+  assert.deepEqual(await corpora.readable({ fresh: true }), ["demo", "archive-new"]);
+  t.mock.timers.tick(60_000);
+  assert.deepEqual(await corpora.readable(), ["demo"], "expired IDs must not survive a failed lookup");
+  assert.deepEqual(evicted, ["archive-old", "archive-retired", "archive-new"]);
+
+  listStatus = 200;
+  assert.deepEqual(await corpora.readable(), ["demo", "archive-new"]);
+});
