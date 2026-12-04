@@ -108,6 +108,32 @@ make measure-archive args='--stack <local-stack-name> --fixture newsml --items 2
 ```
 
 
+### Production-latency comparison
+
+Use the benchmark-only Go overlay to add a 1.8 s delay before successful
+nonempty archive fetches return. A 100-item bulk page at concurrency 8 prepares
+four groups of 25, with four worker waves per group. Grant, upload and verify
+each incur 62.5 ms, 106.25 ms and 212.5 ms per call, respectively. These add
+approximately 1.0 s, 1.7 s and 3.4 s along the page's critical path. Each bulk
+accept group also incurs 187.5 ms. Local storage, database and processing
+costs still apply. Real requests and responses continue through the acquisition
+path. The overlay affects only the disposable benchmark binary.
+
+From the harness checkout, create and build the overlay for the revision under
+test. Start its isolated local stack with the resulting engine binary and the
+archive sidecar from that revision. Use the same pinned EmbeddingGemma 2
+configuration in each stack.
+
+```sh
+overlay=$(python3 scripts/archive_latency_overlay.py "$revision_tree" "$overlay_dir")
+(cd "$revision_tree" && go build -overlay "$overlay" -o "$benchmark_binary" ./cmd/quivr)
+make measure-archive args='--stack <local-stack-name> --fixture newsml --work-queue bulk --items 2000 --batch-size 100 --concurrency 8 --source-marker archive-pipeline-latency-18691 --search-probe --timeout 900'
+```
+
+Run each pair on fresh, quiet stacks. Alternate revision order and compare
+the accepted and searchable rates and lexical p95 for each pair.
+
+
 The engine adds per-page `acquisition` timing to connector diagnostics and
 structured logs: fetch, grant, plugin upload, stored-byte verification and
 durable acceptance. Concurrent worker stage times are summed. On concurrent

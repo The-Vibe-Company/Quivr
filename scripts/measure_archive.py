@@ -595,6 +595,7 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
             "corpus_id": corpus,
             "source_namespace": "synthetic-archive",
             "kind": "object_storage_archive",
+            "work_queue": args.work_queue,
             "config": config,
             "schedule": {"interval_seconds": 1},
             "credential": {"secret": fixture["credential"]},
@@ -722,6 +723,7 @@ def _measure_archive(args, stack: Stack, run: str, provider_log: pathlib.Path | 
         "batch_size": args.batch_size,
         "concurrency": config.get("concurrency", 1),
         "archive_concurrency": args.archive_concurrency,
+        "work_queue": args.work_queue,
         "requested_concurrency": args.concurrency,
         "timeout_seconds": args.timeout,
         "workload": {
@@ -948,6 +950,7 @@ def _arguments(argv=None):
                         help="simple: items plus three revisions; corrections: ordered revisions and replay; "
                              "parallel: unique records across two balanced archives; newsml: NewsML-G2 items")
     parser.add_argument("--source-marker", help="Fixed payload seed for identical bytes on isolated before/after stacks")
+    parser.add_argument("--work-queue", choices=("live", "bulk"), default="live")
     parser.add_argument("--search-probe", action="store_true",
                         help="Sample lexical search on the measurement corpus while acquisition is active")
     parser.add_argument("--timeout", type=int, default=None)
