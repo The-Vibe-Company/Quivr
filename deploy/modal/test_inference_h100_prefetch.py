@@ -261,6 +261,36 @@ class L0PreemptionTest(unittest.IsolatedAsyncioTestCase):
 
 
 class PrefetchCleanupTest(unittest.IsolatedAsyncioTestCase):
+    async def test_a_partly_cancelled_prefetched_batch_runs_only_the_live_request(self):
+        gpu_release, prefetch_started = threading.Event(), threading.Event()
+        stale, live = FakeImage('stale'), FakeImage('live')
+
+        def gpu(piece):
+            if names(piece.payloads) == ['bulk-0']:
+                assert gpu_release.wait(TIMEOUT_S)
+
+        def cpu(piece):
+            prefetch_started.set()
+            return tuple(names(piece.payloads))
+
+        harness = Harness(gpu, cpu)
+        first = harness.scheduler.submit_embed(Lane.L2, [('text', 'bulk-0', 100)])
+        doomed = harness.scheduler.submit_embed(Lane.L2, [('image', stale, 256)])
+        survivor = harness.scheduler.submit_embed(Lane.L2, [('image', live, 256)])
+        harness.start()
+        try:
+            await in_thread(prefetch_started)
+            doomed.cancel()
+            gpu_release.set()
+            self.assertEqual(await asyncio.wait_for(survivor, TIMEOUT_S), [('vec', 'live')])
+            self.assertEqual(await asyncio.wait_for(first, TIMEOUT_S), [('vec', 'bulk-0')])
+        finally:
+            gpu_release.set()
+            await harness.stop()
+        self.assertEqual(harness.prefetched, [['stale', 'live']])
+        self.assertEqual(harness.executed, [(['bulk-0'], None), (['live'], None)])
+        self.assertEqual([stale.closes, live.closes], [1, 1])
+
     async def test_cancelled_request_in_a_held_slice_closes_its_images_after_cpu_work(self):
         gpu_release, cpu_release, prefetch_started = threading.Event(), threading.Event(), threading.Event()
         all_closed = asyncio.Event()

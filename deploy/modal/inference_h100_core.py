@@ -10,6 +10,7 @@ import asyncio
 import base64
 import bisect
 import collections
+import contextlib
 import dataclasses
 import enum
 import hmac
@@ -195,6 +196,7 @@ class SchedulerConfig:
     bulk_image_budget_min: int = 4096
     l0_wait_target_ms: float = 50.0
     l2_queue_cap_units: int = 8192
+    bulk_rpc_limit: int = 8  # per gateway container, before submitting to the shared GPU
     slice_target_ms: float = 50.0  # bulk micro-batch wall time the budget is trimmed to
     classify_chunk_alerts: int = 16  # canonical pairs are all full length: bound one slice
     l1_starvation_ms: float = 500.0  # an L1 head this old goes ahead of L0 (once)
@@ -222,6 +224,14 @@ def scheduler_config_from_env(env):
             raise ValueError
     except ValueError:
         raise ValueError(f'{key} must be 64 or 128') from None
+
+    key = 'INFERENCE_BULK_RPC_LIMIT'
+    try:
+        config.bulk_rpc_limit = int(env.get(key, config.bulk_rpc_limit))
+        if not 1 <= config.bulk_rpc_limit <= 32:
+            raise ValueError
+    except ValueError:
+        raise ValueError(f'{key} must be an integer from 1 to 32') from None
     return config
 
 
@@ -249,7 +259,7 @@ class _Unit:
 
 @dataclasses.dataclass
 class Slice:
-    """One bounded unit of GPU work: a pooled embed micro-batch or a single scoring request."""
+    """One bounded unit of GPU work: a pooled embed micro-batch or a step of a scoring request."""
     lane: Lane
     kind: str  # 'embed' or 'score'
     key: object
@@ -268,9 +278,17 @@ class Slice:
         return [unit.payload for unit in self.units]
 
 
+@dataclasses.dataclass(frozen=True)
+class ScoreContinuation:
+    """Suspended scoring state, local to the GPU container."""
+    steps: object
+
+
 def _unit_images(unit):
     """PIL-like images a unit's payload owns: an image item, or the image of a joint item."""
     payload = unit.payload
+    if isinstance(payload, MultimodalScoreRequest):
+        return [image for _, image in payload.documents if image is not None]
     if isinstance(payload, dict):
         payload = payload.get('image')
     return [payload] if callable(getattr(payload, 'close', None)) else []
@@ -329,8 +347,8 @@ def _cost_class(modality):
 class PriorityScheduler:
     """Strict L0 > L1 > L2 dispatch over bounded slices; the GPU runs one slice at a time.
 
-    Slices are never preempted, so an L0 request waits at most for the slice in flight; the AIMD
-    throttle keeps bulk slices short enough that this stays near the L0 wait target.
+    Slices are never preempted. Scoring yields after a forward so waiting L0 encodes can run, and
+    the AIMD throttle sizes bulk slices against the L0 wait target.
     `next_slice`/`finish_slice` are synchronous and deterministic; `run` is the asyncio worker.
 
     With `prefetch` (an async callable taking a `Slice`), `run` overlaps CPU preprocessing with
@@ -393,7 +411,7 @@ class PriorityScheduler:
         return job.future
 
     def submit_score(self, lane, requests, tokens=1):
-        """Queue scoring requests, each its own slice; the future resolves to their results in order."""
+        """Queue scoring requests; the future resolves to their complete results in order."""
         lane = Lane(lane)
         job = self._new_job(lane, len(requests))
         now = self._clock()
@@ -401,6 +419,20 @@ class PriorityScheduler:
             self._queues[lane].append(_Unit(job, index, payload, tokens, None, now))
         self._wake.set()
         return job.future
+
+    def _resume_score(self, unit, continuation):
+        lane = unit.job.lane
+        unit.payload = continuation
+        queue = self._queues[lane]
+        if lane is Lane.L0:
+            # Let waiting encodes run before another forward. Keep the continuation ahead of
+            # fresh scores so only one request per lane retains its working KV cache on CUDA.
+            embeds = collections.deque(u for u in queue if u.key is not None)
+            embeds.append(unit)
+            embeds.extend(u for u in queue if u.key is None)
+            self._queues[lane] = embeds
+        else:
+            queue.appendleft(unit)
 
     # -- dispatch -----------------------------------------------------------------------------
 
@@ -553,8 +585,10 @@ class PriorityScheduler:
         """Account a slice that goes to the GPU now: its queue wait and the L0 AIMD signal."""
         lane = piece.lane
         wait_ms = max((self._clock() - unit.enqueued) * 1000.0 for unit in piece.units)
-        self._waits[lane].append(wait_ms)
-        if lane is Lane.L0 and (self._last_slice_lane is None or self._last_slice_lane is Lane.L2):
+        resumed = piece.kind == 'score' and isinstance(piece.units[0].payload, ScoreContinuation)
+        if not resumed:
+            self._waits[lane].append(wait_ms)
+        if not resumed and lane is Lane.L0 and (self._last_slice_lane is None or self._last_slice_lane is Lane.L2):
             self.aimd.observe(wait_ms)
         self._last_slice_lane = lane
 
@@ -573,6 +607,9 @@ class PriorityScheduler:
         for unit, result in zip(piece.units, results):
             job = unit.job
             if job.future.done():
+                continue
+            if piece.kind == 'score' and isinstance(result, ScoreContinuation):
+                self._resume_score(unit, result)
                 continue
             job.results[unit.index] = result
             job.remaining -= 1
@@ -601,10 +638,12 @@ class PriorityScheduler:
         try:
             while not self._closed:
                 held = self._held
-                if held is not None and all(unit.job.future.done() for unit in held.units):
-                    self._held = None  # every request of the held slice is gone: drop it
-                    _close_after(held.prefetch, held.units)
-                    continue
+                if held is not None:
+                    live = [unit for unit in held.units if not unit.job.future.done()]
+                    if not live or (len(live) < len(held.units) and held.prefetch.done()):
+                        # Prefetched features cover the original batch. Re-plan surviving units.
+                        self._requeue_held()
+                        continue
                 if held is not None and not held.prefetch.done() and self.held_runs_next(held):
                     # Held slice is next but still preprocessing: wait for that, or for new work.
                     await self._wait_for(held.prefetch)
@@ -651,7 +690,8 @@ class PriorityScheduler:
                 self.finish_slice(piece, results, self._clock() - started)
             # The GPU let go of these units; a held slice dispatched before its prefetch finished
             # is still read by the CPU thread, so the close then waits for that prefetch.
-            _close_after(piece.prefetch, piece.units)
+            if piece.kind == 'embed':
+                _close_after(piece.prefetch, piece.units)
         finally:
             if not execution.done():
                 execution.cancel()
@@ -1584,8 +1624,8 @@ class InferenceFrontend:
         """Score the pairs; when the request opts in (`aspect_verify`), the server allows it
         (MM_ASPECT_VERIFY on) and an entity aspect is present, verify the top ones.
 
-        Pass 2 goes through the same decode, prepare and scheduler path as pass 1, as a second L0
-        slice of the pass-1 top `top_k` with the entity query, the aspect instruction and a larger
+        Pass 2 goes through the same decode, prepare and scheduler path as pass 1, scoring the
+        pass-1 top `top_k` with the entity query, the aspect instruction and a larger
         image edge. It is best effort: when it fails for any reason, or when less of `budget_ms` is
         left than pass 1 took (the estimate of pass 2), the pass-1 margins are returned. Without the
         opt-in the result is the bare pass-1 margin list, exactly as before; with it, a
@@ -1605,24 +1645,29 @@ class InferenceFrontend:
             return MultimodalMargins(margins, MM_ASPECT_DISABLED)
         if entity is None:
             return MultimodalMargins(margins, MM_ASPECT_NO_ENTITY)
+        remaining = None
         if request.budget_ms is not None:
             elapsed = self._clock() - started
-            if request.budget_ms / 1000 - elapsed < elapsed:
+            remaining = request.budget_ms / 1000 - elapsed
+            if remaining < elapsed:
                 return MultimodalMargins(margins, MM_ASPECT_SKIPPED_BUDGET)
         verified = mm_aspect_top_indices(margins, aspect.top_k)
+        timeout = asyncio.timeout(remaining)
         try:
-            entity_margins = await self._score_multimodal(
-                entity, aspect.instruction, [request.documents[index] for index in verified],
-                max(request.max_image_edge, aspect.image_edge))
+            async with timeout:
+                entity_margins = await self._score_multimodal(
+                    entity, aspect.instruction, [request.documents[index] for index in verified],
+                    max(request.max_image_edge, aspect.image_edge))
             if entity_margins is None:
                 return MultimodalMargins(margins, MM_ASPECT_FAILED)
             combined = mm_aspect_margins(margins, verified, entity_margins, aspect.lam, aspect.theta)
         except Exception:  # noqa: BLE001 - pass 2 is best effort: the pass-1 margins still stand
-            return MultimodalMargins(margins, MM_ASPECT_FAILED)
+            status = MM_ASPECT_SKIPPED_BUDGET if timeout.expired() else MM_ASPECT_FAILED
+            return MultimodalMargins(margins, status)
         return MultimodalMargins(combined, MM_ASPECT_VERIFIED)
 
     async def _score_multimodal(self, query, instruction, documents, max_image_edge):
-        """Decode the documents' images concurrently on CPU, then score all pairs as ONE L0 slice.
+        """Decode the documents' images concurrently on CPU, then queue one L0 scoring job.
 
         The GPU thread runs the pairs in padded-token-bounded batches (at most 32 pairs, ~12 k tokens
         each) and closes the images once scored; an invalid image closes every decoded sibling.
@@ -1665,8 +1710,8 @@ class InferenceFrontend:
     async def classify(self, request):
         self._ensure_worker()
         pairs = classify_pairs(request)
-        # `article_first` pairs share one instruction + article prefix, so all alerts go in ONE
-        # scoring slice: the scorer builds that prefix's KV cache once instead of once per chunk,
+        # `article_first` pairs share one instruction + article prefix, so all alerts go in one
+        # scoring job: the scorer builds that prefix's KV cache once instead of once per chunk,
         # and the suffixes (one alert each) are short. Canonical pairs are all full length, so
         # they stay in bounded chunks. The article is shortened on the right to fit the window,
         # never the instruction or the alert; a request that cannot fit still returns None.
@@ -1729,29 +1774,76 @@ def from_wire(value):
     return value
 
 
-class ModalBackend:
-    """CPU-gateway adapter: exactly one remote GPU-class call per HTTP request."""
+async def _call_gpu(method, *args):
+    """Submit one GPU input, retaining its handle so a lost client can cancel the remote work."""
+    submission = asyncio.create_task(method.spawn.aio(*args))
+    try:
+        call = await asyncio.shield(submission)
+        return from_wire(await call.get.aio())
+    except asyncio.CancelledError:
+        # Even cancellation during submission needs the handle to cancel the remote input.
+        with contextlib.suppress(Exception):
+            call = await submission
+            await call.cancel.aio()
+        raise
 
-    def __init__(self, inference):
+
+class ModalBackend:
+    """CPU-gateway adapter: exactly one GPU-class input per admitted HTTP request."""
+
+    def __init__(self, inference, *, bulk_rpc_limit=SchedulerConfig.bulk_rpc_limit):
         self._inference = inference
+        self._bulk_rpc_limit = bulk_rpc_limit
+        self._bulk_in_flight = 0
 
     async def embed(self, items, lane):
-        return from_wire(await self._inference.embed.remote.aio(items, lane))
+        if lane != Lane.L2:
+            return await _call_gpu(self._inference.embed, items, lane)
+        if self._bulk_in_flight >= self._bulk_rpc_limit:
+            raise Overloaded(SchedulerConfig.retry_after_min_s)
+        self._bulk_in_flight += 1
+        try:
+            return await _call_gpu(self._inference.embed, items, lane)
+        finally:
+            self._bulk_in_flight -= 1
 
     async def rerank(self, request):
-        return from_wire(await self._inference.rerank.remote.aio(request))
+        return await _call_gpu(self._inference.rerank, request)
 
     async def classify(self, request):
-        return from_wire(await self._inference.classify.remote.aio(request))
+        return await _call_gpu(self._inference.classify, request)
 
     async def rerank_multimodal(self, request):
-        return from_wire(await self._inference.rerank_multimodal.remote.aio(request))
+        return await _call_gpu(self._inference.rerank_multimodal, request)
 
     async def metrics(self):
         return await self._inference.metrics.remote.aio()
 
 
 # --------------------------------------------------------------------------- ASGI boundary
+
+class _ClientDisconnected(Exception):
+    pass
+
+
+async def _until_disconnect(call, receive):
+    async def watch():
+        while (await receive())['type'] != 'http.disconnect':
+            pass
+
+    request = asyncio.create_task(call)
+    disconnect = asyncio.create_task(watch())
+    try:
+        done, _ = await asyncio.wait((request, disconnect), return_when=asyncio.FIRST_COMPLETED)
+        if request in done:
+            return request.result()
+        disconnect.result()
+        raise _ClientDisconnected
+    finally:
+        request.cancel()
+        disconnect.cancel()
+        await asyncio.gather(request, disconnect, return_exceptions=True)
+
 
 def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision,
                mm_reranker_model=None, mm_reranker_revision=None, mm_image_max_edge=None,
@@ -1894,7 +1986,7 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
 
         try:
             if embedding:
-                vectors = await backend.embed(request, int(lane))
+                vectors = await _until_disconnect(backend.embed(request, int(lane)), receive)
                 count = len(request)
                 if paired:
                     if len(vectors) != count or any(len(pair) != 2 for pair in vectors):
@@ -1903,15 +1995,17 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
                     count *= 2
                 result = emb.response_vectors(vectors, count, encoding_format)
             elif path == '/rerank':
-                margins = await backend.rerank(request)
+                margins = await _until_disconnect(backend.rerank(request), receive)
                 result = rr.response_ranks(margins, request) if margins is not None else None
             elif path == MM_RERANK_ROUTE:
-                margins = await backend.rerank_multimodal(request)
+                margins = await _until_disconnect(backend.rerank_multimodal(request), receive)
                 result = (mm_response_ranks(margins, request, getattr(margins, 'aspect_status', None))
                           if margins is not None else None)
             else:
-                margins = await backend.classify(request)
+                margins = await _until_disconnect(backend.classify(request), receive)
                 result = classify_response(margins, request, reranker_model) if margins is not None else None
+        except _ClientDisconnected:
+            return
         except Overloaded as exc:
             await error(429, 'rate_limited', extra=[(b'retry-after', str(exc.retry_after).encode())])
             return

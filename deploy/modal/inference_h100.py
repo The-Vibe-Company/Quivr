@@ -174,6 +174,7 @@ DEPLOY_ENV = {
     **{key: os.environ[key] for key in (
         'INFERENCE_SLICE_TARGET_MS',
         'INFERENCE_BULK_TEXT_MAX_ITEMS',
+        'INFERENCE_BULK_RPC_LIMIT',
         'MM_ASPECT_VERIFY',
         'MM_ASPECT_TOP_K',
         'MM_ASPECT_IMAGE_EDGE',
@@ -432,13 +433,19 @@ def _get_or_build_static_prefix_cache(cache_store, model, static_ids):
         cache_store.move_to_end(key)
         return cached
     ids_tensor = torch.tensor([list(static_ids)], dtype=torch.long, device='cuda')
-    out = model(input_ids=ids_tensor, use_cache=True, logits_to_keep=1)
+    try:
+        out = model(input_ids=ids_tensor, use_cache=True, logits_to_keep=1)
+    finally:
+        _clear_model_rope_deltas(model)
     base_cache = getattr(out, 'past_key_values', None)
     if base_cache is None or _cache_seq_length(base_cache) != len(static_ids):
+        yield
         return None
     cache_store[key] = base_cache
     while len(cache_store) > STATIC_PREFIX_CACHE_MAX:
         cache_store.popitem(last=False)
+    del out
+    yield
     return base_cache
 
 
@@ -467,7 +474,7 @@ def _build_prefix_cache_from_ids(model, cache_store, prefix_ids, static_ids=None
     try:
         if (static_ids and len(static_ids) <= prefix_len
                 and list(prefix_ids[:len(static_ids)]) == list(static_ids)):
-            static_cache = _get_or_build_static_prefix_cache(cache_store, model, static_ids)
+            static_cache = yield from _get_or_build_static_prefix_cache(cache_store, model, static_ids)
             _clear_model_rope_deltas(model)
             if static_cache is not None:
                 if len(static_ids) == prefix_len:
@@ -484,21 +491,28 @@ def _build_prefix_cache_from_ids(model, cache_store, prefix_ids, static_ids=None
                     out = model(input_ids=delta_ids, attention_mask=full_mask, position_ids=position_ids,
                                 past_key_values=seed_cache, use_cache=True, logits_to_keep=1)
                     extended = getattr(out, 'past_key_values', None)
+                    del out, seed_cache
+                    _clear_model_rope_deltas(model)
+                    yield
                     if extended is not None and _cache_seq_length(extended) == prefix_len:
                         return prefix_len, extended
     except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
         _clear_model_rope_deltas(model)
+        yield
     try:
         _clear_model_rope_deltas(model)
         ids_tensor = torch.tensor([list(prefix_ids)], dtype=torch.long, device='cuda')
         out = model(input_ids=ids_tensor, use_cache=True, logits_to_keep=1)
         _clear_model_rope_deltas(model)
         base_cache = getattr(out, 'past_key_values', None)
+        del out
+        yield
         if base_cache is None or _cache_seq_length(base_cache) != prefix_len:
             return 0, None
         return prefix_len, base_cache
     except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
         _clear_model_rope_deltas(model)
+        yield
         return 0, None
 
 
@@ -1148,8 +1162,18 @@ class Inference:
         with torch.inference_mode():
             if kind == 'embed':
                 return self._embed_slice(key[0], payloads, prepared)
-            return [self._mm_score(request) if isinstance(request, core.MultimodalScoreRequest)
-                    else self._score(request) for request in payloads]
+            request, = payloads
+            if isinstance(request, core.ScoreContinuation):
+                continuation = request
+            else:
+                steps = (self._mm_score(request) if isinstance(request, core.MultimodalScoreRequest)
+                         else self._score(request))
+                continuation = core.ScoreContinuation(steps)
+            try:
+                next(continuation.steps)
+            except StopIteration as done:
+                return [done.value]
+            return [continuation]
 
     def _mm_score_with_prefix(self, suffix_features, prefix_len, base_cache, count):
         import torch
@@ -1193,41 +1217,43 @@ class Inference:
         cache mismatch or failure falls back transparently to standard `use_cache=False` scoring.
         """
         from reranker_api import unsort_scores
-        try:
-            if self.mm_reranker is None:
-                raise RuntimeError('multimodal reranker is not loaded')
-            if request.prepared is None:
-                request = self._prepare_mm_request(request)
-            prepared = request.prepared
-            prefix_len = prepared['prefix_len'] if MM_PREFIX_CACHE_ENABLED else 0
-            base_cache = None
-            if MM_PREFIX_CACHE_ENABLED and prefix_len > 0:
-                mm_cache_store = getattr(self, '_mm_static_prefix_caches', None)
-                if mm_cache_store is None:
-                    mm_cache_store = self._mm_static_prefix_caches = collections.OrderedDict()
-                prefix_len, base_cache = _build_prefix_cache_from_ids(
-                    self.mm_reranker, mm_cache_store, prepared['prefix_ids'], prepared['static_ids'],
-                    multimodal=True)
-
-            batch_indices = []
-            batch_scores = []
-            for indices, features, suffix_features in prepared['batches']:
-                batch_indices.append(indices)
-                margins = None
-                if base_cache is not None and suffix_features is not None:
-                    try:
-                        margins = self._mm_score_with_prefix(suffix_features, prefix_len, base_cache, len(indices))
-                    except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
-                        margins = None
-                    if margins is None:
-                        base_cache = None
-                        _clear_model_rope_deltas(self.mm_reranker)
-                if margins is None:
-                    margins = self._mm_score_standard(features, len(indices))
-                batch_scores.append(margins)
-            return unsort_scores(batch_indices, batch_scores)
-        finally:
+        if self.mm_reranker is None:
             core.close_mm_images(request)
+            raise RuntimeError('multimodal reranker is not loaded')
+        if request.prepared is None:
+            request = self._prepare_mm_request(request)
+        prepared = request.prepared
+        prefix_len = prepared['prefix_len'] if MM_PREFIX_CACHE_ENABLED else 0
+        base_cache = None
+        if prefix_len > 0:
+            mm_cache_store = getattr(self, '_mm_static_prefix_caches', None)
+            if mm_cache_store is None:
+                mm_cache_store = self._mm_static_prefix_caches = collections.OrderedDict()
+            prefix_len, base_cache = yield from _build_prefix_cache_from_ids(
+                self.mm_reranker, mm_cache_store, prepared['prefix_ids'], prepared['static_ids'],
+                multimodal=True)
+
+        batch_indices = []
+        batch_scores = []
+        for indices, features, suffix_features in prepared['batches']:
+            if batch_indices:
+                yield
+            batch_indices.append(indices)
+            margins = None
+            if base_cache is not None and suffix_features is not None:
+                try:
+                    margins = self._mm_score_with_prefix(suffix_features, prefix_len, base_cache, len(indices))
+                except (RuntimeError, ValueError, TypeError, IndexError, KeyError, AttributeError):
+                    margins = None
+                finally:
+                    _clear_model_rope_deltas(self.mm_reranker)
+                if margins is None:
+                    base_cache = None
+                    yield
+            if margins is None:
+                margins = self._mm_score_standard(features, len(indices))
+            batch_scores.append(margins)
+        return unsort_scores(batch_indices, batch_scores)
 
     def _embed_paired_slice(self, payloads, prepared):
         import numpy as np
@@ -1436,6 +1462,8 @@ class Inference:
             batch_scores = []
             packed_ok = True
             for indices, batch_inputs, packed_batch in packed_batches:
+                if batch_indices:
+                    yield
                 batch_indices.append(indices)
                 logits = None
                 if packed_ok:
@@ -1446,20 +1474,24 @@ class Inference:
                         logits = None
                     if logits is None:
                         packed_ok = False
+                        yield
                 if logits is None:
                     logits = self._score_standard(batch_inputs, model=model, label_ids=label_ids, pad_fn=pad_fn)
                 batch_scores.append([logit_margin(row) for row in logits.float().tolist()])
+                del logits
             return unsort_scores(batch_indices, batch_scores)
 
         prefix_len = prepared['prefix_len']
         base_cache = None
         if prefix_len > 0:
-            prefix_len, base_cache = _build_prefix_cache_from_ids(
+            prefix_len, base_cache = yield from _build_prefix_cache_from_ids(
                 model, cache_store, prepared['prefix_ids'], prepared['static_ids'])
 
         batch_indices = []
         batch_scores = []
         for indices, batch_inputs, suffix_batch, standard_batch in prepared['batches']:
+            if batch_indices:
+                yield
             batch_indices.append(indices)
             logits = None
             if base_cache is not None:
@@ -1471,10 +1503,12 @@ class Inference:
                     logits = None
                 if logits is None:
                     base_cache = None
+                    yield
             if logits is None:
                 logits = self._score_standard(batch_inputs, prepared_batch=standard_batch,
                                               model=model, label_ids=label_ids, pad_fn=pad_fn)
             batch_scores.append([logit_margin(row) for row in logits.float().tolist()])
+            del logits
         return unsort_scores(batch_indices, batch_scores)
 
     def _score(self, request):
@@ -1497,15 +1531,16 @@ class Inference:
             funnel_tok = getattr(self, 'funnel_tokenizer', None) or self.tokenizer
             funnel_label_ids = getattr(self, 'funnel_label_ids', None) or self.label_ids
             pad_funnel = lambda batch: self._pad_score_inputs(batch, tokenizer=funnel_tok)  # noqa: E731
-            stage1_margins = self._score_prepared(
+            stage1_margins = yield from self._score_prepared(
                 prepared['stage1'], model=funnel_model, cache_store=funnel_cache_store,
                 label_ids=funnel_label_ids, pad_fn=pad_funnel)
+            yield
             kept_indices, dropped_indices = funnel.select_funnel_candidates(
                 stage1_margins, RERANKER_FUNNEL.keep, RERANKER_FUNNEL.protect)
             kept_inputs = [prepared['inputs'][idx] for idx in kept_indices]
             stage2_plan = self._build_score_plan(
                 kept_inputs, static_ids=prepared['static_ids'], pad_fn=self._pad_score_inputs)
-            kept_margins = self._score_prepared(
+            kept_margins = yield from self._score_prepared(
                 stage2_plan, model=self.reranker, cache_store=cache_store,
                 label_ids=self.label_ids, pad_fn=self._pad_score_inputs)
             merged = funnel.merge_funnel_margins(stage1_margins, kept_indices, kept_margins, dropped_indices)
@@ -1513,7 +1548,7 @@ class Inference:
                 funnel_metrics.record_funnel(len(kept_indices), len(dropped_indices))
             return merged
 
-        margins = self._score_prepared(
+        margins = yield from self._score_prepared(
             prepared, model=self.reranker, cache_store=cache_store,
             label_ids=self.label_ids, pad_fn=self._pad_score_inputs)
         if RERANKER_FUNNEL is not None and funnel_model is not None and request.elastic is None and funnel_metrics is not None:
@@ -1557,7 +1592,8 @@ web_image = _local_files(modal.Image.debian_slim(python_version='3.12')).env(DEP
 @modal.concurrent(max_inputs=64)
 @modal.asgi_app()
 def web():
-    return core.create_app(os.environ['INFERENCE_API_KEY'], core.ModalBackend(Inference()),
+    return core.create_app(os.environ['INFERENCE_API_KEY'],
+                           core.ModalBackend(Inference(), bulk_rpc_limit=SCHEDULER_CONFIG.bulk_rpc_limit),
                            embedder_revision=EMBEDDER[1], reranker_model=RERANKER_MODEL,
                            reranker_revision=RERANKER_REVISION,
                            mm_reranker_model=MM_RERANKER_MODEL if MM_RERANKER_ENABLED else None,

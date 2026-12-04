@@ -29,6 +29,7 @@ from test_inference_h100 import (  # noqa: E402
     FakeDynamicLayer,
     MiniTensor,
     fake_torch_module,
+    finish_score,
     load_entrypoint,
 )
 
@@ -428,7 +429,13 @@ class RouteTest(unittest.IsolatedAsyncioTestCase):
         messages = []
         payload = json.dumps(body).encode() if body is not None else b''
 
+        body_received = False
+
         async def receive():
+            nonlocal body_received
+            if body_received:
+                await asyncio.Future()  # connected until the response
+            body_received = True
             return {'type': 'http.request', 'body': payload, 'more_body': False}
 
         async def send(message):
@@ -618,7 +625,7 @@ class GpuScoreTest(unittest.TestCase):
         inference, calls = self.make(yes)
         images = [FakeImage() if i % 2 == 0 else None for i in range(30)]
         request = core.MultimodalScoreRequest('storm', 'judge', tuple((f'caption {i}', images[i]) for i in range(30)))
-        margins = inference._mm_score(request)
+        margins = finish_score(inference._mm_score(request))
         # Pairs are batched by length, so the fake logits come back in planned order; recompute expected.
         (call,) = calls['model']
         self.assertEqual((call['use_cache'], call['logits_to_keep']), (False, 1))
@@ -637,7 +644,7 @@ class GpuScoreTest(unittest.TestCase):
         inference, calls = self.make([0.0] * count)
         texts = [('x' * 8000 if i % 3 == 0 else 'short') for i in range(count)]
         request = core.MultimodalScoreRequest('q', 'i', tuple((t, FakeImage()) for t in texts))
-        margins = inference._mm_score(request)
+        margins = finish_score(inference._mm_score(request))
         self.assertGreater(len(calls['model']), 1)
         for proc in calls['processor']:
             self.assertLessEqual(len(proc['text']), core.MM_MAX_BATCH_SIZE)
@@ -649,7 +656,7 @@ class GpuScoreTest(unittest.TestCase):
         inference.mm_reranker = inference.mm_processor = None
         image = FakeImage()
         with self.assertRaises(RuntimeError):
-            inference._mm_score(core.MultimodalScoreRequest('q', 'i', (('t', image),)))
+            finish_score(inference._mm_score(core.MultimodalScoreRequest('q', 'i', (('t', image),))))
         self.assertTrue(image.closed)
 
 
@@ -971,7 +978,7 @@ class VlmPrefixCacheTest(unittest.TestCase):
             inference.mm_reranker.calls.clear()
 
             # Score via _mm_score (with shared text-prefix KV cache + 3D M-RoPE + static cache).
-            got1 = inference._mm_score(req1)
+            got1 = finish_score(inference._mm_score(req1))
             for a, b in zip(got1, ref1):
                 self.assertAlmostEqual(a, b, places=8)
             # Identical-resolution photos with different pixels MUST get distinct scores!
@@ -999,7 +1006,7 @@ class VlmPrefixCacheTest(unittest.TestCase):
             ref2 = inference._mm_score_standard(raw_feats2, len(docs2))
             inference.mm_reranker.calls.clear()
 
-            got2 = inference._mm_score(req2)
+            got2 = finish_score(inference._mm_score(req2))
             for a, b in zip(got2, ref2):
                 self.assertAlmostEqual(a, b, places=8)
             # Static prefix hit: ONLY query delta + suffix batch (both have has_past=True).
@@ -1027,8 +1034,8 @@ class VlmPrefixCacheTest(unittest.TestCase):
             # 1. Runtime error during cached suffix forward falls back to standard use_cache=False.
             inference.mm_reranker.calls.clear()
             inference.mm_reranker.fail_on_past = True
-            got_err = inference._mm_score(core.MultimodalScoreRequest(
-                'storm', 'judge', (('cap a', tagged_image(1.5)), ('cap b', tagged_image(4.5)))))
+            got_err = finish_score(inference._mm_score(core.MultimodalScoreRequest(
+                'storm', 'judge', (('cap a', tagged_image(1.5)), ('cap b', tagged_image(4.5))))))
             for a, b in zip(got_err, ref):
                 self.assertAlmostEqual(a, b, places=8)
             self.assertFalse(inference.mm_reranker.calls[-1]['use_cache'])
@@ -1416,6 +1423,40 @@ class AspectFrontendTest(unittest.IsolatedAsyncioTestCase):
                 await task
         finally:
             frontend.close()
+
+    async def test_expired_pass2_returns_pass1_and_drops_the_next_forward(self):
+        loop = asyncio.get_running_loop()
+        base = loop.time()
+        elapsed = 0.0
+        queries = []
+        entity = core.mm_entity_query(self.ENTITY)
+
+        async def execute(piece):
+            nonlocal elapsed
+            (score,) = piece.payloads
+            queries.append(score.query)
+            if score.query != entity:
+                return [[2.0]]
+            elapsed = 0.021  # pass 2 crosses the budget while its first forward is in flight
+            advance = asyncio.Event()
+            loop.call_soon(advance.set)
+            await advance.wait()
+            return [core.ScoreContinuation(iter(()))]
+
+        clock = lambda: base + elapsed  # noqa: E731
+        frontend = core.InferenceFrontend(execute, clock=clock, mm_aspect=core.MultimodalAspectConfig(verify=True))
+        try:
+            with patch.object(loop, 'time', clock):
+                margins = await frontend.rerank_multimodal(core.MultimodalRerankRequest(
+                    'portrait', None, (core.MultimodalDocument('doc0', None),),
+                    aspects=self.ENTITY, aspect_verify=True, budget_ms=20))
+                # Flush a scheduler iteration and prove it still serves later work.
+                self.assertEqual(await frontend.rerank_multimodal(core.MultimodalRerankRequest(
+                    'later', None, (core.MultimodalDocument('doc1', None),))), [2.0])
+        finally:
+            frontend.close()
+        self.assertEqual((margins, margins.aspect_status), ([2.0], 'skipped_budget'))
+        self.assertEqual(queries, ['portrait', entity, 'later'])
 
 
 class AspectRouteTest(RouteTest):
