@@ -18,8 +18,22 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 import urllib.request
 
-NETWORK = re.compile(r'ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|connection (?:reset|timed out|refused)|temporary failure in name resolution|TLS handshake timeout|(?:Get|Post|Head) "?https?://[^\n]+(?:unexpected EOF|i/o timeout)|HTTP(?:Error:|/\S*\s+| error\s+)(?:408|429|500|502|503|504)|(?:408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout)', re.I)
-NON_NETWORK = re.compile(r'(?:^|\n)(?:#\s+\S+|[^\s:]+\.(?:go|c|h)(?::\d+){1,2}:)|EINTEGRITY|(?:hash(?:es)?|checksum) (?:do not match|mismatch)|SECURITY ERROR|Failed building wheel|Could not find a version that satisfies|No matching distribution found', re.I)
+NETWORK = re.compile(
+    r'ECONNRESET|ETIMEDOUT|EAI_AGAIN|ECONNREFUSED|ENETUNREACH|connection (?:reset|timed out|refused)'
+    r'|temporary failure in name resolution|TLS handshake timeout'
+    r'|(?:Get|Post|Head) "?https?://[^\n]+(?:unexpected EOF|i/o timeout)'
+    r'|HTTP(?:Error:\s*|/\S*\s+| error\s+)(?:408|429|500|502|503|504)\b'
+    r'|408 Request Timeout|429 Too Many Requests|500 Internal Server Error|502 Bad Gateway'
+    r'|503 Service Unavailable|504 Gateway Timeout',
+    re.I,
+)
+NON_NETWORK = re.compile(
+    r'(?:^|\n)(?:#\s+\S+|[^\s:]+\.(?:go|c|h)(?::\d+){1,2}:)'
+    r'|EINTEGRITY|(?:hash(?:es)?|checksum) (?:do not match|mismatch)|SECURITY ERROR'
+    r'|Failed building wheel|Could not find a version that satisfies|No matching distribution found'
+    r'|401 Unauthorized|403 Forbidden|404 Not Found|410 Gone',
+    re.I,
+)
 HTTP_TRANSIENT = {408, 429, 500, 502, 503, 504}
 TRANSIENT_ERRNOS = {errno.ECONNRESET, errno.ETIMEDOUT, errno.ECONNREFUSED, errno.ENETUNREACH, socket.EAI_AGAIN}
 MAX_RETRY_DELAY = 60

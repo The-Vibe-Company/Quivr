@@ -17,21 +17,25 @@ class PrepareTokenizerTests(unittest.TestCase):
     def test_throttled_fetch_retries_after_header_and_offline_rejects_corruption(self):
         data = b'core tokenizer'
         digest = hashlib.sha256(data).hexdigest()
-        url = 'https://huggingface.co/example/model/resolve/' + 'a' * 40 + '/tokenizer.json'
-        with tempfile.TemporaryDirectory() as tmp:
-            target = pathlib.Path(tmp) / 'tokenizer.json'
+        profile = {**prepare_tokenizer.PROFILE, 'tokenizer_sha256': digest}
+        url = f"https://huggingface.co/{profile['model_repository']}/resolve/{profile['model_revision']}/tokenizer.json"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch.object(prepare_tokenizer, 'ROOT', pathlib.Path(tmp)), \
+                mock.patch.object(prepare_tokenizer, 'PROFILE', profile), \
+                mock.patch.object(prepare_tokenizer, 'prepare_runtime', return_value='/fixture/python'):
+            target = pathlib.Path(tmp) / '.scratch/tokenizer/tokenizer.json'
             throttled = HTTPError(url, 429, 'Too Many Requests', {'Retry-After': '3'}, None)
             with mock.patch('urllib.request.urlopen', side_effect=[throttled, io.BytesIO(data)]) as request, \
                     mock.patch('time.sleep') as wait:
-                prepare_tokenizer.prepare_asset('example/model', 'a' * 40, digest, target, limit=64)
+                self.assertEqual(prepare_tokenizer.prepare()['model'], str(target))
                 self.assertEqual(request.call_count, 2)
                 wait.assert_called_once_with(3)
             self.assertEqual(target.read_bytes(), data)
             with mock.patch('urllib.request.urlopen', side_effect=AssertionError('offline fetch')):
-                prepare_tokenizer.prepare_asset('example/model', 'a' * 40, digest, target, limit=64, offline=True)
+                prepare_tokenizer.prepare(offline=True)
                 target.write_bytes(b'corrupt')
                 with self.assertRaisesRegex(RuntimeError, 'invalid cached tokenizer'):
-                    prepare_tokenizer.prepare_asset('example/model', 'a' * 40, digest, target, limit=64, offline=True)
+                    prepare_tokenizer.prepare(offline=True)
 
     def test_missing_asset_is_not_retried(self):
         with tempfile.TemporaryDirectory() as tmp:

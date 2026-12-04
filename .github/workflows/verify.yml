@@ -419,7 +419,7 @@ jobs:
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       with:
-        ref: ${{ needs.paths-filter.outputs.ref }}
+        ref: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
         persist-credentials: false
     - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
       with:
@@ -427,11 +427,13 @@ jobs:
         cache: false
     - run: echo "GOMODCACHE=$RUNNER_TEMP/release-go" >> "$GITHUB_ENV"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
       id: go-cache
       with:
         path: ${{ runner.temp }}/release-go/cache/download
         key: release-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'deploy/plugins/go.*', 'plugins/*/go.*', 'sdks/go/go.*', 'tests/fakes/go.*') }}
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
       id: tokenizer-cache
       with:
         path: ${{ runner.temp }}/release-inputs/tokenizers
@@ -449,11 +451,13 @@ jobs:
         time bash scripts/prepare_release_go.sh
         time python3 scripts/prepare_tokenizer.py --prefetch "$RUNNER_TEMP/release-inputs/tokenizers"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
       if: steps.go-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
       with:
         path: ${{ runner.temp }}/release-go/cache/download
         key: ${{ steps.go-cache.outputs.cache-primary-key }}
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
       if: steps.tokenizer-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
       with:
         path: ${{ runner.temp }}/release-inputs/tokenizers
