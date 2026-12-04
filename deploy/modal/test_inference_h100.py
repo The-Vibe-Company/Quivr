@@ -13,7 +13,7 @@ import struct
 import sys
 import types
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 HERE = pathlib.Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
@@ -68,6 +68,10 @@ def finish_score(steps):
             return done.value
 
 
+class ModalInvalidError(Exception):
+    pass
+
+
 def load_entrypoint(env=None, *, supports_routing=True):
     """Import inference_h100.py with an in-memory Modal recorder; never launches compute."""
     recorded = {'cls': [], 'function': [], 'concurrent': [], 'method': []}
@@ -107,6 +111,7 @@ def load_entrypoint(env=None, *, supports_routing=True):
         return lambda fn: (recorded['method'].append(fn.__name__) or fn)
 
     fake_modal = types.ModuleType('modal')
+    fake_modal.exception = types.SimpleNamespace(InvalidError=ModalInvalidError)
     fake_modal.App = FakeApp if supports_routing else LegacyApp
     fake_modal.Cron = lambda expression: expression
     fake_modal.Image = types.SimpleNamespace(debian_slim=lambda **kwargs: FakeImage())
@@ -773,11 +778,12 @@ class FakeBackend:
 
 class AppTestCase(unittest.IsolatedAsyncioTestCase):
     async def call(self, path, body=None, *, method='POST', backend=None, token=f'Bearer {TOKEN}', raw=None,
-                   headers=(), paired_embeddings=False, prioritize_search=False, **app_options):
-        backend = backend or FakeBackend()
-        app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev',
-                              paired_embeddings=paired_embeddings, prioritize_search=prioritize_search,
-                              **app_options)
+                   headers=(), paired_embeddings=False, prioritize_search=False, app=None, **app_options):
+        if app is None:
+            backend = backend or FakeBackend()
+            app = core.create_app(TOKEN, backend, reranker_model=RERANKER, reranker_revision='rev',
+                                  paired_embeddings=paired_embeddings, prioritize_search=prioritize_search,
+                                  **app_options)
         messages = []
         payload = json.dumps(body).encode() if raw is None else raw
 
@@ -951,10 +957,6 @@ class EmbeddingsRouteTest(AppTestCase):
         self.assertEqual(status, 429)
         self.assertEqual(headers[b'retry-after'], b'7')
         self.assertEqual(body['error']['code'], 'rate_limited')
-        status, body, _, _ = await self.json_call('/v1/embeddings', self.body,
-                                                  backend=FakeBackend(error=RuntimeError('secret input')))
-        self.assertEqual((status, body['error']['code']), (503, 'encoding_failed'))
-        self.assertNotIn('secret', json.dumps(body))
         status, body, _, _ = await self.json_call('/v1/embeddings', self.body,
                                                   backend=FakeBackend(error=emb.InvalidRequest('input')))
         self.assertEqual((status, body['error']['param']), (400, 'input'))
@@ -1256,6 +1258,42 @@ class MetricsTest(AppTestCase):
 
 
 class GatewayTest(AppTestCase):
+    async def test_unexpected_503_logs_only_route_code_and_exception_class(self):
+        for path, method, payload, code in (
+            ('/v1/embeddings', 'POST', {'model': emb.MODEL, 'input': ['private text']}, 'encoding_failed'),
+            ('/metrics', 'GET', None, 'metrics_unavailable'),
+        ):
+            with self.subTest(path=path):
+                error = RuntimeError('private text')
+                backend = FakeBackend(error=error)
+                backend.metrics = AsyncMock(side_effect=error)
+                with self.assertLogs(core.__name__, level='ERROR') as logs:
+                    status, body, _, _ = await self.json_call(path, payload, method=method, backend=backend)
+                self.assertEqual((status, body['error']['code']), (503, code))
+                self.assertNotIn('private text', json.dumps(body))
+                self.assertEqual([record.getMessage() for record in logs.records],
+                                 [f'route={path} code={code} exception=RuntimeError'])
+                self.assertIsNone(logs.records[0].exc_info)
+
+    async def test_input_plane_uses_remote_for_every_request(self):
+        for region, spawn_attempts in (('eu-west', 0), ('', 1)):
+            with self.subTest(region=region):
+                module, _ = load_entrypoint({'INFERENCE_ROUTING_REGION': region})
+                spawn = AsyncMock(side_effect=ModalInvalidError(
+                    'Calling .spawn() on functions deployed to an input plane is not yet supported.'))
+                remote = AsyncMock(return_value=[unit_vector(0)])
+                inference = types.SimpleNamespace(embed=types.SimpleNamespace(
+                    spawn=types.SimpleNamespace(aio=spawn), remote=types.SimpleNamespace(aio=remote)))
+                with (patch.object(module, 'Inference', return_value=inference),
+                      patch.dict(os.environ, {'INFERENCE_API_KEY': TOKEN})):
+                    app = module.web()
+                body = {'model': emb.MODEL, 'input': ['sample']}
+                for _ in range(2):
+                    status, response, _, _ = await self.json_call('/v1/embeddings', body, app=app)
+                    self.assertEqual(status, 200, response)
+                self.assertEqual(spawn.await_count, spawn_attempts)
+                self.assertEqual(remote.await_count, 2)
+
     async def test_authentication_precedes_everything(self):
         for path in ('/health', '/metrics', '/v1/embeddings', '/rerank', '/v1/classify', '/nope'):
             for token in (None, '', 'Bearer wrong', 'Basic placeholder-token'):

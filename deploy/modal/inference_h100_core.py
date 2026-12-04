@@ -16,12 +16,15 @@ import enum
 import hmac
 import io
 import json
+import logging
 import math
 import os
 import time
 
 import embedding_api as emb
 import reranker_api as rr
+
+logger = logging.getLogger(__name__)
 
 # --------------------------------------------------------------------------- deploy-time guard
 
@@ -1774,59 +1777,72 @@ def from_wire(value):
     return value
 
 
-async def _call_gpu(method, *args):
-    """Submit one GPU input, retaining its handle so a lost client can cancel the remote work."""
-    def consume_submission_error(done):
-        if not done.cancelled():
-            done.exception()
-
-    submission = asyncio.create_task(method.spawn.aio(*args))
-    try:
-        call = await asyncio.shield(submission)
-        return from_wire(await call.get.aio())
-    except asyncio.CancelledError:
-        # Even cancellation during submission needs the handle to cancel the remote input.
-        # Bound cleanup so an unavailable RPC cannot hold a bulk slot. Without a handle the
-        # gateway can only stop its submission attempt; the platform input timeout is the fallback.
-        try:
-            with contextlib.suppress(Exception):
-                async with asyncio.timeout(2):
-                    call = await asyncio.shield(submission)
-                    await call.cancel.aio()
-        finally:
-            # A late transport failure must be retrieved even after the cleanup window closes.
-            submission.add_done_callback(consume_submission_error)
-            submission.cancel()
-        raise
-
-
 class ModalBackend:
     """CPU-gateway adapter: exactly one GPU-class input per admitted HTTP request."""
 
-    def __init__(self, inference, *, bulk_rpc_limit=SchedulerConfig.bulk_rpc_limit):
+    def __init__(self, inference, *, bulk_rpc_limit=SchedulerConfig.bulk_rpc_limit,
+                 routing_region=None, spawn_invalid_error=()):
         self._inference = inference
         self._bulk_rpc_limit = bulk_rpc_limit
         self._bulk_in_flight = 0
+        self._use_remote = bool(routing_region)
+        self._spawn_invalid_error = spawn_invalid_error
+
+    async def _call_gpu(self, method, *args):
+        if self._use_remote:
+            return from_wire(await method.remote.aio(*args))
+
+        def consume_submission_error(done):
+            if not done.cancelled():
+                done.exception()
+
+        submission = asyncio.create_task(method.spawn.aio(*args))
+        try:
+            try:
+                call = await asyncio.shield(submission)
+            except self._spawn_invalid_error as exc:
+                # Modal rejects spawn before admitting the input on regional input planes.
+                if 'Calling .spawn() on functions deployed to an input plane' not in str(exc):
+                    raise
+                self._use_remote = True
+            else:
+                return from_wire(await call.get.aio())
+        except asyncio.CancelledError:
+            # Even cancellation during submission needs the handle to cancel the remote input.
+            # Bound cleanup so an unavailable RPC cannot hold a bulk slot. Without a handle the
+            # gateway can only stop its submission attempt; the platform input timeout is the fallback.
+            try:
+                with contextlib.suppress(Exception):
+                    async with asyncio.timeout(2):
+                        call = await asyncio.shield(submission)
+                        await call.cancel.aio()
+            finally:
+                # Retrieve a late transport failure even after the cleanup window closes.
+                submission.add_done_callback(consume_submission_error)
+                submission.cancel()
+            raise
+
+        return from_wire(await method.remote.aio(*args))
 
     async def embed(self, items, lane):
         if lane != Lane.L2:
-            return await _call_gpu(self._inference.embed, items, lane)
+            return await self._call_gpu(self._inference.embed, items, lane)
         if self._bulk_in_flight >= self._bulk_rpc_limit:
             raise Overloaded(SchedulerConfig.retry_after_min_s)
         self._bulk_in_flight += 1
         try:
-            return await _call_gpu(self._inference.embed, items, lane)
+            return await self._call_gpu(self._inference.embed, items, lane)
         finally:
             self._bulk_in_flight -= 1
 
     async def rerank(self, request):
-        return await _call_gpu(self._inference.rerank, request)
+        return await self._call_gpu(self._inference.rerank, request)
 
     async def classify(self, request):
-        return await _call_gpu(self._inference.classify, request)
+        return await self._call_gpu(self._inference.classify, request)
 
     async def rerank_multimodal(self, request):
-        return await _call_gpu(self._inference.rerank_multimodal, request)
+        return await self._call_gpu(self._inference.rerank_multimodal, request)
 
     async def metrics(self):
         return await self._inference.metrics.remote.aio()
@@ -1932,11 +1948,16 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
         if path == MM_RERANK_ROUTE and mm_reranker_model is None:
             await error(503, 'multimodal_reranker_disabled')
             return
+        async def unexpected_error(code, exc):
+            # Dependency exception messages can contain request inputs.
+            logger.error('route=%s code=%s exception=%s', path, code, type(exc).__name__)
+            await error(503, code)
+
         if path == '/metrics':
             try:
                 text = await backend.metrics()
-            except Exception:
-                await error(503, 'metrics_unavailable')
+            except Exception as exc:
+                await unexpected_error('metrics_unavailable', exc)
                 return
             await respond(200, text.encode(), METRICS_CONTENT_TYPE)
             return
@@ -2024,12 +2045,11 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
         except emb.InvalidRequest as exc:
             await error(400, 'invalid_request', exc.param)
             return
-        except Exception:
-            # Dependency errors may contain inputs; never return or log their payloads.
+        except Exception as exc:
             code = 'encoding_failed' if embedding else {
                 '/rerank': 'reranking_failed', MM_RERANK_ROUTE: 'reranking_failed',
             }.get(path, 'classification_failed')
-            await error(503, code)
+            await unexpected_error(code, exc)
             return
         if result is None:
             param = {'/v1/embeddings-paired': 'input', '/rerank': 'texts',

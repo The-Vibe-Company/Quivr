@@ -1623,8 +1623,10 @@ web_image = _local_files(modal.Image.debian_slim(python_version='3.12')).env(DEP
 @modal.concurrent(max_inputs=64)
 @modal.asgi_app()
 def web():
-    return core.create_app(os.environ['INFERENCE_API_KEY'],
-                           core.ModalBackend(Inference(), bulk_rpc_limit=SCHEDULER_CONFIG.bulk_rpc_limit),
+    backend = core.ModalBackend(Inference(), bulk_rpc_limit=SCHEDULER_CONFIG.bulk_rpc_limit,
+                                routing_region=PLACEMENT.get('routing_region'),
+                                spawn_invalid_error=modal.exception.InvalidError)
+    return core.create_app(os.environ['INFERENCE_API_KEY'], backend,
                            embedder_revision=EMBEDDER[1], reranker_model=RERANKER_MODEL,
                            reranker_revision=RERANKER_REVISION,
                            mm_reranker_model=MM_RERANKER_MODEL if MM_RERANKER_ENABLED else None,
