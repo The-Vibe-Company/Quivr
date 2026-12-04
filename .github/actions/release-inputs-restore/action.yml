@@ -1,0 +1,28 @@
+name: Restore release build inputs
+description: Extract the verified Go module proxy and pinned tokenizer assets
+inputs:
+  artifact-id:
+    description: Immutable artifact ID from the release inputs producer
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Require the producer's artifact ID
+      shell: bash
+      env:
+        ARTIFACT_ID: ${{ inputs.artifact-id }}
+      run: |
+        if [[ ! "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]; then
+          echo "::error::Missing release inputs artifact ID. Rerun all jobs to regenerate the bundle."
+          exit 1
+        fi
+    - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+      with:
+        artifact-ids: ${{ inputs.artifact-id }}
+        path: ${{ runner.temp }}
+        digest-mismatch: error
+    - shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/release-inputs"
+        tar --zstd -xf "$RUNNER_TEMP/release-inputs.tar.zst" -C "$RUNNER_TEMP/release-inputs"
+        rm "$RUNNER_TEMP/release-inputs.tar.zst"

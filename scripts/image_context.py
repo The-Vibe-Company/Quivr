@@ -56,8 +56,9 @@ CONNECTOR_STAGE = 'connectors'
 
 
 def build_stage_copies(text):
-    """Return (source, destination) pairs copied by the first stage from the build context."""
-    return stage_copies(text)
+    """Return the engine stage's copies, falling back to the first stage for older Dockerfiles."""
+    copies = stage_copies(text, 'build')
+    return copies if copies is not None else stage_copies(text)
 
 
 def stage_copies(text, name=None):

@@ -133,7 +133,7 @@ def check(args):
         docker('rm', '--force', container)
     if args.plugin == 'multimodal-embed':
         profile = json.loads((ROOT / 'plugins/core-ingest/profile.json').read_text())
-        model = ROOT / '.scratch/tokenizer/tokenizer.json'
+        model = args.tokenizer.resolve()
         if not model.is_file() or hashlib.sha256(model.read_bytes()).hexdigest() != profile['tokenizer_sha256']:
             raise RuntimeError('prepare the pinned E5 tokenizer before hosted image smoke: python3 scripts/prepare_tokenizer.py')
         mounts = [(model, '/smoke/tokenizer.json'),
@@ -155,6 +155,7 @@ if __name__ == '__main__':
     parser.add_argument('--plugin', default='')
     parser.add_argument('--plugin-id', default='')
     parser.add_argument('--component', default='')
+    parser.add_argument('--tokenizer', type=pathlib.Path, default=ROOT / '.scratch/tokenizer/tokenizer.json')
     parser.add_argument('--version', required=True)
     parser.add_argument('--revision', required=True)
     check(parser.parse_args())

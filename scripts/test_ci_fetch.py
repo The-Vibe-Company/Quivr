@@ -1,13 +1,38 @@
 """Only a failed download may be attempted once more; tests never enter this wrapper."""
 import os
 from pathlib import Path
+import ssl
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+from urllib.error import URLError
+
+import ci_fetch
 
 
 class Fetch(unittest.TestCase):
+    def test_tls_eof_retries_but_certificate_failure_stays_fatal(self):
+        url = 'https://example.invalid/tokenizer.json'
+        for error in (ssl.SSLEOFError(8, 'unexpected EOF'), URLError(ssl.SSLEOFError(8, 'unexpected EOF'))):
+            with self.subTest(error=type(error)), \
+                    mock.patch('urllib.request.urlopen', side_effect=[error, mock.mock_open(read_data=b'tokenizer')()]) as request, \
+                    mock.patch('time.sleep') as delay:
+                self.assertEqual(ci_fetch.fetch_url(url, 32), b'tokenizer')
+                self.assertEqual(request.call_count, 2)
+                delay.assert_called_once()
+        certificate_error = ssl.SSLCertVerificationError(1, 'invalid certificate')
+        for error in (certificate_error, URLError(certificate_error)):
+            with self.subTest(error=type(error)), \
+                    mock.patch('urllib.request.urlopen', side_effect=error) as request, \
+                    mock.patch('time.sleep') as delay:
+                with self.assertRaises(type(error)) as raised:
+                    ci_fetch.fetch_url(url, 32)
+                self.assertIs(raised.exception, error)
+                request.assert_called_once()
+                delay.assert_not_called()
+
     def test_cli_retries_network_failures_once_and_refuses_tests(self):
         script = Path(__file__).with_name('ci_fetch.py')
         with tempfile.TemporaryDirectory() as directory:

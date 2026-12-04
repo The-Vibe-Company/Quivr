@@ -16,6 +16,10 @@ name: Text foundation
         type: string
         required: false
         default: ''
+    outputs:
+      release-inputs-id:
+        description: Immutable prefetch bundle from the verified revision
+        value: ${{ jobs.release-inputs.outputs.artifact-id }}
 concurrency:
   group: verify-${{ github.event.pull_request.number || inputs.ref || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -33,6 +37,7 @@ jobs:
       images: ${{ steps.select.outputs.images }}
       has-parts: ${{ steps.select.outputs.has-parts }}
       has-images: ${{ steps.select.outputs.has-images }}
+      has-release-inputs: ${{ steps.select.outputs.has-release-inputs }}
       site: ${{ steps.select.outputs.site }}
       full: ${{ steps.select.outputs.full }}
       migration-compatibility: ${{ steps.select.outputs.migration-compatibility }}
@@ -404,6 +409,84 @@ jobs:
     needs:
     - paths-filter
     if: needs.paths-filter.outputs.vulnerabilities == 'true'
+  release-inputs:
+    needs: paths-filter
+    if: needs.paths-filter.outputs.has-release-inputs == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      artifact-id: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      with:
+        ref: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
+        persist-credentials: false
+    - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+      with:
+        go-version-file: go.mod
+        cache: false
+    - run: echo "GOMODCACHE=$RUNNER_TEMP/release-go" >> "$GITHUB_ENV"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      id: go-cache
+      with:
+        path: ${{ runner.temp }}/release-go/cache/download
+        key: release-go-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', 'go.sum', 'deploy/plugins/go.*', 'plugins/*/go.*', 'sdks/go/go.*', 'tests/fakes/go.*') }}
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      id: tokenizer-cache
+      with:
+        path: ${{ runner.temp }}/release-inputs/tokenizers
+        key: release-tokenizers-v2-${{ hashFiles('plugins/core-ingest/profile.json', 'third_party/query-encoder/model-lock.json', 'third_party/tokenizer/requirements-linux-x86_64.txt') }}
+    - name: Prepare and verify pinned inputs
+      env:
+        GO_CACHE_HIT: ${{ steps.go-cache.outputs.cache-hit }}
+        TOKENIZER_CACHE_HIT: ${{ steps.tokenizer-cache.outputs.cache-hit }}
+      run: |
+        echo "Go cache hit=${GO_CACHE_HIT:-false}; tokenizer cache hit=${TOKENIZER_CACHE_HIT:-false}"
+        # A restored Go graph must be complete and verify without upstream.
+        if [ "$GO_CACHE_HIT" = true ]; then
+          export GOPROXY=off GOSUMDB=off
+        fi
+        time bash scripts/prepare_release_go.sh
+        tokenizers="$RUNNER_TEMP/release-inputs/tokenizers"
+        wheel_dest="$tokenizers/wheels"
+        offline=()
+        wheel_source=()
+        if [ "$TOKENIZER_CACHE_HIT" = true ]; then
+          offline=(--offline)
+          wheel_source=(--no-index --find-links "$wheel_dest")
+          wheel_dest="$RUNNER_TEMP/tokenizer-wheel-check"
+        fi
+        time python3 scripts/prepare_tokenizer.py --prefetch "$tokenizers" "${offline[@]}"
+        time python3 scripts/ci_fetch.py -- python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
+          --platform manylinux2014_x86_64 --implementation cp --python-version 3.12 --abi abi3 \
+          -r third_party/tokenizer/requirements-linux-x86_64.txt --dest "$wheel_dest" "${wheel_source[@]}"
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      if: steps.go-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
+      with:
+        path: ${{ runner.temp }}/release-go/cache/download
+        key: ${{ steps.go-cache.outputs.cache-primary-key }}
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+      continue-on-error: true
+      if: steps.tokenizer-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
+      with:
+        path: ${{ runner.temp }}/release-inputs/tokenizers
+        key: ${{ steps.tokenizer-cache.outputs.cache-primary-key }}
+    - name: Pack verified inputs for this run
+      run: |
+        mv "$GOMODCACHE/cache/download" "$RUNNER_TEMP/release-inputs/go"
+        tar --zstd -cf "$RUNNER_TEMP/release-inputs.tar.zst" -C "$RUNNER_TEMP/release-inputs" go tokenizers
+        du -h "$RUNNER_TEMP/release-inputs.tar.zst"
+    - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+      id: upload
+      with:
+        name: release-inputs-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/release-inputs.tar.zst
+        if-no-files-found: error
+        retention-days: 3
+        compression-level: 0
   image-inventory:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -425,6 +508,7 @@ jobs:
     needs:
     - paths-filter
     - image-inventory
+    - release-inputs
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -444,6 +528,10 @@ jobs:
       with:
         persist-credentials: false
         ref: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
+    - uses: ./.github/actions/release-inputs-restore
+      if: matrix.cached_inputs
+      with:
+        artifact-id: ${{ needs.release-inputs.outputs.artifact-id }}
     - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
     - name: Build the release runtime without publishing
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
@@ -452,34 +540,28 @@ jobs:
         file: ${{ matrix.file }}
         target: ${{ matrix.target }}
         platforms: linux/amd64
+        # The engine and Go plugin images prove the bundled modules and tokenizers work without build networking.
+        network: ${{ (matrix.target == 'go-plugin' || matrix.target == 'core-ingest' || matrix.target == 'multimodal-embed' || matrix.file == 'deploy/images/quivr.Dockerfile') && 'none' || '' }}
+        add-hosts: ${{ matrix.cached_inputs && 'proxy.golang.org:127.0.0.1,sum.golang.org:127.0.0.1,huggingface.co:127.0.0.1' || '' }}
+        build-contexts: ${{ matrix.cached_inputs && format('release-inputs={0}/release-inputs', runner.temp) || '' }}
         load: true
         tags: quivr-scan:local
         build-args: |
           VERSION=dev
           REVISION=${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
           PLUGIN=${{ matrix.plugin }}
+          QUIVR_INPUTS=${{ matrix.cached_inputs && 'offline' || 'online' }}
         labels: |
           org.opencontainers.image.version=dev
           org.opencontainers.image.revision=${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
         cache-from: type=gha,scope=scan-${{ matrix.component || matrix.plugin || 'engine' }}
         # PRs read the default branch's layers without exporting their own.
         cache-to: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && format('type=gha,mode=max,scope=scan-{0}', matrix.component || matrix.plugin || 'engine') || '' }}
-    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
-      if: matrix.plugin == 'multimodal-embed'
-      with:
-        python-version: 3.12.16
-        cache: pip
-        cache-dependency-path: |
-          scripts/ci-requirements-*.txt
-          scripts/ci-constraints.txt
-    - name: Prepare the pinned E5 tokenizer fixture
-      if: matrix.plugin == 'multimodal-embed'
-      run: python3 scripts/prepare_tokenizer.py
     - name: Check hosted image token packing offline
       if: matrix.plugin == 'multimodal-embed'
       env:
         REVISION: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
-      run: python3 scripts/image_smoke.py quivr-scan:local --plugin multimodal-embed --plugin-id multimodal.embed --version dev --revision "$REVISION"
+      run: python3 scripts/image_smoke.py quivr-scan:local --plugin multimodal-embed --plugin-id multimodal.embed --version dev --revision "$REVISION" --tokenizer "$RUNNER_TEMP/release-inputs/tokenizers/tokenizer.json"
     - uses: ./.github/actions/grype-database-restore
       with:
         artifact-id: ${{ needs.image-inventory.outputs.artifact-id }}
@@ -512,14 +594,17 @@ jobs:
         compression-level: 0
         overwrite: true
       id: failure-artifact
-    if: needs.paths-filter.outputs.has-images == 'true'
+    if: >-
+      !cancelled() && needs.paths-filter.outputs.has-images == 'true' && needs.image-inventory.result == 'success'
+      && (needs.release-inputs.result == 'success' || needs.paths-filter.outputs.has-release-inputs == 'false')
   single-machine:
-    needs: paths-filter
+    needs: [paths-filter, release-inputs]
     if: needs.paths-filter.outputs.full == 'true'
     uses: ./.github/workflows/verify-single-machine.yml
     with:
       ref: ${{ needs.paths-filter.outputs.ref || inputs.ref || github.sha }}
       mode: candidate
+      release-inputs-id: ${{ needs.release-inputs.outputs.artifact-id }}
   verify:
     if: always()
     needs:
@@ -530,6 +615,7 @@ jobs:
     - migration-compatibility
     - vulnerabilities
     - image-inventory
+    - release-inputs
     - image-vulnerabilities
     - single-machine
     - site

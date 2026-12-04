@@ -1,5 +1,13 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS build
+ARG QUIVR_INPUTS=online
+
+FROM golang:1.27.4-bookworm@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS go-online
+
+FROM go-online AS go-offline
+COPY --from=release-inputs /go /release-go
+ENV GOPROXY=file:///release-go GOSUMDB=off GOTOOLCHAIN=local
+
+FROM go-${QUIVR_INPUTS} AS build
 WORKDIR /app
 RUN mkdir -p /out/runtime/tmp && chmod 1777 /out/runtime/tmp
 COPY go.mod go.sum ./
