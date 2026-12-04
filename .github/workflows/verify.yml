@@ -450,16 +450,18 @@ jobs:
         fi
         time bash scripts/prepare_release_go.sh
         tokenizers="$RUNNER_TEMP/release-inputs/tokenizers"
+        wheel_dest="$tokenizers/wheels"
         offline=()
         wheel_source=()
         if [ "$TOKENIZER_CACHE_HIT" = true ]; then
           offline=(--offline)
-          wheel_source=(--no-index --find-links "$tokenizers/wheels")
+          wheel_source=(--no-index --find-links "$wheel_dest")
+          wheel_dest="$RUNNER_TEMP/tokenizer-wheel-check"
         fi
         time python3 scripts/prepare_tokenizer.py --prefetch "$tokenizers" "${offline[@]}"
         time python3 scripts/ci_fetch.py -- python3 -m pip download --only-binary=:all: --no-deps --require-hashes \
           --platform manylinux2014_x86_64 --implementation cp --python-version 3.12 --abi abi3 \
-          -r third_party/tokenizer/requirements-linux-x86_64.txt --dest "$tokenizers/wheels" "${wheel_source[@]}"
+          -r third_party/tokenizer/requirements-linux-x86_64.txt --dest "$wheel_dest" "${wheel_source[@]}"
     - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
       continue-on-error: true
       if: steps.go-cache.outputs.cache-hit != 'true' && (github.ref == 'refs/heads/main' || github.event_name == 'release')
