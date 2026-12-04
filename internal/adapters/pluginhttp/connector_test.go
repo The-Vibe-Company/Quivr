@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -179,6 +180,40 @@ func TestAPluginPageBecomesAnAcquisitionPage(t *testing.T) {
 			t.Fatalf("ordered page lost its capability or revisions: %+v", page)
 		}
 	})
+}
+
+func TestPrefetchHintRequiresServingAPI(t *testing.T) {
+	ring, err := plugins.NewSigningKeys()
+	if err != nil {
+		t.Fatal(err)
+	}
+	signing, _ := json.Marshal(map[string]plugins.SigningKeys{"acme.source": ring})
+	t.Setenv(plugins.EnvSigningKeys, string(signing))
+	for _, tc := range []struct {
+		version, next string
+		wantHint      bool
+	}{
+		{"0.27.0", "0.28.0", false},
+		{"0.28.0", "0.29.0", true},
+	} {
+		t.Run(tc.version, func(t *testing.T) {
+			admission := fmt.Sprintf(`plugin_api: ">=%s <%s"`, tc.version, tc.next)
+			manifest := strings.Replace(sourceManifest, `plugin_api: ">=0.3.0 <0.4.0"`, admission, 1)
+			connector, plugin, _ := pinnedConnector(t, manifest, func(string) (int, any) {
+				return 200, map[string]any{"checkpoint": 4, "more": true, "items": []any{}, "prefetch_next": true}
+			})
+			plugin.served = tc.version
+			page, err := connector.Fetch(t.Context(), fetchRequest())
+			if !tc.wantHint {
+				var failure *connectors.Error
+				if !errors.As(err, &failure) || failure.Code != pluginhttp.CodePluginInvalidResponse {
+					t.Fatalf("older plugin's undeclared capability yielded page=%+v err=%v", page, err)
+				}
+			} else if err != nil || !page.PrefetchNext {
+				t.Fatalf("supported prefetch hint lost: page=%+v err=%v", page, err)
+			}
+		})
+	}
 }
 
 // Every failure is a typed connector error, so Connector Health reports it

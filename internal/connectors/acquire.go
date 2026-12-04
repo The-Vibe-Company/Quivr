@@ -139,7 +139,9 @@ func checkpointChanged(previous, next json.RawMessage) bool {
 }
 
 // PollingStore coordinates source attempts with reversible corpus visibility.
-// Release must run before ingestion or progress transactions begin.
+// Release the attempt before submitting or committing the page it fetched.
+// An explicitly prefetched successor holds its own admission while the
+// current page settles.
 type PollingStore interface {
 	BeginPoll(context.Context, string, string, int64) (release func(), active bool, err error)
 }
@@ -203,11 +205,22 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 	if !target.Enabled || target.PausedAt != nil || target.RunSequence != run {
 		return nil
 	}
+	var nextFetch *pendingFetch
+	discardFetch := func() {
+		if nextFetch != nil {
+			nextFetch.cancel()
+			<-nextFetch.result
+			nextFetch = nil
+		}
+	}
+	defer discardFetch()
 	failure := func(class ErrorClass, code string) error {
+		discardFetch()
 		slog.Warn("connector acquisition failed", "connector_id", id, "class", string(class), "code", code)
 		return a.Store.FinishRun(ctx, org, id, run, &RunError{Class: class, Code: code, At: a.now()})
 	}
 	deferred := func(typed *Error) error {
+		discardFetch()
 		slog.Warn("connector acquisition failed", "connector_id", id, "class", string(typed.Class), "code", typed.Code, "retry_after", typed.RetryAfter.String())
 		return a.Store.FinishRun(ctx, org, id, run, &RunError{Class: typed.Class, Code: typed.Code, At: a.now(), RetryAfter: typed.RetryAfter})
 	}
@@ -282,6 +295,19 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 	var activeTiming *pageTimings
 	var activePage int
 	var activeMore bool
+	fetch := func(ctx context.Context, checkpoint json.RawMessage, pageIndex int, readsToday int64) fetchedPage {
+		started := a.now()
+		release, active, pollErr := a.beginPoll(ctx, org, id, run)
+		if pollErr != nil || !active {
+			return fetchedPage{pollErr: pollErr}
+		}
+		page, err := func() (Page, error) {
+			defer release()
+			return connector.Fetch(ctx, FetchRequest{Organization: org, InstanceID: id, CorpusID: target.CorpusID, Namespace: target.Namespace, WebhookURL: receiverWebhookURL(connector, a.PublicURL, id), Config: target.Config, Credential: credential, Checkpoint: checkpoint, Now: a.now(), PageInRun: pageIndex, ReadsToday: readsToday})
+		}()
+		timing := &pageTimings{started: started, fetch: a.now().Sub(started), items: len(page.Items)}
+		return fetchedPage{page: page, timing: timing, err: err}
+	}
 	defer func() {
 		if activeTiming != nil {
 			logPageTiming(id, run, activePage, "incomplete", activeTiming.diagnostic(a.now(), started, activeMore, "incomplete", target.Interval))
@@ -297,23 +323,26 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 			}
 			break
 		}
-		pageStarted := a.now()
-		release, active, err := a.beginPoll(ctx, org, id, run)
-		if err != nil {
-			return err
+		var fetched fetchedPage
+		prefetched := nextFetch != nil
+		if prefetched {
+			fetched = <-nextFetch.result
+			nextFetch.cancel()
+			nextFetch = nil
+		} else {
+			fetched = fetch(ctx, checkpoint, i, reads)
 		}
-		if !active {
+		if fetched.pollErr != nil {
+			return fetched.pollErr
+		}
+		if fetched.timing == nil {
 			return nil
 		}
-		activeTiming = &pageTimings{started: pageStarted}
-		activePage, activeMore = i, false
+		page, err := fetched.page, fetched.err
+		activeTiming = fetched.timing
+		activeTiming.prefetched = prefetched
+		activePage, activeMore = i, page.More
 		rc.timing = activeTiming
-		page, err := func() (Page, error) {
-			defer release()
-			return connector.Fetch(ctx, FetchRequest{Organization: org, InstanceID: id, CorpusID: target.CorpusID, Namespace: target.Namespace, WebhookURL: receiverWebhookURL(connector, a.PublicURL, id), Config: target.Config, Credential: credential, Checkpoint: checkpoint, Now: a.now(), PageInRun: i, ReadsToday: reads})
-		}()
-		activeTiming.fetch = a.now().Sub(activeTiming.started)
-		activeTiming.items, activeMore = len(page.Items), page.More
 		if errors.Is(err, ErrNotDue) && i == 0 {
 			activeTiming = nil
 			slog.Info("connector run skipped", "connector_id", id, "reason", "not_due")
@@ -329,6 +358,30 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 				return deferred(typed)
 			}
 			return failure(ClassTransient, "source_unavailable")
+		}
+		if prefetched {
+			// The source attempt could have completed before a pause or lease
+			// change. Recheck admission before consuming its staged items.
+			release, active, err := a.beginPoll(ctx, org, id, run)
+			if err != nil {
+				return err
+			}
+			if !active {
+				return nil
+			}
+			release()
+		}
+		if page.PrefetchNext && page.More && page.Notice == "" && target.WorkQueue == workqueue.Bulk &&
+			i+1 < pages && a.now().Sub(started) < soft && checkpointChanged(checkpoint, page.Checkpoint) &&
+			a.bulkDeferral(ctx, target.WorkQueue) == "" {
+			// Fetch only one page ahead. All submission and checkpoint work
+			// stays on this goroutine, in source-page order.
+			prefetchCtx, cancel := context.WithCancel(ctx)
+			result := make(chan fetchedPage, 1)
+			nextFetch = &pendingFetch{cancel: cancel, result: result}
+			go func(checkpoint json.RawMessage, index int, reads int64) {
+				result <- fetch(prefetchCtx, checkpoint, index, reads)
+			}(page.Checkpoint, i+1, reads+page.Reads)
 		}
 		// Only an item that reserves a new Version counts as source activity;
 		// a replayed Receipt (re-fetched unchanged item) does not.
@@ -432,6 +485,7 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 			break
 		}
 	}
+	discardFetch()
 	if notice != "" && rejected == "" {
 		slog.Info("connector run notice", "connector_id", id, "code", notice)
 		return a.Store.FinishRun(ctx, org, id, run, &RunError{Class: ClassSource, Code: notice, At: a.now(), Completed: true, DeferralReason: deferralReason})
@@ -447,6 +501,18 @@ func (a Acquirer) Run(ctx context.Context, org, id string, run int64) error {
 		return continuationStore.ContinueRun(ctx, org, id, run)
 	}
 	return a.Store.FinishRun(ctx, org, id, run, nil)
+}
+
+type fetchedPage struct {
+	page    Page
+	timing  *pageTimings // nil if the source attempt was never admitted
+	pollErr error
+	err     error
+}
+
+type pendingFetch struct {
+	cancel context.CancelFunc
+	result <-chan fetchedPage
 }
 
 // The snapshot is installation-wide and bounded to two rows. A missing split

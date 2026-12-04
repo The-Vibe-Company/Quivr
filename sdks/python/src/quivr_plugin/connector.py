@@ -451,6 +451,9 @@ def _response_problems(manifest: LoadedManifest, document: dict[str, Any], opera
     if operation == "fetch":
         if document.get("submission_concurrency") is not None and tuple(map(int, manifest.plugin_api.split("."))) < tuple(map(int, FEATURE_SINCE["connector_submission_concurrency"].split("."))):
             problems.append("submission_concurrency requires Plugin API " + FEATURE_SINCE["connector_submission_concurrency"])
+        prefetch_since = FEATURE_SINCE["connector_page_prefetch"]
+        if document.get("prefetch_next") is not None and tuple(map(int, manifest.plugin_api.split("."))) < tuple(map(int, prefetch_since.split("."))):
+            problems.append("prefetch_next requires Plugin API " + prefetch_since)
         allow_repeated = document.get("allow_repeated_record_keys")
         ordered_records_since = FEATURE_SINCE["connector_ordered_records"]
         if allow_repeated is not None and tuple(map(int, manifest.plugin_api.split("."))) < tuple(map(int, ordered_records_since.split("."))):

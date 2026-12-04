@@ -113,7 +113,10 @@ type Page struct {
 	// AllowRepeatedRecordKeys admits repeated revisions of a Record Key in
 	// source order (Plugin API 0.19). False omits the optional hint.
 	AllowRepeatedRecordKeys bool
-	Items                   []Item
+	// PrefetchNext permits an early Fetch from Checkpoint (Plugin API 0.28).
+	// Current attachment refs must stay usable while that Fetch runs.
+	PrefetchNext bool
+	Items        []Item
 	// Checkpoint resumes after this page (any JSON-encodable value, at most
 	// limits.max_checkpoint_bytes encoded, 64 KiB by default). Return the request's checkpoint when nothing moved.
 	Checkpoint any
@@ -263,6 +266,7 @@ type Attachment struct {
 type pageJSON struct {
 	SubmissionConcurrency   int             `json:"submission_concurrency,omitempty"`
 	AllowRepeatedRecordKeys bool            `json:"allow_repeated_record_keys,omitempty"`
+	PrefetchNext            bool            `json:"prefetch_next,omitempty"`
 	Items                   []Item          `json:"items"`
 	Checkpoint              json.RawMessage `json:"checkpoint"`
 	More                    bool            `json:"more"`

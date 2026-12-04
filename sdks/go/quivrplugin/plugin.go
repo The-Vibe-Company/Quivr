@@ -808,7 +808,7 @@ func (p *Plugin) encodePage(page *Page) ([]byte, string) {
 	if err != nil {
 		return nil, "the checkpoint is not JSON-encodable: " + err.Error()
 	}
-	out := pageJSON{SubmissionConcurrency: page.SubmissionConcurrency, AllowRepeatedRecordKeys: page.AllowRepeatedRecordKeys, Items: page.Items, Checkpoint: checkpoint, More: page.More, Reads: page.Reads, Diagnostics: page.Diagnostics, Notice: page.Notice, Push: page.Push}
+	out := pageJSON{SubmissionConcurrency: page.SubmissionConcurrency, AllowRepeatedRecordKeys: page.AllowRepeatedRecordKeys, PrefetchNext: page.PrefetchNext, Items: page.Items, Checkpoint: checkpoint, More: page.More, Reads: page.Reads, Diagnostics: page.Diagnostics, Notice: page.Notice, Push: page.Push}
 	if out.Items == nil {
 		out.Items = []Item{}
 	}
@@ -827,6 +827,8 @@ func (p *Plugin) encodePage(page *Page) ([]byte, string) {
 		return nil, "submission_concurrency requires Plugin API " + FeatureSince["connector_submission_concurrency"]
 	case page.AllowRepeatedRecordKeys && !resolveAPIFeatures(p.m.pluginAPI).speaks("connector_ordered_records"):
 		return nil, "allow_repeated_record_keys requires Plugin API " + FeatureSince["connector_ordered_records"]
+	case page.PrefetchNext && !resolveAPIFeatures(p.m.pluginAPI).speaks("connector_page_prefetch"):
+		return nil, "prefetch_next requires Plugin API " + FeatureSince["connector_page_prefetch"]
 	case p.m.Connector.Attachments == nil && hasAttachments(page.Items):
 		return nil, "items carry attachments; declare contributions.connector.attachments in the manifest (Plugin API 0.4) and implement AttachmentSource"
 	case len(page.Items) > p.m.maxItems:

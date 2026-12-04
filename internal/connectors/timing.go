@@ -21,10 +21,11 @@ const (
 
 // Worker durations are sums, not elapsed page time: concurrent calls overlap.
 type pageTimings struct {
-	stages  [stageCount]atomic.Int64
-	started time.Time
-	fetch   time.Duration
-	items   int
+	stages     [stageCount]atomic.Int64
+	started    time.Time
+	fetch      time.Duration
+	items      int
+	prefetched bool
 }
 
 func (a Acquirer) measure(t *pageTimings, stage timingStage) func() {
@@ -38,7 +39,7 @@ func (a Acquirer) measure(t *pageTimings, stage timingStage) func() {
 func milliseconds(d time.Duration) float64 { return float64(d) / float64(time.Millisecond) }
 
 func (t *pageTimings) diagnostic(now, runStarted time.Time, more bool, reason string, interval time.Duration) map[string]any {
-	return map[string]any{
+	result := map[string]any{
 		"items": t.items, "fetch_ms": milliseconds(t.fetch),
 		"grant_ms":    milliseconds(time.Duration(t.stages[stageGrant].Load())),
 		"upload_ms":   milliseconds(time.Duration(t.stages[stageUpload].Load())),
@@ -51,6 +52,10 @@ func (t *pageTimings) diagnostic(now, runStarted time.Time, more bool, reason st
 		"more":        more, "stop_reason": reason, "interval_ms": milliseconds(interval),
 		"continuation": false, "continuation_reason": reason,
 	}
+	if t.prefetched {
+		result["prefetched"] = true
+	}
+	return result
 }
 
 // Preserve kind diagnostics and the protocol's 16 KiB bound. A full diagnostic

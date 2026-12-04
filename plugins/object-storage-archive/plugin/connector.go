@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/sdks/go/quivrplugin"
@@ -43,6 +44,13 @@ type archivePage struct {
 	bytes int64
 }
 
+// Attachment maps are immutable after publication. The previous page can
+// supply uploads while fetchPage holds the stream lock to decode its successor.
+type attachmentPages struct {
+	page              *archivePage
+	current, previous map[string][]byte
+}
+
 const streamIdleTTL = 15 * time.Minute
 
 type archiveSession struct {
@@ -51,7 +59,7 @@ type archiveSession struct {
 	prepare *archivePreparation
 	cursor  checkpoint
 	pending *bufferedMember
-	cache   map[string][]byte
+	cache   atomic.Pointer[attachmentPages]
 	input   string
 	page    *archivePage
 	expires time.Time
@@ -111,9 +119,20 @@ func (s *archiveSession) reset() {
 	}
 	s.pending = nil
 	s.page = nil
-	s.cache = nil
+	s.cache.Store(nil)
 	s.input = ""
 }
+func (s *archiveSession) attachmentBytes(ref string) []byte {
+	pages := s.cache.Load()
+	if pages == nil {
+		return nil
+	}
+	if data := pages.current[ref]; data != nil {
+		return data
+	}
+	return pages.previous[ref]
+}
+
 func (s *archiveSession) retain() {
 	s.expires = time.Now().Add(streamIdleTTL)
 	if s.timer != nil {
@@ -276,6 +295,13 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 	}
 	r := s.reader
 	batchStart := cp.MemberOffset
+	pageLimit := c.pageBytes()
+	var previous map[string][]byte
+	if pages := s.cache.Load(); s.page != nil && s.page.PrefetchNext && pages != nil && pages.page == s.page {
+		previous = pages.current
+		pageLimit -= s.page.bytes
+	}
+	cache := make(map[string][]byte)
 	page := &quivrplugin.Page{SubmissionConcurrency: c.Concurrency, AllowRepeatedRecordKeys: true}
 	cut := "batch_size"
 	var cached int64
@@ -299,7 +325,7 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 			return fail(err)
 		}
 		if len(page.Items) == 0 {
-			s.cache = map[string][]byte{}
+			s.cache.Store(&attachmentPages{previous: previous})
 			s.page = nil
 		}
 		pending := s.pending
@@ -329,7 +355,7 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 			return fail(err)
 		}
 		// API 0.19 preserves each record's source order inside the page.
-		if cached+int64(len(pending.data)) > c.pageBytes() {
+		if cached+int64(len(pending.data)) > pageLimit {
 			cut = "page_bytes"
 			s.pending = pending
 			break
@@ -342,7 +368,7 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 		h := sha256.Sum256(pending.data)
 		digest := hex.EncodeToString(h[:])
 		size := int64(len(pending.data))
-		s.cache[ref] = pending.data
+		cache[ref] = pending.data
 		cached += size
 		// Revision binds the numeric source position and bytes, so a correction
 		// back to earlier bytes still creates a new version while replay converges.
@@ -358,8 +384,8 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 		at := &page.Items[i].Attachments[0]
 		var ref memberRef
 		_ = json.Unmarshal([]byte(at.Ref), &ref)
-		data := s.cache[at.Ref]
-		delete(s.cache, at.Ref)
+		data := cache[at.Ref]
+		delete(cache, at.Ref)
 		ref.BatchStart = batchStart
 		batchEnd := cp.MemberOffset
 		ref.BatchEnd = &batchEnd
@@ -371,17 +397,22 @@ func (a *ArchiveConnector) fetchPage(ctx context.Context, store *storage, key st
 			raw, _ = json.Marshal(ref)
 		}
 		at.Ref = string(raw)
-		s.cache[at.Ref] = data
+		cache[at.Ref] = data
 	}
 	page.Checkpoint = cp
 	page.More = true
 	page.Reads = int64(len(page.Items))
+	// Keep enough space for at least one maximum-size member of the next
+	// page. A large page falls back to serial fetching at the full limit.
+	page.PrefetchNext = follow && c.Concurrency > 1 && !cp.Complete && cached > 0 &&
+		cached <= c.pageBytes()-maxMemberBytes
 	detail := diagnostics(cp, r, c)
 	detail["page_cut"], detail["page_bytes"], detail["page_items"] = cut, cached, len(page.Items)
 	page.Diagnostics = detail
 	s.cursor = cp
 	s.input = input
 	s.page = &archivePage{Page: page, end: cp, bytes: cached}
+	s.cache.Store(&attachmentPages{page: s.page, current: cache, previous: previous})
 	s.retain()
 	return s.page, nil
 }
@@ -434,12 +465,22 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 		return nil, quivrplugin.SourceError("invalid_attachment_ref", "archive member reference is invalid")
 	}
 	key := sessionKey(req.OrganizationID, req.Connector.ID, req.Connector.Config, req.Credential)
-	session, err := a.session(archiveSessionKey(key, ref.Archive, c))
+	stream := archiveSessionKey(key, ref.Archive, c)
+	a.mu.Lock()
+	var data []byte
+	if s := a.sessions[stream]; s != nil {
+		data = s.attachmentBytes(req.Attachment.Ref)
+	}
+	a.mu.Unlock()
+	if data != nil {
+		return io.NopCloser(bytes.NewReader(data)), nil
+	}
+	session, err := a.session(stream)
 	if err != nil {
 		return nil, err
 	}
 	defer session.mu.Unlock()
-	if data, ok := session.cache[req.Attachment.Ref]; ok {
+	if data := session.attachmentBytes(req.Attachment.Ref); data != nil {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}
 	store, err := newStorage(c, req.Credential)
@@ -460,7 +501,8 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 	defer stop()
 	// Losing the cache between fetch and upload rebuilds a bounded member
 	// batch once, so concurrent grants do not each rescan the whole gzip stream.
-	session.cache = map[string][]byte{}
+	session.cache.Store(nil)
+	cache := make(map[string][]byte)
 	var cached int64
 	// Older opaque refs have only archive/etag/offset. Retain their original
 	// bounded-batch recovery, while new refs recover exact whole-page bounds.
@@ -468,7 +510,7 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 	if ref.BatchEnd != nil {
 		batchStart, batchEnd = ref.BatchStart, *ref.BatchEnd
 	}
-	for i := int64(0); i < batchEnd && len(session.cache) < c.BatchSize; i++ {
+	for i := int64(0); i < batchEnd && len(cache) < c.BatchSize; i++ {
 		m, err := r.next()
 		if err == io.EOF {
 			break
@@ -501,13 +543,14 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 			return nil, quivrplugin.SourceError("member_size_mismatch", "member bytes do not match the archive header")
 		}
 		raw, _ := json.Marshal(memberRef{Archive: ref.Archive, ETag: ref.ETag, Offset: i, BatchStart: ref.BatchStart, BatchEnd: ref.BatchEnd})
-		session.cache[string(raw)] = data
+		cache[string(raw)] = data
 		cached += m.size
 	}
-	data, ok := session.cache[req.Attachment.Ref]
-	if !ok {
+	data = cache[req.Attachment.Ref]
+	if data == nil {
 		return nil, quivrplugin.SourceError("invalid_attachment_ref", "member not found")
 	}
+	session.cache.Store(&attachmentPages{current: cache})
 	session.retain()
 	return io.NopCloser(bytes.NewReader(data)), nil
 }

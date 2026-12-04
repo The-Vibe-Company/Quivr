@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -237,10 +238,16 @@ type stubConnector struct {
 	pages    []Page
 	err      error
 	requests []FetchRequest
+	onFetch  func(context.Context, FetchRequest) error
 }
 
-func (s *stubConnector) Fetch(_ context.Context, r FetchRequest) (Page, error) {
+func (s *stubConnector) Fetch(ctx context.Context, r FetchRequest) (Page, error) {
 	s.requests = append(s.requests, r)
+	if s.onFetch != nil {
+		if err := s.onFetch(ctx, r); err != nil {
+			return Page{}, err
+		}
+	}
 	if len(s.requests) > len(s.pages) {
 		return Page{}, s.err
 	}
@@ -914,18 +921,99 @@ func (q *acquisitionQueue) QueueBacklog(context.Context) ([]workqueue.Status, er
 	}
 	return []workqueue.Status{{Queue: workqueue.Bulk, Waiting: 200000, IngestionWaiting: &waiting}}, nil
 }
+
+type interruptedPageIngest struct {
+	*fakeIngest
+	waitForReadAhead <-chan struct{}
+}
+
+func (f interruptedPageIngest) TrustedAccept(ctx context.Context, org, corpusID string, command content.Command) (content.Receipt, error) {
+	if f.waitForReadAhead != nil && command.Revision == "3" {
+		select {
+		case <-f.waitForReadAhead:
+			return content.Receipt{}, errors.New("interrupted during durable acceptance")
+		case <-ctx.Done():
+			return content.Receipt{}, ctx.Err()
+		}
+	}
+	return f.fakeIngest.TrustedAccept(ctx, org, corpusID, command)
+}
+
+// The Acquirer owns speculation and the checkpoint fence across restarts.
+// Hold the next fetch open while the current page accepts one revision and
+// fails another. Retrying from the last committed cursor reuses the same key.
+func TestReadAheadRestartsFromLastCommittedPage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	item := func(revision string) Item {
+		return Item{RecordKey: "record", Revision: revision, Position: revision, Content: content.Text{Kind: "text", Text: revision}}
+	}
+	first := Page{Items: []Item{item("1")}, Reads: 1, Checkpoint: json.RawMessage(`1`), More: true}
+	second := Page{Items: []Item{item("2"), item("3")}, Reads: 2, Checkpoint: json.RawMessage(`2`), More: true, PrefetchNext: true}
+	third := Page{Items: []Item{item("4")}, Reads: 1, Checkpoint: json.RawMessage(`3`)}
+	reading, drained := make(chan struct{}), make(chan struct{})
+	source := &stubConnector{pages: []Page{first, second, third, second, third}}
+	source.onFetch = func(ctx context.Context, req FetchRequest) error {
+		if req.PageInRun == 2 {
+			close(reading)
+			<-ctx.Done()
+			close(drained)
+			return ctx.Err()
+		}
+		return nil
+	}
+	a, runs := stubAcquirer(t, source, 5)
+	runs.target.WorkQueue = workqueue.Bulk
+	a.Queues = &acquisitionQueue{}
+	ingest := a.Ingest.(*fakeIngest)
+	a.Ingest = interruptedPageIngest{fakeIngest: ingest, waitForReadAhead: reading}
+
+	if err := a.Run(ctx, "org_a", "connector_1", 1); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-drained:
+	default:
+		t.Fatal("successor fetch did not overlap acceptance or was left active on failure")
+	}
+	if !slices.Equal(runs.checkpoints, []string{"1"}) || len(ingest.accepted) != 2 ||
+		len(runs.finished) != 1 || runs.finished[0] == nil || runs.finished[0].Code != "ingestion_unavailable" {
+		t.Fatalf("interrupted run committed %v, accepted %d revisions, finish=%+v", runs.checkpoints, len(ingest.accepted), runs.finished)
+	}
+	req := source.requests[2]
+	if string(req.Checkpoint) != "2" || req.ReadsToday != 8 {
+		t.Fatalf("staged fetch cursor=%s reads=%d, want 2 and 8", req.Checkpoint, req.ReadsToday)
+	}
+	runs.target.RunSequence = 2
+	runs.target.ReadsToday += first.Reads
+	a.Ingest = ingest
+	if err := a.Run(ctx, "org_a", "connector_1", 2); err != nil {
+		t.Fatal(err)
+	}
+	var revisions []string
+	for _, command := range ingest.accepted {
+		revisions = append(revisions, command.Revision)
+	}
+	if !slices.Equal(revisions, []string{"1", "2", "2", "3", "4"}) || len(ingest.keys) != 4 ||
+		!slices.Equal(runs.checkpoints, []string{"1", "2", "3"}) || string(source.requests[3].Checkpoint) != "1" {
+		t.Fatalf("restart submitted %v with %d unique keys and committed %v", revisions, len(ingest.keys), runs.checkpoints)
+	}
+}
+
 func TestBulkAcquisitionDefersBeforeFetchingWhenIngestionWaits(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		queue      acquisitionQueue
 		live       bool
 		nilReader  bool
+		prefetch   bool
 		wantPages  int
 		wantReason string
 	}{
 		{name: "operation backlog does not block", wantPages: 2},
 		{name: "ingestion watermark", queue: acquisitionQueue{pressureAfter: 1}, wantReason: "ingestion_backpressure"},
 		{name: "pressure after committed page", queue: acquisitionQueue{pressureAfter: 2}, wantPages: 1, wantReason: "ingestion_backpressure"},
+		{name: "pressure discards staged page", prefetch: true, queue: acquisitionQueue{pressureAfter: 3}, wantPages: 1, wantReason: "ingestion_backpressure"},
 		{name: "unavailable snapshot", queue: acquisitionQueue{unavailable: true}, wantReason: "queue_unavailable"},
 		{name: "missing split", queue: acquisitionQueue{missing: true}, wantReason: "queue_unavailable"},
 		{name: "missing reader", nilReader: true, wantReason: "queue_unavailable"},
@@ -933,7 +1021,7 @@ func TestBulkAcquisitionDefersBeforeFetchingWhenIngestionWaits(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			source := &stubConnector{pages: []Page{
-				{Items: []Item{{RecordKey: "a", Content: content.Text{Kind: "text", Text: "Alpha"}}}, Checkpoint: json.RawMessage(`{"next":1}`), More: true},
+				{Items: []Item{{RecordKey: "a", Content: content.Text{Kind: "text", Text: "Alpha"}}}, Checkpoint: json.RawMessage(`{"next":1}`), More: true, PrefetchNext: tc.prefetch},
 				{Checkpoint: json.RawMessage(`{"next":2}`)},
 			}}
 			a, runs := stubAcquirer(t, source, 0)
@@ -948,8 +1036,12 @@ func TestBulkAcquisitionDefersBeforeFetchingWhenIngestionWaits(t *testing.T) {
 			if err := a.Run(context.Background(), "org_a", "connector_1", 1); err != nil {
 				t.Fatal(err)
 			}
-			if len(source.requests) != tc.wantPages || len(runs.checkpoints) != tc.wantPages || len(runs.finished) != 1 {
-				t.Fatalf("fetches=%d checkpoints=%v finishes=%d; want %d committed pages and an interval finish", len(source.requests), runs.checkpoints, len(runs.finished), tc.wantPages)
+			wantFetches := tc.wantPages
+			if tc.prefetch {
+				wantFetches++
+			}
+			if len(source.requests) != wantFetches || len(runs.checkpoints) != tc.wantPages || len(runs.finished) != 1 {
+				t.Fatalf("fetches=%d checkpoints=%v finishes=%d; want %d fetches, %d committed pages and an interval finish", len(source.requests), runs.checkpoints, len(runs.finished), wantFetches, tc.wantPages)
 			}
 			finished := runs.finished[0]
 			if tc.wantReason == "" {

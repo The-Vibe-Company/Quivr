@@ -743,6 +743,7 @@ class ConnectorFetchResponse(Model):
     push: PushStatus | None = None
     submission_concurrency: int | None = None
     allow_repeated_record_keys: bool | None = None
+    prefetch_next: bool | None = None
 
 
 @dataclass(kw_only=True)

@@ -47,6 +47,7 @@ const (
 	CodeAttachmentOnlyUnsupported        = "attachment_only_unsupported"
 	CodeCompanionsUnsupported            = "companions_unsupported"
 	CodeOrderedRecordsUnsupported        = "ordered_records_unsupported"
+	CodePagePrefetchUnsupported          = "page_prefetch_unsupported"
 	// CodeAttachmentTooLarge: an exact attachment size above the effective
 	// attachments.max_bytes.
 	CodeAttachmentTooLarge = "attachment_too_large"
@@ -129,6 +130,7 @@ type ConnectorAttachment struct {
 type ConnectorPage struct {
 	SubmissionConcurrency   int             `json:"submission_concurrency,omitempty"`
 	AllowRepeatedRecordKeys *bool           `json:"allow_repeated_record_keys,omitempty"`
+	PrefetchNext            *bool           `json:"prefetch_next,omitempty"`
 	Items                   []ConnectorItem `json:"items"`
 	Checkpoint              json.RawMessage `json:"checkpoint"`
 	More                    bool            `json:"more"`
@@ -173,6 +175,9 @@ func CheckConnectorOutput(ctx context.Context, raw []byte, requestCheckpoint jso
 	ordered := ResolveAPI(api).Speaks(FeatureConnectorOrderedRecords)
 	if page.AllowRepeatedRecordKeys != nil && !ordered {
 		issues = append(issues, Issue{Code: CodeOrderedRecordsUnsupported, Path: "/allow_repeated_record_keys", Message: "allow_repeated_record_keys requires Plugin API " + FeatureSince(FeatureConnectorOrderedRecords)})
+	}
+	if page.PrefetchNext != nil && !ResolveAPI(api).Speaks(FeatureConnectorPagePrefetch) {
+		issues = append(issues, Issue{Code: CodePagePrefetchUnsupported, Path: "/prefetch_next", Message: "prefetch_next requires Plugin API " + FeatureSince(FeatureConnectorPagePrefetch)})
 	}
 	if limit := ConnectorMaxItems(m); len(page.Items) > limit {
 		issues = append(issues, Issue{Code: CodeTooManyItems, Path: "/items",

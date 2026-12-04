@@ -171,9 +171,11 @@ type Page struct {
 	SubmissionConcurrency int
 	// AllowRepeatedRecordKeys opts into per-key ordered submission.
 	AllowRepeatedRecordKeys bool
-	Items                   []Item
-	Checkpoint              json.RawMessage
-	More                    bool
+	// PrefetchNext allows the next Fetch while these items are settling.
+	PrefetchNext bool
+	Items        []Item
+	Checkpoint   json.RawMessage
+	More         bool
 	// Reads counts the source resources this page read (for sources that bill
 	// or rate-limit per resource). It feeds the per-UTC-day usage counters.
 	Reads int64

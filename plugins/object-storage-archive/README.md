@@ -14,8 +14,13 @@ in-progress archive stops acquisition with a source error. New archive keys
 must sort after the completed key; create a separate Connector Instance to
 import an earlier range.
 
-A live gzip stream and at most 64 MiB of matching member bytes per page are
-cached in serial mode. The per-stream limit is the larger of 25 MiB and
+A live gzip stream and at most 64 MiB of matching member bytes are cached
+in single-stream mode. On the bulk queue, a single stream with `concurrency`
+above 1 can fetch one page ahead while the current page's attachments upload,
+verify and settle. The two pages share the same byte allowance and read-ahead
+requires room for one maximum-size member. The successor's items wait for
+the current checkpoint to commit and for ingestion backpressure to allow
+more work. The per-stream limit is the larger of 25 MiB and
 64 MiB divided by `archive_concurrency`. With two, three or four streams the
 combined page can cache up to 64 MiB, 75 MiB or 100 MiB, respectively.
 A pending member can add at most 25 MiB per stream. Eight stream slots bound the
@@ -107,7 +112,9 @@ structured logs: fetch, grant, plugin upload, stored-byte verification and
 durable acceptance. Concurrent worker stage times are summed. On concurrent
 bulk pages, up to 25 independent first revisions can share one transaction.
 Replays, corrections and withdrawals follow the existing acceptance path.
-`accept_ms` counts each group once and `page_ms` is elapsed time. Run limits and
+`accept_ms` counts each group once. `page_ms` is elapsed from fetch admission
+through page settlement. Pages fetched ahead are marked `prefetched` and can
+have overlapping elapsed times. Run limits and
 the configured interval distinguish acquisition work from scheduled idle time.
 A successful run that reaches its page, time or byte bound continues in a new
 leased run immediately when its last page reports more and
@@ -127,7 +134,8 @@ interval and five seconds.
 See [import progress](https://docs.quivr.thevibecompany.co/guides/connect-a-source#read-progress-and-resume)
 for all fields and diagnostics-size fallback behavior.
 For a page from the current archive, `page_cut` names its boundary:
-`batch_size` (requested item count), `page_bytes` (64 MiB uncompressed bytes),
+`batch_size` (requested item count), `page_bytes` (the available per-stream
+byte allowance),
 or `archive_end`. Repeated Record Keys do not cut a page.
 `page_items` and `page_bytes` report that page's item count and uncompressed
 bytes. The engine's `acquisition.stop_reason: page_limit` instead means ten

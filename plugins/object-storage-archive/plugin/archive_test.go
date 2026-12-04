@@ -128,6 +128,82 @@ func fetchRequest(t *testing.T, endpoint string, cp any, extra string) *quivrplu
 	return &req
 }
 
+// The storage gate holds the successor's source request during an upload
+// lookup. Both lookups must return the old page's bytes without another GET.
+func TestReadAheadKeepsPreviousPageAttachments(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	srv := objectServer(t, syntheticTar(t, "a.xml", "b.xml", "c.xml", "d.xml"))
+	reading, resume := make(chan struct{}), make(chan struct{})
+	var gated atomic.Bool
+	var reads atomic.Int64
+	handler := srv.Config.Handler
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && gated.CompareAndSwap(true, false) {
+			close(reading)
+			select {
+			case <-resume:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "" {
+			reads.Add(1)
+		}
+		handler.ServeHTTP(w, r)
+	})
+	source := NewArchiveConnector()
+	defer func() {
+		cancel()
+		source.Close()
+	}()
+	req := fetchRequest(t, srv.URL, nil, `,"concurrency":8`)
+	first, err := source.Fetch(ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !first.PrefetchNext || len(first.Items) != 2 {
+		t.Fatalf("first page items=%d prefetch_next=%v", len(first.Items), first.PrefetchNext)
+	}
+	readPrevious := func() {
+		t.Helper()
+		at := first.Items[1].Attachments[0]
+		body, err := source.OpenAttachment(ctx, &quivrplugin.AttachmentRequest{OrganizationID: req.OrganizationID, Connector: req.Connector, Credential: req.Credential, Attachment: at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer body.Close()
+		got, err := io.ReadAll(body)
+		if err != nil || string(got) != "<item>b.xml</item>" {
+			t.Fatalf("previous page attachment %q: %v", got, err)
+		}
+	}
+	gated.Store(true)
+	nextReq := fetchRequest(t, srv.URL, first.Checkpoint, `,"concurrency":8`)
+	done := make(chan error, 1)
+	go func() {
+		next, err := source.Fetch(ctx, nextReq)
+		if err == nil && (len(next.Items) != 2 || next.Items[0].RecordKey != "c.xml") {
+			err = fmt.Errorf("unexpected successor items: %+v", next.Items)
+		}
+		done <- err
+	}()
+	select {
+	case <-reading:
+	case <-ctx.Done():
+		t.Fatal("successor did not reach storage")
+	}
+	readPrevious()
+	close(resume)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	readPrevious()
+	if got := reads.Load(); got != 1 {
+		t.Fatalf("two pages and previous attachment lookups read archive %d times, want 1", got)
+	}
+}
+
 func TestParallelArchiveWindowReplaysAndResumes(t *testing.T) {
 	srv := objectSetServer(t, map[string][]byte{
 		"inbox/a.tar.gz": syntheticTar(t, "A-10.xml", "A-15.xml", "A-20.xml"),
