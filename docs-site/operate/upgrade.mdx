@@ -83,7 +83,7 @@ After an upgrade that changes queue totals, keep a current API or worker running
 
 ### Enable repair by changed key
 
-Keep periodic full reconciliation during the rolling upgrade. After all previous API and worker processes have drained and exited and queue initialization has finished, use a database owner session on the Quivr database to enable changed-key repair and request one final full pass.
+Keep periodic full reconciliation during the rolling upgrade. After all previous API and worker processes have drained and exited and queue initialization has finished, use the role that runs migrations or a role with SELECT and UPDATE privileges on both queue bootstrap tables to enable changed-key repair and request one final full pass.
 
 ```sql
 BEGIN;

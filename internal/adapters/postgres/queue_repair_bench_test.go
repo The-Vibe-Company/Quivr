@@ -14,6 +14,9 @@ import (
 // pg_stat_statements preloaded and track=top. Copy this file to the baseline
 // to run it with the same fixture and no QUIVR_BENCH_DIRTY_REPAIR setting.
 func BenchmarkIdleQueueRepairHour(b *testing.B) {
+	if b.N != 1 {
+		b.Fatal("run with -benchtime=1x")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Minute)
 	defer cancel()
 	pool := queueWorkPool(b, ctx)
@@ -26,7 +29,7 @@ func BenchmarkIdleQueueRepairHour(b *testing.B) {
 			b.Fatal(err)
 		}
 	}
-	exec(`CREATE EXTENSION pg_stat_statements`)
+	exec(`CREATE EXTENSION IF NOT EXISTS pg_stat_statements`)
 	seedQueueCorpus(b, ctx, pool, "bench")
 	// Settled records with one Version and one resolved receipt apiece.
 	exec(`INSERT INTO records(organization,id,corpus_id,namespace,record_key,current_version_id,desired_version_id)
@@ -82,32 +85,30 @@ func BenchmarkIdleQueueRepairHour(b *testing.B) {
 	}
 
 	b.ResetTimer()
-	for range b.N {
-		var total counters
-		var elapsed time.Duration
-		for elapsed < time.Hour {
-			// Advance only the two streams with million-row source tables.
-			// Force a finite due time so the candidate uses the audit path.
-			exec(`UPDATE queue_backlog_bootstrap SET next_run=statement_timestamp();
+	var total counters
+	var elapsed time.Duration
+	for elapsed < time.Hour {
+		// Advance only the two streams with million-row source tables.
+		// Force a finite due time so the candidate uses the audit path.
+		exec(`UPDATE queue_backlog_bootstrap SET next_run=statement_timestamp();
  UPDATE queue_metric_bootstrap SET next_run=statement_timestamp() WHERE source='ingestion'`)
-			start, lsn := read("")
-			begin := time.Now()
+		start, lsn := read("")
+		begin := time.Now()
+		drain()
+		elapsed += time.Since(begin)
+		for idle := time.Second; idle < 5*time.Minute && elapsed < time.Hour; idle += time.Second {
 			drain()
-			elapsed += time.Since(begin)
-			for idle := time.Second; idle < 5*time.Minute && elapsed < time.Hour; idle += time.Second {
-				drain()
-				elapsed += time.Second
-			}
 			elapsed += time.Second
-			end, _ := read(lsn)
-			total.read += end.read - start.read
-			total.hit += end.hit - start.hit
-			total.pages += end.pages - start.pages
-			total.wal += end.wal
 		}
-		b.ReportMetric(float64(total.pages), "repair_pages/idle_hour")
-		b.ReportMetric(float64(total.read), "blocks_read/idle_hour")
-		b.ReportMetric(float64(total.hit), "buffer_hits/idle_hour")
-		b.ReportMetric(float64(total.wal), "wal_bytes/idle_hour")
+		elapsed += time.Second
+		end, _ := read(lsn)
+		total.read += end.read - start.read
+		total.hit += end.hit - start.hit
+		total.pages += end.pages - start.pages
+		total.wal += end.wal
 	}
+	b.ReportMetric(float64(total.pages), "repair_pages/idle_hour")
+	b.ReportMetric(float64(total.read), "blocks_read/idle_hour")
+	b.ReportMetric(float64(total.hit), "buffer_hits/idle_hour")
+	b.ReportMetric(float64(total.wal), "wal_bytes/idle_hour")
 }
