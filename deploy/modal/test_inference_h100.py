@@ -1333,6 +1333,53 @@ class GatewayTest(AppTestCase):
                 request.cancel()
                 await asyncio.gather(request, return_exceptions=True)
 
+    async def test_cancelling_a_stalled_submission_releases_bulk_capacity(self):
+        started = asyncio.Event()
+        stopped = asyncio.Event()
+
+        async def spawn(*args):
+            if not started.is_set():
+                started.set()
+                try:
+                    await asyncio.Future()  # the submission never returns a handle
+                finally:
+                    stopped.set()
+
+            async def get():
+                return ['next request']
+
+            return types.SimpleNamespace(get=types.SimpleNamespace(aio=get))
+
+        embed = types.SimpleNamespace(spawn=types.SimpleNamespace(aio=spawn))
+        backend = core.ModalBackend(types.SimpleNamespace(embed=embed), bulk_rpc_limit=1)
+        task = asyncio.create_task(backend.embed([], Lane.L2))
+        loop = asyncio.get_running_loop()
+        real_time = loop.time
+        offset = 0
+        advanced = asyncio.Event()
+
+        def advance_past_cleanup_window():
+            nonlocal offset
+            offset = 2.01
+            advanced.set()
+
+        try:
+            await asyncio.wait_for(started.wait(), 2)
+            with (patch.object(loop, 'time', lambda: real_time() + offset),
+                  patch.object(loop, 'slow_callback_duration', 3)):
+                task.cancel()
+                loop.call_soon(advance_past_cleanup_window)
+                await advanced.wait()
+                done, _ = await asyncio.wait((task,), timeout=0.25)
+                self.assertIn(task, done, 'cancellation held the bulk slot past the cleanup window')
+                self.assertTrue(task.cancelled())
+                await asyncio.wait_for(stopped.wait(), 2)
+            self.assertEqual(await backend.embed([], Lane.L2), ['next request'])
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
     async def test_to_wire_converts_only_expected_failures(self):
         async def overloaded():
             raise core.Overloaded(4)

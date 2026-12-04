@@ -1782,9 +1782,15 @@ async def _call_gpu(method, *args):
         return from_wire(await call.get.aio())
     except asyncio.CancelledError:
         # Even cancellation during submission needs the handle to cancel the remote input.
-        with contextlib.suppress(Exception):
-            call = await submission
-            await call.cancel.aio()
+        # Bound cleanup so an unavailable RPC cannot hold a bulk slot. Without a handle the
+        # gateway can only stop its submission attempt; the platform input timeout is the fallback.
+        try:
+            with contextlib.suppress(Exception):
+                async with asyncio.timeout(2):
+                    call = await asyncio.shield(submission)
+                    await call.cancel.aio()
+        finally:
+            submission.cancel()
         raise
 
 
