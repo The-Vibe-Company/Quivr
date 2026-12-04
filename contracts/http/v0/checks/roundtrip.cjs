@@ -21,7 +21,8 @@ for (const c of cases) {
     ConnectorTokenCreated: [['token', 'created_at'], ['token', 'rotated_at'], ['token', 'revoked_at'], ['token', 'valid_until']],
     ConnectorTokenList: [['items', '*', 'created_at'], ['items', '*', 'rotated_at'], ['items', '*', 'revoked_at'], ['items', '*', 'valid_until']],
     Connector: [['created_at'], ['credential', 'deposited_at'], ['credential', 'expires_at'], ['health', 'evaluated_at'],
-      ['health', 'last_success_at'], ['health', 'last_item_at'], ['health', 'last_error', 'at']],
+      ['health', 'last_success_at'], ['health', 'last_item_at'], ['health', 'last_error', 'at'],
+      ['health', 'unresolved_error', 'at']],
     PipelinePlan: [['created_at'], ['activated_at']],
     // '*' stands for every index of an array.
     PluginRegistrationList: [['items', '*', 'created_at'], ['items', '*', 'updated_at']],
@@ -41,12 +42,12 @@ for (const c of cases) {
   };
   for (const parts of (timestampPaths[c.schema] || []).flatMap(expand)) {
     const parents = parts.slice(0, -1);
-    const actualParent = parents.reduce((v, key) => v[key], output);
-    const expectedParent = parents.reduce((v, key) => v[key], c.value);
+    const expectedParent = parents.reduce((v, key) => v?.[key], c.value);
     const key = parts[parts.length - 1];
     // An optional timestamp an example leaves out stays out.
-    if (!(key in expectedParent)) continue;
-    const actualTime = Date.parse(actualParent[key]);
+    if (!expectedParent || !(key in expectedParent)) continue;
+    const actualParent = parents.reduce((v, key) => v?.[key], output);
+    const actualTime = Date.parse(actualParent?.[key]);
     const expectedTime = Date.parse(expectedParent[key]);
     assert.ok(Number.isFinite(actualTime) && Number.isFinite(expectedTime));
     assert.equal(actualTime, expectedTime, c.name + ': timestamp changed');

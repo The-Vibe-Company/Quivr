@@ -23,7 +23,7 @@ func (c CorpusStatsConfig) RunBootstrap(ctx context.Context, stats CorpusStatsSt
 		progress, err := stats.Bootstrap(attempt, 1000)
 		cancel()
 		// Idle replicas still discover new corpora, with fewer empty passes.
-		delay := 5 * time.Second
+		delay := 30 * time.Second
 		if err != nil && ctx.Err() == nil {
 			// Keep connection strings and server error details out of logs.
 			reason := "database"
@@ -36,7 +36,8 @@ func (c CorpusStatsConfig) RunBootstrap(ctx context.Context, stats CorpusStatsSt
 			case pgconn.SafeToRetry(err):
 				reason = "retryable_connection"
 			}
-			slog.WarnContext(ctx, "corpus totals initialization unavailable", "reason", reason)
+			slog.WarnContext(ctx, "corpus totals initialization unavailable", "error", reason)
+			delay = 5 * time.Second
 		} else if progress {
 			delay = 100 * time.Millisecond
 		}
