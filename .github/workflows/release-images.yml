@@ -80,6 +80,7 @@ jobs:
         target: ${{ matrix.target }}
         platforms: linux/amd64
         network: ${{ (matrix.target == 'go-plugin' || matrix.file == 'deploy/images/quivr.Dockerfile') && 'none' || '' }}
+        add-hosts: ${{ matrix.cached_inputs && 'proxy.golang.org:127.0.0.1,sum.golang.org:127.0.0.1,huggingface.co:127.0.0.1' || '' }}
         build-contexts: ${{ matrix.cached_inputs && format('release-inputs={0}/release-inputs', runner.temp) || '' }}
         cache-from: type=gha,scope=scan-${{ matrix.component || matrix.plugin || 'engine' }}
         outputs: type=image,name=${{ matrix.image }},push-by-digest=true,name-canonical=true,push=true
