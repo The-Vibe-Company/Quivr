@@ -15,9 +15,10 @@ must sort after the completed key; create a separate Connector Instance to
 import an earlier range.
 
 A live gzip stream and at most 64 MiB of matching member bytes are cached
-in single-stream mode. A single stream with `concurrency` above 1 can fetch
-one page ahead while the current page's attachments upload,
-verify and settle. The two pages share the same byte allowance and read-ahead
+in single-stream mode. Version 1.3.0 requires Plugin API 0.28. With
+`concurrency` above 1, a single stream can fetch one page ahead while the
+engine uploads and verifies the current page's attachments and settles its
+items. The two pages share the same byte allowance and read-ahead
 requires room for one maximum-size member. The successor's items wait for
 the current checkpoint to commit. Bulk ingestion backpressure gates both
 read-ahead and successor submission. The per-stream limit is the larger of 25 MiB and
@@ -32,8 +33,8 @@ reads and its directory provides the matching-member count.
 
 Identity patterns use Go regular expressions with exactly one capture group
 on the URL-decoded member path. Invalid captures stop the page before it can
-be checkpointed. Plugin API 0.19 admits repeated revisions within a page and
-submits them in source order; only independent Record Keys run concurrently.
+be checkpointed. A page can include repeated revisions of the same Record Key.
+The engine submits them in source order and runs independent keys concurrently.
 The default ordinal Source Position is correct only when archive order is
 revision order; capture a numeric source revision when that is not true.
 

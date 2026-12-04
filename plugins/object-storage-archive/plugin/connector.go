@@ -512,9 +512,9 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 	defer r.close()
 	stop := context.AfterFunc(ctx, r.cancel)
 	defer stop()
-	// Losing the cache between fetch and upload rebuilds a bounded member
-	// batch once, so concurrent grants do not each rescan the whole gzip stream.
-	session.cache.Store(nil)
+	// Rebuild a bounded batch after cache loss. A ref outside a resident
+	// snapshot recovers just its own bytes and leaves the cached pages usable.
+	resident := session.cache.Load() != nil
 	cache := make(map[string][]byte)
 	var cached int64
 	// Older opaque refs have only archive/etag/offset. Retain their original
@@ -523,7 +523,13 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 	if ref.BatchEnd != nil {
 		batchStart, batchEnd = ref.BatchStart, *ref.BatchEnd
 	}
+	if resident {
+		batchStart = ref.Offset
+	}
 	for i := int64(0); i < batchEnd && len(cache) < c.BatchSize; i++ {
+		if resident && i > ref.Offset {
+			break
+		}
 		m, err := r.next()
 		if err == io.EOF {
 			break
@@ -554,6 +560,9 @@ func (a *ArchiveConnector) OpenAttachment(ctx context.Context, req *quivrplugin.
 		}
 		if int64(len(data)) != m.size {
 			return nil, quivrplugin.SourceError("member_size_mismatch", "member bytes do not match the archive header")
+		}
+		if resident {
+			return io.NopCloser(bytes.NewReader(data)), nil
 		}
 		raw, _ := json.Marshal(memberRef{Archive: ref.Archive, ETag: ref.ETag, Offset: i, BatchStart: ref.BatchStart, BatchEnd: ref.BatchEnd})
 		cache[string(raw)] = data

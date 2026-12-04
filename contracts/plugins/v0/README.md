@@ -586,7 +586,7 @@ answers `more: true`) and `reads_today`. The response carries:
   Omitted or `false` retains unique keys; omit this field on older APIs,
   which refuse it even when `false`. Push deliveries still require unique keys.
   Every revision is validated. Submission and checkpointing stay in page
-  order. Failed pages drain before replay with stable per-revision keys;
+  order. Failed pages drain before replay with stable per-revision idempotency keys;
 - optional `prefetch_next` (since Plugin API 0.28). With `true`, the engine may
   fetch one successor using this page's advancing checkpoint while these
   items settle. Bulk ingestion backpressure also gates read-ahead. A fetch can be cancelled or its result

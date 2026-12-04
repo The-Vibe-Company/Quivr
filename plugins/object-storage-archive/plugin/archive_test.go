@@ -215,6 +215,28 @@ func TestReadAheadKeepsPreviousPageAttachments(t *testing.T) {
 	if got := reads.Load(); got != 1 {
 		t.Fatalf("two pages and previous attachment lookups read archive %d times, want 1", got)
 	}
+
+	// A cache miss for an earlier ref may scan the archive, but neither a
+	// successful recovery nor a missing member should evict the active page.
+	readAttachment(first, "<item>b.xml</item>")
+	at := next.page.Items[1].Attachments[0]
+	var missing memberRef
+	if err := json.Unmarshal([]byte(at.Ref), &missing); err != nil {
+		t.Fatal(err)
+	}
+	end := int64(101)
+	missing.Offset, missing.BatchStart, missing.BatchEnd = 100, 100, &end
+	raw, _ := json.Marshal(missing)
+	at.Ref = string(raw)
+	body, err := source.OpenAttachment(ctx, &quivrplugin.AttachmentRequest{OrganizationID: req.OrganizationID, Connector: req.Connector, Credential: req.Credential, Attachment: at})
+	if err == nil {
+		body.Close()
+		t.Fatal("missing member unexpectedly opened")
+	}
+	readAttachment(next.page, "<item>d.xml</item>")
+	if got := reads.Load(); got != 3 {
+		t.Fatalf("two cache misses and active page lookup read archive %d times, want 3", got)
+	}
 }
 
 func TestParallelArchiveWindowReplaysAndResumes(t *testing.T) {
