@@ -324,8 +324,8 @@ UNION SELECT organization FROM start_orgs
 UNION SELECT organization FROM event_orgs
 ORDER BY organization`
 
-// Match the order of each index within an organization so PostgreSQL
-// can satisfy the LIMIT with an ordered index scan.
+// Order each named probe by its index key so LIMIT 1 is an ordered index
+// seek on change_feed_starts_expiry and the (organization,sequence) primary key.
 const namedPruneOrganizationsSQL = `SELECT DISTINCT o.organization
 FROM unnest($1::text[]) AS o(organization)
 WHERE COALESCE(
