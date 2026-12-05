@@ -1343,7 +1343,7 @@ func (s Service) LeadSegments(ctx context.Context, scope corpus.Scope, refs []Le
 // failed read fails the batch at once and cancels its other reads. It also
 // reports whether any uncached blob had to be read from canonical storage.
 // A blob pre started reading during the lookup is taken from pre.
-func (s Service) excerpts(ctx context.Context, org string, located map[int]Located, pre *blobPrefetch) (map[int]string, bool, error) {
+func (s Service) excerpts(ctx context.Context, org string, located map[int]Located, pre *blobPrefetch) (_ map[int]string, _ bool, err error) {
 	var cutTime *atomic.Int64
 	if parent := trace.SpanFromContext(ctx); parent.IsRecording() {
 		var span trace.Span
@@ -1352,6 +1352,7 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 		defer func() {
 			// Cuts can overlap one another and canonical reads.
 			span.SetAttributes(attribute.Int64("quivr.excerpt.cut_ns", cutTime.Load()))
+			telemetry.Fail(span, err)
 			span.End()
 		}()
 	}
