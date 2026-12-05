@@ -1218,7 +1218,9 @@ class ClassifyTest(AppTestCase):
 
 
 class MetricsTest(AppTestCase):
-    LINE = re.compile(r'^(# (HELP|TYPE) [a-z_0-9]+ .+|[a-z_0-9]+(\{[a-z]+="[^"]+"\})? -?[0-9]+(\.[0-9]+)?)$')
+    LINE = re.compile(
+        r'^(# (HELP|TYPE) [a-z_0-9]+ .+|[a-z_0-9]+(\{[a-z]+="(?:[^"\\\n]|\\[\\"n])*"\})?'
+        r' -?[0-9]+(\.[0-9]+)?)$')
 
     async def test_exposition_format_and_required_series(self):
         status, headers, raw, backend = await self.call('/metrics', method='GET')

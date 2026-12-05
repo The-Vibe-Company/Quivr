@@ -160,11 +160,13 @@ deployment, so use a separate deployment name to try another routing region.
 Install the project's Modal SDK with `python -m pip install modal==1.6.1` before using routing.
 Modal SDK versions before 1.4.3 support compute placement only.
 
-For an isolated trial, match baseline model settings, enable the VL reranker and use a zero GPU floor:
+For an isolated trial, swap `INFERENCE_GPU` per run and keep the model settings fixed:
 
 ```sh
 INFERENCE_REGION=eu INFERENCE_ROUTING_REGION=eu-west INFERENCE_MIN_CONTAINERS=0 \
-  INFERENCE_WARM_WINDOW_UTC='' MM_RERANKER_MODEL=Qwen/Qwen3-VL-Reranker-2B \
+  INFERENCE_GPU=L40S INFERENCE_WARM_WINDOW_UTC='' RERANKER_MODEL=Qwen/Qwen3-Reranker-4B \
+  RERANKER_QUANT=bf16 RERANKER_ATTN=sdpa RERANKER_COMPILE=1 RERANKER_FUNNEL='' \
+  MM_RERANKER_MODEL=Qwen/Qwen3-VL-Reranker-2B MM_PREFIX_CACHE=0 MM_IMAGE_MAX_EDGE=320 \
   modal deploy --name quivr-inference-region-research deploy/modal/inference_h100.py
 ```
 
@@ -176,7 +178,7 @@ version and timing in milliseconds for each fresh direct connection.
 
 ```sh
 python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
-  --us-url "$US_ORIGIN" --eu-url "$EU_ORIGIN" --health-samples 20 > gateway.jsonl
+  --eu-url "$EU_ORIGIN" --health-samples 20 > gateway.jsonl
 ```
 
 `tcp_rtt_ms` is TCP connect time minus DNS time, an estimate of client-to-proxy RTT.

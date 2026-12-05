@@ -81,13 +81,13 @@ def snapshot(call):
 def sample(call, path, payload, expected):
     body, elapsed = call(path, payload)
     result = json.loads(body)
+    rows = result
     if path == '/v1/embeddings':
-        valid = (isinstance(result, dict) and result.get('model') == MODEL
-                 and len(result.get('data', ())) == expected)
-    else:
-        valid = isinstance(result, list) and len(result) == expected
-        if valid and path == core.MM_RERANK_ROUTE:
-            valid = all(row.get('mode') == 'image' for row in result)
+        rows = result.get('data') if isinstance(result, dict) and result.get('model') == MODEL else None
+    valid = (isinstance(rows, list) and len(rows) == expected
+             and all(isinstance(row, dict) for row in rows))
+    if valid and path == core.MM_RERANK_ROUTE:
+        valid = all(row.get('mode') == 'image' for row in rows)
     if not valid:
         raise ValueError(f'{path} returned unexpected inference results')
     return elapsed
@@ -107,7 +107,8 @@ def summarize(samples):
 def benchmark(call, cases, warm_samples, cold_samples, idle_seconds):
     raw_health, _ = call('/health')
     health = json.loads(raw_health)
-    if (health.get('gpu') not in core.GPU_SKUS or health.get('embedder', {}).get('model') != MODEL
+    if (not isinstance(health, dict) or health.get('gpu') not in core.GPU_SKUS
+            or not isinstance(health.get('embedder'), dict) or health['embedder'].get('model') != MODEL
             or not health.get('mm_reranker')):
         raise ValueError('/health must advertise an allowed GPU, EmbeddingGemma 2 and the VL reranker')
 
