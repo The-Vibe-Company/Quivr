@@ -35,7 +35,7 @@ def main():
             output = cli('redeploy', '--service', ids[name], '--project', args.project_id,
                          '--environment', args.environment_id, '--from-source', '--yes', '--json')
         else:
-            output = cli('up', '--service', ids[name], '--detach', '--json', '--message', 'THE-664 ' + name)
+            output = cli('up', '--service', ids[name], '--detach', '--json', '--message', 'Deploy ' + name)
         (directory / ('deploy-' + name + '.json')).write_text(output)
         print('Deployment requested:', name, flush=True)
 

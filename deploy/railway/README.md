@@ -372,13 +372,13 @@ supports x86_64 only: on an arm64 machine, build the core image locally with
 
 ```sh
 railway domain --service web --port 3000 --json
-railway domain quivr.thevibecompany.co --service web --port 3000 --json
-railway domain status quivr.thevibecompany.co --service web --json
+railway domain search.example.com --service web --port 3000 --json
+railway domain status search.example.com --service web --json
 ```
 
 Use the exact CNAME and ownership TXT records returned by Railway; do not guess a
-`*.up.railway.app` target. `thevibecompany.co` currently has Cloudflare authoritative
-nameservers, so changes in Vercel's DNS UI alone do not publish those records.
+`*.up.railway.app` target. Publish both records with the authoritative DNS
+provider for your domain.
 Keep the facade `DEMO_SECURE_COOKIE=true` for HTTPS and preserve the original Host
 header. TLS terminates at Railway; no public API key belongs in the browser bundle.
 

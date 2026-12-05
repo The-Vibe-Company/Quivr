@@ -1,7 +1,5 @@
 name: Demo canary
 'on':
-  schedule:
-  - cron: 17 */6 * * *
   workflow_dispatch:
     inputs:
       skip_browser:
