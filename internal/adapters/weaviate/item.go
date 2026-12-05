@@ -2377,13 +2377,6 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 		if err != nil {
 			return nil, err
 		}
-		if len(rows) >= limit && depth < fetched {
-			// Only a full set of distinct versions preserves the original
-			// passage positions. Otherwise the prefix cutoff is ambiguous.
-			if len(rows) != fetched {
-				return nil, errGroupByUnavailable
-			}
-		}
 		dense := make(map[candidateID]content.Candidate, len(rows))
 		scores := make(map[float64]bool, len(rows))
 		for _, row := range rows {
@@ -2397,6 +2390,11 @@ func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch 
 			scores[candidate.Score] = true
 		}
 		if len(dense) >= limit && depth < fetched {
+			// Truncation by passage depth requires one version per passage
+			// in the entire fetched window, so no positions can be hidden.
+			if len(dense) != fetched {
+				return nil, errGroupByUnavailable
+			}
 			top := ordered(dense)[:depth]
 			clear(dense)
 			for _, candidate := range top {
