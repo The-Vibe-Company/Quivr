@@ -31,6 +31,9 @@ type searchChain struct {
 	degraded          map[string]bool
 	vectors           map[string]bool
 	visibleCandidates map[content.Candidate]struct{}
+	// Resolved before the first ranker round, then shared by composed
+	// profiles and fallback for the same corpus routes.
+	covered []routeCoverage
 }
 
 func (c *searchChain) setEnforce(enforce bool) {

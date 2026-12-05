@@ -14,6 +14,7 @@ import (
 	"github.com/The-Vibe-Company/quivr/internal/plugins"
 	"github.com/The-Vibe-Company/quivr/internal/publicerr"
 	"github.com/The-Vibe-Company/quivr/internal/retrieval"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
 const (
@@ -69,7 +70,8 @@ type imageRanker struct {
 	asked    []plugins.CandidateRequest
 	offered  []string
 	// space, when set, is the one space the ranker asks, offered or not.
-	space string
+	space         string
+	beforeRanking func()
 }
 
 func (r *imageRanker) Manifest() *plugins.Manifest {
@@ -96,11 +98,14 @@ func (r *imageRanker) Round(_ context.Context, q plugins.SearchRequest) ([]byte,
 		}
 		for _, sp := range q.Spaces {
 			if sp.Role == content.SpaceServed && slices.Contains(sp.QueryModalities, plugins.QueryModalityImage) {
-				reqs = append(reqs, plugins.CandidateRequest{Primitive: plugins.PrimitiveNearVector, QueryBlobID: q.Query.BlobID, Space: sp.ID, K: q.Limit})
+				reqs = append(reqs, plugins.CandidateRequest{Primitive: plugins.PrimitiveNearVector, QueryBlobID: q.Query.BlobID, Space: sp.ID, K: max(q.Limit, 2)})
 			}
 		}
 		r.asked = reqs
 		return answer(map[string]any{"requests": reqs})
+	}
+	if r.beforeRanking != nil {
+		r.beforeRanking()
 	}
 	var hits []map[string]any
 	for _, s := range q.Served {
@@ -108,7 +113,7 @@ func (r *imageRanker) Round(_ context.Context, q plugins.SearchRequest) ([]byte,
 			hits = append(hits, map[string]any{"segment_id": c.SegmentID, "score": c.Score})
 		}
 	}
-	return answer(map[string]any{"ranking": map[string]any{"hits": hits}})
+	return answer(map[string]any{"ranking": map[string]any{"hits": hits[:min(len(hits), q.Limit)]}})
 }
 
 // imageEncoder owns both spaces and records every query it encodes.
@@ -144,10 +149,10 @@ func (b imageBlobs) VerifiedBlob(_ context.Context, _, id string) (content.Verif
 // hydration never carries a signed URL.
 type mediaBaseline struct {
 	content.BaselineRepository
-	events   *imageEvents
-	revoked  bool
-	mu       sync.Mutex
-	returned []*content.HitMedia
+	events         *imageEvents
+	revokedSegment string
+	mu             sync.Mutex
+	returned       []*content.HitMedia
 }
 
 func (b *mediaBaseline) Hydrate(_ context.Context, _ corpus.Scope, cs []content.Candidate) (map[int]content.Located, error) {
@@ -171,8 +176,8 @@ func (b *mediaBaseline) Hydrate(_ context.Context, _ corpus.Scope, cs []content.
 func (b *mediaBaseline) RecheckHydration(_ context.Context, _ corpus.Scope, cs []content.Candidate) (map[int]bool, error) {
 	b.events.add("recheck")
 	out := map[int]bool{}
-	for i := range cs {
-		out[i] = !b.revoked
+	for i, c := range cs {
+		out[i] = c.SegmentID != b.revokedSegment
 	}
 	return out, nil
 }
@@ -260,19 +265,50 @@ func TestImageQuerySearchMintsThumbnailAfterRecheck(t *testing.T) {
 	}
 }
 
-// A hit revoked between hydration and signing is dropped unsigned.
-func TestImageQueryRevokedHitGetsNoThumbnail(t *testing.T) {
+// Revoke during the final plugin round, after the transcript recheck. The
+// ranker receives two inputs and returns only the first one.
+func TestImageQueryThumbnailFinalFence(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		revoked string
+		signed  bool
+	}{
+		{"allowed", "", true},
+		{"withdrawn hit", "img-seg", false},
+		{"revoked ranker input outside final hits", "img-second", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newImageSearch(">=0.23.0 <0.24.0", true)
+			s.svc.Projection.(*spaceProjection).bySpace[imageSpace] = []content.Candidate{
+				{SegmentID: "img-seg", GenerationID: "gen-img", Score: 0.9},
+				{SegmentID: "img-second", GenerationID: "gen-img", Score: 0.8},
+			}
+			s.ranker.beforeRanking = func() { s.baseline.revokedSegment = tc.revoked }
+			ctx := visibility.WithPrincipals(t.Context(), []string{"role:reader"})
+			res, err := s.svc.Search(ctx, searchScope, retrieval.Request{QueryBlobID: "query-img", IncludeMedia: true, CorpusIDs: []string{"corpus"}, Limit: 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := []string{"image:org/" + imageSpace + "/query-img", "hydrate", "recheck", "recheck"}
+			if tc.signed {
+				want = append(want, "sign:derivatives/thumb-img")
+				if len(res.Hits) != 1 || res.Hits[0].Media.ThumbnailURL == "" {
+					t.Fatalf("expected one signed hit, got %+v", res.Hits)
+				}
+			} else if len(res.Hits) != 0 {
+				t.Fatalf("a revoked ranker input must wipe all hits, got %+v", res.Hits)
+			}
+			if got := s.events.list(); !slices.Equal(got, want) {
+				t.Fatalf("events = %v, want %v", got, want)
+			}
+		})
+	}
+	// The unrestricted path lacks a post-rank fence and must check before signing.
 	s := newImageSearch(">=0.23.0 <0.24.0", true)
-	s.baseline.revoked = true
-	res, err := s.svc.Search(context.Background(), searchScope, retrieval.Request{QueryBlobID: "query-img", IncludeMedia: true, CorpusIDs: []string{"corpus"}, Limit: 5})
-	if err != nil {
-		t.Fatalf("Search: %v", err)
-	}
-	if len(res.Hits) != 0 {
-		t.Fatalf("hits = %+v, want the revoked hit dropped", res.Hits)
-	}
-	if got := s.events.list(); slices.Contains(got, "sign:derivatives/thumb-img") {
-		t.Fatalf("events = %v: a revoked hit was signed", got)
+	s.ranker.beforeRanking = func() { s.baseline.revokedSegment = "img-seg" }
+	res, err := s.svc.Search(t.Context(), searchScope, retrieval.Request{QueryBlobID: "query-img", IncludeMedia: true, CorpusIDs: []string{"corpus"}, Limit: 5})
+	if err != nil || len(res.Hits) != 0 || slices.Contains(s.events.list(), "sign:derivatives/thumb-img") {
+		t.Fatalf("unrestricted withdrawn hit: hits=%+v events=%v error=%v", res.Hits, s.events.list(), err)
 	}
 }
 

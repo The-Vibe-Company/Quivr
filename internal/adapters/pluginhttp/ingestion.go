@@ -393,7 +393,11 @@ func (i Ingestor) EncodeImageQuery(ctx context.Context, org, key, blobID string)
 	if i.BlobSource == nil || i.Signer == nil {
 		return nil, fmt.Errorf("%w: blob storage signer is not configured for image queries", ErrUnavailable)
 	}
-	blob, err := i.BlobSource.VerifiedBlob(ctx, org, blobID)
+	blob, verified := retrieval.VerifiedQueryBlob(ctx, org, blobID)
+	var err error
+	if !verified {
+		blob, err = i.BlobSource.VerifiedBlob(ctx, org, blobID)
+	}
 	switch {
 	case errors.Is(err, content.ErrUnverifiedBlob):
 		return nil, err

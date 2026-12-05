@@ -22,6 +22,16 @@ import (
 
 func TestMain(m *testing.M) { fakeplugin.MaybeRun(); os.Exit(m.Run()) }
 
+type countedSpaceList struct {
+	spaceList
+	calls int
+}
+
+func (r *countedSpaceList) VectorSpaces(ctx context.Context, org, corpusID string) (content.Generation, []content.SpaceCoverage, int64, error) {
+	r.calls++
+	return r.spaceList.VectorSpaces(ctx, org, corpusID)
+}
+
 // Real plugin processes protect the new protocol's composition boundary:
 // two identities, nested rounds, authorized ranking and per-level paid usage.
 func TestProfileCandidatesReorderAnotherPluginRanking(t *testing.T) {
@@ -74,17 +84,26 @@ contributions:
 	}
 	projection := &fakeProjection{candidates: []content.Candidate{{SegmentID: "a", GenerationID: "gen", Score: 3}, {SegmentID: "stale-1", GenerationID: "gen"}, {SegmentID: "b", GenerationID: "gen", Score: 2}}}
 	s := service(projection, &fakeEmbeddings{})
-	s.Registry = nil
+	registry := &countedSpaceList{}
+	s.Registry = registry
 	s.ProfilesRouter = pluginhttp.LiveRetriever{Live: live, Aliases: map[string]string{"default": "example.rerank/default"}}
 	result, err := s.Search(context.Background(), searchScope, retrieval.Request{Query: "original", Mode: "lexical", CorpusIDs: []string{"corpus"}, SourceNamespaces: []string{"public"}, Limit: 2})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if registry.calls != 1 {
+		t.Fatalf("registry reads = %d, want one shared by both profiles", registry.calls)
+	}
 	if len(result.Hits) != 2 || result.Hits[0].Segment.ID != "b" || result.Hits[1].Segment.ID != "a" || result.Hits[0].Score <= 0 || result.Hits[0].Explanation != "reordered: core.retrieve: reciprocal rank fusion" {
 		t.Fatalf("hits %+v", result.Hits)
 	}
-	if len(projection.searched) != 1 || projection.searched[0].Query != "rewritten query" || fmt.Sprint(projection.searched[0].SourceNamespaces) != "[public]" {
-		t.Fatalf("inner query %+v", projection.searched)
+	if len(projection.searched) != 2 {
+		t.Fatalf("expected keyword and vector requests from the child, got %+v", projection.searched)
+	}
+	for _, query := range projection.searched {
+		if query.Query != "rewritten query" || fmt.Sprint(query.SourceNamespaces) != "[public]" {
+			t.Fatalf("inner query %+v", query)
+		}
 	}
 	u := result.Usage
 	if u == nil || u.PaidCalls != 2 || u.CostCents != 0.375 || len(u.Profiles) != 2 || u.Profiles[0].Profile != "example.rerank/default" || u.Profiles[1].Profile != "core.retrieve/default" || u.Profiles[0].CostCents != 0.25 || u.Profiles[1].CostCents != 0.125 {
