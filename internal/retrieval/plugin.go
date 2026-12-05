@@ -401,12 +401,17 @@ func (s Service) rankProfile(ctx, parentCtx context.Context, scope corpus.Scope,
 		return out, ErrUnsupported
 	}
 	phase := time.Now()
-	plan, err := s.searchSpaces(ctx, scope.Organization, routes, q.Mode == "hybrid" && q.EvaluationPlugin == "")
-	timing.Coverage += time.Since(phase)
-	if err != nil {
-		out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, 0)
-		return out, s.unserved(ctx, m.ID, unavailable(err), timing)
+	if len(ancestors) == 0 && chain.covered == nil && s.Registry != nil {
+		var err error
+		chain.covered, err = s.resolveCoverage(ctx, scope.Organization, routes)
+		if err != nil {
+			timing.Coverage += time.Since(phase)
+			out.Usage = s.buildUsage(m, q.Profile, started, timing, chain, profile, 0)
+			return out, s.unserved(ctx, m.ID, unavailable(err), timing)
+		}
 	}
+	plan := searchSpaces(routes, chain.covered, q.Mode == "hybrid" && q.EvaluationPlugin == "")
+	timing.Coverage += time.Since(phase)
 	spaces := plan.spaces
 	if plan.empty && q.EvaluationPlugin == "" {
 		return out, nil
@@ -690,28 +695,33 @@ type spacePlan struct {
 	emptyCorpora map[string]bool
 }
 
-func (s Service) searchSpaces(ctx context.Context, org string, routes []Route, hybrid bool) (spacePlan, error) {
-	plan := spacePlan{spaces: []plugins.SearchSpace{}, bySpace: map[string][]Route{}, carried: map[string][]Route{}, empty: len(routes) > 0, emptyCorpora: map[string]bool{}}
-	if s.Registry == nil {
-		plan.empty = false
-		return plan, nil
-	}
-	type coverage struct {
-		spaces []content.SpaceCoverage
-		total  int64
-	}
-	covered := make([]coverage, len(routes))
+type routeCoverage struct {
+	spaces []content.SpaceCoverage
+	total  int64
+}
+
+func (s Service) resolveCoverage(ctx context.Context, org string, routes []Route) ([]routeCoverage, error) {
+	ctx = s.coverageContext(ctx, org, routes)
+	covered := make([]routeCoverage, len(routes))
 	errs := readEach(ctx, len(routes), "registry.vector_spaces", func(ctx context.Context, i int) (err error) {
 		covered[i].spaces, covered[i].total, err = s.Coverage.spaces(ctx, s.Registry, org, routes[i])
 		return err
 	})
-	var out []plugins.SearchSpace
-	for i, r := range routes {
-		existing := len(out)
-		if errs[i] != nil {
-			return plan, errs[i]
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
-		spaces, total := covered[i].spaces, covered[i].total
+	}
+	return covered, nil
+}
+
+func searchSpaces(routes []Route, covered []routeCoverage, hybrid bool) spacePlan {
+	plan := spacePlan{spaces: []plugins.SearchSpace{}, bySpace: map[string][]Route{}, carried: map[string][]Route{}, empty: len(covered) > 0, emptyCorpora: map[string]bool{}}
+	var out []plugins.SearchSpace
+	for i, coverage := range covered {
+		r := routes[i]
+		existing := len(out)
+		spaces, total := coverage.spaces, coverage.total
 		byID := map[string]content.SpaceCoverage{}
 		corpusEmpty := len(spaces) > 0 && spaces[0].CorpusEmpty
 		plan.emptyCorpora[r.CorpusID] = corpusEmpty
@@ -781,7 +791,7 @@ func (s Service) searchSpaces(ctx context.Context, org string, routes []Route, h
 		out = []plugins.SearchSpace{}
 	}
 	plan.spaces = out
-	return plan, nil
+	return plan
 }
 
 func nonNil(v []string) []string {
@@ -1045,23 +1055,37 @@ func (sv *server) serveRound(ctx context.Context, q Request, requests []plugins.
 	}
 	fetchStart := time.Now()
 	var wg sync.WaitGroup
-	for i, c := range requests {
-		if serializeProfiles && c.Primitive == plugins.PrimitiveProfile {
-			continue
+	var round *roundVisibility
+	_, enforced := visibility.Principals(ctx)
+	if enforced && n-len(profileIndices) > 1 {
+		round = &roundVisibility{checks: make(map[roundVisibilityScope]map[string]int64)}
+	}
+	fetchPrimitive := func(i int, c plugins.CandidateRequest) {
+		legCtx := ctxs[i]
+		if round != nil {
+			legCtx = context.WithValue(legCtx, roundVisibilityKey{}, round)
 		}
-		recoverGo(ctxs[i], &wg, "candidate_request", func() error {
-			if c.Primitive == plugins.PrimitiveProfile {
-				var err error
-				served[i], fallbacks[i], legPhases[i], err = sv.serveProfile(ctxs[i], q, c)
-				return err
-			}
-			fc, err := sv.fetchCandidates(ctxs[i], q, c)
+		recoverGo(legCtx, &wg, "candidate_request", func() error {
+			fc, err := sv.fetchCandidates(legCtx, q, c)
 			fetched[i] = fc
 			if fc != nil {
 				legPhases[i] = fc.phases
 			}
 			return err
 		}, failed(i))
+	}
+	for i, c := range requests {
+		if c.Primitive == plugins.PrimitiveProfile {
+			if !serializeProfiles {
+				recoverGo(ctxs[i], &wg, "candidate_request", func() error {
+					var err error
+					served[i], fallbacks[i], legPhases[i], err = sv.serveProfile(ctxs[i], q, c)
+					return err
+				}, failed(i))
+			}
+			continue
+		}
+		fetchPrimitive(i, c)
 	}
 	if serializeProfiles {
 		current := profileIndices[0]
@@ -1092,6 +1116,39 @@ func (sv *server) serveRound(ctx context.Context, q Request, requests []plugins.
 	for i := range n {
 		if errs[i] != nil {
 			return nil, errs[i]
+		}
+	}
+	if round != nil {
+		for attempt := range 2 {
+			checkStart := time.Now()
+			current, err := round.current(ctx)
+			sv.timing.IndexQuery += time.Since(checkStart)
+			if err != nil {
+				return nil, unavailable(err)
+			}
+			if current {
+				break
+			}
+			if attempt == 1 {
+				return nil, ErrUnavailable
+			}
+			// Discard all primitive rows and retry on a fresh snapshot.
+			// Composed profiles have their own fences and are not replayed.
+			clear(round.checks)
+			clear(legPhases)
+			retryStart := time.Now()
+			for i, c := range requests {
+				if c.Primitive != plugins.PrimitiveProfile {
+					fetchPrimitive(i, c)
+				}
+			}
+			wg.Wait()
+			sv.timing.add(mergeWavePhases(legPhases, time.Since(retryStart)))
+			for _, err := range errs {
+				if err != nil {
+					return nil, err
+				}
+			}
 		}
 	}
 	for i := range n {

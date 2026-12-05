@@ -58,6 +58,8 @@ func (s *Store) UsesRouteRankFusion(routes []retrieval.Route) bool {
 // visibility reads start without it.
 func (s *Store) AcceptsPendingVector() bool { return true }
 
+func (s *Store) VisibilityResolver() visibility.Resolver { return s.Visibility }
+
 func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corpus.Scope, q retrieval.Request) ([]content.Candidate, error) {
 	if len(routes) == 0 || len(routes) > maxTenantSearches {
 		return nil, errors.New("invalid projection route count")
@@ -85,6 +87,9 @@ func (s *Store) Search(ctx context.Context, routes []retrieval.Route, scope corp
 			if err != nil {
 				return nil, err
 			}
+		}
+		if retrieval.DeferRoundVisibility(ctx, s, scope.Organization, revisions) {
+			return rows, nil
 		}
 		current, err := s.Visibility.Current(ctx, scope.Organization, revisions)
 		if err != nil {

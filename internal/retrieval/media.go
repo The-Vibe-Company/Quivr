@@ -122,56 +122,77 @@ var ErrUnverifiedQueryBlob = publicerr.UnverifiedBlob
 var ErrQueryBlobNotImage = publicerr.WithDetail(publicerr.InvalidQuery, "query_blob_id must name an image Blob")
 
 // verifyQueryBlob requires the Blob of an image query to be a verified image
-// of the Organization before anything is ranked. The encoder verifies it
-// again when it signs its reference.
-func (s Service) verifyQueryBlob(ctx context.Context, org, blobID string) error {
+// of the Organization before anything is ranked.
+func (s Service) verifyQueryBlob(ctx context.Context, org, blobID string) (content.VerifiedBlob, error) {
 	if s.Content.BlobSource == nil {
-		return ErrUnsupported
+		return content.VerifiedBlob{}, ErrUnsupported
 	}
 	blob, err := s.Content.BlobSource.VerifiedBlob(ctx, org, blobID)
 	switch {
 	case errors.Is(err, content.ErrUnverifiedBlob), errors.Is(err, corpus.ErrNotFound):
-		return ErrUnverifiedQueryBlob
+		return content.VerifiedBlob{}, ErrUnverifiedQueryBlob
 	case err != nil:
-		return unavailable(err)
+		return content.VerifiedBlob{}, unavailable(err)
 	case !isImageMediaType(blob.MediaType):
-		return ErrQueryBlobNotImage
+		return content.VerifiedBlob{}, ErrQueryBlobNotImage
 	}
-	return nil
+	return blob, nil
+}
+
+type verifiedQueryBlobKey struct{}
+
+type verifiedQueryBlob struct {
+	org, id string
+	blob    content.VerifiedBlob
+}
+
+// VerifiedQueryBlob returns the descriptor already authorized by Search for
+// this Organization and query Blob. Other callers must verify at the source.
+func VerifiedQueryBlob(ctx context.Context, org, id string) (content.VerifiedBlob, bool) {
+	proof, ok := ctx.Value(verifiedQueryBlobKey{}).(verifiedQueryBlob)
+	if !ok || proof.org != org || proof.id != id {
+		return content.VerifiedBlob{}, false
+	}
+	return proof.blob, true
 }
 
 func isImageMediaType(mediaType string) bool {
 	return strings.HasPrefix(strings.ToLower(mediaType), "image/")
 }
 
-// mintThumbnails signs the thumbnail of each hit that has one. It runs after
-// the search's final recheck, and signs only hits that pass a recheck of
-// their own here, so a URL is never minted for a Record the caller can no
-// longer read or that is no longer current: such a hit is dropped. Each URL is
-// set on a copy of the hit's media, never on hydration a cache could share.
-func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Request, result *Result) error {
+// mintThumbnails signs copies of the final hits' media after the post-rank
+// fence. Candidates outside that fence need their own currentness check.
+func (s Service) mintThumbnails(ctx context.Context, scope corpus.Scope, q Request, result *Result, checked checkedCandidates) error {
 	if s.Thumbnails == nil {
 		return nil
 	}
+	start := time.Now()
 	var at []int
 	var candidates []content.Candidate
+	allChecked := true
 	for i, h := range result.Hits {
 		if h.Media != nil && h.Media.ThumbnailObjectKey != "" {
 			at = append(at, i)
-			candidates = append(candidates, visibilityCandidate(h.Hydrated, q))
+			candidate := visibilityCandidate(h.Hydrated, q)
+			candidates = append(candidates, candidate)
+			_, ok := checked[candidate]
+			allChecked = allChecked && ok
 		}
 	}
-	if len(candidates) == 0 {
+	if len(at) == 0 {
 		return nil
 	}
-	start := time.Now()
-	allowed, err := s.Content.RecheckHydration(ctx, scope, candidates)
-	if err != nil {
-		return err
+	var allowed map[int]bool
+	if !allChecked {
+		var err error
+		allowed, err = s.Content.RecheckHydration(ctx, scope, candidates)
+		if err != nil {
+			return err
+		}
 	}
 	revoked := map[int]bool{}
 	for j, i := range at {
-		if !allowed[j] {
+		if !allChecked && !allowed[j] {
 			revoked[i] = true
 			continue
 		}

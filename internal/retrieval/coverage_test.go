@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
+	"github.com/The-Vibe-Company/quivr/internal/visibility"
 )
 
 // countingRegistry routes the Corpus to generation and counts its reads.
@@ -131,4 +132,80 @@ type generationRegistry struct {
 func (r *generationRegistry) VectorSpaces(context.Context, string, string) (content.Generation, []content.SpaceCoverage, int64, error) {
 	r.reads++
 	return r.g, []content.SpaceCoverage{{GenerationRole: content.SpaceServed}}, 1, nil
+}
+
+// Grant changes advance the canonical revision. Model the resolver on a
+// second process, whose cached Sources can still report the old revision.
+type coveragePolicy struct {
+	visibility.Resolver
+	current, observed int64
+}
+
+func (p *coveragePolicy) Sources(context.Context, string, string, []string) (visibility.Sources, error) {
+	return visibility.Sources{Revision: p.observed}, nil
+}
+
+func (p *coveragePolicy) Current(_ context.Context, _ string, revisions map[string]int64) (bool, error) {
+	same := revisions["corpus"] == p.current
+	p.observed = p.current
+	return same, nil
+}
+
+type coverageProjection struct {
+	Projection
+	policy *coveragePolicy
+}
+
+func (p coverageProjection) VisibilityResolver() visibility.Resolver { return p.policy }
+
+type delegatedRegistry struct {
+	g     content.Generation
+	grant visibility.Grant
+	reads int
+}
+
+func (r *delegatedRegistry) VectorSpaces(ctx context.Context, _, _ string) (content.Generation, []content.SpaceCoverage, int64, error) {
+	r.reads++
+	principals, _ := visibility.Principals(ctx)
+	var count int64
+	if r.grant.Allows(principals) {
+		count = 1
+	}
+	return r.g, []content.SpaceCoverage{{Segments: count}}, count, nil
+}
+
+func TestDelegatedCoverageInvalidatesImmediatelyOnGrantRevocation(t *testing.T) {
+	now := time.Unix(0, 0)
+	policy := &coveragePolicy{current: 1, observed: 1}
+	g := content.Generation{ID: "generation", SpaceID: "space"}
+	registry := &delegatedRegistry{g: g, grant: visibility.Grant{
+		Visibility: visibility.Restricted, AllowedPrincipals: []string{"role:reader"},
+	}}
+	s := Service{
+		Registry:   registry,
+		Projection: MetadataProjection{Projection: coverageProjection{policy: policy}},
+		Coverage:   &CoverageCache{TTL: time.Minute, now: func() time.Time { return now }},
+	}
+	routes := []Route{{CorpusID: "corpus", Generation: g}}
+	read := func(principal string, want int64, reads int) {
+		t.Helper()
+		ctx := visibility.WithPrincipals(t.Context(), []string{principal})
+		covered, err := s.resolveCoverage(ctx, "org", routes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := covered[0].total; got != want || registry.reads != reads {
+			t.Fatalf("revision %d, principal %s: coverage %d, registry reads %d, want %d and %d", policy.current, principal, got, registry.reads, want, reads)
+		}
+	}
+	read("role:reader", 1, 1)
+	read("role:reader", 1, 1)
+	read("role:other", 0, 2)
+	registry.grant = visibility.Grant{}
+	policy.current++
+	read("role:reader", 0, 3) // Revoked while the old revision is locally cached.
+	read("role:reader", 0, 4) // Cache under the newly observed revision.
+	read("role:reader", 0, 4)
+	now = now.Add(5 * time.Second)
+	read("role:reader", 0, 5)
 }

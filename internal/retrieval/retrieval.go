@@ -447,6 +447,7 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 	// cancels the routing reads and decides the error. The routes are judged
 	// in request order, so the lowest failing Corpus decides the error.
 	authorized := false
+	var queryBlob content.VerifiedBlob
 	generations := make([]content.Generation, len(q.CorpusIDs))
 	errs, leadErr := readEachBeside(ctx, "routing.authorize", func(ctx context.Context) error {
 		if err := s.Routing.Authorize(ctx, scope, q.CorpusIDs); err != nil {
@@ -456,7 +457,9 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		if q.QueryBlobID == "" {
 			return nil
 		}
-		return s.verifyQueryBlob(ctx, scope.Organization, q.QueryBlobID)
+		var err error
+		queryBlob, err = s.verifyQueryBlob(ctx, scope.Organization, q.QueryBlobID)
+		return err
 	}, len(q.CorpusIDs), "routing.generation", func(ctx context.Context, i int) (err error) {
 		generations[i], err = s.Routing.Generation(ctx, scope.Organization, q.CorpusIDs[i])
 		return err
@@ -526,28 +529,33 @@ func (s Service) Search(ctx context.Context, scope corpus.Scope, q Request) (Res
 		out.Usage = &Usage{Elapsed: elapsed, Phases: Phases{Routing: elapsed}, OverObjective: elapsed > m.Contributions.Retrieval.Profiles[q.Profile].Objective()}
 		return out, nil
 	}
+	if q.QueryBlobID != "" {
+		proof := verifiedQueryBlob{org: scope.Organization, id: q.QueryBlobID, blob: queryBlob}
+		ctx = context.WithValue(ctx, verifiedQueryBlobKey{}, proof)
+		parentCtx = context.WithValue(parentCtx, verifiedQueryBlobKey{}, proof)
+	}
 	chain := &searchChain{}
 	if _, enforced := visibility.Principals(ctx); enforced {
 		chain.visibleCandidates = make(map[content.Candidate]struct{})
 	}
 	out, err := s.rank(ctx, parentCtx, scope, q, routes, out, started, chain)
+	var checked checkedCandidates
 	if err == nil && len(out.Hits) > 0 && len(chain.visibleCandidates) > 0 {
 		// A saved fallback may finish at the profile deadline. Keep this
 		// last authorization read bounded by the live request context.
 		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
 		defer stop()
 		scope.Corpora = q.CorpusIDs
-		if err = s.recheckResult(check, scope, chain.visibleCandidates, &out); err != nil {
+		if checked, err = s.recheckResult(check, scope, chain.visibleCandidates, &out); err != nil {
 			return Result{}, ErrUnavailable
 		}
 	}
 	if err == nil && q.IncludeMedia && len(out.Hits) > 0 {
-		// Signed URLs are minted last, after every recheck above, and only
-		// for hits that pass one more recheck of their own.
+		// Keep signing adjacent to the final visibility fence.
 		check, stop := context.WithTimeout(parentCtx, 250*time.Millisecond)
 		defer stop()
 		scope.Corpora = q.CorpusIDs
-		if err = s.mintThumbnails(check, scope, q, &out); err != nil {
+		if err = s.mintThumbnails(check, scope, q, &out, checked); err != nil {
 			return Result{}, ErrUnavailable
 		}
 	}
