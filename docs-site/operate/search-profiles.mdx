@@ -21,6 +21,11 @@ With one retrieval plugin and no map, its declared profile names become short na
 
 Quivr rejects invalid maps at startup and checks that a new plugin version still provides the mapped profiles before activation. Full names select installed profiles directly. See [profile configuration](/reference/configuration#search-profiles).
 
+The Quivr Search demo's Explorer offers **Rapide** and **Approfondie** when
+`deep` selects a plugin profile and either `fast` or `default` selects a
+distinct profile. With no mode selected in the address, search uses the
+deployment's `default`.
+
 ## Core retrieval settings
 
 Set these fields under `configuration` on the [Core retrieval pin](/plugins/core-retrieve). Both Core profiles use them.

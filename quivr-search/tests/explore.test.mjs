@@ -8,6 +8,43 @@ import { createExplorer, createHistory, READ_TIMEOUT_MS, SEARCH_TIMEOUT_MS } fro
 const date = { name: "metadata.published_at", type: "datetime" };
 const language = { name: "metadata.language", type: "string" };
 
+test("Explorer forwards allowlisted profiles on searches and the image metadata fallback", async () => {
+  const searches = [];
+  const explorer = createExplorer({
+    upstream: async (path, method, body) => {
+      if (path === "/v0/search" && method === "POST") {
+        searches.push(body);
+        if (body.filter?.modalities)
+          return { status: 422, data: { code: "modality_filter_unavailable" } };
+      }
+      return { status: 200, data: { items: [], name: "Example corpus" } };
+    },
+    picked: async () => ["corpus_a"],
+    demo: () => "corpus_a",
+  });
+
+  for (const modality of ["all", "image", "text"]) {
+    for (const profile of ["fast", "deep", "default"]) {
+      searches.length = 0;
+      const page = await explorer.page(new URLSearchParams({ q: "harbour", modality, profile }));
+      assert.deepEqual(searches.map((body) => body.profile), modality === "image" ? [profile, profile] : [profile],
+        `${modality}: ${profile}`);
+      if (modality === "image") assert.equal(page.fallback, "source_type_metadata");
+    }
+  }
+
+  for (const raw of ["profile=typo", "profile=deep%20", "profile=deep&profile=fast"]) {
+    searches.length = 0;
+    await explorer.page(new URLSearchParams(`q=harbour&${raw}`));
+    assert.equal(searches.length, 1, raw);
+    assert.equal(Object.hasOwn(searches[0], "profile"), false, raw);
+  }
+
+  searches.length = 0;
+  await explorer.page(new URLSearchParams({ q: " ", profile: "deep" }));
+  assert.deepEqual(searches, []);
+});
+
 // The facade owns relaying the engine's marker, including an empty result,
 // and translating a remaining vector refusal without calling it invalid input.
 test("Explorer search preserves degradation and explains unsupported_search", async () => {

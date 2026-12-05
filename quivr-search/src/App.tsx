@@ -38,6 +38,7 @@ import { needsCheck } from "./lib/format";
 import { currentTheme, onSystemTheme, saveTheme, type Theme } from "./lib/theme";
 import { ChartTip } from "./components/ChartTip";
 import { fetchCorpora, scopeOf, type Corpus } from "./lib/corpora";
+import type { SearchProfile } from "./types";
 
 // Every tab loads on first use: the one the address opens on starts with
 // the page, the others and the text form are fetched while the browser is
@@ -107,7 +108,7 @@ const TITLES: Record<View, string> = {
 };
 
 // The keys the Explorer keeps in the address (lib/explore.ts writeState).
-const EXPLORER_KEYS = ["q", "f", "range", "window", "sort", "selected", "modality"];
+const EXPLORER_KEYS = ["q", "f", "range", "window", "sort", "selected", "modality", "profile"];
 
 function urlState() {
   const p = new URLSearchParams(location.search);
@@ -304,7 +305,7 @@ function Dashboard({
   const [near, setNear] = useState(initial.near);
   // "Recherche approfondie": offered when the engine serves it, off at every
   // visit, and never written to the address or to storage.
-  const [deepOffered, setDeepOffered] = useState(false);
+  const [profiles, setProfiles] = useState<SearchProfile[]>();
   const [deep, setDeep] = useState(false);
   const [doc, setDoc] = useState<Doc | null>(initial.doc);
   const [alert, setAlert] = useState<string | null>(initial.alert);
@@ -395,8 +396,10 @@ function Dashboard({
   useEffect(() => {
     const controller = new AbortController();
     searchProfiles(controller.signal)
-      .then((list) => setDeepOffered(offersDeep(list.items || [])))
-      .catch(() => setDeepOffered(false));
+      .then((list) => setProfiles(list.items || []))
+      .catch(() => {
+        if (!controller.signal.aborted) setProfiles([]);
+      });
     return () => controller.abort();
   }, []);
 
@@ -698,7 +701,7 @@ function Dashboard({
               query={query}
               near={near}
               onNear={setNear}
-              deepOffered={deepOffered}
+              deepOffered={offersDeep(profiles || [])}
               deep={deep}
               onDeep={setDeep}
               filter={filter}
@@ -756,6 +759,7 @@ function Dashboard({
               corpus={corpus}
               corpora={allCorpora}
               corporaRead={corporaRead}
+              profiles={profiles}
               picked={explorerPicked}
               all={!explored.length}
               onPicked={setExplored}

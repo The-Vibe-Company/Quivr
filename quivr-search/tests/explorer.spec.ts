@@ -70,6 +70,53 @@ const counted = (page: Page) =>
     }, { timeout: 10_000 })
     .then((r) => new URL(r.url()).searchParams);
 
+test("l’Explorer reprend le mode par défaut et conserve le mode choisi au rechargement", async ({ page }) => {
+  const modes = page.getByRole("group", { name: "Mode de recherche" });
+  const fast = modes.getByRole("button", { name: "Rapide", exact: true });
+  const deep = modes.getByRole("button", { name: "Approfondie", exact: true });
+  const address = "/?view=explorer&corpora=wires&modality=image&q=port";
+  answer(["rec_photo"]);
+
+  engine.options.profiles = [{ name: "default", provider: { kind: "engine" } }];
+  let profiles = page.waitForResponse("**/v0/search/profiles");
+  await page.goto(address);
+  await profiles;
+  await expect(modes).toHaveCount(0);
+
+  engine.options.profiles = [
+    { name: "deep", aliases: ["deep", "default"], provider: { kind: "plugin" } },
+    { name: "default", aliases: ["fast"], provider: { kind: "engine" } },
+  ];
+  let next = listed(page);
+  await page.reload();
+  expect((await next).get("profile")).toBeNull();
+  await expect(deep).toHaveAttribute("aria-pressed", "true");
+  await expect(fast).toHaveAttribute("aria-pressed", "false");
+
+  next = listed(page);
+  await fast.click();
+  let params = await next;
+  expect([params.get("q"), params.get("profile")]).toEqual(["port", "fast"]);
+  await expect(page).toHaveURL(/profile=fast/);
+
+  next = listed(page);
+  await page.reload();
+  expect((await next).get("profile")).toBe("fast");
+  await expect(fast).toHaveAttribute("aria-pressed", "true");
+
+  next = listed(page);
+  await deep.click();
+  params = await next;
+  expect([params.get("q"), params.get("profile")]).toEqual(["port", "deep"]);
+  await expect(deep).toHaveAttribute("aria-pressed", "true");
+  await expect(page).not.toHaveURL(/profile=/);
+
+  const similar = page.getByRole("button", { name: "Trouver des images similaires à Harbor at dawn" });
+  await page.locator(".photo-card").filter({ hasText: "Harbor at dawn" }).hover();
+  await similar.click();
+  await expect(modes).toHaveCount(0);
+});
+
 test("l’Explorer a son onglet après le Fil, s’ouvre sur Tous, passe d’un corpus à l’autre, filtre par facettes et dit quels corpus il exclut", async ({ page }) => {
   // The Fil is the home page; the Explorer is the second tab.
   await page.goto("/");

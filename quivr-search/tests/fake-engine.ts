@@ -407,7 +407,7 @@ export interface Engine {
    */
   options: {
     sourceFilter: boolean;
-    profiles?: { name: string; provider: { kind: string; plugin_id?: string } }[];
+    profiles?: { name: string; aliases?: string[]; provider: { kind: string; plugin_id?: string } }[];
     deep: "jev" | "fallback" | "deadline";
   };
   /**
