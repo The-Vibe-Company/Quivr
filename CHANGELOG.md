@@ -1,5 +1,14 @@
 # Changelog
 
+## [2.21.1](https://github.com/The-Vibe-Company/quivr/compare/v2.21.0...v2.21.1) (2026-12-05)
+
+
+### Performance Improvements
+
+* **postgres:** replace segments_lead index with segmentations.lead_segment_id, set HOT fillfactor, and raise change_events prune throughput ([#4307](https://github.com/The-Vibe-Company/quivr/issues/4307)) ([acafa45](https://github.com/The-Vibe-Company/quivr/commit/acafa457eb4615d9809125d9d706d97d00190a74))
+* **retrieval:** deduplicate delegated visibility checks, coverage cache, and media rechecks ([#4306](https://github.com/The-Vibe-Company/quivr/issues/4306)) ([1abcc01](https://github.com/The-Vibe-Company/quivr/commit/1abcc01d4e2cc52c0091e68628c15cb85c9cbcea))
+* **weaviate:** use native GroupBy on dense search, disable wasted full-text filter indexes, and enable number range filters ([#4305](https://github.com/The-Vibe-Company/quivr/issues/4305)) ([2ff44b9](https://github.com/The-Vibe-Company/quivr/commit/2ff44b9a8c26209e005357874d2efef0c68ffdf7))
+
 ## [2.21.0](https://github.com/The-Vibe-Company/quivr/compare/v2.20.1...v2.21.0) (2026-12-05)
 
 
