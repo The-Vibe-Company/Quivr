@@ -671,6 +671,7 @@ class Inference:
     @modal.enter()
     def load(self):
         self._gpu_worker_start_time = time.time()
+        self._gpu_worker_started = time.monotonic()
         import concurrent.futures
 
         import torch
@@ -1621,6 +1622,8 @@ class Inference:
         gpu_metrics = (
             ('gpu_worker_start_time_seconds', 'Unix time when the worker began loading models.',
              self._gpu_worker_start_time),
+            ('gpu_worker_uptime_seconds', 'Seconds since the worker began loading models.',
+             round(time.monotonic() - self._gpu_worker_started, 3)),
             ('gpu_vram_total_bytes', 'Device memory capacity.', device.total_memory),
             ('gpu_vram_peak_allocated_bytes', 'Peak bytes allocated by PyTorch since worker start.',
              cuda.max_memory_allocated(0)),

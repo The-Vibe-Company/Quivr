@@ -2613,6 +2613,7 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
 
         worker = object.__new__(mod.Inference)
         worker._gpu_worker_start_time = 1796450400.5
+        worker._gpu_worker_started = mod.time.monotonic()
         worker.tokenizer = _SimpleCharTokenizer()
         worker.prefix = [11, 12, 13]
         worker.suffix = [14, 15]

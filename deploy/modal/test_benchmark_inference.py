@@ -1,0 +1,73 @@
+"""GPU-free verification of the trial runner's request and timing contract."""
+
+import json
+from unittest.mock import patch
+
+import pytest
+
+import benchmark_inference as bench
+
+
+@pytest.mark.parametrize('restart', [True, False])
+def test_first_request_after_idle_counts_only_if_it_starts_a_worker(tmp_path, restart):
+    # The transport owns the fixture results and timings. Run the actual benchmark
+    # loop and workloads, substituting a clock advance for Modal's idle window.
+    for index in range(20):
+        (tmp_path / f'{index:02}.jpg').write_bytes(b'\xff\xd8\xff' + bytes([index]))
+    cases = [(name, path, json.dumps(body).encode(), count)
+             for name, path, body, count in bench.workloads(tmp_path)]
+    worker = 1
+    ready = True
+    after_idle = False
+    cold_requests = []
+
+    def scale_down(seconds):
+        nonlocal ready, after_idle
+        assert seconds == 330
+        ready = not restart
+        after_idle = True
+
+    def call(path, payload=None):
+        nonlocal worker, ready, after_idle
+        if path == '/health':
+            return json.dumps({'gpu': 'L40S', 'embedder': {'model': 'google/embeddinggemma-2'},
+                               'mm_reranker': {'model': 'vl'}}).encode(), 0
+        if path == '/metrics':
+            assert not after_idle, 'metrics must not wake the worker before an inference request'
+            uptime = 0 if worker > 1 else 300
+            return (f'gpu_worker_start_time_seconds {worker}\ngpu_worker_uptime_seconds {uptime}\n'
+                    'lane_queue_wait_ms{lane="L0"} 2\ngpu_vram_peak_reserved_bytes 4096\n').encode(), 0
+        body = json.loads(payload)
+        if path == '/v1/embeddings':
+            size = 1
+            result = {'model': body['model'], 'data': [{}]}
+        elif path == '/rerank':
+            size = len(body['texts'])
+            result = [{}] * size
+        else:
+            size = len(body['documents'])
+            result = [{'mode': 'image'}] * size
+        if after_idle:
+            cold_requests.append((path, size))
+        after_idle = False
+        elapsed = 5 if ready else 105
+        if not ready:
+            ready = True
+            worker += 1
+        return json.dumps(result).encode(), elapsed
+
+    with patch.object(bench.time, 'sleep', scale_down):
+        if not restart:
+            with pytest.raises(ValueError, match='GPU worker was already running'):
+                bench.benchmark(call, cases, warm_samples=2, cold_samples=1, idle_seconds=330)
+            return
+        report = bench.benchmark(call, cases, warm_samples=2, cold_samples=1, idle_seconds=330)
+    assert cold_requests == [
+        ('/v1/embeddings', 1), ('/rerank', 20), ('/rerank', 50),
+        ('/v1/rerank-multimodal', 12), ('/v1/rerank-multimodal', 20),
+    ]
+    for entry in report['workloads'].values():
+        assert (entry['warm']['count'], entry['warm']['p50_ms'], entry['warm']['p95_ms']) == (2, 5, 5)
+        assert (entry['cold']['count'], entry['cold']['p50_ms'], entry['cold']['p95_ms']) == (1, 105, 105)
+        assert entry['cold']['metrics'][0]['lane_queue_wait_ms{lane="L0"}'] == '2'
+        assert entry['warm']['metrics']['gpu_vram_peak_reserved_bytes'] == '4096'

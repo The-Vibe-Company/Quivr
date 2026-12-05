@@ -4,8 +4,7 @@
 
 Use the shared [H100 inference service](inference_h100.py) for the pinned
 `google/embeddinggemma-2` text and image endpoint. It returns 768-dimensional
-vectors and shares one GPU with the other inference stages. Keep the
-production deployment at a maximum of one H100 total.
+vectors and shares at most one GPU with the other inference stages.
 
 Create a Modal secret named `quivr-inference` containing
 `INFERENCE_API_KEY`, a random ASCII bearer token without whitespace. Supply
@@ -83,7 +82,10 @@ INFERENCE_MIN_CONTAINERS=1 INFERENCE_MAX_CONTAINERS=1 RERANKER_MODEL=Qwen/Qwen3-
   MM_RERANKER_MODEL=Qwen/Qwen3-VL-Reranker-2B MM_PREFIX_CACHE=0 MM_IMAGE_MAX_EDGE=320 modal deploy deploy/modal/inference_h100.py
 ```
 
-Use 320 px for speed or the 512 px default for more captionless detail. The supported range is 256–1024 px.
+Set `INFERENCE_GPU` at deploy time to `H100` (default), `L40S`, `A100-40GB`, or `L4`.
+The service accepts one device and at most one GPU container. `/health` reports the configured SKU
+as `gpu` without waking it. FA3 requires H100. Text FP8 requires H100, L40S, or L4.
+Use 320 px for speed or the 512 px default for more captionless detail (range 256–1024 px).
 On one H100 80 GB (torch 2.8, torchao 0.13), compiled 4B BF16 took 70.6 ms at K=20 (0 NaNs, Spearman 0.9998).
 The bakeoff recorded 13.0 GB with all three models loaded. Budget about 16–19 GB for the full runtime.
 Keep EmbeddingGemma 2 and VL-2B in BF16. Text reranker FP8 uses `PerTensor` W8A8. `PerRow` produces NaNs.
@@ -111,7 +113,7 @@ and image requests on `/v1/embeddings`. Both options default off. Older gateways
 ignore the marker. To restore the previous routing, redeploy the gateway with
 `INFERENCE_PRIORITIZE_SEARCH=0`.
 
-## Scheduled H100 warm window
+## Scheduled GPU warm window
 
 Set `INFERENCE_WARM_WINDOW_UTC` at deploy time to enable a daily window in
 `HH:MM-HH:MM` UTC. The end is exclusive. A window such as `20:00-05:00` spans
@@ -127,9 +129,8 @@ With this configuration, a CPU-only job reconciles the GPU floor every minute.
 It requests one container from 08:50 until 17:00 UTC and zero otherwise. Raising
 the floor starts the normal model load on the same GPU pool that serves requests.
 The deployment starts with a floor of zero until the first successful tick.
-Modal scheduling and capacity can delay readiness. The cap stays at one H100,
-and off-hours requests can still start it. Idle scale-down uses the existing
-300-second window. The schedule takes precedence over `INFERENCE_MIN_CONTAINERS`.
+Modal scheduling can delay readiness. Off-hours requests can still wake the single GPU,
+which scales down after 300 idle seconds. The schedule overrides `INFERENCE_MIN_CONTAINERS`.
 
 An unset or empty window disables the job. To roll back, unset
 `INFERENCE_WARM_WINDOW_UTC` and redeploy with `INFERENCE_MIN_CONTAINERS=1`.
@@ -151,7 +152,7 @@ pricing and credits.
 ## Regional placement and latency probes
 
 Set `INFERENCE_REGION` to a [Modal compute region](https://modal.com/docs/guide/region-selection)
-such as `eu` to pin both the CPU gateway and H100 containers. Set `INFERENCE_ROUTING_REGION` to
+such as `eu` to pin both the CPU gateway and GPU containers. Set `INFERENCE_ROUTING_REGION` to
 route both the public web request and the gateway's GPU call through a Modal routing region such as
 `eu-west`. Each setting is optional. When unset or blank, that setting uses Modal's default.
 Compute pinning limits available capacity and can increase cost. Modal selects routing at first
@@ -159,15 +160,15 @@ deployment, so use a separate deployment name to try another routing region.
 Install the project's Modal SDK with `python -m pip install modal==1.6.1` before using routing.
 Modal SDK versions before 1.4.3 support compute placement only.
 
-For an isolated trial, match the baseline model settings and add:
+For an isolated trial, match baseline model settings, enable the VL reranker and use a zero GPU floor:
 
 ```sh
 INFERENCE_REGION=eu INFERENCE_ROUTING_REGION=eu-west INFERENCE_MIN_CONTAINERS=0 \
+  INFERENCE_WARM_WINDOW_UTC='' MM_RERANKER_MODEL=Qwen/Qwen3-VL-Reranker-2B \
   modal deploy --name quivr-inference-region-research deploy/modal/inference_h100.py
 ```
 
-Keep the baseline endpoint available so callers can switch back. Use the URLs Modal actually
-reports for each deployment. Record the observed container regions in Modal for both functions.
+Use the HTTPS origin reported by Modal and record the regions of both functions.
 
 From the client network, run the probe with Python 3.9+ and curl 7.72+. It makes sequential calls
 and alternates which origin runs first in each pair. The JSON Lines output includes status, HTTP
@@ -182,17 +183,16 @@ python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
 `starttransfer_ms` also includes DNS, TCP, TLS and request handling. `GET /health` leaves the GPU
 idle. With no bearer key, its expected status is 401 and the timings describe the auth rejection.
 
-For a cold-start trial, confirm in Modal that the isolated app has zero running GPU containers
-after its idle window. `INFERENCE_MIN_CONTAINERS=0` applies to the GPU class. The CPU gateway
-keeps one warm container. Supply the bearer key via `INFERENCE_API_KEY` or set the corresponding
-`MODAL_PROBE_US_API_KEY` and `MODAL_PROBE_EU_API_KEY` from your secret store for different keys.
+For GPU trials, load `INFERENCE_API_KEY` from your secret store. Use the same client and directory
+of 20 JPEG, PNG or WebP photos (up to 256 KiB each, sorted by filename) for each SKU.
 
 ```sh
-python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
-  --eu-url "$EU_ORIGIN" --health-samples 0 --embed-samples 5 > inference.jsonl
+python3 deploy/modal/benchmark_inference.py "$EU_ORIGIN" --photo-dir /path/to/photos \
+  --warm-samples 20 --cold-samples 5 > inference.json
 ```
 
-Compare `embed_first` to `embed_followup` and repeat after verified idle for several trials.
-`embed_first` is an observed first-request duration. A cold-start attribution requires independent
-confirmation of a GPU launch. A baseline kept warm provides a warm control. The synthetic text request
-can wake a GPU and measures end-to-end inference latency for a small payload.
+The report includes HTTPS p50/p95 for query embed, text K=20/50 and photos K=12/20, plus the
+actual CUDA device, queue snapshots and PyTorch allocator peaks since worker start. Cold samples
+wait 330 seconds each, then check that the request started a new worker. Keep the trial free of
+other traffic and scrapes. Five cold samples per workload take over two hours. Omit
+`--cold-samples` for warm-only measurements.
