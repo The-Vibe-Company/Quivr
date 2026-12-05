@@ -226,17 +226,22 @@ func insertSegmentation(ctx context.Context, tx pgx.Tx, org string, result conte
 // in a single unnest statement. Ordering by (x.id, x.pos) enforces database
 // collation primary-key lock order across concurrent writers while preserving
 // first-input tie-breaking on ON CONFLICT DO NOTHING replay.
-const saveSegmentationSQL = `WITH seg AS (
- INSERT INTO segmentations(organization,id,version_id,recipe,digest,provenance,segment_count)
- VALUES($1,$2,$3,$4,$5,$6,$7)
+const saveSegmentationSQL = `WITH input AS MATERIALIZED (
+ SELECT * FROM unnest($8::text[],$9::text[],$10::integer[],$11::integer[],$12::text[],$13::jsonb[])
+  WITH ORDINALITY AS x(id,part_key,start_offset,end_offset,text_sha256,derivation,pos)
+), seg AS (
+ INSERT INTO segmentations(organization,id,version_id,recipe,digest,provenance,segment_count,lead_segment_id)
+ VALUES($1,$2,$3,$4,$5,$6,$7,(
+  SELECT id FROM input WHERE derivation->'region' IS NULL
+  ORDER BY coalesce((derivation->>'ordinal')::integer,0),id LIMIT 1
+ ))
  ON CONFLICT(organization,id) DO NOTHING
  RETURNING id
 ), rows AS (
  INSERT INTO segments(organization,id,segmentation_id,version_id,part_key,start_offset,end_offset,text_sha256,derivation)
  SELECT $1,x.id,seg.id,$3,x.part_key,x.start_offset,x.end_offset,x.text_sha256,x.derivation
  FROM seg
- CROSS JOIN unnest($8::text[],$9::text[],$10::integer[],$11::integer[],$12::text[],$13::jsonb[])
-  WITH ORDINALITY AS x(id,part_key,start_offset,end_offset,text_sha256,derivation,pos)
+ CROSS JOIN input x
  ORDER BY x.id, x.pos
  ON CONFLICT(organization,id) DO NOTHING
 )
@@ -713,6 +718,27 @@ var hydrateSourcesSQL = `CASE WHEN jsonb_typeof(c.derivation->'source_ranges')='
 // hydrateRowFieldsSQL lists the columns of a hit or lead row of hydrateSQL.
 const hydrateRowFieldsSQL = `organization,version_id,segmentation_id,generation_id,evaluation_plugin,record_id,corpus_id,manifest_blob_id,common_metadata,title`
 
+// For pre-expansion writes, sort only the requested segmentation's segments
+// to retain the lowest-ordinal, then lowest-ID ordering of the old lead index.
+// COALESCE skips that scan when the header already names its lead. Check
+// membership after the point lookup so it cannot drive the segment scan.
+const leadSegmentLookupSQL = `JOIN LATERAL (
+ SELECT sg.id,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation
+ FROM segmentations seg
+ JOIN LATERAL (
+  SELECT sg.id,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation,sg.segmentation_id,sg.version_id
+  FROM segments sg WHERE sg.organization=seg.organization AND sg.id=coalesce(seg.lead_segment_id,(
+   SELECT legacy.id FROM segments legacy
+   WHERE legacy.organization=seg.organization AND legacy.segmentation_id=seg.id AND legacy.version_id=seg.version_id
+     AND legacy.derivation->'region' IS NULL
+   ORDER BY coalesce((legacy.derivation->>'ordinal')::integer,0),legacy.id LIMIT 1
+  ))
+  LIMIT 1
+ ) sg ON sg.segmentation_id=seg.id AND sg.version_id=seg.version_id
+ WHERE seg.organization=req.organization AND seg.id=req.segmentation_id AND seg.version_id=req.version_id
+ LIMIT 1
+) lead ON true`
+
 // hydrateSQL returns the single-statement hydration of a batch for the
 // caller's access predicate acl (hydrationVisibility). hits are the candidates
 // that pass every serving, currentness and access fence. Hits that asked for
@@ -750,13 +776,11 @@ var hydrateTailSQL = `
  SELECT sp.space_id,sp.id FROM storage_spaces sp
  WHERE sp.space_id IN (SELECT DISTINCT embedding_space FROM hits WHERE embedding_space IS NOT NULL AND embedding_space<>'')
 ), leads AS MATERIALIZED (
- SELECT h.n,lead.id AS segment_id,lead.part_key,lead.start_offset,lead.end_offset,lead.text_sha256,lead.derivation,` + prefixed("h.", hydrateRowFieldsSQL) + `
+ SELECT req.n,lead.id AS segment_id,lead.part_key,lead.start_offset,lead.end_offset,lead.text_sha256,lead.derivation,` + prefixed("req.", hydrateRowFieldsSQL) + `
  FROM (SELECT DISTINCT ON (h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin) h.n,` + prefixed("h.", hydrateRowFieldsSQL) + `
   FROM hits h WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0
-  ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) h
- CROSS JOIN LATERAL (SELECT sg.id,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation FROM segments sg
-  WHERE sg.organization=h.organization AND sg.segmentation_id=h.segmentation_id AND sg.derivation->'region' IS NULL AND sg.version_id=h.version_id
-  ORDER BY sg.organization,sg.segmentation_id,coalesce((sg.derivation->>'ordinal')::integer,0),sg.id LIMIT 1) lead
+  ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) req
+ ` + leadSegmentLookupSQL + `
 ), rows AS (
  SELECT h.n,false AS lead,h.segment_id,h.part_key,h.start_offset,h.end_offset,h.text_sha256,h.derivation,h.embedding_space,` + prefixed("h.", hydrateRowFieldsSQL) + ` FROM hits h
  UNION ALL
@@ -1217,7 +1241,7 @@ func (s ProjectionStore) hydrateBatch(ctx context.Context, db querier, scope cor
 type ProjectionStore struct{ Pool *pgxpool.Pool }
 
 // LeadSegments resolves the opening (lowest-ordinal) text segment ID for each
-// requested segmentation with one segments_lead seek per segmentation. Hydrate
+// requested segmentation using the same lookup as Hydrate, which
 // resolves the same leads inline for Candidate.IncludeLead.
 func (s ProjectionStore) LeadSegments(ctx context.Context, org string, refs []content.LeadSegmentRef) (map[string]string, error) {
 	out := map[string]string{}
@@ -1230,15 +1254,9 @@ func (s ProjectionStore) LeadSegments(ctx context.Context, org string, refs []co
 	for i, ref := range refs {
 		orgs[i], versions[i], segmentations[i] = org, ref.VersionID, ref.SegmentationID
 	}
-	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT req.segmentation_id, s.id
+	rows, err := database(ctx, s.Pool).Query(ctx, `SELECT req.segmentation_id, lead.id
 FROM unnest($1::text[],$2::text[],$3::text[]) AS req(organization,version_id,segmentation_id)
-JOIN LATERAL (
- SELECT sg.id FROM segments sg
- WHERE sg.organization=req.organization AND sg.version_id=req.version_id AND sg.segmentation_id=req.segmentation_id
-   AND sg.derivation->'region' IS NULL
- ORDER BY sg.organization,sg.segmentation_id,coalesce((sg.derivation->>'ordinal')::integer,0),sg.id
- LIMIT 1
-) s ON true`, orgs, versions, segmentations)
+`+leadSegmentLookupSQL, orgs, versions, segmentations)
 	if err != nil {
 		return nil, err
 	}

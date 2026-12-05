@@ -113,10 +113,10 @@ func TestSegmentWriteUnnestSQLContracts(t *testing.T) {
 			name: "saveSegmentationSQL",
 			sql:  saveSegmentationSQL,
 			fragments: []string{
-				"INSERT INTO segmentations(organization,id,version_id,recipe,digest,provenance,segment_count)",
+				"INSERT INTO segmentations(",
 				"ON CONFLICT(organization,id) DO NOTHING",
 				"INSERT INTO segments(organization,id,segmentation_id,version_id,part_key,start_offset,end_offset,text_sha256,derivation)",
-				"CROSS JOIN unnest($8::text[],$9::text[],$10::integer[],$11::integer[],$12::text[],$13::jsonb[])",
+				"FROM unnest($8::text[],$9::text[],$10::integer[],$11::integer[],$12::text[],$13::jsonb[])",
 				"WITH ORDINALITY AS x(id,part_key,start_offset,end_offset,text_sha256,derivation,pos)",
 				"ORDER BY x.id, x.pos",
 			},

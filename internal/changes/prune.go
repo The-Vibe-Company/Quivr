@@ -2,19 +2,21 @@ package changes
 
 import (
 	"context"
-
-	"github.com/The-Vibe-Company/quivr/internal/lifecycle"
+	"errors"
 	"log/slog"
 	"time"
 
+	"github.com/The-Vibe-Company/quivr/internal/lifecycle"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
 )
 
-// Each prune pass deletes at most PruneBatches transactions of PruneBatch
-// positions per Organization, so one pass stays short and its locks brief.
+// Journal pruning uses short transactions, with a per-Organization batch cap
+// and an overall time budget for each pass.
 const (
 	PruneBatch   = 1000
-	PruneBatches = 10
+	PruneBatches = 100
+	pruneBudget  = 8 * time.Second
+	auditBatches = 10
 )
 
 // PruneStore physically deletes aged journal events that every internal
@@ -46,10 +48,13 @@ func (p Pruner) Run(ctx context.Context) {
 		if !admitted {
 			return
 		}
-		n, err := p.Store.PruneChanges(work, p.Retention, p.Organizations, PruneBatch, PruneBatches)
+		pruneCtx, cancel := context.WithTimeout(work, pruneBudget)
+		n, err := p.Store.PruneChanges(pruneCtx, p.Retention, p.Organizations, PruneBatch, PruneBatches)
+		budgetSpent := errors.Is(pruneCtx.Err(), context.DeadlineExceeded) && errors.Is(err, context.DeadlineExceeded) && work.Err() == nil
+		cancel()
 		p.Metrics.Pruned(n)
 		if p.Audit != nil {
-			for pass := 0; pass < PruneBatches; pass++ {
+			for range auditBatches {
 				count, pruneErr := p.Audit.PruneAudit(work, p.AuditRetentionMonths, PruneBatch)
 				if pruneErr != nil {
 					slog.WarnContext(work, "audit retention prune failed; retrying next interval", "error", pruneErr)
@@ -60,7 +65,7 @@ func (p Pruner) Run(ctx context.Context) {
 				}
 			}
 		}
-		if err != nil && ctx.Err() == nil {
+		if err != nil && !budgetSpent && ctx.Err() == nil {
 			p.Metrics.Failed()
 			slog.Warn("change journal prune failed; retrying next interval", "error", err)
 		}
