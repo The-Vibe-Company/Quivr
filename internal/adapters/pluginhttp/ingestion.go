@@ -390,12 +390,15 @@ func (i Ingestor) EncodeImageQuery(ctx context.Context, org, key, blobID string)
 	if !i.Pin.Manifest.SupportsMultimodalQuery() || !slices.Contains(space.QueryModalities, plugins.QueryModalityImage) {
 		return nil, fmt.Errorf("%w: space %s encodes no image query", content.ErrInvalid, key)
 	}
-	if i.BlobSource == nil || i.Signer == nil {
+	if i.Signer == nil {
 		return nil, fmt.Errorf("%w: blob storage signer is not configured for image queries", ErrUnavailable)
 	}
 	blob, verified := retrieval.VerifiedQueryBlob(ctx, org, blobID)
 	var err error
 	if !verified {
+		if i.BlobSource == nil {
+			return nil, fmt.Errorf("%w: blob source is not configured for image queries", ErrUnavailable)
+		}
 		blob, err = i.BlobSource.VerifiedBlob(ctx, org, blobID)
 	}
 	switch {
