@@ -1,4 +1,4 @@
-"""Pure-Python core of the unified single-H100 inference server (no Modal, torch or numpy).
+"""Pure-Python core of the unified single-GPU inference server (no Modal, torch or numpy).
 
 Everything the GPU container decides *before* touching a tensor lives here so CI can prove it
 without a GPU: the one-GPU deploy guard, the three-lane strict-priority scheduler with
@@ -29,7 +29,8 @@ logger = logging.getLogger(__name__)
 # --------------------------------------------------------------------------- deploy-time guard
 
 MAX_GPU_CONTAINERS = 1
-GPU_TYPE = 'H100'
+DEFAULT_GPU = 'H100'
+GPU_SKUS = frozenset(('H100', 'L40S', 'A100-40GB', 'L4'))
 
 
 def validate_container_limits(min_containers, max_containers):
@@ -40,16 +41,16 @@ def validate_container_limits(min_containers, max_containers):
     if max_containers > MAX_GPU_CONTAINERS:
         raise ValueError(
             f'max_containers={max_containers} exceeds the unified server ceiling of '
-            f'{MAX_GPU_CONTAINERS} GPU container (1x H100 total)')
+            f'{MAX_GPU_CONTAINERS} single-device GPU container')
     if max_containers < 1 or not 0 <= min_containers <= max_containers:
         raise ValueError('require 0 <= min_containers <= max_containers == 1')
     return min_containers, max_containers
 
 
 def validate_gpu_spec(gpu):
-    """Exactly one H100: reject GPU counts, fallback lists and other GPU types."""
-    if gpu not in (GPU_TYPE, f'{GPU_TYPE}:1'):
-        raise ValueError('the unified server runs on exactly one H100 (gpu="H100")')
+    """Accept one explicit SKU without count or fallback syntax."""
+    if not isinstance(gpu, str) or gpu not in GPU_SKUS:
+        raise ValueError(f'INFERENCE_GPU must be one of {", ".join(sorted(GPU_SKUS))} (one device)')
     return gpu
 
 
@@ -1876,7 +1877,7 @@ async def _until_disconnect(call, receive):
 def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model, reranker_revision,
                mm_reranker_model=None, mm_reranker_revision=None, mm_image_max_edge=None,
                mm_weak_caption_image_only=None, paired_embeddings=False, prioritize_search=False,
-               bulk_text_max_items=emb.MAX_TEXT_ITEMS):
+               bulk_text_max_items=emb.MAX_TEXT_ITEMS, gpu=DEFAULT_GPU):
     """Authenticate, validate on CPU, then hand whole requests to `backend` in one call each.
 
     `backend` provides `async embed(items, lane)`, `async rerank(request)`,
@@ -1936,7 +1937,7 @@ def create_app(token, backend, *, embedder_revision=emb.REVISION, reranker_model
             await error(405, 'method_not_allowed')
             return
         if path == '/health':
-            health = {'status': 'ok', 'embedder': {'model': emb.MODEL, 'revision': embedder_revision},
+            health = {'status': 'ok', 'gpu': gpu, 'embedder': {'model': emb.MODEL, 'revision': embedder_revision},
                       'reranker': {'model': reranker_model, 'revision': reranker_revision},
                       'modalities': ['text', 'image'], 'lanes': [lane.name for lane in Lane]}
             if mm_reranker_model is not None:
