@@ -61,10 +61,9 @@ projection-only admission unsafe even with prefiltering and prompt purging.
   search. [gRPC search protocol](https://github.com/weaviate/weaviate/blob/v1.39.14/grpc/proto/v1/search_get.proto),
   [filter strategies](https://docs.weaviate.io/weaviate/concepts/filtering).
 - Project a Catalog item per Record Version. Use a date-typed `acceptedAt`
-  with `indexRangeFilters` and a filterable `hasAcceptedAt` flag. Publication,
-  replay and backfill derive both from the same canonical timestamp in one
-  atomic item write and enforce `hasAcceptedAt == (acceptedAt != null)`.
-  Verify coverage and that invariant before serving a rebuilt Generation.
+  with `indexRangeFilters`. Enable `indexNullState` on the Catalog collection
+  for native `IsNull` predicates on `acceptedAt`. Publication, replay and
+  backfill write the canonical timestamp when present and omit it otherwise.
   Read dated items first, seeking by descending acceptance time, Record ID and
   Version ID. When that bucket is exhausted, seek within the undated bucket by
   descending Record ID and Version ID. The Version ID is the final
@@ -74,6 +73,7 @@ projection-only admission unsafe even with prefiltering and prompt purging.
   candidates through the PostgreSQL fence, refill within a work bound when
   candidates are rejected, and advance over examined candidates without
   exposing rejected identities.
+  [Null-state filters](https://docs.weaviate.io/weaviate/api/graphql/filters#by-null-state).
 - Keep immutable display fields and `passageText` as disk-backed Weaviate
   object properties with `indexFilterable: false` and
   `indexSearchable: false`. Bind payloads to the fenced identities and
@@ -94,6 +94,13 @@ once per value, retain UTC date buckets, and preserve existing snapshot
 freshness and approximation markers. Shared snapshots can serve only
 queries for which their membership is valid. Caller-scoped counts apply
 the canonical visibility and eligibility predicates before aggregation.
+Each Corpus contributes counts exact at its own snapshot time. A merged
+result reports the oldest participating snapshot time as `as_of`. Combine
+snapshots only when every participating Corpus has a usable snapshot for
+its routed Generation and the requested buckets can be merged exactly.
+Eligible facet reads trigger bounded refreshes for stale or missing snapshots.
+The refresh can finish after the originating read returns.
+[Facet snapshots](../../internal/adapters/postgres/facet_snapshots.go).
 
 Weaviate `Aggregate` lacks a DocValues-style columnar aggregation path and
 native date histograms. Its group state grows with distinct array members,

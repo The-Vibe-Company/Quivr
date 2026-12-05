@@ -3,15 +3,16 @@ package weaviate
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/The-Vibe-Company/quivr/internal/content"
 )
 
 type hybridLeanSchemaTransport struct {
-	schemaCountingTransport
 	properties map[string]hybridLeanPropertyFlags
 }
 
@@ -22,14 +23,20 @@ type hybridLeanPropertyFlags struct {
 }
 
 func (t *hybridLeanSchemaTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.Method == http.MethodPost && req.URL.Path == "/v1/schema/HybridLean/properties" {
+	body := `{}`
+	switch {
+	case req.Method == http.MethodGet && req.URL.Path == "/v1/schema/HybridLean":
+		body = `{"properties":[]}`
+	case req.Method == http.MethodPost && req.URL.Path == "/v1/schema/HybridLean/properties":
 		var flags hybridLeanPropertyFlags
 		if err := json.NewDecoder(req.Body).Decode(&flags); err != nil {
 			return nil, err
 		}
 		t.properties[flags.Name] = flags
+	default:
+		return nil, fmt.Errorf("unexpected schema request: %s %s", req.Method, req.URL.Path)
 	}
-	return t.schemaCountingTransport.RoundTrip(req)
+	return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
 
 // Weaviate defaults omitted text flags to true. Check the wire schema so an
