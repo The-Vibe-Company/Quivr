@@ -77,18 +77,22 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 		t.Fatalf("default HNSW config = %v, want ACORN and a flat cutoff of 40000", cfg)
 	}
 	mu.Lock()
-	properties := make(map[string]map[string]any)
-	for _, raw := range schema["properties"].([]any) {
-		property := raw.(map[string]any)
-		properties[property["name"].(string)] = property
-	}
+	declared := schema["properties"].([]any)
 	mu.Unlock()
-	for _, name := range []string{"title", "body", "lexicalText", "versionId"} {
-		property := properties[name]
-		searchable := name != "versionId"
-		if property["indexFilterable"] != !searchable || property["indexSearchable"] != searchable {
-			t.Errorf("schema property %q = %v, want indexSearchable=%t and indexFilterable=%t", name, property, searchable, !searchable)
+	wantSearchable := map[string]bool{"title": true, "body": true, "lexicalText": true, "versionId": false}
+	for _, entry := range declared {
+		config := entry.(map[string]any)
+		name := config["name"].(string)
+		searchable, required := wantSearchable[name]
+		if required {
+			if config["indexFilterable"] != !searchable || config["indexSearchable"] != searchable {
+				t.Errorf("schema property %q = %v, want indexSearchable=%t and indexFilterable=%t", name, config, searchable, !searchable)
+			}
+			delete(wantSearchable, name)
 		}
+	}
+	if len(wantSearchable) != 0 {
+		t.Errorf("missing schema properties: %v", wantSearchable)
 	}
 
 	// 2. Opt-in DefaultIndex reconciles rescoreLimit and HNSW ef on existing collection.
