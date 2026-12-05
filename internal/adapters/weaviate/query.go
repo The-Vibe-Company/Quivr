@@ -224,7 +224,8 @@ type searchBranch struct {
 	ranked     bool
 	// match is the request's opt-in BM25 operator for lexical and hybrid
 	// branches; nil sends none and keeps Weaviate's default OR.
-	match *retrieval.KeywordMatch
+	match         *retrieval.KeywordMatch
+	groupVersions bool
 }
 
 // errKeywordMatch rejects a keyword match Weaviate cannot apply as asked.

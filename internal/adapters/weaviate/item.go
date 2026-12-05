@@ -2328,12 +2328,21 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		maxDepth = min(maxItemPassages, max(limit, min(maxDensePassageScan, max(minDensePassageScan, limit*4))))
 		startDepth = min(maxDepth, limit*2)
 	}
+	fetched := max(startDepth, min(maxDepth, minDensePassageScan))
+	// The shared legacy collection can hold one Version in several generations.
+	// Also keep Go grouping when the first cutoff is a prefix of the fetched
+	// window: one hit per group loses the positions of the skipped passages.
+	if grouped && s.grpc != nil && len(routes) == 1 && startDepth == fetched {
+		byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, startDepth, maxDepth)
+		if !errors.Is(err, errGroupByUnavailable) {
+			return byVersion, err
+		}
+	}
 	// The passages of a depth are the best first of a deeper request, so one
 	// request of firstDepth answers the first depths of the doubling ladder
 	// from its prefix: the same candidates as a request per depth, in one
 	// round trip. A deeper request is made only when the ladder passes a
 	// full answer.
-	fetched := max(startDepth, min(maxDepth, minDensePassageScan))
 	rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, fetched, true, false)
 	if err != nil {
 		return nil, err
@@ -2354,6 +2363,35 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		}
 		next = end
 		if !grouped || len(dense) >= limit || len(rows) < depth || depth >= maxDepth {
+			return dense, nil
+		}
+	}
+}
+
+// Weaviate applies the passage depth before grouping. Keep every version in
+// the original ladder's final window because fusion uses the whole score range.
+func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int) (map[candidateID]content.Candidate, error) {
+	branch.groupVersions = true
+	// A short group reply can represent a full page of passages; continue
+	// the ladder until enough versions are found or the budget is exhausted.
+	for ; ; depth = min(maxDepth, depth*2) {
+		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, depth, true, false)
+		if err != nil {
+			return nil, err
+		}
+		dense := make(map[candidateID]content.Candidate, len(rows))
+		scores := make(map[float64]bool, len(rows))
+		for _, row := range rows {
+			candidate := row.candidate(true)
+			key := candidateKey(candidate, true)
+			if _, duplicate := dense[key]; duplicate || scores[candidate.Score] {
+				// Go orders equal scores by Segment ID.
+				return nil, errGroupByUnavailable
+			}
+			dense[key] = candidate
+			scores[candidate.Score] = true
+		}
+		if len(dense) >= limit || len(dense) == 0 || depth >= maxDepth {
 			return dense, nil
 		}
 	}

@@ -50,7 +50,7 @@ func (s *Store) ensureMetadata(ctx context.Context, g content.Generation) error 
 	for _, f := range corpus.FilterFields(g.Fields) {
 		p := metadataSchema(f)
 		p["name"] = metadataPropertyFor(g, f)
-		if g.ItemKeywordsProjected && f.Type == "datetime" {
+		if g.ItemKeywordsProjected && (f.Type == "datetime" || f.Type == "number") {
 			p["indexRangeFilters"] = true
 		}
 		props = append(props, p)
@@ -58,6 +58,8 @@ func (s *Store) ensureMetadata(ctx context.Context, g content.Generation) error 
 	return s.ensureProperties(ctx, g.Collection, props)
 }
 func metadataPropertyFor(g content.Generation, f corpus.Field) string {
+	// Keep the existing number property name so previously projected
+	// values remain available through Weaviate's filterable index.
 	if g.ItemKeywordsProjected && f.Type == "datetime" {
 		// Domain separation cannot collide with a valid legacy logical name.
 		return "m_" + content.Hash([]byte(f.Name + "\x00" + f.Type + "\x00range_v1"))[:32]
@@ -93,6 +95,14 @@ func metadataCondition(f corpus.TypedFilter, name string) filter {
 	}
 	if f.Lte != "" {
 		operands = append(operands, condition(pb.Filters_OPERATOR_LESS_THAN_EQUAL, f.Lte))
+	}
+	if r := f.NumberRange; r != nil {
+		if r.Gte != nil {
+			operands = append(operands, condition(pb.Filters_OPERATOR_GREATER_THAN_EQUAL, *r.Gte))
+		}
+		if r.Lte != nil {
+			operands = append(operands, condition(pb.Filters_OPERATOR_LESS_THAN_EQUAL, *r.Lte))
+		}
 	}
 	if len(operands) == 1 {
 		return operands[0]

@@ -277,6 +277,38 @@ func (s *Store) grpcSendBatch(ctx context.Context, objects []*pb.BatchObject) ([
 	return indexes, nil
 }
 
+// grpcDeletePurgeWindow deletes a previously selected, bounded set of IDs.
+// The REST selection still supplies the provider cap and proves completion.
+func (s *Store) grpcDeletePurgeWindow(ctx context.Context, collection string, where filter, count int) (retrieval.PurgeResult, error) {
+	rpcCtx, cancel := s.rpcContextTimeout(ctx, telemetry.OpWrite, false, s.purgeRequestTimeout())
+	defer cancel()
+	reply, err := s.grpc.BatchDelete(rpcCtx, &pb.BatchDeleteRequest{
+		Collection: collection, Filters: where.proto(),
+	})
+	if err != nil {
+		code := status.Code(err)
+		if code == codes.Unimplemented {
+			return retrieval.PurgeResult{}, errBatchDeleteUnavailable
+		}
+		if code == codes.DeadlineExceeded && ctx.Err() == nil {
+			return retrieval.PurgeResult{}, context.DeadlineExceeded
+		}
+		if code == codes.NotFound {
+			return retrieval.PurgeResult{}, &purgeRejected{message: "projection purge gRPC NotFound"}
+		}
+		return retrieval.PurgeResult{}, fmt.Errorf("projection purge gRPC %s", code)
+	}
+	matches, successful, failed := reply.GetMatches(), reply.GetSuccessful(), reply.GetFailed()
+	if reply == nil || matches < 0 || matches > int64(count) || successful < 0 || failed < 0 || successful > matches || failed > matches-successful {
+		return retrieval.PurgeResult{}, errors.New("projection purge result missing or invalid")
+	}
+	result := retrieval.PurgeResult{Deleted: int(successful)}
+	if failed > 0 {
+		return result, fmt.Errorf("projection delete: %d failed, %d successful", failed, successful)
+	}
+	return result, nil
+}
+
 func searchRequest(collection string, branch searchBranch, where filter, order searchOrder, limit int, fields []string) (*pb.SearchRequest, error) {
 	operator, err := keywordOperator(branch.match)
 	if err != nil {
@@ -286,6 +318,11 @@ func searchRequest(collection string, branch searchBranch, where filter, order s
 		Collection: collection, Limit: uint32(limit), Filters: where.proto(), Uses_127Api: true,
 		Properties: &pb.PropertiesRequest{NonRefProperties: fields},
 		Metadata:   &pb.MetadataRequest{},
+	}
+	if branch.groupVersions {
+		request.GroupBy = &pb.GroupBy{
+			Path: []string{"versionId"}, NumberOfGroups: int32(limit), ObjectsPerGroup: 1,
+		}
 	}
 	if order.field != "" {
 		request.SortBy = []*pb.SortBy{{Path: []string{order.field}, Ascending: !order.desc}}
@@ -354,6 +391,8 @@ func classifyGRPCError(ctx, rpcCtx context.Context, err error) (classified error
 	}
 }
 
+var errGroupByUnavailable = errors.New("projection version grouping unavailable")
+
 func (s *Store) grpcSearch(ctx context.Context, request *pb.SearchRequest, operation string, responseLimit int, callerDeadline bool) (results []*pb.SearchResult, err error) {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return nil, fmt.Errorf("projection query aborted: %w", ctxErr)
@@ -404,13 +443,37 @@ func (s *Store) grpcSearch(ctx context.Context, request *pb.SearchRequest, opera
 				recorded = true
 			}
 		}
+		if request.GroupBy != nil && status.Code(callErr) == codes.Unimplemented && ctx.Err() == nil {
+			return nil, errGroupByUnavailable
+		}
 		return nil, classified
 	}
 	if breaker != nil {
 		breaker.RecordSuccess(isProbe)
 		recorded = true
 	}
-	return reply.GetResults(), nil
+	if request.GroupBy == nil {
+		return reply.GetResults(), nil
+	}
+	groups := reply.GetGroupByResults()
+	if len(reply.GetResults()) != 0 || len(groups) > int(request.GroupBy.NumberOfGroups) {
+		return nil, errGroupByUnavailable
+	}
+	results = make([]*pb.SearchResult, 0, len(groups))
+	for _, group := range groups {
+		hits := group.GetObjects()
+		if len(hits) != 1 || !hits[0].GetMetadata().GetDistancePresent() {
+			return nil, errGroupByUnavailable
+		}
+		result := hits[0]
+		fields := result.GetProperties().GetNonRefProps().GetFields()
+		if group.GetName() == "" || fields["versionId"].GetTextValue() != group.GetName() ||
+			fields["generationId"].GetTextValue() == "" || fields["segmentId"].GetTextValue() == "" {
+			return nil, errGroupByUnavailable
+		}
+		results = append(results, result)
+	}
+	return results, nil
 }
 
 func (s *Store) grpcSearchRows(ctx context.Context, collection string, branch searchBranch, where filter, order searchOrder, limit int, fields []string, responseLimit int, callerDeadline bool) (rows []itemRow, err error) {

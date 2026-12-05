@@ -22,6 +22,8 @@ const (
 	maximumPurgeSelection = 10000
 )
 
+var errBatchDeleteUnavailable = errors.New("projection gRPC batch delete unavailable")
+
 type purgeResponse struct {
 	DryRun  *bool `json:"dryRun"`
 	Results *struct {
@@ -83,13 +85,25 @@ func (s *Store) purgeGenerationWindow(ctx context.Context, collection, org, corp
 	if *rows.Matches == 0 {
 		return retrieval.PurgeResult{Complete: true}, nil
 	}
-	ids := make([]any, 0, min(len(rows.Objects), batch))
-	for _, row := range rows.Objects[:min(len(rows.Objects), batch)] {
-		ids = append(ids, equalText("id", row.ID))
+	objects := rows.Objects[:min(len(rows.Objects), batch)]
+	ids := make([]string, 0, len(objects))
+	for _, row := range objects {
+		ids = append(ids, row.ID)
 	}
 	// Keep every ownership fence even though selection returned object identities.
-	filter := map[string]any{"operator": "And", "operands": append(append([]any{}, ownership...), map[string]any{"operator": "Or", "operands": ids})}
-	result, err = s.deleteWhere(ctx, s.purgeClient(), collection, filter)
+	if s.grpc != nil {
+		where := and(equal("organization", org), equal("corpusId", corpusID),
+			equal("generationId", generationID), containsAny("id", ids))
+		result, err = s.grpcDeletePurgeWindow(ctx, collection, where, len(ids))
+	}
+	if s.grpc == nil || errors.Is(err, errBatchDeleteUnavailable) {
+		clauses := make([]any, 0, len(ids))
+		for _, id := range ids {
+			clauses = append(clauses, equalText("id", id))
+		}
+		where := map[string]any{"operator": "And", "operands": append(ownership, map[string]any{"operator": "Or", "operands": clauses})}
+		result, err = s.deleteWhere(ctx, s.purgeClient(), collection, where)
+	}
 	// Unknown outcomes may have deleted every attempted slot. Only IDs outside the
 	// window establish a remaining lower bound; a capped match count is not a total.
 	result.RemainingAtLeast = max(0, *rows.Matches-len(ids))

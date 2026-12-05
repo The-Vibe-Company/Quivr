@@ -73,6 +73,28 @@ func TestVectorIndexSchemaSerializationAndReconciliation(t *testing.T) {
 		t.Fatalf("default legacy vectorIndexConfig = %v; want rq.rescoreLimit=0 and omitted ef", cfg)
 	}
 
+	if cfg := legacyCfg(); cfg["filterStrategy"] != "acorn" || cfg["flatSearchCutoff"] != float64(40000) {
+		t.Fatalf("default HNSW config = %v, want ACORN and a flat cutoff of 40000", cfg)
+	}
+	mu.Lock()
+	declared := schema["properties"].([]any)
+	mu.Unlock()
+	wantSearchable := map[string]bool{"title": true, "body": true, "lexicalText": true, "versionId": false}
+	for _, entry := range declared {
+		config := entry.(map[string]any)
+		name := config["name"].(string)
+		searchable, required := wantSearchable[name]
+		if required {
+			if config["indexFilterable"] != !searchable || config["indexSearchable"] != searchable {
+				t.Errorf("schema property %q = %v, want indexSearchable=%t and indexFilterable=%t", name, config, searchable, !searchable)
+			}
+			delete(wantSearchable, name)
+		}
+	}
+	if len(wantSearchable) != 0 {
+		t.Errorf("missing schema properties: %v", wantSearchable)
+	}
+
 	// 2. Opt-in DefaultIndex reconciles rescoreLimit and HNSW ef on existing collection.
 	optIn := weaviate.New(server.URL)
 	optIn.DefaultIndex = &content.VectorIndex{Quantization: content.QuantizationRQ8, RescoreLimit: 200, EF: 128}

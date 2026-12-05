@@ -17,13 +17,21 @@ const MaxFilterString = 200
 
 var ErrInvalidFilter = publicerr.InvalidQuery
 
-// MetadataFilter ANDs an optional any-of equality set with inclusive datetime
+// MetadataFilter ANDs an optional any-of equality set with inclusive
 // bounds. An array field matches when any of its elements equals a value.
 type MetadataFilter struct {
 	Field string `json:"field"`
 	AnyOf []any  `json:"any_of,omitempty"`
 	Gte   string `json:"gte,omitempty"`
 	Lte   string `json:"lte,omitempty"`
+	// NumberRange is used by Go search callers. The HTTP bounds are dates.
+	NumberRange *NumberRange `json:"-"`
+}
+
+// NumberRange defines inclusive bounds. Nil omits a bound.
+type NumberRange struct {
+	Gte *float64
+	Lte *float64
 }
 
 type TypedFilter struct {
@@ -105,12 +113,19 @@ func ValidateFilters(filters []MetadataFilter) error {
 	}
 	seen := map[string]bool{}
 	for _, f := range filters {
-		if !filterName.MatchString(f.Field) || seen[f.Field] || (f.AnyOf != nil && len(f.AnyOf) == 0) || len(f.AnyOf) > MaxFilterValues || (len(f.AnyOf) == 0 && f.Gte == "" && f.Lte == "") {
+		if !filterName.MatchString(f.Field) || seen[f.Field] || (f.AnyOf != nil && len(f.AnyOf) == 0) || len(f.AnyOf) > MaxFilterValues || (len(f.AnyOf) == 0 && f.Gte == "" && f.Lte == "" && f.NumberRange == nil) {
 			return ErrInvalidFilter
 		}
 		seen[f.Field] = true
 		for _, v := range f.AnyOf {
 			if !validScalar(v) {
+				return ErrInvalidFilter
+			}
+		}
+		if r := f.NumberRange; r != nil {
+			if f.Gte != "" || f.Lte != "" || (r.Gte == nil && r.Lte == nil) ||
+				(r.Gte != nil && !validScalar(*r.Gte)) || (r.Lte != nil && !validScalar(*r.Lte)) ||
+				(r.Gte != nil && r.Lte != nil && *r.Gte > *r.Lte) {
 				return ErrInvalidFilter
 			}
 		}
@@ -162,6 +177,9 @@ func ResolveFilters(filters []MetadataFilter, fields []Field) ([]TypedFilter, []
 				return nil, nil, ErrInvalidFilter
 			}
 			p.AnyOf[i] = value
+		}
+		if f.NumberRange != nil && field.Type != "number" {
+			return nil, nil, ErrInvalidFilter
 		}
 		if f.Gte != "" || f.Lte != "" {
 			if field.Type != "datetime" {

@@ -27,8 +27,10 @@ import (
 
 type grpcBenchServer struct {
 	pb.UnimplementedWeaviateServer
-	reply *pb.SearchReply
-	calls atomic.Int64
+	reply        *pb.SearchReply
+	grouped      *pb.SearchReply
+	calls        atomic.Int64
+	groupedCalls atomic.Int64
 }
 
 func newGRPCBenchServer(rows int) *grpcBenchServer {
@@ -49,7 +51,7 @@ func newGRPCBenchServer(rows int) *grpcBenchServer {
 			Metadata: &pb.MetadataResult{
 				Score:           0.5,
 				ScorePresent:    true,
-				Distance:        0.1,
+				Distance:        float32(i) / float32(rows),
 				DistancePresent: true,
 			},
 		}
@@ -57,11 +59,27 @@ func newGRPCBenchServer(rows int) *grpcBenchServer {
 	reply := &pb.SearchReply{Results: results}
 	// Pre-populate protobuf cached size before concurrent marshaling.
 	_, _ = proto.Marshal(reply)
-	return &grpcBenchServer{reply: reply}
+	groups := make([]*pb.GroupByResult, rows)
+	for i, result := range results {
+		groups[i] = &pb.GroupByResult{
+			Name:    result.GetProperties().GetNonRefProps().GetFields()["versionId"].GetTextValue(),
+			Objects: []*pb.SearchResult{result},
+		}
+	}
+	grouped := &pb.SearchReply{GroupByResults: groups}
+	_, _ = proto.Marshal(grouped)
+	return &grpcBenchServer{reply: reply, grouped: grouped}
 }
 
-func (s *grpcBenchServer) Search(_ context.Context, _ *pb.SearchRequest) (*pb.SearchReply, error) {
+func (s *grpcBenchServer) Search(_ context.Context, req *pb.SearchRequest) (*pb.SearchReply, error) {
 	s.calls.Add(1)
+	if group := req.GetGroupBy(); group != nil {
+		s.groupedCalls.Add(1)
+		if !slices.Equal(group.GetPath(), []string{"versionId"}) || group.GetObjectsPerGroup() != 1 {
+			return nil, fmt.Errorf("unexpected grouping %v", group)
+		}
+		return s.grouped, nil
+	}
 	return s.reply, nil
 }
 
@@ -291,7 +309,11 @@ func TestGRPCLatencyProfile(t *testing.T) {
 	h := newGRPCBenchHarness(t, rows)
 
 	for _, conc := range []int{1, 8, 32} {
+		groupedBefore := h.fake.groupedCalls.Load()
 		res := runLatencyProfile(t, h, conc, perWorker)
+		if got := h.fake.groupedCalls.Load() - groupedBefore; got != int64(conc*perWorker) {
+			t.Fatalf("conc=%d grouped gRPC calls = %d, want one per search", conc, got)
+		}
 		wantCalls := int64(conc * perWorker * 4)
 		if res.grpcCalls != wantCalls {
 			t.Fatalf("conc=%d grpc calls = %d, want %d", conc, res.grpcCalls, wantCalls)
