@@ -140,11 +140,23 @@ class OneGpuGuardTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             core.validate_container_limits('1', 1)
 
-    def test_only_one_h100_is_accepted(self):
-        self.assertEqual(core.validate_gpu_spec('H100'), 'H100')
-        for spec in ('H100:2', 'H100:8', 'L4', ['H100', 'A100'], None):
-            with self.subTest(spec=spec), self.assertRaises(ValueError):
-                core.validate_gpu_spec(spec)
+    def test_entrypoint_rejects_counts_fallbacks_and_unknown_gpus(self):
+        for spec in ('H100:2', 'L40S:2', 'H100:1', 'A100', 'H100,L4', ''):
+            with self.subTest(spec=spec), self.assertRaisesRegex(ValueError, 'INFERENCE_GPU'):
+                load_entrypoint({'INFERENCE_GPU': spec})
+
+    def test_entrypoint_checks_reranker_gpu_compatibility(self):
+        for sku, key, value in (
+            ('A100-40GB', 'RERANKER_QUANT', 'fp8'),
+            ('A100-40GB', 'RERANKER_ATTN', 'fa3'),
+            ('L40S', 'RERANKER_ATTN', 'fa3'),
+            ('L4', 'RERANKER_ATTN', 'fa3'),
+        ):
+            with self.subTest(sku=sku, key=key), self.assertRaisesRegex(ValueError, key):
+                load_entrypoint({'INFERENCE_GPU': sku, key: value})
+        for sku in ('H100', 'L40S', 'L4'):
+            with self.subTest(sku=sku):
+                load_entrypoint({'INFERENCE_GPU': sku, 'RERANKER_QUANT': 'fp8'})
 
     def test_entrypoint_pins_one_h100_and_refuses_a_larger_ceiling(self):
         module, recorded = load_entrypoint()
@@ -1206,7 +1218,9 @@ class ClassifyTest(AppTestCase):
 
 
 class MetricsTest(AppTestCase):
-    LINE = re.compile(r'^(# (HELP|TYPE) [a-z_0-9]+ .+|[a-z_0-9]+(\{[a-z]+="[A-Za-z0-9]+"\})? -?[0-9]+(\.[0-9]+)?)$')
+    LINE = re.compile(
+        r'^(# (HELP|TYPE) [a-z_0-9]+ .+|[a-z_0-9]+(\{[a-z]+="(?:[^"\\\n]|\\[\\"n])*"\})?'
+        r' -?[0-9]+(\.[0-9]+)?)$')
 
     async def test_exposition_format_and_required_series(self):
         status, headers, raw, backend = await self.call('/metrics', method='GET')
@@ -1308,9 +1322,22 @@ class GatewayTest(AppTestCase):
         self.assertEqual(status, 200)
         self.assertEqual((body['embedder']['model'], body['reranker']['model']), ('google/embeddinggemma-2', RERANKER))
         self.assertEqual(body['lanes'], ['L0', 'L1', 'L2'])
+        self.assertEqual(body['gpu'], 'H100')
         self.assertEqual(backend.calls, [])
         status, _, _, _ = await self.json_call('/missing', {})
         self.assertEqual(status, 404)
+
+    async def test_selected_gpu_reaches_modal_images_and_health(self):
+        for sku in ('H100', 'L40S', 'A100-40GB', 'L4'):
+            with self.subTest(sku=sku):
+                module, recorded = load_entrypoint({'INFERENCE_GPU': sku})
+                (worker,), (gateway,) = recorded['cls'], recorded['function']
+                self.assertEqual((worker['gpu'], worker['max_containers']), (sku, 1))
+                for options in (worker, gateway):
+                    self.assertEqual(options['image'].env_vars['INFERENCE_GPU'], sku)
+                with patch.dict(os.environ, {'INFERENCE_API_KEY': TOKEN}):
+                    status, body, _, _ = await self.json_call('/health', method='GET', app=module.web())
+                self.assertEqual((status, body['gpu']), (200, sku))
 
     def test_token_must_be_printable_ascii(self):
         for token in ('', 'has space', 'tab\t'):
@@ -2572,6 +2599,11 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
 
         fake_torch = fake_torch_module()
         fake_torch.int32 = 'int32'
+        fake_torch.cuda = types.SimpleNamespace(
+            get_device_properties=lambda _: types.SimpleNamespace(name='NVIDIA L40S', total_memory=48 * 2**30),
+            max_memory_allocated=lambda _: 16 * 2**30,
+            max_memory_reserved=lambda _: 18 * 2**30,
+        )
         mod, _ = load_entrypoint({
             'RERANKER_ATTN': 'fa2',
             'RERANKER_FUNNEL': 'Qwen/Qwen3-Reranker-0.6B:4:2',
@@ -2582,6 +2614,8 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
         stage2_model = _CausalVarlenAttentionModel(bias_scale=1.5)
 
         worker = object.__new__(mod.Inference)
+        worker._gpu_worker_start_time = 1796450400.5
+        worker._gpu_worker_started = mod.time.monotonic()
         worker.tokenizer = _SimpleCharTokenizer()
         worker.prefix = [11, 12, 13]
         worker.suffix = [14, 15]
@@ -2679,6 +2713,8 @@ class VarlenCompileAndFunnelTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn(f'reranker_funnel_bypassed_total 1\n', metrics_text)
             self.assertIn(f'reranker_funnel_kept_docs_total {3 + len(kept)}\n', metrics_text)
             self.assertIn(f'reranker_funnel_dropped_docs_total {len(dropped)}\n', metrics_text)
+            self.assertIn('gpu_device_info{name="NVIDIA L40S"} 1\n', metrics_text)
+            self.assertIn(f'gpu_vram_peak_reserved_bytes {18 * 2**30}\n', metrics_text)
 
     def test_vlm_post_fallback_clears_rope_deltas_and_extends_seed_cache_with_4d_position_ids(self):
         """Regression test (P1-1): _mm_score_standard must not poison subsequent VLM prefix-cache RoPE."""

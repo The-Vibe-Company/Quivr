@@ -1,10 +1,10 @@
-"""Unified single-H100 inference server: EmbeddingGemma 2 and Qwen3-Reranker in one CUDA context.
+"""Unified single-GPU inference server: EmbeddingGemma 2 and Qwen3-Reranker in one CUDA context.
 
 Importing this file never launches compute. Local SDK: modal==1.6.1. Deploy from the repository
 root with `modal deploy deploy/modal/inference_h100.py`. The legacy `embeddinggemma.py` and
 `reranker.py` apps are untouched and keep working.
 
-Hard ceiling: ONE H100 in total. `@app.cls` pins `gpu="H100"` and `max_containers=1`.
+Hard ceiling: one GPU in total. INFERENCE_GPU defaults to H100 and max_containers is capped at 1.
 The GPU floor defaults to 1. Set `INFERENCE_WARM_WINDOW_UTC` to schedule the floor, including
 pre-warm. The embedder is always BF16 (there is no precision knob); only the reranker may opt
 into FP8.
@@ -76,10 +76,12 @@ import collections
 import dataclasses
 from datetime import datetime, timezone
 import inspect
+import json
 import os
 import pathlib
 import re
 import sys
+import time
 
 import modal
 
@@ -115,7 +117,7 @@ def _warm_window_from_env(window, lead):
     return (start - prewarm) % MINUTES_PER_DAY, duration + prewarm
 
 
-GPU = 'H100'
+GPU = core.validate_gpu_spec(os.environ.get('INFERENCE_GPU', core.DEFAULT_GPU))
 EMBEDDER = ('google/embeddinggemma-2', '914f7f89142e33e77833254d9c9b90c3cef7303b', 'apache-2.0')
 RERANKERS = {
     'Qwen/Qwen3-Reranker-4B': ('22e683669bc0f0bd69640a1354a6d0aebcfeede5', 'apache-2.0', 4096),
@@ -133,9 +135,14 @@ RERANKER_REVISION, RERANKER_LICENSE, RERANKER_MAX_TOKENS = RERANKERS[RERANKER_MO
 RERANKER_QUANT = os.environ.get('RERANKER_QUANT', 'bf16')
 if RERANKER_QUANT not in ('bf16', 'fp8'):
     raise ValueError('RERANKER_QUANT must be bf16 or fp8')
+# The pinned torchao PerTensor W8A8 path requires compute capability 8.9 or newer.
+if RERANKER_QUANT == 'fp8' and GPU == 'A100-40GB':
+    raise ValueError(f'RERANKER_QUANT=fp8 is unsupported on {GPU}; use bf16')
 RERANKER_ATTN = os.environ.get('RERANKER_ATTN', 'sdpa')
 if RERANKER_ATTN not in RERANKER_ATTN_IMPLEMENTATIONS:
     raise ValueError('RERANKER_ATTN must be sdpa, fa2, or fa3')
+if RERANKER_ATTN == 'fa3' and GPU != 'H100':
+    raise ValueError(f'RERANKER_ATTN=fa3 requires H100; use sdpa or fa2 on {GPU}')
 RERANKER_COMPILE = os.environ.get('RERANKER_COMPILE', '0')
 if RERANKER_COMPILE not in ('0', '1'):
     raise ValueError('RERANKER_COMPILE must be 0 or 1')
@@ -143,7 +150,7 @@ RERANKER_COMPILE_ENABLED = RERANKER_COMPILE == '1'
 RERANKER_FUNNEL_RAW = os.environ.get('RERANKER_FUNNEL', '')
 RERANKER_FUNNEL = funnel.parse_funnel_config(
     RERANKER_FUNNEL_RAW, primary_model=RERANKER_MODEL, allowed_models=RERANKERS)
-# Opt-in multimodal (photo + caption) reranker, co-located on the same single H100. "off" loads nothing
+# Opt-in multimodal (photo + caption) reranker, co-located on the same single GPU. "off" loads nothing
 # and keeps every existing route byte-identical; POST /v1/rerank-multimodal then answers 503.
 MM_RERANKERS = {
     'Qwen/Qwen3-VL-Reranker-2B': ('4bd860ac4f15ad1897a214615cccc700f8f71818', 'apache-2.0'),
@@ -183,13 +190,13 @@ if routing_region := os.environ.get('INFERENCE_ROUTING_REGION', '').strip():
         raise RuntimeError('INFERENCE_ROUTING_REGION requires Modal SDK 1.4.3 or newer. '
                            'Install the deployment SDK with python -m pip install modal==1.6.1')
     PLACEMENT['routing_region'] = routing_region
-core.validate_gpu_spec(GPU)
 MAX_BATCH_TOKENS = 12288  # reranker token budget per forward pass
 MAX_BATCH_SIZE = 32
 STATIC_PREFIX_CACHE_MAX = 8  # bounded LRU of static system+instruction KV caches per reranker
 EMBEDDING_VISION_INPUTS = ('pixel_values', 'image_position_ids')
 
 DEPLOY_ENV = {
+    'INFERENCE_GPU': GPU,
     'RERANKER_MODEL': RERANKER_MODEL,
     'RERANKER_QUANT': RERANKER_QUANT,
     'RERANKER_ATTN': RERANKER_ATTN,
@@ -663,6 +670,8 @@ def _warmup_reranker(model, *, attn_mode='sdpa', max_tokens=RERANKER_MAX_TOKENS,
 class Inference:
     @modal.enter()
     def load(self):
+        self._gpu_worker_start_time = time.time()
+        self._gpu_worker_started = time.monotonic()
         import concurrent.futures
 
         import torch
@@ -1606,7 +1615,26 @@ class Inference:
 
     @modal.method()
     async def metrics(self):
+        from torch import cuda
+
         text = await self._frontend().metrics()
+        device = cuda.get_device_properties(0)
+        gpu_metrics = (
+            ('gpu_worker_start_time_seconds', 'Unix time when the worker began loading models.',
+             self._gpu_worker_start_time),
+            ('gpu_worker_uptime_seconds', 'Seconds since the worker began loading models.',
+             round(time.monotonic() - self._gpu_worker_started, 3)),
+            ('gpu_vram_total_bytes', 'Device memory capacity.', device.total_memory),
+            ('gpu_vram_peak_allocated_bytes', 'Peak bytes allocated by PyTorch since worker start.',
+             cuda.max_memory_allocated(0)),
+            ('gpu_vram_peak_reserved_bytes', 'Peak bytes reserved by PyTorch since worker start.',
+             cuda.max_memory_reserved(0)),
+        )
+        text += ('# HELP gpu_device_info CUDA device serving inference.\n'
+                 '# TYPE gpu_device_info gauge\n'
+                 f'gpu_device_info{{name={json.dumps(device.name, ensure_ascii=False)}}} 1\n')
+        for name, help_text, value in gpu_metrics:
+            text += f'# HELP {name} {help_text}\n# TYPE {name} gauge\n{name} {value}\n'
         funnel_metrics = getattr(self, '_funnel_metrics', None)
         if funnel_metrics is not None:
             text += funnel_metrics.render_prometheus()
@@ -1627,6 +1655,7 @@ def web():
                                 routing_region=PLACEMENT.get('routing_region'),
                                 spawn_invalid_error=modal.exception.InvalidError)
     return core.create_app(os.environ['INFERENCE_API_KEY'], backend,
+                           gpu=GPU,
                            embedder_revision=EMBEDDER[1], reranker_model=RERANKER_MODEL,
                            reranker_revision=RERANKER_REVISION,
                            mm_reranker_model=MM_RERANKER_MODEL if MM_RERANKER_ENABLED else None,
