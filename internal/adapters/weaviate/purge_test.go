@@ -100,7 +100,6 @@ func TestPurgeDeletesOnlyFilteredObjects(t *testing.T) {
 	if afterInterruption < 347 || afterInterruption >= 603 {
 		t.Fatalf("interrupted batch left %d of 603 objects, want at most 256 deleted", afterInterruption)
 	}
-	f.store = weaviate.New(f.url, f.apiKey)
 	deleted, sweeps := 0, 0
 	var r retrieval.PurgeResult
 	var err error

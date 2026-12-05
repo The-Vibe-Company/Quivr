@@ -131,7 +131,9 @@ func vectorConfig(metric string, index *content.VectorIndex) map[string]any {
 	if index == nil {
 		index = &content.VectorIndex{Quantization: content.QuantizationRQ8}
 	}
-	config := map[string]any{"distance": distance(metric)}
+	config := map[string]any{
+		"distance": distance(metric), "filterStrategy": "acorn", "flatSearchCutoff": 40000,
+	}
 	applyHNSWQuerySettings(config, index)
 
 	switch index.Quantization {
@@ -749,7 +751,7 @@ const sourceMediaTypeProperty = "sourceMediaType"
 
 // searchable declares a text property keyword search scores (BM25).
 func searchable(name string) map[string]any {
-	return map[string]any{"name": name, "dataType": []string{"text"}, "tokenization": "word", "indexSearchable": true}
+	return map[string]any{"name": name, "dataType": []string{"text"}, "tokenization": "word", "indexFilterable": false, "indexSearchable": true}
 }
 
 // filterable declares an exact-match text property that search never scores.

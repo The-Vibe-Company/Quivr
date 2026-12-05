@@ -2328,6 +2328,14 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		maxDepth = min(maxItemPassages, max(limit, min(maxDensePassageScan, max(minDensePassageScan, limit*4))))
 		startDepth = min(maxDepth, limit*2)
 	}
+	// A shared legacy collection can contain the same Version in several
+	// generations. GroupBy can only use one property; Go groups by both.
+	if grouped && s.grpc != nil && len(routes) == 1 {
+		byVersion, err := s.itemDenseGrouped(ctx, collection, branch, where, limit, startDepth, maxDepth)
+		if !errors.Is(err, errGroupByUnavailable) {
+			return byVersion, err
+		}
+	}
 	// The passages of a depth are the best first of a deeper request, so one
 	// request of firstDepth answers the first depths of the doubling ladder
 	// from its prefix: the same candidates as a request per depth, in one
@@ -2356,6 +2364,54 @@ func (s *Store) itemDense(ctx context.Context, collection string, routes []retri
 		if !grouped || len(dense) >= limit || len(rows) < depth || depth >= maxDepth {
 			return dense, nil
 		}
+	}
+}
+
+// Weaviate applies the passage depth before grouping. Keep every version in
+// the original ladder's final window because fusion uses the whole score range.
+func (s *Store) itemDenseGrouped(ctx context.Context, collection string, branch searchBranch, where filter, limit, depth, maxDepth int) (map[candidateID]content.Candidate, error) {
+	branch.groupVersions = true
+	fetched := max(depth, min(maxDepth, minDensePassageScan))
+	for {
+		rows, err := s.searchRows(ctx, collection, branch, where, searchOrder{}, fetched, true, false)
+		if err != nil {
+			return nil, err
+		}
+		if len(rows) >= limit && depth < fetched {
+			// Only a full set of distinct versions preserves the original
+			// passage positions. Otherwise the prefix cutoff is ambiguous.
+			if len(rows) != fetched {
+				return nil, errGroupByUnavailable
+			}
+		}
+		dense := make(map[candidateID]content.Candidate, len(rows))
+		scores := make(map[float64]bool, len(rows))
+		for _, row := range rows {
+			candidate := row.candidate(true)
+			key := candidateKey(candidate, true)
+			if _, duplicate := dense[key]; duplicate || scores[candidate.Score] {
+				// Go orders equal scores by Segment ID.
+				return nil, errGroupByUnavailable
+			}
+			dense[key] = candidate
+			scores[candidate.Score] = true
+		}
+		if len(dense) >= limit && depth < fetched {
+			top := ordered(dense)[:depth]
+			clear(dense)
+			for _, candidate := range top {
+				dense[candidateKey(candidate, true)] = candidate
+			}
+		}
+		if len(dense) >= limit || len(dense) == 0 || fetched >= maxDepth {
+			return dense, nil
+		}
+		// A short group reply can represent a full page of passages. Move
+		// to the next window of the passage ladder beyond the one we read.
+		for depth <= fetched {
+			depth = min(maxDepth, depth*2)
+		}
+		fetched = depth
 	}
 }
 

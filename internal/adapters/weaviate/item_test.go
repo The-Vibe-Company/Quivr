@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -2210,5 +2211,65 @@ func TestItemSearchSendsKeywordMatchOnEveryBM25Branch(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// Compare the provider's one-hit groups with the ungrouped GraphQL scan and
+// Go deduplication on the same index, including the dense scores used by fusion.
+func TestGroupedDenseRankingMatchesPassageRanking(t *testing.T) {
+	f := newAttachFixture(t)
+	g := f.gen
+	g.ItemKeywordsProjected, g.MetadataProjected = true, true
+	g.Fields = []corpus.Field{{Name: "rating", SourcePointer: "/provenance/rating", Type: "number", Roles: []string{"filter"}}}
+	var embeddings []content.EmbeddingData
+	for i, rating := range []float64{-1.5, 0, 0.5} {
+		id := fmt.Sprintf("item-%d", i)
+		seg := f.segmentation(id, "harbour bulletin")
+		seg.Segments = append(seg.Segments, content.Segment{ID: id + "-tail", PartKey: "body", Text: "harbour conditions"})
+		v := content.Version{ID: seg.VersionID, RecordID: "record-" + id, Provenance: map[string]any{"rating": rating}}
+		if err := f.store.Publish(f.ctx, g, f.org, f.corpusID, "feed", v, seg); err != nil {
+			t.Fatal(err)
+		}
+		for j, p := range seg.Segments {
+			vector := make([]float32, 384)
+			vector[0], vector[1] = 1, float32(2*i+j+1)/4
+			embeddings = append(embeddings, f.embedding(g, p.ID, vector))
+		}
+	}
+	if err := f.store.PublishEmbeddings(f.ctx, g, f.org, embeddings); err != nil {
+		t.Fatal(err)
+	}
+
+	rest := weaviate.New(f.url, f.apiKey)
+	t.Cleanup(rest.Close)
+	routes := []retrieval.Route{{CorpusID: f.corpusID, Generation: g}}
+	scope := corpus.Scope{Organization: f.org}
+	lower, upper := -1.5, 0.0
+	queryVector := make([]float32, 384)
+	queryVector[0] = 1
+	for _, mode := range []string{"semantic", "hybrid"} {
+		q := retrieval.Request{
+			Query: "harbour", Mode: mode, Vector: queryVector, GroupBy: "record", K: 32,
+			Metadata: []corpus.MetadataFilter{{Field: "rating", NumberRange: &corpus.NumberRange{Gte: &lower, Lte: &upper}}},
+		}
+		want, err := rest.Search(f.ctx, routes, scope, q)
+		if err != nil {
+			t.Fatalf("%s passage search: %v", mode, err)
+		}
+		got, err := f.store.Search(f.ctx, routes, scope, q)
+		if err != nil {
+			t.Fatalf("%s grouped search: %v", mode, err)
+		}
+		if len(got) != 2 || len(want) != 2 {
+			t.Fatalf("%s candidates = %v, passage search = %v, want both numeric endpoints and no higher rating", mode, got, want)
+		}
+		for i := range want {
+			if got[i].SegmentID != want[i].SegmentID || got[i].VersionID != want[i].VersionID || math.Abs(got[i].Score-want[i].Score) > 1e-6 {
+				t.Errorf("%s rank %d: grouped %+v, passage %+v", mode, i, got[i], want[i])
+			}
+		}
+		if mode == "semantic" && (got[0].SegmentID != "item-0" || got[1].SegmentID != "item-1") {
+			t.Errorf("semantic winners = %v, want closest passage of each matching version", got)
+		}
 	}
 }
