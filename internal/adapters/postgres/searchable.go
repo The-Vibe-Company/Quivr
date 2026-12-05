@@ -633,7 +633,7 @@ func hydrationLookupsSQL(response bool) string {
  JOIN ` + effectiveGenerationsSQL + ` g ON g.id=requested.generation_id
 ), ` + gapsSQL + `, located AS MATERIALIZED (
  SELECT c.*,sg.version_id,sg.segmentation_id` + segmentFields + `,
- v.record_id,v.slot,v.baseline_ready,v.quarantined` + outerVersionFields + `,r.corpus_id,r.current_version_id,r.withdrawn` + routingFields + `
+ v.record_id,v.slot,v.baseline_ready,v.quarantined` + outerVersionFields + `,r.corpus_id,r.current_version_id,r.withdrawn,r.record_acl,r.namespace` + routingFields + `
 FROM candidates c JOIN generations g ON g.id=c.generation_id LEFT JOIN gaps ON true
 JOIN LATERAL (SELECT sg.organization,sg.id,sg.version_id,sg.segmentation_id` + segmentFields + `
  FROM segments sg WHERE (sg.organization,sg.id)>=(c.organization,c.segment_id)
@@ -641,7 +641,7 @@ JOIN LATERAL (SELECT sg.organization,sg.id,sg.version_id,sg.segmentation_id` + s
 JOIN LATERAL (SELECT v.organization,v.id,v.record_id,v.slot,v.baseline_ready,v.quarantined` + innerVersionFields + ` FROM record_versions v
  WHERE (v.organization,v.id)>=(c.organization,sg.version_id)
  ORDER BY v.organization,v.id LIMIT 1) v ON (v.organization,v.id)=(c.organization,sg.version_id)
-JOIN LATERAL (SELECT r.organization,r.id,r.corpus_id,r.current_version_id,r.withdrawn FROM records r
+JOIN LATERAL (SELECT r.organization,r.id,r.corpus_id,r.current_version_id,r.withdrawn,r.record_acl,r.namespace FROM records r
  WHERE (r.organization,r.id)>=(c.organization,v.record_id)
  ORDER BY r.organization,r.id LIMIT 1) r ON (r.organization,r.id)=(c.organization,v.record_id)` + routingJoins + `
 ), routes AS MATERIALIZED (
@@ -664,9 +664,9 @@ CROSS JOIN LATERAL (SELECT c.organization,c.record_id AS id,c.corpus_id,c.curren
 CROSS JOIN LATERAL (SELECT pc.organization,pc.version_id,pc.plugin_id FROM projection_coverage pc WHERE pc.organization=c.organization AND pc.version_id=sg.version_id AND pc.generation_id=c.generation_id AND pc.segmentation_id=sg.segmentation_id AND ((c.evaluation_plugin='' AND ` + resolvedServingSQL("pc", "g", "c") + `) OR (c.evaluation_plugin<>'' AND pc.plugin_id=c.evaluation_plugin)) OFFSET 0) pc
 `
 
-// hydrationVisibility returns the caller's Record access predicate on the
-// hydration row c and the statement's arguments. leads binds the per-candidate
-// lead requests ($8) that only hydrateSQL reads.
+// hydrationVisibility applies the canonical access predicate to the Record
+// fields from the lookup in located, avoiding a second seek for the same row.
+// leads binds the per-candidate requests ($8) that only hydrateSQL reads.
 func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.Candidate, leads bool) (string, []any) {
 	args := hydrationArgs(scope, cs)
 	if leads {
@@ -676,12 +676,8 @@ func hydrationVisibility(ctx context.Context, scope corpus.Scope, cs []content.C
 		}
 		args = append(args, include)
 	}
-	acl := visibilityPredicate(ctx, &args, "visible_record")
-	if acl == "" {
-		return "", args
-	}
-	return ` AND EXISTS (SELECT 1 FROM records visible_record
- WHERE (visible_record.organization,visible_record.id)=(c.organization,c.record_id)` + acl + ")", args
+	acl := visibilityPredicate(ctx, &args, "c")
+	return acl, args
 }
 
 var hydrationFenceSQL = `
@@ -1051,10 +1047,19 @@ func (s ProjectionStore) hydrateSnapshotShards(ctx context.Context, scope corpus
 // exportSnapshot opens the leader's read-only transaction on conn and returns
 // its exported snapshot. On failure conn's transaction is rolled back.
 func exportSnapshot(ctx context.Context, conn *pgxpool.Conn) (string, error) {
+	// Open the transaction and export its snapshot in one exchange before
+	// followers can start. Consume both results before reusing the connection.
+	var batch pgx.Batch
+	batch.Queue(hydrateSnapshotBeginSQL)
+	batch.Queue(`SELECT pg_export_snapshot()`)
+	results := conn.SendBatch(ctx, &batch)
 	var snapshot string
-	_, err := conn.Exec(ctx, hydrateSnapshotBeginSQL)
+	_, err := results.Exec()
 	if err == nil {
-		err = conn.QueryRow(ctx, `SELECT pg_export_snapshot()`).Scan(&snapshot)
+		err = results.QueryRow().Scan(&snapshot)
+	}
+	if closeErr := results.Close(); err == nil {
+		err = closeErr
 	}
 	if err == nil && !snapshotID.MatchString(snapshot) {
 		err = fmt.Errorf("postgres: unexpected snapshot identifier %q", snapshot)

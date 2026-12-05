@@ -72,7 +72,7 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 	// The caller's access predicate fences hits, before leads are derived from
 	// them, and binds after the per-candidate lead requests.
 	acl, args := hydrationVisibility(visibility.WithPrincipals(context.Background(), []string{"reader"}), corpus.Scope{Organization: "org"}, []content.Candidate{{SegmentID: "s1", GenerationID: "g1", IncludeLead: true}}, true)
-	if !strings.Contains(acl, "EXISTS (SELECT 1 FROM records visible_record") || !strings.Contains(acl, "$9::text[]") || len(args) != 9 {
+	if !strings.Contains(acl, "c.record_acl && $9::text[]") || len(args) != 9 {
 		t.Fatalf("access predicate %q with %d args; want the Record ACL bound as $9 after $8", acl, len(args))
 	}
 	withACL := hydrateHeadSQL + acl + hydrateTailSQL

@@ -22,7 +22,7 @@ import (
 
 // leadStatementCounter counts the statements a pool sends, one per round-trip,
 // and among them the hydration lookups and post-read rechecks.
-type leadStatementCounter struct{ n, lookups, rechecks atomic.Int64 }
+type leadStatementCounter struct{ n, lookups, rechecks, exports atomic.Int64 }
 
 func (c *leadStatementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
 	c.n.Add(1)
@@ -31,17 +31,35 @@ func (c *leadStatementCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn,
 		c.lookups.Add(1)
 	case strings.Contains(data.SQL, "SELECT c.n,r.corpus_id"):
 		c.rechecks.Add(1)
+	case strings.Contains(data.SQL, "pg_export_snapshot()"),
+		strings.HasPrefix(data.SQL, "BEGIN") && !strings.Contains(data.SQL, "SET TRANSACTION SNAPSHOT"):
+		c.exports.Add(1)
 	}
 	return ctx
 }
 
 func (c *leadStatementCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
+func (c *leadStatementCounter) TraceBatchStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchStartData) context.Context {
+	c.n.Add(1)
+	for _, q := range data.Batch.QueuedQueries {
+		if strings.Contains(q.SQL, "pg_export_snapshot()") {
+			c.exports.Add(1)
+			break
+		}
+	}
+	return ctx
+}
+
+func (*leadStatementCounter) TraceBatchQuery(context.Context, *pgx.Conn, pgx.TraceBatchQueryData) {}
+func (*leadStatementCounter) TraceBatchEnd(context.Context, *pgx.Conn, pgx.TraceBatchEndData)     {}
+
 // reset zeroes every count.
 func (c *leadStatementCounter) reset() {
 	c.n.Store(0)
 	c.lookups.Store(0)
 	c.rechecks.Store(0)
+	c.exports.Store(0)
 }
 
 // leadCountedPool is a pool on the adapter database whose statements are counted.
@@ -291,6 +309,9 @@ func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
 	}
 	if l, r := statements.lookups.Load(), statements.rechecks.Load(); l != 4 || r != 0 {
 		t.Fatalf("warm IncludeLead hydration sent %d lookups and %d rechecks, want four shards and none", l, r)
+	}
+	if exchanges := statements.exports.Load(); exchanges != 1 {
+		t.Fatalf("warm hydration opened and exported its snapshot in %d exchanges, want one", exchanges)
 	}
 	if !reflect.DeepEqual(warm, cold) {
 		t.Fatal("warm hydration differs from cold hydration")
