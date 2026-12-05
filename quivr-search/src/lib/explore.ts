@@ -212,15 +212,18 @@ type SearchTarget = ExplorerProfile | "default";
 
 /** The Explorer can switch modes when the engine offers two distinct profiles. */
 export function explorerProfiles(profiles: SearchProfile[]) {
-  const matches = (profile: SearchProfile, name: SearchTarget) =>
-    profile.name === name || profile.aliases?.includes(name);
-  const deep = profiles.find((p) => p.provider.kind === "plugin" && matches(p, "deep"));
-  if (!deep) return;
-  const defaultIsDeep = matches(deep, "default");
-  const fast = profiles.some((p) => p !== deep && matches(p, "fast"));
-  if (!fast && defaultIsDeep) return;
+  // An alias selects the deployed profile even when another plugin uses the
+  // same name for one of its own profiles.
+  const resolve = (name: SearchTarget) =>
+    profiles.find((p) => p.aliases?.includes(name)) ?? profiles.find((p) => p.name === name);
+  const deep = resolve("deep");
+  if (deep?.provider.kind !== "plugin") return;
+  const defaultIsDeep = deep.name === "default" || deep.aliases?.includes("default");
+  const fast = resolve("fast");
+  const fastTarget = fast && fast !== deep ? "fast" : "default";
+  if (fastTarget === "default" && defaultIsDeep) return;
   return {
-    targets: { fast: fast ? "fast" : "default", deep: "deep" } satisfies Record<ExplorerProfile, SearchTarget>,
+    targets: { fast: fastTarget, deep: "deep" },
     defaultMode: defaultIsDeep ? "deep" : "fast",
   } as const;
 }
