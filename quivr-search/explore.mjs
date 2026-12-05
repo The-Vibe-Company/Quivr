@@ -803,6 +803,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       corpus_ids: [id],
       limit: 1,
       filter: { modalities: ["image"] },
+      ...(body.profile ? { profile: body.profile } : {}),
     };
     (async () => upstream("/v0/search", "POST", probe, READ_TIMEOUT_MS))()
       .then(

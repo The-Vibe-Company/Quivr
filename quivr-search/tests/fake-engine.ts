@@ -686,11 +686,12 @@ export async function fakeEngine(page: Page, ws = workspace()): Promise<Engine> 
     if (path === "/demo/explore") {
       const start = Number(url.searchParams.get("cursor") || 0);
       const listed = explorer.listed.map((id) => find(id)!);
-      const items = listed.slice(start, start + 3).map(exploreItem);
-      const imageQuery = url.searchParams.get("modality") === "image" && url.searchParams.get("q")?.trim();
+      const searching = !!url.searchParams.get("q")?.trim();
+      const items = (searching ? listed : listed.slice(start, start + 3)).map(exploreItem);
+      const imageQuery = url.searchParams.get("modality") === "image" && searching;
       return json(route, {
         items,
-        next_cursor: start + 3 < listed.length ? String(start + 3) : undefined,
+        next_cursor: !searching && start + 3 < listed.length ? String(start + 3) : undefined,
         ...(url.searchParams.has("q") && explorer.timing ? { timing: explorer.timing } : {}),
         ...(imageQuery && items.length > 0 && explorer.lowConfidence ? { low_confidence: true } : {}),
         ...excluded,

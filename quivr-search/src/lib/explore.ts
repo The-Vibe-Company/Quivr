@@ -2,7 +2,7 @@
 // corpora picked, newest first or as a search ranks them, narrowed by
 // metadata; the values each field offers and the timeline; and one document
 // with all it holds. The view's state lives in the address (THE-1204).
-import { request } from "./search.ts";
+import { request, resolveSearchProfile } from "./search.ts";
 import { diffWords } from "./diff.ts";
 import type { FeedItem } from "./feed";
 import type { Corpus, Exclusion, Field } from "./corpora";
@@ -212,14 +212,10 @@ type SearchTarget = ExplorerProfile | "default";
 
 /** The Explorer can switch modes when the engine offers two distinct profiles. */
 export function explorerProfiles(profiles: SearchProfile[]) {
-  // An alias selects the deployed profile even when another plugin uses the
-  // same name for one of its own profiles.
-  const resolve = (name: SearchTarget) =>
-    profiles.find((p) => p.aliases?.includes(name)) ?? profiles.find((p) => p.name === name);
-  const deep = resolve("deep");
+  const deep = resolveSearchProfile(profiles, "deep");
   if (deep?.provider.kind !== "plugin") return;
   const defaultIsDeep = deep.name === "default" || deep.aliases?.includes("default");
-  const fast = resolve("fast");
+  const fast = resolveSearchProfile(profiles, "fast");
   const fastTarget = fast && fast !== deep ? "fast" : "default";
   if (fastTarget === "default" && defaultIsDeep) return;
   return {

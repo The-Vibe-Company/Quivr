@@ -5,6 +5,11 @@ import type {
   SearchProfile,
   SearchResponse,
 } from "../types";
+
+/** The deployment alias wins over a plugin-local name. */
+export const resolveSearchProfile = (profiles: SearchProfile[], name: string) =>
+  profiles.find((p) => p.aliases?.includes(name)) ?? profiles.find((p) => p.name === name);
+
 export class APIError extends Error {
   status: number;
   retryable: boolean;

@@ -78,16 +78,17 @@ test("l’Explorer reprend le mode par défaut et conserve le mode choisi au rec
   answer(["rec_photo"]);
 
   engine.options.profiles = [{ name: "default", provider: { kind: "engine" } }];
-  let profiles = page.waitForResponse("**/v0/search/profiles");
-  await page.goto(address);
-  await profiles;
+  let next = listed(page);
+  await page.goto(`${address}&profile=deep`);
+  expect((await next).get("profile")).toBeNull();
+  await expect(page).not.toHaveURL(/profile=/);
   await expect(modes).toHaveCount(0);
 
   engine.options.profiles = [
     { name: "deep", aliases: ["deep", "default"], provider: { kind: "plugin" } },
     { name: "default", aliases: ["fast"], provider: { kind: "engine" } },
   ];
-  let next = listed(page);
+  next = listed(page);
   await page.reload();
   expect((await next).get("profile")).toBeNull();
   await expect(deep).toHaveAttribute("aria-pressed", "true");

@@ -13,7 +13,7 @@ test.afterEach(async () => {
 });
 
 const DEFAULT = { name: "default", provider: { kind: "plugin", plugin_id: "jev.rerank" } };
-const DEEP = { name: "deep", provider: { kind: "plugin", plugin_id: "jev.rerank" } };
+const DEEP = { name: "reranked", aliases: ["deep"], provider: { kind: "plugin", plugin_id: "jev.rerank" } };
 const rows = (page: Page) =>
   page.getByRole("list", { name: "Derniers éléments" }).locator(".row");
 const deepSwitch = (page: Page) =>
