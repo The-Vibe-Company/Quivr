@@ -61,13 +61,16 @@ projection-only admission unsafe even with prefiltering and prompt purging.
   search. [gRPC search protocol](https://github.com/weaviate/weaviate/blob/v1.39.14/grpc/proto/v1/search_get.proto),
   [filter strategies](https://docs.weaviate.io/weaviate/concepts/filtering).
 - Project a Catalog item per Record Version. Use a date-typed `acceptedAt`
-  with `indexRangeFilters`. Seek by acceptance time, Record ID and finally
-  Version ID so the projection cursor uniquely identifies an item even for
-  undated Versions. Bind the full cursor to the route and filter selection. Batch
+  with `indexRangeFilters` and a filterable `hasAcceptedAt` flag. Read dated
+  items first, seeking by descending acceptance time, Record ID and Version
+  ID. When that bucket is exhausted, seek within the undated bucket by
+  descending Record ID and Version ID. The Version ID is the final
+  tie-breaker in both buckets so each seek key identifies one projected item.
+  Encode and validate the bucket, date when present, Record ID and Version ID
+  in the opaque cursor bound to the route and filter selection. Batch
   candidates through the PostgreSQL fence, refill within a work bound when
   candidates are rejected, and advance over examined candidates without
-  exposing rejected identities. Preserve the public ordering and cursor
-  semantics for ties and undated Records.
+  exposing rejected identities.
 - Keep immutable display fields and `passageText` as disk-backed Weaviate
   object properties with `indexFilterable: false` and
   `indexSearchable: false`. Bind payloads to the fenced identities and
