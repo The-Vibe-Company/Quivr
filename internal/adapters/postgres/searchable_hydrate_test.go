@@ -66,6 +66,13 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 		!strings.Contains(hydrateSQL, "WHERE (cc.organization_id,cc.file_id,cc.generation_id)>=(ce.organization_id,ce.file_id,c.generation_id)") {
 		t.Fatal("hydrateSQL must probe gaps by primary key, deduplicate lead requests from authorized hits and use full-key embedding coverage seeks that skip leads and unembedded spaces")
 	}
+	// The upgrade test checks the query plan and eligibility of the shared
+	// lookup on PostgreSQL. Require Hydrate to use it inside the lead CTE.
+	_, leadsCTE, _ := strings.Cut(hydrateSQL, "), leads AS MATERIALIZED (")
+	leadsCTE, _, _ = strings.Cut(leadsCTE, "), rows AS (")
+	if !strings.Contains(leadsCTE, leadSegmentLookupSQL) {
+		t.Fatal("hydrateSQL must use the shared indexed lookup for leads")
+	}
 	// The caller's access predicate fences hits, before leads are derived from
 	// them, and binds after the per-candidate lead requests.
 	acl, args := hydrationVisibility(visibility.WithPrincipals(context.Background(), []string{"reader"}), corpus.Scope{Organization: "org"}, []content.Candidate{{SegmentID: "s1", GenerationID: "g1", IncludeLead: true}}, true)
