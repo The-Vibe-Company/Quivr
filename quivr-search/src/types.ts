@@ -61,6 +61,7 @@ export interface Exclusion {
 }
 export interface SearchProfile {
   name: string;
+  aliases?: string[];
   description?: string;
   max_latency_ms?: number;
   max_cost_cents?: number;

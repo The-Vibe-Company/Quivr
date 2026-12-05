@@ -2,10 +2,11 @@
 // plugin serves it, and how its results explain their rank.
 import type { SearchProfile, SearchUsage } from "../types";
 import { plural } from "./format";
+import { resolveSearchProfile } from "./search";
 
 /** Deep search is offered only when a plugin answers a `deep` profile. */
 export const offersDeep = (profiles: SearchProfile[]) =>
-  profiles.some((p) => p.name === "deep" && p.provider.kind === "plugin");
+  resolveSearchProfile(profiles, "deep")?.provider.kind === "plugin";
 
 /** Why a hit ranks where it does, read from its explanation. */
 export type Why =

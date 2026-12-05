@@ -14,6 +14,7 @@ import {
   ageLabel,
   countLabel,
   estimateLabel,
+  explorerProfiles,
   fetchExplore,
   formatTimingDetail,
   predicatesOf,
@@ -29,6 +30,7 @@ import {
   type Modality,
   type Range,
 } from "../../lib/explore";
+import type { SearchProfile } from "../../types";
 import {
   formatImageTiming,
   searchImages,
@@ -63,6 +65,10 @@ const MODALITIES = [
   ["all", "Tout", "Images et textes"],
   ["image", "Images", "Images seules, en galerie"],
   ["text", "Textes", "Textes seuls"],
+] as const;
+const SEARCH_PROFILES = [
+  ["fast", "Rapide", "Recherche hybride sans reclassement"],
+  ["deep", "Approfondie", "Recherche avec reclassement des résultats"],
 ] as const;
 // How many results a search by image shows.
 const VISUAL_LIMIT = 48;
@@ -104,6 +110,7 @@ export function ExplorerView({
   corpus,
   corpora,
   corporaRead,
+  profiles,
   picked,
   all: allPicked,
   onPicked,
@@ -119,6 +126,7 @@ export function ExplorerView({
   corpora: Corpus[];
   /** Whether the corpora were read, or could not be. */
   corporaRead: boolean;
+  profiles: SearchProfile[] | undefined;
   /** The corpora read; none until "Tous" knows them. */
   picked: string[];
   /** Whether "Tous" is picked: every corpus. */
@@ -171,8 +179,17 @@ export function ExplorerView({
     onUnauthorized,
   });
   const visual = image.visual;
+  const profileModes = profiles && explorerProfiles(profiles);
+  const defaultMode = profileModes?.defaultMode;
+  const selectedMode = state.profile ?? defaultMode;
+  // With no explicit choice, use the engine's configured default.
+  const profile = state.q && state.profile ? profileModes?.targets[state.profile] : undefined;
 
-  useEffect(() => onState(writeState(state).toString()), [state, onState]);
+  useEffect(() => {
+    if (profiles && !profileModes && state.profile)
+      setState((s) => ({ ...s, profile: undefined }));
+  }, [profiles, profileModes, state.profile]);
+  useEffect(() => onState(writeState(state, defaultMode).toString()), [state, defaultMode, onState]);
   // Another corpus picked starts the list again, with nothing selected.
   const corporaShown = useRef(picked.join(","));
   useEffect(() => {
@@ -229,7 +246,7 @@ export function ExplorerView({
   );
   // Images, or any search by image, show as a gallery.
   const gallery = modality === "image" || !!visual;
-  const listKey = JSON.stringify([picked, predicates, state.q, modality]);
+  const listKey = JSON.stringify([picked, predicates, state.q, modality, profile]);
   // The list's current reads: a filter or corpus change aborts the page of
   // "more" still on its way, which belongs to the list it leaves.
   const reads = useRef<AbortController | null>(null);
@@ -291,15 +308,16 @@ export function ExplorerView({
   }, [blobId, scope, attempt, onUnauthorized]);
 
   const searchingByImage = !!visual;
+  const waitingForProfile = !!(state.q && state.profile && !profiles);
   useEffect(() => {
-    if (record || !typed || searchingByImage) return;
+    if (record || !typed || searchingByImage || waitingForProfile) return;
     const controller = new AbortController();
     reads.current = controller;
     near.current = false;
     setStatus("loading");
     setMore("idle");
     setViewer(null);
-    fetchExplore(picked, predicates, { q: state.q, modality }, controller.signal)
+    fetchExplore(picked, predicates, { q: state.q, modality, profile }, controller.signal)
       .then((data) => {
         setPage(data);
         setPageKey(listKey);
@@ -318,15 +336,17 @@ export function ExplorerView({
         setStatus("error");
       });
     return () => controller.abort();
-    // The key holds the corpora, the predicates, the text and the mode.
-  }, [listKey, attempt, record, typed, searchingByImage, onUnauthorized]);
+    // The key holds the corpora, predicates, query, modality and search profile.
+  }, [listKey, attempt, record, typed, searchingByImage, waitingForProfile, onUnauthorized]);
 
   const pageCurrent = pageKey === listKey;
+  // The facade returns one bounded set of search hits. Cursors belong to browsing.
+  const nextCursor = state.q ? undefined : page?.next_cursor;
   const loadMore = () => {
     const controller = reads.current;
-    if (!pageCurrent || !page?.next_cursor || more === "loading" || !controller) return;
+    if (!pageCurrent || !nextCursor || more === "loading" || !controller) return;
     setMore("loading");
-    fetchExplore(picked, predicates, { cursor: page.next_cursor, modality }, controller.signal)
+    fetchExplore(picked, predicates, { cursor: nextCursor, modality }, controller.signal)
       .then((next) => {
         if (controller.signal.aborted) return;
         setPage((shown) => ({
@@ -371,7 +391,7 @@ export function ExplorerView({
   const near = useRef(false);
   const loadNext = useRef(loadMore);
   loadNext.current = loadMore;
-  const hasMore = pageCurrent && !!page?.next_cursor && more === "idle" && status === "ready" && !visual;
+  const hasMore = pageCurrent && !!nextCursor && more === "idle" && status === "ready" && !visual;
   useEffect(() => {
     const target = sentinel.current;
     if (!hasMore || !target) return;
@@ -484,7 +504,7 @@ export function ExplorerView({
             `${estimateLabel(fresh.total, fresh.approximate)} ${noun(fresh.total, "document")}${state.range ? "" : fresh.total > 1 ? " datés" : " daté"}${fresh.as_of && ageLabel(fresh.as_of, now) ? `, comptés ${ageLabel(fresh.as_of, now)}` : ""}`
           : status === "ready" && page
             ? // What is loaded, and more to come.
-              `${countLabel(shown)}${page.next_cursor ? "+" : ""} ${noun(shown, gallery ? "image" : "document")}`
+              `${countLabel(shown)}${nextCursor ? "+" : ""} ${noun(shown, gallery ? "image" : "document")}`
             : "";
   // Corpora the gallery leaves out, said quietly: a corpus of texts alone has no image to show.
   // Both explore.mjs (fields: [], reason: "modality_filter_unavailable") and images.mjs (fields: ["modality"])
@@ -671,7 +691,7 @@ export function ExplorerView({
   );
 
   const moreButton = (
-    pageCurrent && page?.next_cursor && !visual ? (
+    pageCurrent && nextCursor && !visual ? (
       <div className="explorer-more" ref={sentinel}>
         {more === "error" ? (
           <>
@@ -771,7 +791,7 @@ export function ExplorerView({
     ) : (visual ? galleryStatus === "loading" && !visualReady : !pageCurrent) ? (
       <PhotoSkeleton />
     ) : photos.length === 0 ? (
-      !visual && page?.next_cursor ? (
+      !visual && nextCursor ? (
         <EmptyState
           icon={<ImageIcon size={26} aria-hidden="true" />}
           title="Aucune image sur cette page."
@@ -848,6 +868,23 @@ export function ExplorerView({
                 </button>
               ))}
             </div>
+            {!visual && !image.uploading && profileModes && (
+              <div className="explorer-modality" role="group" aria-label="Mode de recherche">
+                {SEARCH_PROFILES.map(([value, label, tip]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    title={tip}
+                    aria-pressed={selectedMode === value}
+                    onClick={() => {
+                      if (selectedMode !== value) filter(() => ({ profile: value }));
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
             {switcher}
             {!visual && (
               <button
@@ -970,7 +1007,7 @@ export function ExplorerView({
                   <Notice title="Les documents ne s’affichent pas." onRetry={() => setAttempt((n) => n + 1)}>
                     {error}
                   </Notice>
-                ) : page && items.length === 0 && !page.next_cursor ? (
+                ) : page && items.length === 0 && !nextCursor ? (
                   empty
                 ) : (
                   page && (

@@ -8,6 +8,48 @@ import { createExplorer, createHistory, READ_TIMEOUT_MS, SEARCH_TIMEOUT_MS } fro
 const date = { name: "metadata.published_at", type: "datetime" };
 const language = { name: "metadata.language", type: "string" };
 
+test("Explorer forwards allowlisted profiles on searches and the image metadata fallback", async () => {
+  const searches = [];
+  const explorer = createExplorer({
+    upstream: async (path, method, body) => {
+      if (path === "/v0/search" && method === "POST") {
+        searches.push(body);
+        if (body.filter?.modalities)
+          return { status: 422, data: { code: "modality_filter_unavailable" } };
+        if (searches[0].filter?.modalities && body.mode !== "lexical")
+          return { status: 503, data: { code: "model_unavailable" } };
+      }
+      return { status: 200, data: { items: [], name: "Example corpus" } };
+    },
+    picked: async () => ["corpus_a"],
+    demo: () => "corpus_a",
+  });
+
+  for (const modality of ["all", "image", "text"]) {
+    for (const profile of ["fast", "deep", "default"]) {
+      searches.length = 0;
+      const page = await explorer.page(new URLSearchParams({ q: "harbour", modality, profile }));
+      assert.deepEqual(searches.map((body) => body.profile), modality === "image" ? [profile, profile, profile] : [profile],
+        `${modality}: ${profile}`);
+      if (modality === "image") {
+        assert.equal(page.fallback, "source_type_metadata");
+        assert.equal(searches[2].mode, "lexical");
+      }
+    }
+  }
+
+  for (const raw of ["profile=typo", "profile=deep%20", "profile=deep&profile=fast"]) {
+    searches.length = 0;
+    await explorer.page(new URLSearchParams(`q=harbour&${raw}`));
+    assert.equal(searches.length, 1, raw);
+    assert.equal(Object.hasOwn(searches[0], "profile"), false, raw);
+  }
+
+  searches.length = 0;
+  await explorer.page(new URLSearchParams({ q: " ", profile: "deep" }));
+  assert.deepEqual(searches, []);
+});
+
 // The facade owns relaying the engine's marker, including an empty result,
 // and translating a remaining vector refusal without calling it invalid input.
 test("Explorer search preserves degradation and explains unsupported_search", async () => {
@@ -55,7 +97,7 @@ test("Explorer search falls back to lexical once on model_unavailable", async ()
   };
   const unavailable = { status: 503, data: { code: "model_unavailable" } };
   const lexical = { status: 200, data: { items: [{ record_id: "rec-1", version_id: "ver-1", rank: 1 }], retrieval_profile: { name: "default", version: "v" }, excluded_corpora: [{ corpus_id: "corpus_b", fields: [language.name] }] } };
-  const params = new URLSearchParams({ q: "harbour", metadata: JSON.stringify([filter]) });
+  const params = new URLSearchParams({ q: "harbour", profile: "deep", metadata: JSON.stringify([filter]) });
   const signal = new AbortController().signal;
 
   const ok = run([unavailable, lexical]);
@@ -64,6 +106,7 @@ test("Explorer search falls back to lexical once on model_unavailable", async ()
   assert.equal(ok.searches[0].body.mode, undefined);
   assert.deepEqual(ok.searches[1].body, { ...ok.searches[0].body, mode: "lexical" });
   assert.equal(ok.searches[1].body.query, "harbour");
+  assert.equal(ok.searches[1].body.profile, "deep");
   assert.deepEqual(ok.searches[1].body.corpus_ids, ["corpus_a", "corpus_b"]);
   assert.deepEqual(ok.searches[1].body.filter, { metadata: [filter] });
   assert.equal(ok.searches[1].signal, signal);
@@ -715,12 +758,13 @@ test("Explorer search leaves out a corpus that refuses the modality filter", asy
     demo: () => "old",
     history: { note() {}, of: () => [] },
   });
-  const page = await explorer.page(new URLSearchParams({ q: "harbour", metadata: imageOnly }));
+  const page = await explorer.page(new URLSearchParams({ q: "harbour", profile: "fast", metadata: imageOnly }));
   assert.deepEqual(idsOf(page), ["img-00", "img-01", "pic-00", "pic-01"]);
   assert.deepEqual(page.excluded_corpora, [{ corpus_id: "old", fields: [], reason: "modality_filter_unavailable" }]);
   // The corpora that answer are ranked together, in one last search.
   const searched = calls.filter((c) => c.path === "/v0/search").map((c) => c.body.corpus_ids.join(","));
   assert.deepEqual(searched.at(-1), "img_a,img_b");
+  assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.body.profile === "fast"));
   assert.ok(calls.filter((c) => c.path === "/v0/search").every((c) => c.timeout > 0 && c.timeout <= 20000));
 
   // A transport timeout on one corpus during search fan-out excludes it as unavailable
@@ -1046,7 +1090,7 @@ test("Explorer modality=image search searches a corpus again once its background
   const explorer = createExplorer({
     upstream: async (path, _method, body) => {
       if (path === "/v0/search") {
-        calls.push(body.corpus_ids);
+        calls.push({ corpora: body.corpus_ids, profile: body.profile });
         if (!rebuilt && body.corpus_ids.includes("legacy"))
           return { status: 422, data: { code: "modality_filter_unavailable" } };
         return { status: 200, data: { items: [{ record_id: "rec_photo", version_id: "ver_rec_photo", rank: 1 }] } };
@@ -1060,17 +1104,21 @@ test("Explorer modality=image search searches a corpus again once its background
     demo: () => "legacy",
     history: { note() {}, of: () => [] },
   });
-  await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  const params = new URLSearchParams({ q: "harbor", modality: "image", profile: "deep" });
+  await explorer.page(params);
   rebuilt = true;
   t.mock.timers.tick(30_001);
   calls.length = 0;
-  const stale = await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
+  const stale = await explorer.page(params);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.deepEqual(calls, [["legacy"], ["photos"]]);
+  assert.deepEqual(calls, [
+    { corpora: ["legacy"], profile: "deep" },
+    { corpora: ["photos"], profile: "deep" },
+  ]);
   assert.deepEqual(stale.excluded_corpora, [{ corpus_id: "legacy", fields: [], reason: "modality_filter_unavailable" }]);
   calls.length = 0;
-  const fresh = await explorer.page(new URLSearchParams({ q: "harbor", modality: "image" }));
-  assert.deepEqual(calls, [["legacy", "photos"]]);
+  const fresh = await explorer.page(params);
+  assert.deepEqual(calls, [{ corpora: ["legacy", "photos"], profile: "deep" }]);
   assert.equal(fresh.excluded_corpora, undefined);
 });
 

@@ -1147,6 +1147,7 @@ async function handle(req, res) {
           if (!res.writableEnded) left.abort();
         });
         if (res.destroyed) left.abort();
+        // The Explorer validates the search profile alongside the other query parameters.
         const page = await explorer.page(url.searchParams, left.signal);
         await seedRecordCorpora(page.items);
         await send(res, 200, page);

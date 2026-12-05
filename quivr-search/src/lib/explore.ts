@@ -2,11 +2,11 @@
 // corpora picked, newest first or as a search ranks them, narrowed by
 // metadata; the values each field offers and the timeline; and one document
 // with all it holds. The view's state lives in the address (THE-1204).
-import { request } from "./search.ts";
+import { request, resolveSearchProfile } from "./search.ts";
 import { diffWords } from "./diff.ts";
 import type { FeedItem } from "./feed";
 import type { Corpus, Exclusion, Field } from "./corpora";
-import type { Availability, SearchResponse } from "../types";
+import type { Availability, SearchProfile, SearchResponse } from "../types";
 
 export type Scalar = string | number | boolean;
 
@@ -207,6 +207,22 @@ export function predicatesOf(selection: Selection, types: Map<string, Field["typ
 }
 
 export type Sort = "recent" | "relevance";
+export type ExplorerProfile = "fast" | "deep";
+type SearchTarget = ExplorerProfile | "default";
+
+/** The Explorer can switch modes when the engine offers two distinct profiles. */
+export function explorerProfiles(profiles: SearchProfile[]) {
+  const deep = resolveSearchProfile(profiles, "deep");
+  if (deep?.provider.kind !== "plugin") return;
+  const defaultIsDeep = resolveSearchProfile(profiles, "default") === deep;
+  const fast = resolveSearchProfile(profiles, "fast");
+  const fastTarget = fast && fast !== deep ? "fast" : "default";
+  if (fastTarget === "default" && defaultIsDeep) return;
+  return {
+    targets: { fast: fastTarget, deep: "deep" },
+    defaultMode: defaultIsDeep ? "deep" : "fast",
+  } as const;
+}
 
 /** What the Explorer shows, as its address keeps it. */
 export interface ExplorerState {
@@ -220,6 +236,7 @@ export interface ExplorerState {
   selected: string | null;
   /** Optional modality filter (`"image"` | `"text"`; omitted when `"all"`). */
   modality?: Modality;
+  profile?: ExplorerProfile;
 }
 
 // A period that names a real day: "2026-02-31" does not.
@@ -240,7 +257,7 @@ const rangeOf = (raw: string | null): Range | undefined => {
     : undefined;
 };
 
-/** The Explorer's state from its address: q, f=field:value…, from..to, window, sort, selected, modality. */
+/** The Explorer's state from its address. */
 export function readState(params: URLSearchParams): ExplorerState {
   const selection: Selection = {};
   for (const pick of params.getAll("f")) {
@@ -255,6 +272,7 @@ export function readState(params: URLSearchParams): ExplorerState {
   const rawModality = params.get("modality");
   const modality: Modality | undefined =
     rawModality === "image" || rawModality === "text" ? rawModality : undefined;
+  const profile = params.get("profile");
   return {
     q: params.get("q") || "",
     selection,
@@ -263,11 +281,12 @@ export function readState(params: URLSearchParams): ExplorerState {
     sort: params.get("sort") === "relevance" ? "relevance" : "recent",
     selected: params.get("selected"),
     ...(modality ? { modality } : {}),
+    ...(profile === "fast" || profile === "deep" ? { profile } : {}),
   };
 }
 
 /** The address of a state, defaults left out. */
-export function writeState(state: ExplorerState) {
+export function writeState(state: ExplorerState, defaultMode?: ExplorerProfile) {
   const p = new URLSearchParams();
   if (state.q) p.set("q", state.q);
   for (const [field, values] of Object.entries(state.selection))
@@ -277,6 +296,7 @@ export function writeState(state: ExplorerState) {
   if (state.sort !== "recent") p.set("sort", state.sort);
   if (state.selected) p.set("selected", state.selected);
   if (state.modality === "image" || state.modality === "text") p.set("modality", state.modality);
+  if (state.profile && state.profile !== defaultMode) p.set("profile", state.profile);
   return p;
 }
 
@@ -286,16 +306,23 @@ const query = (corpora: string[], predicates: MetadataFilter[], extra: Record<st
   return params;
 };
 
+// The facade returns a single bounded page of text search results. Only
+// browsing uses a cursor, so a cursor request never carries a profile.
+type ExploreRequest = { modality?: Modality } & (
+  | { cursor: string; q?: never; profile?: never }
+  | { cursor?: never; q?: string; profile?: SearchTarget }
+);
+
 export const fetchExplore = (
   corpora: string[],
   predicates: MetadataFilter[],
-  { cursor, q, modality }: { cursor?: string; q?: string; modality?: Modality },
+  { cursor, q, modality, profile }: ExploreRequest,
   signal?: AbortSignal,
 ) =>
   request<ExplorePage>(
     `/demo/explore?${query(corpora, predicates, {
       ...(cursor ? { cursor } : {}),
-      ...(q ? { q } : {}),
+      ...(q ? { q, ...(profile ? { profile } : {}) } : {}),
       ...(modality === "image" || modality === "text" ? { modality } : {}),
     })}`,
     undefined,

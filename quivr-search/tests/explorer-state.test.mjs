@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  explorerProfiles,
   fetchExplore,
   formatTimingDetail,
   imageFactRows,
@@ -15,6 +16,68 @@ import {
   wordCount,
   writeState,
 } from "../src/lib/explore.ts";
+
+test("Explorer links keep explicit profiles and omit default or invalid values", () => {
+  for (const profile of ["fast", "deep"]) {
+    const state = readState(new URLSearchParams(`q=port&profile=${profile}`));
+    assert.equal(state.profile, profile);
+    assert.equal(writeState(state).get("profile"), profile);
+    assert.equal(writeState(state, profile).has("profile"), false);
+  }
+  for (const address of ["q=port", "profile=default", "profile=unknown"]) {
+    const state = readState(new URLSearchParams(address));
+    assert.equal(state.profile, undefined, address);
+    assert.equal(writeState(state).has("profile"), false, address);
+  }
+});
+
+test("Explorer discovers distinct profiles by name and alias and preserves the engine default", () => {
+  const plugin = { kind: "plugin" };
+  const engine = { kind: "engine" };
+  const deep = { name: "deep", provider: plugin };
+  const builtin = { name: "default", provider: engine };
+  const cases = [
+    {
+      profiles: [
+        { ...deep, aliases: ["deep", "default"] },
+        { ...builtin, aliases: ["fast"] },
+      ],
+      expected: { targets: { fast: "fast", deep: "deep" }, defaultMode: "deep" },
+    },
+    {
+      profiles: [
+        { name: "reranked", aliases: ["deep"], provider: plugin },
+        { name: "fast", provider: engine },
+      ],
+      expected: { targets: { fast: "fast", deep: "deep" }, defaultMode: "fast" },
+    },
+    {
+      profiles: [{ name: "default", aliases: ["deep"], provider: plugin }, { name: "fast", provider: engine }],
+      expected: { targets: { fast: "fast", deep: "deep" }, defaultMode: "deep" },
+    },
+    {
+      profiles: [
+        { name: "default", aliases: ["deep"], provider: plugin },
+        { name: "hybrid", aliases: ["default"], provider: plugin },
+      ],
+      expected: { targets: { fast: "default", deep: "deep" }, defaultMode: "fast" },
+    },
+    {
+      profiles: [builtin, deep],
+      expected: { targets: { fast: "default", deep: "deep" }, defaultMode: "fast" },
+    },
+    {
+      profiles: [
+        { ...deep, aliases: ["fast", "default"] },
+        { name: "reranked", aliases: ["deep"], provider: plugin },
+      ],
+      expected: { targets: { fast: "fast", deep: "deep" }, defaultMode: "fast" },
+    },
+    { profiles: [builtin, { ...deep, provider: engine }], expected: undefined },
+    { profiles: [{ ...deep, aliases: ["default", "fast"] }], expected: undefined },
+  ];
+  for (const { profiles, expected } of cases) assert.deepEqual(explorerProfiles(profiles), expected);
+});
 
 // The Explorer's address (THE-1204): what a shared or reloaded link restores.
 test("l’adresse de l’Explorer se relit à l’identique, et une date impossible n’est pas une période", () => {

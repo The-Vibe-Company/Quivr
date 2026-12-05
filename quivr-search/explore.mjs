@@ -209,6 +209,8 @@ export function modalityOf(raw) {
   return raw;
 }
 
+const SEARCH_PROFILES = new Set(["fast", "deep", "default"]);
+
 const nonEmpty = (value) => (typeof value === "string" && value.trim() ? value.trim() : "");
 const positiveDim = (value) =>
   typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.round(value) : undefined;
@@ -801,6 +803,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       corpus_ids: [id],
       limit: 1,
       filter: { modalities: ["image"] },
+      ...(body.profile ? { profile: body.profile } : {}),
     };
     (async () => upstream("/v0/search", "POST", probe, READ_TIMEOUT_MS))()
       .then(
@@ -1318,7 +1321,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
 
   // The best documents for a text under the predicates, as listing rows
   // would carry them: one per Record, in rank order.
-  async function search(ids, predicates, query, modality, signal) {
+  async function search(ids, predicates, query, modality, profile, signal) {
     // Share one request-wide deadline across search, retries/fan-out, and
     // Record source hydration so slow searches never overrun the browser budget.
     const startedAt = Date.now();
@@ -1333,12 +1336,16 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     let response;
     let left = [];
     let fallback = "";
+    const request = {
+      query,
+      corpus_ids: ids,
+      limit: SEARCH_LIMIT,
+      ...(profile ? { profile } : {}),
+    };
 
     if (modality === "image") {
       const body = {
-        query,
-        corpus_ids: ids,
-        limit: SEARCH_LIMIT,
+        ...request,
         filter: {
           modalities: ["image"],
           ...(predicates.length ? { metadata: predicates } : {}),
@@ -1378,9 +1385,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       if (response.status !== 200 && isModalityFallbackCandidate(response)) {
         fallback = "source_type_metadata";
         const fallbackBody = {
-          query,
-          corpus_ids: ids,
-          limit: SEARCH_LIMIT,
+          ...request,
           filter: { metadata: withSourceType(predicates, IMAGE_SOURCE_TYPES) },
         };
         let fb = await upstream("/v0/search", "POST", fallbackBody, budget(SEARCH_TIMEOUT_MS), signal);
@@ -1403,9 +1408,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       }
     } else if (modality === "text") {
       const body = {
-        query,
-        corpus_ids: ids,
-        limit: SEARCH_LIMIT,
+        ...request,
         filter: { metadata: withSourceType(predicates, TEXT_SOURCE_TYPES) },
       };
       response = await searchOnce(ids, body, signal, budget);
@@ -1418,9 +1421,7 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
     } else {
       // modality === "all": unified multimodal search returning text + image hits ranked together.
       const activeBody = {
-        query,
-        corpus_ids: ids,
-        limit: SEARCH_LIMIT,
+        ...request,
         ...(predicates.length ? { filter: { metadata: predicates } } : {}),
       };
       response = await searchOnce(ids, activeBody, signal, budget);
@@ -1752,8 +1753,12 @@ export function createExplorer({ upstream, readable, picked, demo, history, face
       const modality = modalityOf(params.get("modality"));
       const query = (params.get("q") || "").trim();
       if (query.length > QUERY_CHARS) throw failure(422, "Cette recherche est trop longue.");
+      const requestedProfiles = params.getAll("profile");
+      const profile = requestedProfiles.length === 1 && SEARCH_PROFILES.has(requestedProfiles[0])
+        ? requestedProfiles[0]
+        : undefined;
       const dataPromise = query
-        ? search(ids, predicates, query, modality, signal)
+        ? search(ids, predicates, query, modality, profile, signal)
         : list(ids, predicates, PAGE, params.get("cursor"), modality, signal);
       const corporaController = new AbortController();
       const abortCorpora = () => corporaController.abort(signal.reason);
