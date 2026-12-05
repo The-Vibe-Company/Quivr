@@ -170,11 +170,9 @@ INFERENCE_REGION=eu INFERENCE_ROUTING_REGION=eu-west INFERENCE_MIN_CONTAINERS=0 
   modal deploy --name quivr-inference-region-research deploy/modal/inference_h100.py
 ```
 
-Use the HTTPS origin reported by Modal and record the regions of both functions.
-
-From the client network, run the probe with Python 3.9+ and curl 7.72+. It makes sequential calls
-and alternates which origin runs first in each pair. The JSON Lines output includes status, HTTP
-version and timing in milliseconds for each fresh direct connection.
+Set `EU_ORIGIN` to the HTTPS origin reported by Modal and record the regions of both functions.
+This example probes only the EU gateway. Run it from the client network with Python 3.9+
+and curl 7.72+. The JSON Lines report records status, HTTP version and timing per connection.
 
 ```sh
 python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
