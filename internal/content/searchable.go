@@ -14,11 +14,14 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 	"unsafe"
 
 	"github.com/The-Vibe-Company/quivr/internal/corpus"
 	"github.com/The-Vibe-Company/quivr/internal/telemetry"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Segmentation is an immutable derivation; offsets address canonical Part text.
@@ -1340,7 +1343,19 @@ func (s Service) LeadSegments(ctx context.Context, scope corpus.Scope, refs []Le
 // failed read fails the batch at once and cancels its other reads. It also
 // reports whether any uncached blob had to be read from canonical storage.
 // A blob pre started reading during the lookup is taken from pre.
-func (s Service) excerpts(ctx context.Context, org string, located map[int]Located, pre *blobPrefetch) (map[int]string, bool, error) {
+func (s Service) excerpts(ctx context.Context, org string, located map[int]Located, pre *blobPrefetch) (_ map[int]string, _ bool, err error) {
+	var cutTime *atomic.Int64
+	if parent := trace.SpanFromContext(ctx); parent.IsRecording() {
+		var span trace.Span
+		ctx, span = parent.TracerProvider().Tracer("quivr").Start(ctx, "content.hydrate.excerpts")
+		cutTime = new(atomic.Int64)
+		defer func() {
+			// Cuts can overlap one another and canonical reads.
+			span.SetAttributes(attribute.Int64("quivr.excerpt.cut_ns", cutTime.Load()))
+			telemetry.Fail(span, err)
+			span.End()
+		}()
+	}
 	// A request cuts one source excerpt of a candidate from its blob, into
 	// pieces[at], or, with ranges, all of a candidate's excerpts from its
 	// legacy Manifest blob, into pieces[at:at+len(ranges)].
@@ -1430,6 +1445,10 @@ func (s Service) excerpts(ctx context.Context, org string, located map[int]Locat
 	// cutBlob writes the excerpts of one group's requests into their pieces;
 	// requests of distinct groups write distinct pieces.
 	cutBlob := func(e *blobCacheEntry, g blobGroup) error {
+		if cutTime != nil {
+			start := time.Now()
+			defer func() { cutTime.Add(int64(time.Since(start))) }()
+		}
 		blob := e.text
 		var manifestParts map[string]string
 		var manifestIndexes map[string]textIndex
