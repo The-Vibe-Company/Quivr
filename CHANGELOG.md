@@ -1,5 +1,23 @@
 # Changelog
 
+## [2.21.0](https://github.com/The-Vibe-Company/quivr/compare/v2.20.1...v2.21.0) (2026-12-05)
+
+
+### Features
+
+* **modal:** support single-GPU SKU allowlist (H100, L40S, A100-40GB, L4) for cost-perf trials ([#4302](https://github.com/The-Vibe-Company/quivr/issues/4302)) ([7f6e554](https://github.com/The-Vibe-Company/quivr/commit/7f6e554ea7257aeaf977291dfbc7803099c84f33))
+* **web:** add fast/deep search profile toggle in Explorer ([#4301](https://github.com/The-Vibe-Company/quivr/issues/4301)) ([61ba29c](https://github.com/The-Vibe-Company/quivr/commit/61ba29cdcd8487d1a92a7858d990b0437b8cd8e9))
+
+
+### Bug Fixes
+
+* **modal:** support regional input-plane deployments without spawn ([#4299](https://github.com/The-Vibe-Company/quivr/issues/4299)) ([8ab8843](https://github.com/The-Vibe-Company/quivr/commit/8ab8843b80f38a274a646822454847210aed1b61))
+
+
+### Performance Improvements
+
+* **retrieval:** instrument and optimize fast-search hydration tail and remove dead canary cron ([#4303](https://github.com/The-Vibe-Company/quivr/issues/4303)) ([3de99ed](https://github.com/The-Vibe-Company/quivr/commit/3de99eddeb0b3bb1389562a51d3f4a53e9762aba))
+
 ## [2.20.1](https://github.com/The-Vibe-Company/quivr/compare/v2.20.0...v2.20.1) (2026-12-04)
 
 
