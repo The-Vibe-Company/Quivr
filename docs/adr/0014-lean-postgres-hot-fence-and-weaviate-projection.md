@@ -61,9 +61,12 @@ projection-only admission unsafe even with prefiltering and prompt purging.
   search. [gRPC search protocol](https://github.com/weaviate/weaviate/blob/v1.39.14/grpc/proto/v1/search_get.proto),
   [filter strategies](https://docs.weaviate.io/weaviate/concepts/filtering).
 - Project a Catalog item per Record Version. Use a date-typed `acceptedAt`
-  with `indexRangeFilters` and a filterable `hasAcceptedAt` flag. Read dated
-  items first, seeking by descending acceptance time, Record ID and Version
-  ID. When that bucket is exhausted, seek within the undated bucket by
+  with `indexRangeFilters` and a filterable `hasAcceptedAt` flag. Publication,
+  replay and backfill derive both from the same canonical timestamp in one
+  atomic item write and enforce `hasAcceptedAt == (acceptedAt != null)`.
+  Verify coverage and that invariant before serving a rebuilt Generation.
+  Read dated items first, seeking by descending acceptance time, Record ID and
+  Version ID. When that bucket is exhausted, seek within the undated bucket by
   descending Record ID and Version ID. The Version ID is the final
   tie-breaker in both buckets so each seek key identifies one projected item.
   Encode and validate the bucket, date when present, Record ID and Version ID
