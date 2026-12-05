@@ -46,8 +46,10 @@ func TestHybridLeanSchemaPropertyFlags(t *testing.T) {
 		name       string
 		filterable bool
 	}{
-		{"passageText", false},
+		{"itemKind", true},
 		{"recordId", true},
+		{"embeddingRevision", false},
+		{"passageText", false},
 	} {
 		got := transport.properties[want.name]
 		if got.Filterable == nil || *got.Filterable != want.filterable {

@@ -51,13 +51,17 @@ func BenchmarkHybridLeanCatalog(b *testing.B) {
 	}
 	exec(`INSERT INTO visibility_grants (organization,corpus_id,source_namespace,visibility,allowed_principals)
 VALUES ($1,$2,'articles','public','{}')`, org, corpusID)
-	exec(`INSERT INTO records (organization,id,corpus_id,namespace,record_key,current_version_id,current_accepted_at,record_acl)
-SELECT $1,'r'||i,$2,'articles',i::text,'v'||i,'2026-01-01T00:00:00Z'::timestamptz+i*interval '1 second',
+	exec(`INSERT INTO records (organization,id,corpus_id,namespace,record_key,current_version_id,record_acl)
+SELECT $1,'r'||i,$2,'articles',i::text,'v'||i,
        CASE WHEN i%10=1 THEN ARRAY['other'] ELSE NULL END
 FROM generate_series(1,$3::int) AS i`, org, corpusID, recordCount)
 	exec(`INSERT INTO record_versions (organization,id,record_id,slot,digest,acceptance_order,source_position,provenance,text_blob_id,manifest_blob_id,baseline_ready)
 SELECT organization,current_version_id,id,'text',current_version_id,1,'','{}','blob','blob',true
 FROM records WHERE organization=$1`, org)
+	// The catalog trigger derives this date from ingestion receipts when the
+	// current Version changes. Set it separately for this read-only fixture.
+	exec(`UPDATE records SET current_accepted_at='2026-01-01T00:00:00Z'::timestamptz+record_key::int*interval '1 second'
+WHERE organization=$1`, org)
 	// Index maintenance expands this metadata through the production triggers.
 	exec(`INSERT INTO projection_metadata (organization,version_id,generation_id,data)
 SELECT organization,current_version_id,$2,jsonb_build_object(
@@ -94,6 +98,10 @@ FROM records WHERE organization=$1`, org, generation)
 		Metadata:     []corpus.MetadataFilter{filter},
 		Order:        content.AcceptedAtDesc,
 		Limit:        pageSize,
+	}
+	page, err := catalog.Records(ctx, org, corpusID, filtered)
+	if err != nil || len(page) != pageSize || page[0].ID != "r10000" || page[0].CurrentAcceptedAt == nil {
+		b.Fatalf("expected a dated page starting at r10000, got %d records: %v", len(page), err)
 	}
 	facetTotal := func(q content.RecordQuery) (int64, error) {
 		facets, err := catalog.CountFacets(ctx, org, content.FacetQuery{

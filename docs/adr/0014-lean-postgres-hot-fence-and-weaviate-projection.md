@@ -61,8 +61,9 @@ projection-only admission unsafe even with prefiltering and prompt purging.
   search. [gRPC search protocol](https://github.com/weaviate/weaviate/blob/v1.39.14/grpc/proto/v1/search_get.proto),
   [filter strategies](https://docs.weaviate.io/weaviate/concepts/filtering).
 - Project a Catalog item per Record Version. Use a date-typed `acceptedAt`
-  with `indexRangeFilters` and a stable Record ID tie-breaker for an exclusive
-  keyset cursor. Bind the cursor to the route and filter selection. Batch
+  with `indexRangeFilters`. Seek by acceptance time, Record ID and finally
+  Version ID so the projection cursor uniquely identifies an item even for
+  undated Versions. Bind the full cursor to the route and filter selection. Batch
   candidates through the PostgreSQL fence, refill within a work bound when
   candidates are rejected, and advance over examined candidates without
   exposing rejected identities. Preserve the public ordering and cursor
