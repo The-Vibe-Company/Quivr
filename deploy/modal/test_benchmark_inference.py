@@ -1,5 +1,6 @@
 """GPU-free verification of the trial runner's request and timing contract."""
 
+import base64
 import json
 from pathlib import Path
 import tempfile
@@ -30,7 +31,7 @@ class BenchmarkTest(unittest.TestCase):
 
         def scale_down(seconds):
             nonlocal ready, after_idle
-            assert seconds == 330
+            self.assertEqual(seconds, 330)
             ready = not restart
             after_idle = True
 
@@ -40,14 +41,16 @@ class BenchmarkTest(unittest.TestCase):
                 return json.dumps({'gpu': 'L40S', 'embedder': {'model': 'google/embeddinggemma-2'},
                                    'mm_reranker': {'model': 'vl'}}).encode(), 0
             if path == '/metrics':
-                assert not after_idle, 'metrics must not wake the worker before an inference request'
+                self.assertFalse(after_idle, 'metrics must not wake the worker before an inference request')
                 uptime = 0 if worker > 1 else 300
                 return (f'gpu_worker_start_time_seconds {worker}\ngpu_worker_uptime_seconds {uptime}\n'
                         'lane_queue_wait_ms{lane="L0"} 2\ngpu_vram_peak_reserved_bytes 4096\n').encode(), 0
             body = json.loads(payload)
             if path == '/v1/embeddings':
                 size = 1
-                result = {'model': body['model'], 'data': [{}]}
+                embedding = base64.b64encode(bytes(768 * 4)).decode()
+                result = {'model': body['model'],
+                          'data': [{'object': 'embedding', 'index': 0, 'embedding': embedding}]}
             elif path == '/rerank':
                 size = len(body['texts'])
                 result = [{}] * size
@@ -69,17 +72,23 @@ class BenchmarkTest(unittest.TestCase):
                     bench.benchmark(call, cases, warm_samples=2, cold_samples=1, idle_seconds=330)
                 return
             report = bench.benchmark(call, cases, warm_samples=2, cold_samples=1, idle_seconds=330)
-        assert cold_requests == [
+        self.assertEqual(cold_requests, [
             ('/v1/embeddings', 1), ('/rerank', 20), ('/rerank', 50),
             ('/v1/rerank-multimodal', 12), ('/v1/rerank-multimodal', 20),
-        ]
+        ])
         for entry in report['workloads'].values():
-            assert (entry['warm']['count'], entry['warm']['p50_ms'], entry['warm']['p95_ms']) == (2, 5, 5)
-            assert (entry['cold']['count'], entry['cold']['p50_ms'], entry['cold']['p95_ms']) == (1, 105, 105)
-            assert entry['cold']['metrics'][0]['lane_queue_wait_ms{lane="L0"}'] == '2'
-            assert entry['warm']['metrics']['gpu_vram_peak_reserved_bytes'] == '4096'
+            self.assertEqual((entry['warm']['count'], entry['warm']['p50_ms'], entry['warm']['p95_ms']), (2, 5, 5))
+            self.assertEqual((entry['cold']['count'], entry['cold']['p50_ms'], entry['cold']['p95_ms']), (1, 105, 105))
+            self.assertEqual(entry['cold']['metrics'][0]['lane_queue_wait_ms{lane="L0"}'], '2')
+            self.assertEqual(entry['warm']['metrics']['gpu_vram_peak_reserved_bytes'], '4096')
 
     def test_malformed_rerank_rows_are_rejected(self):
         for path in ('/rerank', '/v1/rerank-multimodal'):
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'unexpected inference results'):
                 bench.sample(lambda *_: (b'[null]', 5), path, b'{}', 1)
+
+    def test_malformed_embedding_is_rejected(self):
+        for row in ({}, {'object': 'embedding', 'index': 0, 'embedding': 'AAAA'}):
+            body = json.dumps({'model': 'google/embeddinggemma-2', 'data': [row]}).encode()
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, 'unexpected inference results'):
+                bench.sample(lambda *_: (body, 5), '/v1/embeddings', b'{}', 1)

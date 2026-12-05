@@ -13,7 +13,7 @@ import time
 from urllib.parse import urlsplit
 
 import inference_h100_core as core
-from embedding_api import MODEL
+from embedding_api import DIMENSIONS, MODEL
 from probe_inference import https_origin
 
 
@@ -78,6 +78,16 @@ def snapshot(call):
     return metrics
 
 
+def valid_embedding(row, index):
+    if (row.get('object') != 'embedding' or type(row.get('index')) is not int
+            or row['index'] != index or not isinstance(row.get('embedding'), str)):
+        return False
+    try:
+        return len(base64.b64decode(row['embedding'], validate=True)) == 4 * DIMENSIONS
+    except ValueError:
+        return False
+
+
 def sample(call, path, payload, expected):
     body, elapsed = call(path, payload)
     result = json.loads(body)
@@ -86,7 +96,9 @@ def sample(call, path, payload, expected):
         rows = result.get('data') if isinstance(result, dict) and result.get('model') == MODEL else None
     valid = (isinstance(rows, list) and len(rows) == expected
              and all(isinstance(row, dict) for row in rows))
-    if valid and path == core.MM_RERANK_ROUTE:
+    if valid and path == '/v1/embeddings':
+        valid = all(valid_embedding(row, index) for index, row in enumerate(rows))
+    elif valid and path == core.MM_RERANK_ROUTE:
         valid = all(row.get('mode') == 'image' for row in rows)
     if not valid:
         raise ValueError(f'{path} returned unexpected inference results')

@@ -170,9 +170,9 @@ INFERENCE_REGION=eu INFERENCE_ROUTING_REGION=eu-west INFERENCE_MIN_CONTAINERS=0 
   modal deploy --name quivr-inference-region-research deploy/modal/inference_h100.py
 ```
 
-Set `EU_ORIGIN` to the HTTPS origin reported by Modal and record the regions of both functions.
-This example probes only the EU gateway. Run it from the client network with Python 3.9+
-and curl 7.72+. The JSON Lines report records status, HTTP version and timing per connection.
+Set `EU_ORIGIN` to the HTTPS origin reported by Modal and load `INFERENCE_API_KEY` from your secret
+store before running either probe. This example probes only the EU gateway. Run it from the client
+network with Python 3.9+ and curl 7.72+. Expect HTTP 200 in each JSON Lines record.
 
 ```sh
 python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
@@ -180,11 +180,10 @@ python3 deploy/modal/probe_inference.py --vantage azure-westeurope \
 ```
 
 `tcp_rtt_ms` is TCP connect time minus DNS time, an estimate of client-to-proxy RTT.
-`starttransfer_ms` also includes DNS, TCP, TLS and request handling. `GET /health` leaves the GPU
-idle. With no bearer key, its expected status is 401 and the timings describe the auth rejection.
+`starttransfer_ms` also includes DNS, TCP, TLS and request handling. `GET /health` leaves the GPU idle.
 
-For GPU trials, load `INFERENCE_API_KEY` from your secret store. Use the same client and directory
-of 20 JPEG, PNG or WebP photos (up to 256 KiB each, sorted by filename) for each SKU.
+Use the same client and directory of 20 JPEG, PNG or WebP photos (up to 256 KiB each,
+sorted by filename) for each GPU trial.
 
 ```sh
 python3 deploy/modal/benchmark_inference.py "$EU_ORIGIN" --photo-dir /path/to/photos \

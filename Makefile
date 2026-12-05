@@ -47,6 +47,7 @@ test-go:
 test-python:
 	$(CONFORMANCE_PYTHON) scripts/check.py --unittest conformance --module conformance.test_runner
 	python3 scripts/check.py --unittest scripts
+	python3 scripts/check.py --unittest deploy/modal
 	@for dir in .agents/skills/*/scripts; do \
 		set -- "$$dir"/test_*.py; \
 		[ -f "$$1" ] || continue; \
