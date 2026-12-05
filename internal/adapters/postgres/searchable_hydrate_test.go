@@ -53,21 +53,25 @@ func TestHydrateSQLMergesPackedSourcesAndScopeFence(t *testing.T) {
 		"FROM routing_coverage_gaps gap": 2, // batch check, per-hit probe
 		"jsonb_array_elements(":          2, // served spaces, packed source ranges
 		"FROM projection_coverage pc":    1,
-		"FROM segments sg":               2, // hits, leads
 	} {
 		if got := strings.Count(hydrateSQL, fragment); got != want {
 			t.Fatalf("hydrateSQL has %d of %q, want %d", got, fragment, want)
 		}
 	}
 	if !strings.Contains(hydrateSQL, "(gap.epoch,gap.organization,gap.record_id)=(gaps.epoch,c.organization,v.record_id)") ||
-		!strings.Contains(hydrateSQL, "ORDER BY sg.organization,sg.segmentation_id,coalesce((sg.derivation->>'ordinal')::integer,0),sg.id LIMIT 1) lead") ||
 		!strings.Contains(hydrateSQL, "FROM hits h WHERE h.include_lead AND coalesce((h.derivation->>'ordinal')::integer,0)>0") ||
-		!strings.Contains(hydrateSQL, "ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) h") ||
-		!strings.Contains(hydrateSQL, "CROSS JOIN LATERAL (SELECT sg.id,sg.part_key,sg.start_offset,sg.end_offset,sg.text_sha256,sg.derivation FROM segments sg") ||
+		!strings.Contains(hydrateSQL, "ORDER BY h.organization,h.version_id,h.segmentation_id,h.generation_id,h.evaluation_plugin,h.n) req") ||
 		!strings.Contains(hydrateSQL, "WHERE NOT c.lead AND so.id IS NOT NULL AND sp.id IS NOT NULL AND (k.organization_id,k.segment_id)>=(so.id,c.segment_id)") ||
 		!strings.Contains(hydrateSQL, "WHERE (ce.organization_id,ce.segment_id,ce.space_id)>=(k.organization_id,k.id,sp.id)") ||
 		!strings.Contains(hydrateSQL, "WHERE (cc.organization_id,cc.file_id,cc.generation_id)>=(ce.organization_id,ce.file_id,c.generation_id)") {
-		t.Fatal("hydrateSQL must probe gaps by primary key, seek leads in segments_lead order from authorized hits and use full-key embedding coverage seeks that skip leads and unembedded spaces")
+		t.Fatal("hydrateSQL must probe gaps by primary key, deduplicate lead requests from authorized hits and use full-key embedding coverage seeks that skip leads and unembedded spaces")
+	}
+	// The upgrade test checks the query plan and eligibility of the shared
+	// lookup on PostgreSQL. Require Hydrate to use it inside the lead CTE.
+	_, leadsCTE, _ := strings.Cut(hydrateSQL, "), leads AS MATERIALIZED (")
+	leadsCTE, _, _ = strings.Cut(leadsCTE, "), rows AS (")
+	if !strings.Contains(leadsCTE, leadSegmentLookupSQL) {
+		t.Fatal("hydrateSQL must use the shared indexed lookup for leads")
 	}
 	// The caller's access predicate fences hits, before leads are derived from
 	// them, and binds after the per-candidate lead requests.

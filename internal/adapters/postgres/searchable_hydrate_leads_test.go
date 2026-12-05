@@ -81,8 +81,8 @@ func leadCountedPool(tb testing.TB, ctx context.Context, pool *pgxpool.Pool) (*p
 // leadRecord is one published Record of leadFixture: its segments in ordinal
 // order, segments[0] being its lead.
 type leadRecord struct {
-	id       string
-	segments []content.Segment
+	id, segmentationID string
+	segments           []content.Segment
 }
 
 type leadFixture struct {
@@ -163,7 +163,7 @@ func newLeadFixture(tb testing.TB, ctx context.Context, pool *pgxpool.Pool, reco
 		if err = service.Promote(ctx, org, seg, g); err != nil {
 			tb.Fatal(err)
 		}
-		f.records = append(f.records, leadRecord{id: work.RecordID, segments: seg.Segments})
+		f.records = append(f.records, leadRecord{id: work.RecordID, segmentationID: seg.ID, segments: seg.Segments})
 	}
 	for i := range records {
 		var b strings.Builder
@@ -246,6 +246,23 @@ func TestWarmLeadHydrationIsOneAtomicSnapshot(t *testing.T) {
 	defer cancel()
 	pool := adapterPool(t, ctx)
 	f := newLeadFixture(t, ctx, pool, 61)
+	// Check that the write path records the lead even though an omitted ID
+	// would still appear to work through the legacy lookup. Leave every other
+	// header in its pre-migration state for both read paths below.
+	for i, record := range f.records {
+		var leadID *string
+		if err := pool.QueryRow(ctx, `SELECT lead_segment_id FROM segmentations WHERE organization=$1 AND id=$2`, f.org, record.segmentationID).Scan(&leadID); err != nil {
+			t.Fatal(err)
+		}
+		if leadID == nil || *leadID != record.segments[0].ID {
+			t.Fatalf("segmentation %s did not store opening segment %s", record.segmentationID, record.segments[0].ID)
+		}
+		if i%2 == 0 {
+			if _, err := pool.Exec(ctx, `UPDATE segmentations SET lead_segment_id=NULL WHERE organization=$1 AND id=$2`, f.org, record.segmentationID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	counted, statements := leadCountedPool(t, ctx, pool)
 	store := postgres.ProjectionStore{Pool: counted}
 	if !store.HydrateIsAtomic(ctx, 200) || !store.HydrateIsAtomic(ctx, 1000) {
