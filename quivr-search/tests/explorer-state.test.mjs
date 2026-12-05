@@ -56,6 +56,13 @@ test("Explorer discovers distinct profiles by name and alias and preserves the e
       expected: { targets: { fast: "fast", deep: "deep" }, defaultMode: "deep" },
     },
     {
+      profiles: [
+        { name: "default", aliases: ["deep"], provider: plugin },
+        { name: "hybrid", aliases: ["default"], provider: plugin },
+      ],
+      expected: { targets: { fast: "default", deep: "deep" }, defaultMode: "fast" },
+    },
+    {
       profiles: [builtin, deep],
       expected: { targets: { fast: "default", deep: "deep" }, defaultMode: "fast" },
     },

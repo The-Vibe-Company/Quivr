@@ -214,7 +214,7 @@ type SearchTarget = ExplorerProfile | "default";
 export function explorerProfiles(profiles: SearchProfile[]) {
   const deep = resolveSearchProfile(profiles, "deep");
   if (deep?.provider.kind !== "plugin") return;
-  const defaultIsDeep = deep.name === "default" || deep.aliases?.includes("default");
+  const defaultIsDeep = resolveSearchProfile(profiles, "default") === deep;
   const fast = resolveSearchProfile(profiles, "fast");
   const fastTarget = fast && fast !== deep ? "fast" : "default";
   if (fastTarget === "default" && defaultIsDeep) return;

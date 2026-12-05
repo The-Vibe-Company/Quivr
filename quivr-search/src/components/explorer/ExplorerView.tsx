@@ -868,7 +868,7 @@ export function ExplorerView({
                 </button>
               ))}
             </div>
-            {!visual && profileModes && (
+            {!visual && !image.uploading && profileModes && (
               <div className="explorer-modality" role="group" aria-label="Mode de recherche">
                 {SEARCH_PROFILES.map(([value, label, tip]) => (
                   <button
